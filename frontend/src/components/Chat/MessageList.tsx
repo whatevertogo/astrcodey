@@ -1,13 +1,13 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react'
 import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual'
-import type { ConversationBlock } from '../../services/types'
 import { cn } from '../../lib/utils'
 import { emptyStateSurface, ghostIconButton } from '../../lib/styles'
 import { useAppStore } from '../../store/conversation'
@@ -24,16 +24,9 @@ import {
 import { Icon } from '../ui/Icon'
 
 interface MessageListProps {
-  blocks: ConversationBlock[]
   sessionId: string | null
   isCompacting: boolean
   manualCompact: boolean
-  hasOlderHistory: boolean
-  historyLoading: boolean
-  detachedFromLatest: boolean
-  historyPageBlockIds: string[][]
-  onLoadOlderHistory: () => Promise<void>
-  onReturnToLatest: () => Promise<void>
 }
 
 function sameBlockReferences<T>(left: T[] | null, right: T[] | null) {
@@ -129,21 +122,40 @@ const SCROLL_END_THRESHOLD_PX = 96
 const LOAD_OLDER_THRESHOLD_PX = 120
 
 export default function MessageList({
-  blocks,
   sessionId,
   isCompacting,
   manualCompact,
-  hasOlderHistory,
-  historyLoading,
-  detachedFromLatest,
-  historyPageBlockIds,
-  onLoadOlderHistory,
-  onReturnToLatest,
 }: MessageListProps) {
+  const blocks = useAppStore((s) => s.blocks)
+  const hasOlderHistory = useAppStore((s) => s.timelineHasOlder)
+  const historyLoading = useAppStore((s) => s.timelineLoading)
+  const detachedFromLatest = useAppStore((s) => s.timelineDetachedFromLatest)
+  const historyPageBlockIds = useAppStore((s) => s.timelinePageBlockIds)
+  const onLoadOlderHistory = useAppStore((s) => s.loadOlderConversationItems)
+  const onReturnToLatest = useAppStore((s) => s.returnToLatestConversation)
+
   const listRef = useRef<HTMLDivElement>(null)
   const positionedSessionRef = useRef<string | null>(null)
   const previousScrollTopRef = useRef<number | null>(null)
+  const activeSessionIdRef = useRef(sessionId)
+  const mountedRef = useRef(true)
+  const jumpFrameRef = useRef<number | null>(null)
   const [showJumpToLatest, setShowJumpToLatest] = useState(false)
+
+  useEffect(() => {
+    activeSessionIdRef.current = sessionId
+  }, [sessionId])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (jumpFrameRef.current !== null) {
+        cancelAnimationFrame(jumpFrameRef.current)
+        jumpFrameRef.current = null
+      }
+    }
+  }, [])
   const assistantRunBreaks = useMemo(
     () =>
       new Set(
@@ -194,33 +206,40 @@ export default function MessageList({
     onChange: handleVirtualizerChange,
   })
 
+  const hasItems = allItems.length > 0
+
   useLayoutEffect(() => {
-    if (!sessionId) {
+    if (!sessionId || !hasItems) {
       positionedSessionRef.current = null
       previousScrollTopRef.current = null
       return
     }
-    if (allItems.length === 0 || positionedSessionRef.current === sessionId) {
+    if (positionedSessionRef.current === sessionId) {
       return
     }
 
     previousScrollTopRef.current = null
+    let cancelled = false
     let settleFrame: number | undefined
     const frame = requestAnimationFrame(() => {
+      if (cancelled) return
       virtualizer.scrollToEnd({ behavior: 'instant' })
       settleFrame = requestAnimationFrame(() => {
+        if (cancelled) return
         virtualizer.scrollToEnd({ behavior: 'instant' })
         settleFrame = requestAnimationFrame(() => {
+          if (cancelled) return
           positionedSessionRef.current = sessionId
           previousScrollTopRef.current = listRef.current?.scrollTop ?? null
         })
       })
     })
     return () => {
+      cancelled = true
       cancelAnimationFrame(frame)
       if (settleFrame != null) cancelAnimationFrame(settleFrame)
     }
-  }, [allItems.length, sessionId, virtualizer])
+  }, [hasItems, sessionId, virtualizer])
 
   const virtualItems = virtualizer.getVirtualItems()
   const handleScroll = useCallback(() => {
@@ -246,12 +265,29 @@ export default function MessageList({
       virtualizer.scrollToEnd({ behavior: 'smooth' })
       return
     }
+    const targetSessionId = sessionId
     void onReturnToLatest().then(() => {
-      requestAnimationFrame(() => {
+      if (
+        !mountedRef.current ||
+        activeSessionIdRef.current !== targetSessionId
+      ) {
+        return
+      }
+      if (jumpFrameRef.current !== null) {
+        cancelAnimationFrame(jumpFrameRef.current)
+      }
+      jumpFrameRef.current = requestAnimationFrame(() => {
+        jumpFrameRef.current = null
+        if (
+          !mountedRef.current ||
+          activeSessionIdRef.current !== targetSessionId
+        ) {
+          return
+        }
         virtualizer.scrollToEnd({ behavior: 'instant' })
       })
     })
-  }, [detachedFromLatest, onReturnToLatest, virtualizer])
+  }, [detachedFromLatest, onReturnToLatest, sessionId, virtualizer])
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1">

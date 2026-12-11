@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -19,14 +19,18 @@ enum SessionDeliveryState {
 }
 
 pub(crate) struct SessionDeliveryGate {
+    gates: Weak<SessionDeliveryGates>,
+    session_id: SessionId,
     state: Arc<AsyncMutex<SessionDeliveryState>>,
     active_starts: AtomicUsize,
     starts_idle: Notify,
 }
 
 impl SessionDeliveryGate {
-    fn new() -> Self {
+    fn new(gates: Weak<SessionDeliveryGates>, session_id: SessionId) -> Self {
         Self {
+            gates,
+            session_id,
             state: Arc::new(AsyncMutex::new(SessionDeliveryState::Open)),
             active_starts: AtomicUsize::new(0),
             starts_idle: Notify::new(),
@@ -42,6 +46,22 @@ impl SessionDeliveryGate {
                 return;
             }
             notified.await;
+        }
+    }
+}
+
+impl Drop for SessionDeliveryGate {
+    fn drop(&mut self) {
+        // Invariant: `gates` only holds `Weak` entries, so removing a dead entry here
+        // cannot recursively drop another `SessionDeliveryGate` while the map lock is held.
+        if let Some(gates) = self.gates.upgrade() {
+            let mut map = gates.gates.lock();
+            if map
+                .get(&self.session_id)
+                .is_some_and(|weak| weak.strong_count() == 0)
+            {
+                map.remove(&self.session_id);
+            }
         }
     }
 }
@@ -87,8 +107,9 @@ impl Drop for SessionClosure {
 /// 持有一个 session 的输入/命令决策权。
 pub(crate) struct SessionOperationGuard {
     session_id: SessionId,
-    gate: Arc<SessionDeliveryGate>,
+    // Drop the async mutex guard before releasing the final `Arc<SessionDeliveryGate>`.
     state: OwnedMutexGuard<SessionDeliveryState>,
+    gate: Arc<SessionDeliveryGate>,
 }
 
 impl SessionOperationGuard {
@@ -119,31 +140,35 @@ impl SessionOperationGuard {
 
 #[derive(Default)]
 pub(crate) struct SessionDeliveryGates {
-    gates: Mutex<HashMap<SessionId, Arc<SessionDeliveryGate>>>,
+    gates: Mutex<HashMap<SessionId, Weak<SessionDeliveryGate>>>,
 }
 
 impl SessionDeliveryGates {
-    fn gate(&self, session_id: &SessionId) -> Arc<SessionDeliveryGate> {
-        Arc::clone(
-            self.gates
-                .lock()
-                .entry(session_id.clone())
-                .or_insert_with(|| Arc::new(SessionDeliveryGate::new())),
-        )
+    fn gate(self: &Arc<Self>, session_id: &SessionId) -> Arc<SessionDeliveryGate> {
+        let mut gates = self.gates.lock();
+        if let Some(existing) = gates.get(session_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let gate = Arc::new(SessionDeliveryGate::new(
+            Arc::downgrade(self),
+            session_id.clone(),
+        ));
+        gates.insert(session_id.clone(), Arc::downgrade(&gate));
+        gate
     }
 
-    pub(crate) async fn lock(&self, session_id: &SessionId) -> SessionOperationGuard {
+    pub(crate) async fn lock(self: &Arc<Self>, session_id: &SessionId) -> SessionOperationGuard {
         let gate = self.gate(session_id);
         let state = Arc::clone(&gate.state).lock_owned().await;
         SessionOperationGuard {
             session_id: session_id.clone(),
-            gate,
             state,
+            gate,
         }
     }
 
     pub(crate) async fn begin(
-        &self,
+        self: &Arc<Self>,
         session_id: &SessionId,
     ) -> Result<SessionOperationGuard, TurnScheduleError> {
         let operation = self.lock(session_id).await;
@@ -179,7 +204,7 @@ impl SessionDeliveryGates {
         let mut gates = self.gates.lock();
         if gates
             .get(session_id)
-            .is_some_and(|gate| Arc::ptr_eq(gate, expected))
+            .is_some_and(|gate| std::ptr::eq(gate.as_ptr(), Arc::as_ptr(expected)))
         {
             gates.remove(session_id);
         }
@@ -223,5 +248,49 @@ mod tests {
         drop(abandoned);
         assert!(gates.gates.lock().is_empty());
         assert!(gates.begin(&session_id).await.is_ok());
+        assert!(gates.gates.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_gates_are_pruned_when_operations_and_start_leases_drop() {
+        let gates = Arc::new(SessionDeliveryGates::default());
+        for idx in 0..32 {
+            let session_id = SessionId::new(format!("idle-session-{idx}"));
+            let operation = gates.begin(&session_id).await.unwrap();
+            let lease = operation.start_lease();
+            assert_eq!(gates.gates.lock().len(), 1);
+            drop(operation);
+            assert_eq!(
+                gates.gates.lock().len(),
+                1,
+                "gate must remain alive while start lease is held"
+            );
+            drop(lease);
+            assert!(
+                gates.gates.lock().is_empty(),
+                "idle gate must be evicted once all guards and leases drop"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_operations_share_same_gate_and_evict_after_last_waiter() {
+        let gates = Arc::new(SessionDeliveryGates::default());
+        let session_id = SessionId::new("shared-session");
+        let first = gates.begin(&session_id).await.unwrap();
+
+        let waiter_gates = Arc::clone(&gates);
+        let waiter_session = session_id.clone();
+        let waiter = tokio::spawn(async move {
+            let second = waiter_gates.begin(&waiter_session).await.unwrap();
+            drop(second);
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        assert_eq!(gates.gates.lock().len(), 1);
+
+        drop(first);
+        waiter.await.unwrap();
+        assert!(gates.gates.lock().is_empty());
     }
 }

@@ -3,8 +3,8 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, OnceLock},
+    sync::Arc,
+    time::Duration,
 };
 
 use astrcode_context::prompt_engine::{
@@ -311,15 +311,17 @@ async fn build_system_prompt(
         );
     }
 
-    let (prompt_files, git_context) = tokio::join!(
+    let (prompt_files, git_context, gh_cli_available) = tokio::join!(
         load_prompt_files(&working_dir, !is_subagent),
         load_git_workspace_context(&working_dir),
+        is_gh_cli_available(),
     );
-    let current_date = jiff::Timestamp::now()
-        .to_string()
-        .split('T')
-        .next()
-        .map(str::to_owned);
+    let current_date = Some(
+        jiff::tz::TimeZone::UTC
+            .to_datetime(jiff::Timestamp::now())
+            .date()
+            .to_string(),
+    );
     let loaded_rule_paths = prompt_files.loaded_rule_paths;
     let prompt_input = SystemPromptInput {
         working_dir,
@@ -327,7 +329,7 @@ async fn build_system_prompt(
         shell: resolve_shell().name,
         current_date,
         git_context,
-        gh_cli_available: is_gh_cli_available(),
+        gh_cli_available,
         identity: prompt_files.identity,
         user_rules: prompt_files.user_rules,
         project_rules: prompt_files.project_rules,
@@ -342,38 +344,30 @@ async fn build_system_prompt(
     Ok((system_prompt, fingerprint, loaded_rule_paths))
 }
 
-async fn load_git_workspace_context(working_dir: &str) -> Option<GitWorkspaceContext> {
-    let dir = PathBuf::from(working_dir);
-    tokio::task::spawn_blocking(move || read_git_workspace_context(&dir))
-        .await
-        .ok()
-        .flatten()
-}
+/// 单个 `git` 环境探测子进程的超时上限，避免在大型或网络文件系统仓库中无限期阻塞会话初始化。
+const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn read_git_workspace_context(working_dir: &Path) -> Option<GitWorkspaceContext> {
-    // Skip subprocess overhead completely outside Git repositories.
-    if !working_dir.ancestors().any(|dir| dir.join(".git").exists()) {
+async fn load_git_workspace_context(working_dir: &str) -> Option<GitWorkspaceContext> {
+    let dir = Path::new(working_dir);
+    if !has_git_ancestor(dir).await {
         return None;
     }
-    let branch = run_git_trimmed(working_dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let is_dirty = run_git_trimmed(
-        working_dir,
-        &["status", "--porcelain", "--untracked-files=no"],
-    )
-    .is_some_and(|output| !output.is_empty());
-    let recent_commits = run_git_trimmed(
-        working_dir,
-        &["log", "-n", "3", "--oneline", "--no-decorate"],
-    )
-    .map(|output| {
-        output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| line.chars().take(120).collect::<String>())
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+    let branch = run_git_trimmed(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let (status_output, log_output) = tokio::join!(
+        run_git_trimmed(dir, &["status", "--porcelain", "--untracked-files=no"]),
+        run_git_trimmed(dir, &["log", "-n", "3", "--oneline", "--no-decorate"]),
+    );
+    let is_dirty = status_output.is_some_and(|output| !output.is_empty());
+    let recent_commits = log_output
+        .map(|output| {
+            output
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| line.chars().take(120).collect::<String>())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
 
     Some(GitWorkspaceContext {
         branch: Some(branch),
@@ -382,20 +376,44 @@ fn read_git_workspace_context(working_dir: &Path) -> Option<GitWorkspaceContext>
     })
 }
 
-fn run_git_trimmed(working_dir: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
+async fn has_git_ancestor(working_dir: &Path) -> bool {
+    for ancestor in working_dir.ancestors() {
+        if tokio::fs::try_exists(ancestor.join(".git"))
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn run_git_trimmed(working_dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(working_dir)
         .args(args)
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     // Prevent console window popups when spawned from the Windows GUI HTTP server process.
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output().ok()?;
+    let output = match tokio::time::timeout(GIT_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            tracing::warn!(
+                working_dir = %working_dir.display(),
+                ?args,
+                timeout_ms = GIT_PROBE_TIMEOUT.as_millis(),
+                "git workspace probe timed out; skipping git prompt context"
+            );
+            return None;
+        },
+    };
     if !output.status.success() {
         return None;
     }
@@ -403,17 +421,24 @@ fn run_git_trimmed(working_dir: &Path, args: &[&str]) -> Option<String> {
     Some(text)
 }
 
-fn is_gh_cli_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let names: &[&str] = if cfg!(windows) {
-            &["gh.exe", "gh"]
-        } else {
-            &["gh"]
-        };
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path)
-                .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+async fn is_gh_cli_available() -> bool {
+    static AVAILABLE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *AVAILABLE
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(probe_gh_cli_on_path)
+                .await
+                .unwrap_or(false)
         })
+        .await
+}
+
+fn probe_gh_cli_on_path() -> bool {
+    let names: &[&str] = if cfg!(windows) {
+        &["gh.exe", "gh"]
+    } else {
+        &["gh"]
+    };
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| names.iter().any(|name| dir.join(name).is_file()))
     })
 }

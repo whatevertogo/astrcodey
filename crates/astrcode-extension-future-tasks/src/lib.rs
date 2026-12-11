@@ -25,7 +25,7 @@ use crate::{
     tool::{FutureTaskToolHandler, future_task_tool_definition, future_task_tool_prompt},
 };
 
-const EXTENSION_ID: &str = "astrcode-future-tasks";
+pub(crate) const EXTENSION_ID: &str = "astrcode-future-tasks";
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
 const UI_APP_JS: &str = include_str!("../ui/app.js");
 
@@ -75,7 +75,7 @@ impl Extension for FutureTasksExtension {
             .map_err(|err| ExtensionError::Internal(err.to_string()))?
             .map_err(ExtensionError::Internal)?;
         self.runtime
-            .start(Arc::new(db), ctx.host().clone(), ctx.tasks().clone())?;
+            .start(Arc::new(db), ctx.host().clone(), ctx.tasks().clone());
         Ok(())
     }
 

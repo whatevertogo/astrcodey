@@ -79,6 +79,10 @@ impl Session {
         turn_id: &TurnId,
         cancellation_token: CancellationToken,
         session_store_dir: Option<PathBuf>,
+        pre_resolved_llm: Option<(
+            Arc<dyn astrcode_core::llm::LlmProvider>,
+            astrcode_core::config::ModelSelection,
+        )>,
     ) -> Result<TurnLoop, TurnError> {
         let approval_history = self.runtime.approval_history();
         let approval_history_path = session_store_dir
@@ -99,9 +103,12 @@ impl Session {
             )
         };
 
-        let (llm, model_selection) = runtime_generation
-            .resolve_session_llm(&identity)
-            .map_err(TurnError::ModelResolution)?;
+        let (llm, model_selection) = match pre_resolved_llm {
+            Some(resolved) => resolved,
+            None => runtime_generation
+                .resolve_session_llm(&identity)
+                .map_err(TurnError::ModelResolution)?,
+        };
         let model_changed = identity.model_id != model_selection.model;
         if model_changed {
             self.emit_durable(
@@ -170,6 +177,10 @@ impl Session {
         turn_id: &TurnId,
         cancellation_token: CancellationToken,
         session_store_dir: Option<PathBuf>,
+        pre_resolved_llm: Option<(
+            Arc<dyn astrcode_core::llm::LlmProvider>,
+            astrcode_core::config::ModelSelection,
+        )>,
     ) -> Result<TurnLoop, TurnError> {
         match self
             .prepare_turn_runner(
@@ -178,6 +189,7 @@ impl Session {
                 turn_id,
                 cancellation_token,
                 session_store_dir,
+                pre_resolved_llm,
             )
             .await
         {
@@ -244,28 +256,26 @@ impl Session {
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
         let session_store_dir = self.session_store_dir().await?;
-        let UserInput { text, attachments } = self.externalize_user_input(input).await?;
-        let envelope_call = {
+        let (working_dir, llm, model_selection) = {
             let envelope_state = self.read_model().await?;
-            let (envelope_llm, envelope_selection) = runtime_generation
+            let (llm, model_selection) = runtime_generation
                 .resolve_session_llm(&envelope_state.identity)
-                .unwrap_or_else(|_| {
-                    (
-                        runtime_generation.llm(),
-                        astrcode_core::config::ModelSelection::simple(
-                            envelope_state.identity.model_id.clone(),
-                        ),
-                    )
-                });
-            self.build_turn_hook_call_context(
-                &envelope_state.identity.working_dir,
-                envelope_selection,
-                envelope_llm,
-                session_store_dir.clone(),
-                &turn_id,
-                &cancellation_token,
+                .map_err(TurnError::ModelResolution)?;
+            (
+                envelope_state.identity.working_dir.clone(),
+                llm,
+                model_selection,
             )
         };
+        let UserInput { text, attachments } = self.externalize_user_input(input).await?;
+        let envelope_call = self.build_turn_hook_call_context(
+            &working_dir,
+            model_selection.clone(),
+            Arc::clone(&llm),
+            session_store_dir.clone(),
+            &turn_id,
+            &cancellation_token,
+        );
         let text = match apply_user_message_envelope(
             runtime_view.turn_hooks(),
             text,
@@ -298,6 +308,7 @@ impl Session {
                 &turn_id,
                 cancellation_token,
                 session_store_dir,
+                Some((llm, model_selection)),
             )
             .await?;
         setup_cancellation.disarm();
@@ -329,6 +340,7 @@ impl Session {
                 &turn_id,
                 cancellation_token,
                 session_store_dir,
+                None,
             )
             .await?;
         setup_cancellation.disarm();

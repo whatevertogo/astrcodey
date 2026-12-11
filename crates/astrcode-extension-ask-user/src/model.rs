@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use astrcode_extension_sdk::tool::{ToolDefinition, ToolOrigin};
@@ -129,13 +129,18 @@ impl PendingQuestion {
     }
 }
 
-fn unix_time_millis() -> Option<u64> {
+pub(crate) fn unix_time_millis_after(delay: Duration) -> Option<u64> {
     SystemTime::now()
+        .checked_add(delay)?
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_millis()
         .try_into()
         .ok()
+}
+
+fn unix_time_millis() -> Option<u64> {
+    unix_time_millis_after(Duration::ZERO)
 }
 
 #[derive(Debug, Deserialize)]

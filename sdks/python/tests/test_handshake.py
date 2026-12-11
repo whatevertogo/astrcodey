@@ -6,13 +6,22 @@ import unittest
 
 from harness import FakeHostBase
 from s5r.errors import ProtocolError, S5rError, WireErrorCode
+from s5r.manifest import (
+    CustomEventDeclaration,
+    CustomEventDelivery,
+    CustomEventSubscription,
+)
 from s5r.protocol import (
     FEATURE_CUSTOM_EVENT_V1,
     FEATURE_EXTENSION_SERVICES_V1,
     FEATURE_MODEL_STREAM_V1,
     FEATURE_NESTED_INVOKE_V1,
     FEATURE_PROVIDER_REWRITE_V1,
+    decode_message,
+    encode_message,
+    validate_stream_event,
 )
+from s5r.results import HandlerResult
 from s5r.worker import Worker
 
 ALL_FEATURES = [
@@ -92,6 +101,127 @@ class HandshakeTest(unittest.IsolatedAsyncioTestCase):
         host = Handshake(Worker(EXT_ID, "0.1.0"))
         await host.handshake()
         await host.shutdown()
+
+    async def test_missing_worker_required_provider_rewrite_fails_with_unsupported_feature(
+        self,
+    ) -> None:
+        worker = Worker(EXT_ID, "0.1.0")
+
+        @worker.on_provider_request_error(max_retries=2)
+        async def on_err(event, ctx):
+            return HandlerResult.ok()
+
+        host = Handshake(worker)
+        result = await host.initialize(
+            supported=[FEATURE_NESTED_INVOKE_V1], required=[FEATURE_NESTED_INVOKE_V1]
+        )
+        self.assertFalse(result.is_success)
+        self.assertEqual(result.error.code, WireErrorCode.UNSUPPORTED_FEATURE)
+        self.assertIn(FEATURE_PROVIDER_REWRITE_V1, result.error.message)
+        with self.assertRaises(S5rError):
+            await host.worker_task
+
+    async def test_custom_events_require_custom_event_feature(self) -> None:
+        for mode in ("declaration", "subscription"):
+            with self.subTest(mode=mode):
+                worker = Worker(EXT_ID, "0.1.0")
+                if mode == "declaration":
+                    worker.custom_event(
+                        CustomEventDeclaration(
+                            event_type="demo.done",
+                            schema_version=1,
+                            delivery=CustomEventDelivery.SESSION_LIVE,
+                            max_payload_bytes=1024,
+                        )
+                    )
+                else:
+                    @worker.on_custom_event(
+                        CustomEventSubscription(
+                            id="sub-1", consumer_version=1, event_type="demo.done"
+                        )
+                    )
+                    async def on_event(event, ctx):
+                        return HandlerResult.ok()
+
+                # Without custom_event_v1, initialize must fail with UNSUPPORTED_FEATURE.
+                reject_host = Handshake(worker)
+                rejected = await reject_host.initialize(
+                    supported=[FEATURE_NESTED_INVOKE_V1],
+                    required=[FEATURE_NESTED_INVOKE_V1],
+                )
+                self.assertFalse(rejected.is_success)
+                self.assertEqual(rejected.error.code, WireErrorCode.UNSUPPORTED_FEATURE)
+                self.assertIn(FEATURE_CUSTOM_EVENT_V1, rejected.error.message)
+                with self.assertRaises(S5rError):
+                    await reject_host.worker_task
+
+        # With custom_event_v1 supported, worker advertises it as required.
+        ok_worker = Worker(EXT_ID, "0.1.0")
+        ok_worker.custom_event(
+            CustomEventDeclaration(
+                event_type="demo.done",
+                schema_version=1,
+                delivery=CustomEventDelivery.SESSION_LIVE,
+                max_payload_bytes=1024,
+            )
+        )
+        ok_host = Handshake(ok_worker)
+        init = await ok_host.initialize()
+        self.assertTrue(init.is_success)
+        self.assertEqual(init.output["required_features"], [FEATURE_CUSTOM_EVENT_V1])
+        await ok_host.activate()
+        await ok_host.shutdown()
+
+    def test_activate_requires_config_field(self) -> None:
+        with self.assertRaises(ProtocolError):
+            decode_message(encode_message({"type": "activate", "id": "act-1"}))
+        decoded = decode_message(
+            encode_message({"type": "activate", "id": "act-1", "config": None})
+        )
+        self.assertIsNone(decoded.config)
+
+    def test_validate_stream_event_checks_field_types(self) -> None:
+        for valid in (
+            {"type": "started"},
+            {"type": "retrying", "attempt": 1, "delay_ms": 250},
+            {"type": "recovered", "attempt": 1},
+            {"type": "content_delta", "content": "hi"},
+            {"type": "thinking_delta", "content": "hmm"},
+            {
+                "type": "tool_call_start",
+                "tool_call_id": "c1",
+                "name": "read",
+                "arguments": "{}",
+            },
+            {"type": "tool_call_delta", "tool_call_id": "c1", "delta": "x"},
+            {"type": "tool_call_completed", "tool_call_id": "c1"},
+            {"type": "usage", "input_tokens": 10, "output_tokens": 20},
+            {"type": "completed", "output": {"ok": True}},
+            {"type": "failed", "error": {"code": "internal_error", "message": "boom"}},
+        ):
+            validate_stream_event(valid)
+
+        for invalid in (
+            {"type": "retrying", "attempt": True, "delay_ms": 100},
+            {"type": "retrying", "attempt": -1, "delay_ms": 100},
+            {"type": "retrying", "attempt": 1, "delay_ms": "100"},
+            {"type": "recovered", "attempt": "1"},
+            {"type": "content_delta", "content": 123},
+            {"type": "thinking_delta", "content": None},
+            {
+                "type": "tool_call_start",
+                "tool_call_id": 1,
+                "name": "read",
+                "arguments": "{}",
+            },
+            {"type": "tool_call_delta", "tool_call_id": "c1", "delta": 42},
+            {"type": "tool_call_completed", "tool_call_id": None},
+            {"type": "usage", "input_tokens": True, "output_tokens": 5},
+            {"type": "usage", "input_tokens": 5, "output_tokens": -1},
+        ):
+            with self.subTest(event=invalid):
+                with self.assertRaises(ProtocolError):
+                    validate_stream_event(invalid)
 
 
 if __name__ == "__main__":

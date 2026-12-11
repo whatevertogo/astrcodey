@@ -29,47 +29,52 @@ use serde::Deserialize;
 
 use super::{
     super::{
-        HttpState, bad_request_response, error_response, internal_error_response,
-        not_found_response,
+        HttpState, auth::require_json_content_type, bad_request_response, error_response,
+        internal_error_response, not_found_response,
     },
     config_update_error_response, reload_extension_registry, update_config,
 };
 use crate::protocol_mapping::{extension_declaration_to_dto, extension_diagnostics_to_dto};
 
-fn build_workbench_csp(extension_id: &str, headers: &HeaderMap) -> String {
+fn is_csp_safe_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("tauri"))
+    {
+        return false;
+    }
+    !rest.is_empty()
+        && rest.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'[' | b']')
+        })
+}
+
+fn build_workbench_csp(
+    extension_id: &str,
+    bound_addr: Option<std::net::SocketAddr>,
+    allowed_origins: &[HeaderValue],
+) -> String {
     let mut origins = vec![
         "http://127.0.0.1:*".to_owned(),
         "http://localhost:*".to_owned(),
         "http://[::1]:*".to_owned(),
     ];
 
-    for header_name in [
-        header::HeaderName::from_static("x-forwarded-host"),
-        header::HOST,
-    ] {
-        let Some(raw) = headers.get(&header_name).and_then(|v| v.to_str().ok()) else {
-            continue;
-        };
-        let host = raw.split(',').next().unwrap_or("").trim();
-        let is_valid_host = !host.is_empty()
-            && host.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'[' | b']')
-            });
-        if !is_valid_host {
-            continue;
-        }
-        let lower = host.to_ascii_lowercase();
-        if lower.starts_with("127.0.0.1")
-            || lower.starts_with("localhost")
-            || lower.starts_with("[::1]")
-        {
-            continue;
-        }
-        for scheme in ["http", "https"] {
-            let origin = format!("{scheme}://{host}");
-            if !origins.contains(&origin) {
-                origins.push(origin);
-            }
+    // Only include server-configured origins (bound address and explicit allowlist);
+    // never reflect client-controlled headers such as X-Forwarded-Host or Host.
+    if let Some(addr) = bound_addr
+        && !addr.ip().is_loopback()
+    {
+        let origin = format!("http://{addr}");
+        if is_csp_safe_origin(&origin) && !origins.contains(&origin) {
+            origins.push(origin);
         }
     }
 
@@ -86,13 +91,30 @@ fn build_workbench_csp(extension_id: &str, headers: &HeaderMap) -> String {
         }
     }
 
+    let mut frame_ancestors = vec![
+        "'self'".to_owned(),
+        "http://127.0.0.1:*".to_owned(),
+        "http://localhost:*".to_owned(),
+        "http://[::1]:*".to_owned(),
+        "tauri://localhost".to_owned(),
+        "http://tauri.localhost".to_owned(),
+        "https://tauri.localhost".to_owned(),
+    ];
+    for origin in allowed_origins.iter().filter_map(|v| v.to_str().ok()) {
+        let trimmed = origin.trim();
+        if is_csp_safe_origin(trimmed) && !frame_ancestors.iter().any(|item| item == trimmed) {
+            frame_ancestors.push(trimmed.to_owned());
+        }
+    }
+
     let origins_joined = origins.join(" ");
     let sources_joined = script_style_sources.join(" ");
+    let frame_ancestors_joined = frame_ancestors.join(" ");
     format!(
         "default-src 'none'; script-src 'self' {sources_joined}; style-src 'self' 'unsafe-inline' \
          {sources_joined}; img-src 'self' data: {origins_joined}; font-src 'self' data: \
          {origins_joined}; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src \
-         'none'"
+         'none'; frame-ancestors {frame_ancestors_joined}"
     )
 }
 
@@ -168,9 +190,15 @@ pub(in crate::http) async fn dispatch_authenticated_http(
     Path((extension_id, path)): Path<(String, String)>,
     Query(session_query): Query<OptionalExtensionSessionQuery>,
     method: Method,
+    headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Response {
+    let requires_json = matches!(method, Method::POST | Method::PUT | Method::PATCH)
+        || (method == Method::DELETE && !body.is_empty());
+    if requires_json && let Some(rejection) = require_json_content_type(&headers) {
+        return rejection;
+    }
     let Some(method) = extension_http_method(&method) else {
         return not_found_response("route_not_found", "route not found");
     };
@@ -266,7 +294,6 @@ fn extension_http_response(
 
 pub(in crate::http) async fn serve_workbench_asset(
     State(state): State<HttpState>,
-    headers: HeaderMap,
     Path((extension_id, asset_path)): Path<(String, String)>,
 ) -> Response {
     let trimmed = asset_path.trim();
@@ -297,7 +324,11 @@ pub(in crate::http) async fn serve_workbench_asset(
     let Ok(content_type) = HeaderValue::from_str(&asset.content_type) else {
         return internal_error_response("invalid_asset_content_type", "invalid asset MIME type");
     };
-    let csp = build_workbench_csp(&extension_id, &headers);
+    let csp = build_workbench_csp(
+        &extension_id,
+        state.daemon.bound_addr(),
+        &state.allowed_origins,
+    );
     let Ok(csp_header) = HeaderValue::from_str(&csp) else {
         return internal_error_response("invalid_workbench_csp", "invalid workbench CSP header");
     };
@@ -306,7 +337,6 @@ pub(in crate::http) async fn serve_workbench_asset(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CONTENT_SECURITY_POLICY, csp_header)
         .body(Body::from(asset.bytes))
         .unwrap_or_else(|error| internal_error_response("workbench_asset_failed", error))
@@ -322,8 +352,12 @@ pub(in crate::http) async fn get_extension_config(
 pub(in crate::http) async fn update_extension_config(
     State(state): State<HttpState>,
     Path(extension_id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(rejection) = require_json_content_type(&headers) {
+        return rejection;
+    }
     let payload = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(val) if val.is_object() => val,
         Ok(_) => {
@@ -518,19 +552,30 @@ fn extension_config_mutation_error_response(error: ExtensionError) -> Response {
     }
 }
 
+fn is_secret_field_name(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    !normalized.ends_with("env")
+        && (normalized.contains("token")
+            || normalized.contains("secret")
+            || normalized.contains("apikey")
+            || normalized.contains("privatekey")
+            || normalized.contains("accesskey")
+            || normalized.contains("password")
+            || normalized.contains("credential")
+            || normalized.contains("bearer"))
+}
+
 fn redact_secret_fields(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
             let redacted = map
                 .into_iter()
                 .map(|(k, v)| {
-                    let lower = k.to_ascii_lowercase();
-                    let is_secret = !lower.ends_with("env")
-                        && (lower.contains("token")
-                            || lower.contains("secret")
-                            || lower.contains("apikey")
-                            || lower.contains("password"));
-                    if is_secret {
+                    if is_secret_field_name(&k) {
                         (k, serde_json::json!({ "redacted": true }))
                     } else {
                         (k, redact_secret_fields(v))
@@ -617,4 +662,71 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secret_fields_covers_snake_camel_and_kebab_secret_keys_while_keeping_env_refs() {
+        let input = serde_json::json!({
+            "api_key": "sk-snake",
+            "apiKey": "sk-camel",
+            "API-KEY": "sk-kebab",
+            "private_key": "-----BEGIN PRIVATE KEY-----",
+            "privateKey": "priv-val",
+            "access_key": "AKIA123",
+            "awsAccessKeyId": "AKIA456",
+            "credential": "cred-1",
+            "clientCredentials": "cred-2",
+            "bearer": "bearer-raw",
+            "bearer_token": "bearer-tok",
+            "password": "pw",
+            "api_key_env": "OPENAI_API_KEY",
+            "apiKeyEnv": "DEEPSEEK_API_KEY",
+            "nested": [{ "client_secret": "s", "endpoint": "https://example.com" }],
+            "enabled": true,
+        });
+
+        let redacted = redact_secret_fields(input);
+        for secret_key in [
+            "api_key",
+            "apiKey",
+            "API-KEY",
+            "private_key",
+            "privateKey",
+            "access_key",
+            "awsAccessKeyId",
+            "credential",
+            "clientCredentials",
+            "bearer",
+            "bearer_token",
+            "password",
+        ] {
+            assert_eq!(
+                redacted[secret_key],
+                serde_json::json!({ "redacted": true }),
+                "expected `{secret_key}` to be redacted"
+            );
+        }
+        assert_eq!(redacted["api_key_env"], "OPENAI_API_KEY");
+        assert_eq!(redacted["apiKeyEnv"], "DEEPSEEK_API_KEY");
+        assert_eq!(
+            redacted["nested"][0]["client_secret"],
+            serde_json::json!({ "redacted": true })
+        );
+        assert_eq!(redacted["nested"][0]["endpoint"], "https://example.com");
+        assert_eq!(redacted["enabled"], true);
+    }
+
+    #[test]
+    fn workbench_csp_sets_frame_ancestors_and_excludes_untrusted_origins() {
+        let allowed = vec![HeaderValue::from_static("http://localhost:5173")];
+        let csp = build_workbench_csp("astrcode-coding", None, &allowed);
+        assert!(csp.contains("frame-ancestors 'self'"));
+        assert!(csp.contains("tauri://localhost"));
+        assert!(csp.contains("/api/extensions/astrcode-coding/ui/"));
+        assert!(!csp.contains("evil.example"));
+    }
 }

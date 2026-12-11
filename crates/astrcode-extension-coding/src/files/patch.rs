@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use astrcode_extension_sdk::{
     extension::{ExtensionCall, ExtensionError, ToolContext, ToolHandler, ToolPlanContext},
@@ -30,16 +33,14 @@ impl ToolHandler for PatchHandler {
                 "provide a complete unified diff with ---/+++ file headers",
             )
         })?;
+        let mut seen = BTreeSet::new();
         let accesses = paths
             .into_iter()
             .flat_map(|paths| [paths.old_path, paths.new_path])
             .flatten()
-            .map(|path| {
-                ResourceAccess::read_write_file(resolve_path(
-                    context.working_dir(),
-                    Path::new(&path),
-                ))
-            });
+            .map(|path| resolve_path(context.working_dir(), Path::new(&path)))
+            .filter(|path| seen.insert(path.clone()))
+            .map(ResourceAccess::read_write_file);
         Ok(ToolPlan::new(accesses))
     }
 

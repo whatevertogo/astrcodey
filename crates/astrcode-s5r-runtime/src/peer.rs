@@ -543,60 +543,20 @@ mod tests {
 
     use super::*;
     use crate::wire::{
-        frame::{FrameTransport, frame_payload, parse_frame_header},
+        frame::{BufferedFrameTransport, FrameTransport},
         protocol::InvokeMsg,
     };
 
-    #[derive(Clone)]
-    struct DuplexTransport {
-        reader: Arc<Mutex<ReadHalf<DuplexStream>>>,
-        writer: Arc<Mutex<WriteHalf<DuplexStream>>>,
-    }
+    type DuplexTransport = BufferedFrameTransport<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
 
-    impl DuplexTransport {
-        fn pair() -> (Self, Self) {
-            let (left, right) = tokio::io::duplex(64 * 1024);
-            let (left_reader, left_writer) = tokio::io::split(left);
-            let (right_reader, right_writer) = tokio::io::split(right);
-            (
-                Self {
-                    reader: Arc::new(Mutex::new(left_reader)),
-                    writer: Arc::new(Mutex::new(left_writer)),
-                },
-                Self {
-                    reader: Arc::new(Mutex::new(right_reader)),
-                    writer: Arc::new(Mutex::new(right_writer)),
-                },
-            )
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl FrameTransport for DuplexTransport {
-        async fn read_frame(&self) -> Result<Vec<u8>, FrameError> {
-            let mut header = Vec::new();
-            let mut reader = self.reader.lock().await;
-            use tokio::io::AsyncReadExt;
-            loop {
-                let byte = reader.read_u8().await?;
-                if byte == b'\n' {
-                    break;
-                }
-                header.push(byte);
-            }
-            let size = parse_frame_header(&header)?;
-            let mut payload = vec![0; size];
-            reader.read_exact(&mut payload).await?;
-            Ok(payload)
-        }
-
-        async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError> {
-            use tokio::io::AsyncWriteExt;
-            let mut writer = self.writer.lock().await;
-            writer.write_all(&frame_payload(payload)?).await?;
-            writer.flush().await?;
-            Ok(())
-        }
+    fn duplex_transport_pair() -> (DuplexTransport, DuplexTransport) {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (left_reader, left_writer) = tokio::io::split(left);
+        let (right_reader, right_writer) = tokio::io::split(right);
+        (
+            BufferedFrameTransport::from_io(left_reader, left_writer),
+            BufferedFrameTransport::from_io(right_reader, right_writer),
+        )
     }
 
     fn info(name: &str) -> PeerInfo {
@@ -608,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn initialization_and_activation_preserve_typed_role_declarations() {
-        let (host_transport, worker_transport) = DuplexTransport::pair();
+        let (host_transport, worker_transport) = duplex_transport_pair();
         let host = Peer::new(host_transport, info("host"));
         let worker = Peer::new(worker_transport, info("worker"));
 
@@ -657,7 +617,7 @@ mod tests {
 
     #[tokio::test]
     async fn activation_reports_worker_config_rejection_to_both_peers() {
-        let (host_transport, worker_transport) = DuplexTransport::pair();
+        let (host_transport, worker_transport) = duplex_transport_pair();
         let host = Peer::new(host_transport, info("host"));
         let worker = Peer::new(worker_transport, info("worker"));
         let (host, worker) = tokio::join!(
@@ -691,7 +651,7 @@ mod tests {
             ),
             ("worker", vec![String::new()]),
         ] {
-            let (host_transport, worker_transport) = DuplexTransport::pair();
+            let (host_transport, worker_transport) = duplex_transport_pair();
             let host = Peer::new(host_transport, info("host"));
             let worker = Peer::new(worker_transport, info("worker"));
             let mut host_initialization = HostInitialization::new("initialize-1", extension_id);
@@ -708,7 +668,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_rejects_business_messages_before_activation() {
-        let (host_transport, worker_transport) = DuplexTransport::pair();
+        let (host_transport, worker_transport) = duplex_transport_pair();
         let raw_host = host_transport.clone();
         let host = Peer::new(host_transport, info("host"));
         let worker = Peer::new(worker_transport, info("worker"));

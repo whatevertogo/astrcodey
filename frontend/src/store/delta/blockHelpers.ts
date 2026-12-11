@@ -40,7 +40,13 @@ export function upsertBlock(
   blocks: ConversationBlock[],
   block: ConversationBlock
 ): ConversationBlock[] {
-  const idx = blocks.findIndex((item) => item.id === block.id)
+  let idx = -1
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    if (blocks[i].id === block.id) {
+      idx = i
+      break
+    }
+  }
   if (idx === -1) return [...blocks, block]
 
   const next = [...blocks]

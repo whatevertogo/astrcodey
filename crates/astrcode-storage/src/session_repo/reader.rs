@@ -267,11 +267,12 @@ impl SessionReader for FileSystemSessionRepository {
                 .sessions
                 .read()
                 .values()
-                .filter(|meta| !root_only || !is_subagent_dir(&meta.dir))
+                .filter(|meta| !root_only || !is_subagent_dir(&meta.dir, &self.projects_base))
                 .cloned()
                 .collect();
-            let (exclude_ids, hot_matches) = collect_hot_matches(&open_metas, query);
-            let fetch_limit = cold_fetch_limit(query, hot_matches.len());
+            let (exclude_ids, hot_matches) =
+                collect_hot_matches(&open_metas, query, &self.projects_base);
+            let fetch_limit = cold_fetch_limit(query);
             let index = Arc::clone(&self.index);
             let query_for_fast = query.clone();
             let exclude_for_fast = exclude_ids.clone();
@@ -325,14 +326,15 @@ impl SessionReader for FileSystemSessionRepository {
                 .filter_map(|id| sessions.get(id).cloned())
                 .collect()
         };
-        let (exclude_ids, hot_matches) = collect_hot_matches(&open_metas, query);
+        let (exclude_ids, hot_matches) =
+            collect_hot_matches(&open_metas, query, &self.projects_base);
 
         let cold_ids = valid_active_ids
             .iter()
             .filter(|id| !exclude_ids.contains(*id))
             .cloned()
             .collect::<Vec<_>>();
-        let fetch_limit = cold_fetch_limit(query, hot_matches.len());
+        let fetch_limit = cold_fetch_limit(query);
 
         let index = Arc::clone(&self.index);
         let query_for_plan = query.clone();
@@ -351,7 +353,10 @@ impl SessionReader for FileSystemSessionRepository {
 
         let cold_result = match plan {
             Some(ColdQueryPlan::Ready(result)) => Some(result),
-            Some(ColdQueryPlan::NeedsBackfill(missing_cold_ids)) => {
+            Some(ColdQueryPlan::NeedsBackfill {
+                missing: missing_cold_ids,
+                generation: expected_gen,
+            }) => {
                 // 典型触发：热缓存命中期间外部清理/损坏了索引文件，按需从 JSONL 补齐缺失行。
                 let missing_inputs = missing_cold_ids
                     .into_iter()
@@ -391,10 +396,13 @@ impl SessionReader for FileSystemSessionRepository {
                 let index = Arc::clone(&self.index);
                 let query_for_retry = query.clone();
                 spawn_blocking_storage("session index backfill query", move || {
-                    if !upserts.is_empty() {
-                        index.upsert_batch(&upserts);
-                    }
-                    Ok(index.query_cold_summaries(&query_for_retry, &exclude_ids, fetch_limit))
+                    Ok(index.upsert_and_query_cold_summaries(
+                        expected_gen,
+                        &upserts,
+                        &query_for_retry,
+                        &exclude_ids,
+                        fetch_limit,
+                    ))
                 })
                 .await?
             },
@@ -406,12 +414,12 @@ impl SessionReader for FileSystemSessionRepository {
                 reconciled.into_catalog(),
                 &locations,
                 query,
+                &self.projects_base,
             ));
         };
-        let synced_gen = self.index.generation();
         self.catalog_sync.write().record_synced(
             root_only,
-            synced_gen,
+            cold_result.generation,
             unsupported_log_count,
             corrupt_log_count,
         );
@@ -717,6 +725,7 @@ impl FileSystemSessionRepository {
 fn collect_hot_matches(
     open_metas: &[Arc<SessionMeta>],
     query: &SessionQuery,
+    projects_base: &Path,
 ) -> (HashSet<SessionId>, Vec<SessionSummary>) {
     let mut exclude_ids = HashSet::with_capacity(open_metas.len());
     let mut hot_matches = Vec::new();
@@ -724,21 +733,19 @@ fn collect_hot_matches(
         let model = meta.visibility.snapshot();
         let summary = model.to_summary();
         exclude_ids.insert(summary.session_id.clone());
-        if query.matches_read_model(&summary, &model, !is_subagent_dir(&meta.dir)) {
+        if query.matches_read_model(&summary, &model, !is_subagent_dir(&meta.dir, projects_base)) {
             hot_matches.push(summary);
         }
     }
     (exclude_ids, hot_matches)
 }
 
-fn cold_fetch_limit(query: &SessionQuery, hot_match_count: usize) -> Option<usize> {
+fn cold_fetch_limit(query: &SessionQuery) -> Option<usize> {
     query.limit.map(|limit| {
         if limit == 0 {
             0
         } else {
-            limit
-                .saturating_add(query.offset)
-                .saturating_add(hot_match_count)
+            limit.saturating_add(query.offset)
         }
     })
 }
@@ -747,6 +754,7 @@ fn fallback_filter_catalog(
     catalog: SessionCatalog,
     locations: &BTreeMap<SessionId, PathBuf>,
     query: &SessionQuery,
+    projects_base: &Path,
 ) -> SessionCatalog {
     let filtered: Vec<SessionSummary> = catalog
         .summaries
@@ -754,7 +762,7 @@ fn fallback_filter_catalog(
         .filter(|summary| {
             let is_root = locations
                 .get(&summary.session_id)
-                .map(|dir| !is_subagent_dir(dir))
+                .map(|dir| !is_subagent_dir(dir, projects_base))
                 .unwrap_or_else(|| summary.parent_session_id.is_none());
             query.matches_summary(summary, is_root)
         })

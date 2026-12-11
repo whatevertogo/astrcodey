@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import unittest
 from typing import Any
 
@@ -26,7 +27,15 @@ from s5r import (
     tool_text,
 )
 from s5r.context import CancelToken
-from s5r.host import HostOperation, _HostBinding, _current_binding
+from s5r.host import (
+    BackgroundHost,
+    HostClient,
+    HostOperation,
+    SessionControlClient,
+    StorageClient,
+    _HostBinding,
+    _current_binding,
+)
 
 
 class WorkerDxTest(unittest.TestCase):
@@ -206,6 +215,143 @@ class WorkerDxTest(unittest.TestCase):
                 (HostOperation.STORAGE_DELETE, {"key": "prefs"}),
             ],
         )
+
+    def test_storage_client_validates_responses_and_strict_ack(self) -> None:
+        async def run() -> None:
+            for bad_set in ({"ok": False}, {"ok": True, "extra": 1}, "ok", None):
+                client = StorageClient(invoke=lambda _op, _req, r=bad_set: _async_val(r))
+                with self.assertRaises(S5rError) as raised:
+                    await client.set("k", 1)
+                self.assertEqual(raised.exception.code, WireErrorCode.INVALID_RESPONSE)
+
+            for bad_get in ("not-a-dict", None, {}):
+                client = StorageClient(invoke=lambda _op, _req, r=bad_get: _async_val(r))
+                with self.assertRaises(S5rError) as raised:
+                    await client.get("k")
+                self.assertEqual(raised.exception.code, WireErrorCode.INVALID_RESPONSE)
+
+            for bad_del in ("not-a-dict", {}, {"deleted": "yes"}):
+                client = StorageClient(invoke=lambda _op, _req, r=bad_del: _async_val(r))
+                with self.assertRaises(S5rError) as raised:
+                    await client.delete("k")
+                self.assertEqual(raised.exception.code, WireErrorCode.INVALID_RESPONSE)
+
+            for bad_list in ("not-a-dict", {}, {"keys": "nope"}, {"keys": [1]}):
+                client = StorageClient(invoke=lambda _op, _req, r=bad_list: _async_val(r))
+                with self.assertRaises(S5rError) as raised:
+                    await client.list()
+                self.assertEqual(raised.exception.code, WireErrorCode.INVALID_RESPONSE)
+
+        asyncio.run(run())
+
+    def test_session_control_client_and_host_operation_docstring(self) -> None:
+        self.assertIsNotNone(HostOperation.__doc__)
+        self.assertIn("handshake catalog", HostOperation.__doc__ or "")
+        session_control = SessionControlClient()
+        self.assertFalse(hasattr(session_control, "list_models"))
+        self.assertTrue(hasattr(session_control, "configure_model"))
+        self.assertTrue(hasattr(session_control, "configure_root_model"))
+
+        recorded: list[tuple[str, Any]] = []
+
+        async def fake_invoke(op: str, payload: Any) -> Any:
+            recorded.append((op, payload))
+            return {"ok": True}
+
+        bg = BackgroundHost(fake_invoke, frozenset())
+
+        async def run() -> None:
+            await bg.root_sessions().configure_model({"model": "m1"})
+            await bg.root_sessions().list_models()
+            tok = _current_binding.set(
+                _HostBinding(
+                    invoke=fake_invoke,
+                    invoke_stream=lambda _o, _p: iter(()),  # type: ignore[arg-type,return-value]
+                    host_operations=frozenset(
+                        {
+                            HostOperation.SESSION_CONTROL_CONFIGURE_MODEL,
+                            HostOperation.SESSION_ROOT_CONFIGURE_MODEL,
+                        }
+                    ),
+                )
+            )
+            try:
+                await HostClient.session_control().configure_model({"model": "child"})
+                await HostClient.session_control().configure_root_model({"model": "root"})
+            finally:
+                _current_binding.reset(tok)
+
+        asyncio.run(run())
+        self.assertEqual(
+            recorded,
+            [
+                (HostOperation.SESSION_ROOT_CONFIGURE_MODEL, {"model": "m1"}),
+                (HostOperation.LLM_LIST_MODELS, {}),
+                (HostOperation.SESSION_CONTROL_CONFIGURE_MODEL, {"model": "child"}),
+                (HostOperation.SESSION_ROOT_CONFIGURE_MODEL, {"model": "root"}),
+            ],
+        )
+
+    def test_tool_text_metadata_support(self) -> None:
+        self.assertEqual(
+            tool_text("hello").data, {"content": "hello", "is_error": False}
+        )
+        self.assertEqual(
+            tool_text("hello", metadata={}).data,
+            {"content": "hello", "is_error": False},
+        )
+        self.assertEqual(
+            tool_text("hello", is_error=True, metadata={"ui": "badge"}).data,
+            {"content": "hello", "is_error": True, "metadata": {"ui": "badge"}},
+        )
+        with self.assertRaises(TypeError):
+            tool_text("hello", metadata="bad")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            tool_text("hello", metadata={1: "bad"})  # type: ignore[dict-item]
+
+    def test_sync_tool_runs_in_worker_thread_without_blocking_event_loop(self) -> None:
+        worker = Worker("sync-ext", "0.1.0")
+        loop_thread_id: list[int] = []
+        tool_thread_id: list[int] = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        @worker.tool
+        def blocking_tool(label: str) -> str:
+            tool_thread_id.append(threading.get_ident())
+            entered.set()
+            release.wait(timeout=5)
+            return f"done:{label}"
+
+        async def run() -> None:
+            loop_thread_id.append(threading.get_ident())
+            ctx = WorkerInvocationContext(
+                extension_id="sync-ext",
+                session_id="s1",
+                working_dir="/w",
+                turn_id=None,
+                tool_call_id=None,
+                cancel_token=CancelToken(),
+            )
+            _, handler = worker._tools["blocking_tool"]
+            task = asyncio.create_task(handler({"label": "x"}, ctx))
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            # Event loop remains responsive while sync tool blocks in its thread.
+            ping_ran = asyncio.Event()
+            asyncio.get_running_loop().call_soon(ping_ran.set)
+            await asyncio.wait_for(ping_ran.wait(), timeout=1)
+            release.set()
+            result = await asyncio.wait_for(task, timeout=5)
+            self.assertEqual(result.data["content"], "done:x")
+
+        asyncio.run(run())
+        self.assertEqual(len(tool_thread_id), 1)
+        self.assertNotEqual(tool_thread_id[0], loop_thread_id[0])
+
+
+async def _async_val(value: Any) -> Any:
+    return value
 
 
 if __name__ == "__main__":

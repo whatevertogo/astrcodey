@@ -116,12 +116,43 @@ impl DependencyPlan {
                 }
             }
         }
+        // Order present, unblocked optional providers before their consumers when acyclic, while
+        // keeping `dependents` required-only so optional consumers are never blocked or restarted
+        // on provider absence/reload.
+        let mut order_parents = parents.clone();
+        for declaration in declarations {
+            if blocked.contains_key(&declaration.id) {
+                continue;
+            }
+            for dependency in declaration
+                .dependencies
+                .iter()
+                .filter(|d| d.kind == DependencyKind::Optional)
+            {
+                let Some(ids) = providers.get(&dependency.service) else {
+                    continue;
+                };
+                if ids.len() != 1 {
+                    continue;
+                }
+                let provider = &ids[0];
+                if provider == &declaration.id || blocked.contains_key(provider) {
+                    continue;
+                }
+                if !reachable(&order_parents, [provider.clone()]).contains(&declaration.id) {
+                    order_parents
+                        .entry(declaration.id.clone())
+                        .or_default()
+                        .insert(provider.clone());
+                }
+            }
+        }
         let mut done = BTreeSet::new();
         let mut order = Vec::new();
         while let Some(declaration) = declarations.iter().find(|declaration| {
             !blocked.contains_key(&declaration.id)
                 && !done.contains(&declaration.id)
-                && parents[&declaration.id].is_subset(&done)
+                && order_parents[&declaration.id].is_subset(&done)
         }) {
             done.insert(declaration.id.clone());
             order.push(declaration.id.clone());
@@ -228,5 +259,33 @@ mod tests {
             plan.blocked["missing"][0],
             ServiceBlockReason::MissingService { .. }
         ));
+    }
+
+    #[test]
+    fn optional_providers_precede_consumers_without_blocking_or_restarting() {
+        let plan = DependencyPlan::analyze(&[
+            declaration("consumer", &[], &[], &["opt@1"]),
+            declaration("opt-provider", &["opt@1"], &[], &[]),
+            declaration("mutual-a", &["ma@1"], &[], &["mb@1"]),
+            declaration("mutual-b", &["mb@1"], &[], &["ma@1"]),
+        ]);
+        assert!(plan.blocked.is_empty());
+        let provider_pos = plan
+            .order
+            .iter()
+            .position(|id| id == "opt-provider")
+            .unwrap();
+        let consumer_pos = plan.order.iter().position(|id| id == "consumer").unwrap();
+        assert!(
+            provider_pos < consumer_pos,
+            "present optional provider must precede consumer: {:?}",
+            plan.order
+        );
+        assert!(plan.order.iter().any(|id| id == "mutual-a"));
+        assert!(plan.order.iter().any(|id| id == "mutual-b"));
+        assert_eq!(
+            plan.affected(["opt-provider".into()]),
+            BTreeSet::from(["opt-provider".into()])
+        );
     }
 }

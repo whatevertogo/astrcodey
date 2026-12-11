@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
@@ -22,6 +23,7 @@ use astrcode_extension_sdk::{
     },
     tool::{ToolDefinition, ToolPlan, ToolResult},
 };
+use futures_util::FutureExt;
 
 use super::{
     ExtensionCallContextFactory, ExtensionCallContextInput, ExtensionGenerationEntry,
@@ -246,8 +248,10 @@ impl Tool for HandlerTool {
             arguments.clone(),
             cancellation.clone(),
         );
-        let planning =
-            tokio::time::timeout(self.operation_timeout, self.handler.plan(plan_context));
+        let planning = tokio::time::timeout(
+            self.operation_timeout,
+            AssertUnwindSafe(self.handler.plan(plan_context)).catch_unwind(),
+        );
         tokio::select! {
             biased;
             () = ctx.cancellation().cancelled() => {
@@ -259,8 +263,18 @@ impl Tool for HandlerTool {
                 Err(extension_plan_error(generation.admission.draining_error()))
             },
             result = planning => match result {
-                Ok(result) => result.map_err(extension_plan_error),
-                Err(_) => Err(ToolError::Timeout(self.operation_timeout.as_millis() as u64)),
+                Ok(Ok(result)) => result.map_err(extension_plan_error),
+                Ok(Err(_)) => {
+                    cancellation.cancel();
+                    Err(ToolError::Execution(format!(
+                        "extension {} tool `{}` planning panicked",
+                        generation.extension_id, self.definition.name
+                    )))
+                },
+                Err(_) => {
+                    cancellation.cancel();
+                    Err(ToolError::Timeout(self.operation_timeout.as_millis() as u64))
+                },
             },
         }
     }
@@ -297,7 +311,20 @@ impl Tool for HandlerTool {
         })?;
         let session_id = ctx.scope.session_id.clone();
         let turn_id = ctx.turn_id().map(ToString::to_string);
-        let working_dir = PathBuf::from(&self.working_dir);
+        let working_dir = if !ctx.scope.working_dir.is_empty() {
+            PathBuf::from(&ctx.scope.working_dir)
+        } else {
+            PathBuf::from(&self.working_dir)
+        };
+        let caller_cancellation = ctx.cancellation().clone();
+        if caller_cancellation.is_cancelled() {
+            return Ok(extension_error_result(
+                &self.definition.name,
+                &generation.extension_id,
+                ExtensionError::Cancelled,
+            )
+            .into());
+        }
         let call = self.call_context_factory.make_extension_call_context(
             &generation.extension_id,
             generation.instance_id,
@@ -328,11 +355,12 @@ impl Tool for HandlerTool {
                 public_http_dispatcher: Some(Arc::clone(&self.public_http_dispatcher)),
                 service_dispatcher: Some(self.service_dispatcher.clone()),
                 service_chain: Vec::new(),
-                cancellation: ctx.cancellation().child_token(),
+                cancellation: caller_cancellation.child_token(),
                 external_transport: generation.external_transport,
             },
         );
-        let _call_lifetime = call.cancellation().clone().drop_guard();
+        let call_cancellation = call.cancellation().clone();
+        let _call_lifetime = call_cancellation.clone().drop_guard();
         let model_id = self
             .capabilities
             .contains(&ExtensionCapability::Model)
@@ -356,20 +384,43 @@ impl Tool for HandlerTool {
             available_tools,
         );
         let execution = async {
+            let handler_future = AssertUnwindSafe(self.handler.execute(ctx)).catch_unwind();
+            tokio::pin!(handler_future);
             tokio::select! {
                 biased;
-                result = self.handler.execute(ctx) => result,
+                result = &mut handler_future => unwrap_tool_panic(
+                    &generation.extension_id,
+                    &self.definition.name,
+                    result,
+                ),
                 () = draining.cancelled() => {
+                    call_cancellation.cancel();
                     Err(generation.admission.draining_error())
+                },
+                () = caller_cancellation.cancelled() => {
+                    call_cancellation.cancel();
+                    // Allow cooperative handlers (such as shell cleanup or partial-output poll) a
+                    // bounded grace window to finish and return a structured cancellation result.
+                    match tokio::time::timeout(self.operation_timeout, &mut handler_future).await {
+                        Ok(result) => unwrap_tool_panic(
+                            &generation.extension_id,
+                            &self.definition.name,
+                            result,
+                        ),
+                        Err(_) => Err(ExtensionError::Cancelled),
+                    }
                 },
             }
         };
         let execution = match self.execution_policy.timeout {
             Some(timeout) => match tokio::time::timeout(timeout, execution).await {
                 Ok(result) => result,
-                Err(_) => Err(ExtensionError::Timeout(
-                    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                )),
+                Err(_) => {
+                    call_cancellation.cancel();
+                    Err(ExtensionError::Timeout(
+                        u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    ))
+                },
             },
             None => execution.await,
         };
@@ -392,6 +443,19 @@ impl Tool for HandlerTool {
         );
 
         Ok(result)
+    }
+}
+
+fn unwrap_tool_panic<T>(
+    extension_id: &str,
+    tool_name: &str,
+    outcome: Result<Result<T, ExtensionError>, Box<dyn std::any::Any + Send>>,
+) -> Result<T, ExtensionError> {
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err(ExtensionError::Internal(format!(
+            "extension {extension_id} tool `{tool_name}` panicked"
+        ))),
     }
 }
 

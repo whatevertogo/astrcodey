@@ -88,8 +88,12 @@ fn durable_event_to_deltas(
         DurableEventPayload::TranscriptRewritten { .. } => {
             vec![ConversationDeltaDto::RehydrateRequired]
         },
-        DurableEventPayload::SessionForked { .. } if !is_live => {
-            vec![ConversationDeltaDto::RehydrateRequired]
+        DurableEventPayload::SessionForked { .. } => {
+            if is_live {
+                vec![]
+            } else {
+                vec![ConversationDeltaDto::RehydrateRequired]
+            }
         },
         DurableEventPayload::TurnStarted => vec![ConversationDeltaDto::UpdateControlState {
             control: if is_live {
@@ -133,44 +137,68 @@ fn durable_event_to_deltas(
             task,
             tool_selection: _,
             tool_call_id,
-        } if is_live => vec![ConversationDeltaDto::AgentSessionUpdated {
-            agent_session: AgentSessionUpdateDto::Spawned {
-                child_session_id: child_session_id.to_string(),
-                tool_call_id: tool_call_id.as_ref().map(ToString::to_string),
-                agent_name: agent_name.clone(),
-                task: task.clone(),
-            },
-        }],
+        } => {
+            if is_live {
+                vec![ConversationDeltaDto::AgentSessionUpdated {
+                    agent_session: AgentSessionUpdateDto::Spawned {
+                        child_session_id: child_session_id.to_string(),
+                        tool_call_id: tool_call_id.as_ref().map(ToString::to_string),
+                        agent_name: agent_name.clone(),
+                        task: task.clone(),
+                    },
+                }]
+            } else {
+                vec![]
+            }
+        },
         DurableEventPayload::AgentSessionSettled {
             child_session_id,
-            outcome: AgentSessionOutcome::Completed { summary },
-        } if is_live => vec![ConversationDeltaDto::AgentSessionUpdated {
-            agent_session: AgentSessionUpdateDto::Completed {
-                child_session_id: child_session_id.to_string(),
-                final_session_id: child_session_id.to_string(),
-                summary: summary.clone(),
-            },
-        }],
-        DurableEventPayload::AgentSessionSettled {
-            child_session_id,
-            outcome: AgentSessionOutcome::Failed { error },
-        } if is_live => vec![ConversationDeltaDto::AgentSessionUpdated {
-            agent_session: AgentSessionUpdateDto::Failed {
-                child_session_id: child_session_id.to_string(),
-                final_session_id: child_session_id.to_string(),
-                error: error.clone(),
-            },
-        }],
-        DurableEventPayload::AgentSessionRecycled { child_session_id } if is_live => {
-            vec![ConversationDeltaDto::AgentSessionRemoved {
-                child_session_id: child_session_id.to_string(),
-            }]
+            outcome,
+        } => {
+            if is_live {
+                let agent_session = match outcome {
+                    AgentSessionOutcome::Completed { summary } => {
+                        AgentSessionUpdateDto::Completed {
+                            child_session_id: child_session_id.to_string(),
+                            final_session_id: child_session_id.to_string(),
+                            summary: summary.clone(),
+                        }
+                    },
+                    AgentSessionOutcome::Failed { error } => AgentSessionUpdateDto::Failed {
+                        child_session_id: child_session_id.to_string(),
+                        final_session_id: child_session_id.to_string(),
+                        error: error.clone(),
+                    },
+                };
+                vec![ConversationDeltaDto::AgentSessionUpdated { agent_session }]
+            } else {
+                vec![]
+            }
+        },
+        DurableEventPayload::AgentSessionRecycled { child_session_id } => {
+            if is_live {
+                vec![ConversationDeltaDto::AgentSessionRemoved {
+                    child_session_id: child_session_id.to_string(),
+                }]
+            } else {
+                vec![]
+            }
         },
         DurableEventPayload::CustomEvent(extension_event) => {
             vec![custom_event_delta(extension_event)]
         },
-        // 其余事件（以及 replay 下的子 Agent 血缘事件、live 下的 SessionForked）不产出 delta。
-        _ => vec![],
+        DurableEventPayload::SessionStarted(_)
+        | DurableEventPayload::ModelIdChanged { .. }
+        | DurableEventPayload::SessionModelConfigured { .. }
+        | DurableEventPayload::SessionToolsConfigured { .. }
+        | DurableEventPayload::DeferredToolsActivated { .. }
+        | DurableEventPayload::SystemPromptConfigured(_)
+        | DurableEventPayload::StepStarted { .. }
+        | DurableEventPayload::StepEnded { .. }
+        | DurableEventPayload::TurnAbortedContext
+        | DurableEventPayload::UserInputAccepted { .. }
+        | DurableEventPayload::AssistantAttemptSettled { .. }
+        | DurableEventPayload::TokenUsageRecorded { .. } => vec![],
     }
 }
 

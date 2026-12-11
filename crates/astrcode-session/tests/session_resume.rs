@@ -146,8 +146,10 @@ fn runtime(session_id: SessionId, store: Arc<InMemoryEventStore>) -> Arc<Session
 
 #[tokio::test]
 async fn reopen_restores_native_extra_system_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let working_dir = dir.path().to_string_lossy().into_owned();
     let session_a = TestSessionBuilder::new(never_llm())
-        .working_dir(".")
+        .working_dir(working_dir)
         .extra_system_prompt("child agent body")
         .build()
         .await;
@@ -174,10 +176,12 @@ async fn reopen_restores_native_extra_system_prompt() {
 
 #[tokio::test]
 async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let working_dir = dir.path().to_string_lossy().into_owned();
     let llm = Arc::new(RecordingToolsLlm::default());
     let provider: Arc<dyn LlmProvider> = llm.clone();
     let parent = TestSessionBuilder::new(provider)
-        .working_dir(".")
+        .working_dir(working_dir.clone())
         .tool_catalog(Arc::new(ReadWriteToolCatalog))
         .tool_selection(SessionToolSelection::Only {
             names: vec!["write".into(), "read".into()],
@@ -186,7 +190,7 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
         .await;
 
     let direct_child = TestSessionBuilder::new(never_llm())
-        .working_dir(".")
+        .working_dir(working_dir.clone())
         .store(Arc::clone(&parent.store))
         .services(Arc::clone(&parent.services))
         .parent_session_id(parent.id().clone())
@@ -207,7 +211,7 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
 
     let child = parent
         .spawn_child(astrcode_session::SpawnChildParams {
-            working_dir: ".".into(),
+            working_dir,
             model_id: "mock-model".into(),
             model_override: None,
             agent_name: "worker".into(),
@@ -284,9 +288,11 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
 
 #[tokio::test]
 async fn parent_and_spawned_child_each_emit_session_start_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let working_dir = dir.path().to_string_lossy().into_owned();
     let hooks = Arc::new(RecordingLifecycleHooks(AtomicUsize::new(0)));
     let parent = TestSessionBuilder::new(never_llm())
-        .working_dir(".")
+        .working_dir(working_dir.clone())
         .turn_hooks(hooks.clone())
         .build()
         .await;
@@ -301,7 +307,7 @@ async fn parent_and_spawned_child_each_emit_session_start_once() {
         .unwrap();
     let child = parent
         .spawn_child(astrcode_session::SpawnChildParams {
-            working_dir: ".".into(),
+            working_dir,
             model_id: "mock-model".into(),
             model_override: None,
             agent_name: "worker".into(),
@@ -327,7 +333,6 @@ async fn parent_and_spawned_child_each_emit_session_start_once() {
 async fn prompt_failure_does_not_create_session() {
     let store = Arc::new(InMemoryEventStore::new());
     let error = match TestSessionBuilder::new(never_llm())
-        .working_dir(".")
         .store(Arc::clone(&store))
         .prompt_contributor(Arc::new(FailingPromptContributor))
         .try_build()
@@ -349,7 +354,6 @@ async fn inherited_initial_prompt_survives_initialization_and_reopen() {
         source: SystemPromptSource::Inherited,
     };
     let session = TestSessionBuilder::new(never_llm())
-        .working_dir(".")
         .initial_system_prompt(inherited.clone())
         .build()
         .await;
@@ -580,9 +584,11 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
         }
     }
 
+    let dir = tempfile::tempdir().unwrap();
+    let working_dir = dir.path().to_string_lossy().into_owned();
     let llm = RecordingLlm::new(Some("tool_search_tool"), false);
     let session = TestSessionBuilder::new(llm.clone())
-        .working_dir(".")
+        .working_dir(working_dir.clone())
         .tool_catalog(Arc::new(DeferredCatalog))
         .prompt_contributor(Arc::new(ChangingPrompt(AtomicUsize::new(0))))
         .turn_hooks(Arc::new(EphemeralAppendHook))
@@ -657,7 +663,7 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
     // 新工具通过 tool_result 消息中的 ToolReference 块在尾部展开。
     let native_llm = RecordingLlm::new(Some("tool_search_tool"), true);
     let native_session = TestSessionBuilder::new(native_llm.clone())
-        .working_dir(".")
+        .working_dir(working_dir)
         .tool_catalog(Arc::new(DeferredCatalog))
         .build()
         .await;

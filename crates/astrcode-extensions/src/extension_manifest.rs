@@ -7,16 +7,20 @@ use astrcode_extension_sdk::{
     extension::{
         CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, CustomEventSubscription,
         ExtensionCapability, ExtensionHttpRoute, HookMode, LifecycleEvent,
-        ProviderRequestErrorOptions, SlashCommand, ToolHookTarget, WorkbenchView,
-        internal::{fixed_hook_mode, hook_mode_is_supported},
+        MAX_CUSTOM_EVENT_PAYLOAD_BYTES, ProviderRequestErrorOptions, SlashCommand, ToolHookTarget,
+        WorkbenchView,
+        internal::{
+            canonical_registration_name, fixed_hook_mode, hook_mode_is_supported,
+            normalize_custom_event_subscription, validate_custom_event_subscription,
+        },
     },
     tool::{ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolOrigin},
 };
 use astrcode_s5r_runtime::wire::{
     FeatureName, HandlerId, HandlerKind, PeerInfo,
     manifest::{
-        InitializeManifest, ManifestHook, ManifestHookEvent, ManifestHttpRoute, ManifestTool,
-        ManifestToolMode, ToolHookManifest,
+        InitializeManifest, ManifestHook, ManifestHttpRoute, ManifestTool, ManifestToolMode,
+        ToolHookManifest,
     },
 };
 
@@ -232,8 +236,9 @@ fn registration_from_manifest(
             Ok(view)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let custom_events = manifest.custom_events;
-    let custom_event_subscriptions = manifest.custom_event_subscriptions;
+    let custom_events = normalize_custom_events(manifest.custom_events)?;
+    let custom_event_subscriptions =
+        normalize_custom_event_subscriptions(manifest.custom_event_subscriptions)?;
 
     let services = manifest
         .services
@@ -382,15 +387,130 @@ fn normalize_hook(hook: ManifestHook) -> Result<HookSubscription, String> {
         ManifestHook::PostToolUse(payload) => {
             normalize_tool_hook(ToolHookEvent::PostToolUse, event_name, mode, payload)?
         },
-        other => {
-            let ManifestHookEvent::Lifecycle(event) = other.event() else {
-                unreachable!("compact/continue_after_stop variants are matched above")
-            };
-            require_supported_mode(event_name, &event, mode)?;
-            HookSubscriptionKind::Lifecycle { event, mode }
+        ManifestHook::PostToolUseFailure(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::PostToolUseFailure, event_name, mode)?
+        },
+        ManifestHook::ToolApprovalRequested(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::ToolApprovalRequested, event_name, mode)?
+        },
+        ManifestHook::ToolApprovalResolved(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::ToolApprovalResolved, event_name, mode)?
+        },
+        ManifestHook::SessionStart(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::SessionStart, event_name, mode)?
+        },
+        ManifestHook::SessionResume(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::SessionResume, event_name, mode)?
+        },
+        ManifestHook::SessionShutdown(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::SessionShutdown, event_name, mode)?
+        },
+        ManifestHook::TurnStart(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::TurnStart, event_name, mode)?
+        },
+        ManifestHook::TurnEnd(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::TurnEnd, event_name, mode)?
+        },
+        ManifestHook::TurnAborted(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::TurnAborted, event_name, mode)?
+        },
+        ManifestHook::StepStart(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::StepStart, event_name, mode)?
+        },
+        ManifestHook::StepEnd(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::StepEnd, event_name, mode)?
+        },
+        ManifestHook::BeforeProviderRequest(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::BeforeProviderRequest, event_name, mode)?
+        },
+        ManifestHook::ProviderContribution(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::ProviderContribution, event_name, mode)?
+        },
+        ManifestHook::AfterProviderResponse(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::AfterProviderResponse, event_name, mode)?
+        },
+        ManifestHook::ProviderRetry(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::ProviderRetry, event_name, mode)?
+        },
+        ManifestHook::UserPromptSubmit(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::UserPromptSubmit, event_name, mode)?
+        },
+        ManifestHook::UserMessageEnvelope(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::UserMessageEnvelope, event_name, mode)?
+        },
+        ManifestHook::PromptBuild(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::PromptBuild, event_name, mode)?
+        },
+        ManifestHook::PostRecap(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::PostRecap, event_name, mode)?
+        },
+        ManifestHook::SubagentSpawned(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::SubagentSpawned, event_name, mode)?
+        },
+        ManifestHook::SubagentCompleted(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::SubagentCompleted, event_name, mode)?
         },
     };
     Ok(HookSubscription { priority, kind })
+}
+
+fn normalize_lifecycle_hook(
+    event: LifecycleEvent,
+    event_name: &str,
+    mode: HookMode,
+) -> Result<HookSubscriptionKind, String> {
+    require_supported_mode(event_name, &event, mode)?;
+    Ok(HookSubscriptionKind::Lifecycle { event, mode })
+}
+
+fn normalize_custom_events(
+    events: Vec<CustomEventDeclaration>,
+) -> Result<Vec<CustomEventDeclaration>, String> {
+    let mut seen_types = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(events.len());
+    for mut event in events {
+        canonical_registration_name(&mut event.event_type);
+        if event.event_type.is_empty() || !seen_types.insert(event.event_type.clone()) {
+            return Err(format!(
+                "invalid or duplicate custom event `{}`",
+                event.event_type
+            ));
+        }
+        if event.schema_version == 0 {
+            return Err(format!(
+                "custom event `{}` requires a non-zero schema version",
+                event.event_type
+            ));
+        }
+        if !(1..=MAX_CUSTOM_EVENT_PAYLOAD_BYTES).contains(&event.max_payload_bytes) {
+            return Err(format!(
+                "custom event `{}` payload limit must be between 1 and \
+                 {MAX_CUSTOM_EVENT_PAYLOAD_BYTES} bytes",
+                event.event_type
+            ));
+        }
+        normalized.push(event);
+    }
+    Ok(normalized)
+}
+
+fn normalize_custom_event_subscriptions(
+    subscriptions: Vec<CustomEventSubscription>,
+) -> Result<Vec<CustomEventSubscription>, String> {
+    let mut seen_ids = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(subscriptions.len());
+    for mut subscription in subscriptions {
+        normalize_custom_event_subscription(&mut subscription);
+        validate_custom_event_subscription(&subscription)?;
+        if !seen_ids.insert(subscription.id.clone()) {
+            return Err(format!(
+                "duplicate custom event subscription id `{}`",
+                subscription.id
+            ));
+        }
+        normalized.push(subscription);
+    }
+    Ok(normalized)
 }
 
 fn require_blocking(event_name: &str, mode: HookMode) -> Result<(), String> {

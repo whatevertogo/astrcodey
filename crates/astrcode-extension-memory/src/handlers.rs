@@ -11,8 +11,10 @@ use astrcode_extension_sdk::{
         ProviderContributionId, ProviderSettlementContext, ToolContext, ToolHandler,
         ToolPlanContext,
     },
+    host::HostLlmRole,
     llm::{LlmContent, LlmMessage, LlmRole},
     tool::{HostResource, ResourceAccess, ToolDefinition, ToolOrigin, ToolPlan, ToolResult},
+    wire::session_inspect::{SessionInspectContent, SessionInspectReadModel},
 };
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -22,7 +24,8 @@ use uuid::Uuid;
 use crate::{
     config::MemoryConfig,
     consolidation,
-    engine::{MemoryEngine, db_err},
+    db::UpsertMemoInput,
+    engine::{MemoryEngine, RecallQueryInput, db_err},
     model::{
         MemoStatus, MemoryDomain, MemoryKind, MemorySource, OWNER_NAMESPACE, RecallMode,
         UpsertMemoryInput, project_namespace,
@@ -209,23 +212,6 @@ impl ToolHandler for MemorySaveHandler {
             .and_then(MemoryKind::parse)
             .unwrap_or(MemoryKind::Semantic);
 
-        let (primary_ns, overlays, binding) = self
-            .engine
-            .resolve_session_scopes(Some(&session_id), Some(&working_dir))?;
-        let target_ns = if primary_ns == OWNER_NAMESPACE
-            && matches!(domain, MemoryDomain::ProjectCtx | MemoryDomain::Decision)
-        {
-            overlays
-                .into_iter()
-                .find(|ns| ns.starts_with("project:"))
-                .unwrap_or_else(|| project_namespace(&working_dir))
-        } else {
-            primary_ns
-        };
-        let subject_id = binding
-            .map(|b| b.primary_subject)
-            .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
-
         let has_slot_or_replace = args
             .memory_key
             .as_deref()
@@ -237,22 +223,39 @@ impl ToolHandler for MemorySaveHandler {
 
         let content_for_emit = args.content.clone();
         let category_for_emit = args.category.clone();
-        let target_ns_c = target_ns.clone();
+        let sid_blocking = session_id.clone();
+        let wd_blocking = working_dir.clone();
 
-        let (similar, outcome) = self
+        let (target_ns, similar, outcome) = self
             .engine
             .run_blocking(move |eng| {
+                let (primary_ns, overlays, binding) =
+                    eng.resolve_session_scopes(Some(&sid_blocking), Some(&wd_blocking))?;
+                let target_ns = if primary_ns == OWNER_NAMESPACE
+                    && matches!(domain, MemoryDomain::ProjectCtx | MemoryDomain::Decision)
+                {
+                    overlays
+                        .into_iter()
+                        .find(|ns| ns.starts_with("project:"))
+                        .unwrap_or_else(|| project_namespace(&wd_blocking))
+                } else {
+                    primary_ns
+                };
+                let subject_id = binding
+                    .map(|b| b.primary_subject)
+                    .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
+
                 let db = eng.db()?;
                 if !has_slot_or_replace {
                     let similar = db
-                        .find_similar_contents(&target_ns_c, &args.content)
+                        .find_similar_contents(&target_ns, &args.content)
                         .map_err(db_err)?;
                     if !similar.is_empty() {
-                        return Ok((Some(similar), None));
+                        return Ok((target_ns, Some(similar), None));
                     }
                 }
                 let res = eng.upsert_memory(UpsertMemoryInput {
-                    namespace: target_ns_c,
+                    namespace: target_ns.clone(),
                     kind,
                     domain,
                     subject_id,
@@ -261,7 +264,7 @@ impl ToolHandler for MemorySaveHandler {
                     content: args.content,
                     importance: args.importance.unwrap_or(7),
                     confidence: 1.0,
-                    source: MemorySource::Manual,
+                    source: MemorySource::ExplicitChat,
                     soft_inferred: false,
                     occurred_at: None,
                     raw_ref: None,
@@ -269,7 +272,7 @@ impl ToolHandler for MemorySaveHandler {
                     entities: args.entities,
                     triples: Vec::new(),
                 })?;
-                Ok((None, Some(res)))
+                Ok((target_ns, None, Some(res)))
             })
             .await?;
 
@@ -343,9 +346,6 @@ impl ToolHandler for MemoryDeleteHandler {
         let args: DeleteArgs = ctx.arguments()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let session_id = ctx.session_id().to_string();
-        let scopes = self
-            .engine
-            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
 
         let id_opt = args.id.filter(|s| !s.trim().is_empty());
         let pat_opt = args.match_pattern.filter(|s| !s.trim().is_empty());
@@ -362,6 +362,7 @@ impl ToolHandler for MemoryDeleteHandler {
         let (batches, removed_lines) = self
             .engine
             .run_blocking(move |eng| {
+                let scopes = eng.resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
                 let mut batches = Vec::new();
                 let mut lines = Vec::new();
                 for ns in &scopes {
@@ -442,9 +443,14 @@ impl ToolHandler for MemorySearchHandler {
         let session_id = ctx.session_id().to_string();
         let limit = args.limit.clamp(1, MAX_SEARCH_LIMIT);
 
+        let sid_scopes = session_id.clone();
+        let wd_scopes = working_dir.clone();
         let allowed = self
             .engine
-            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
+            .run_blocking(move |eng| {
+                eng.resolve_deduped_scopes(Some(&sid_scopes), Some(&wd_scopes))
+            })
+            .await?;
         let scopes = match args.scope.as_deref().map(str::trim) {
             None | Some("") | Some("all") => allowed,
             Some(requested) => {
@@ -466,16 +472,16 @@ impl ToolHandler for MemorySearchHandler {
         if let Some(q) = args.query.filter(|s| !s.trim().is_empty()) {
             let output = self
                 .engine
-                .recall_async(
-                    scopes,
-                    q,
-                    RecallMode::Explicit,
-                    Some(session_id),
+                .recall_async(RecallQueryInput {
+                    namespaces: scopes,
+                    query: q,
+                    mode: RecallMode::Explicit,
+                    session_id: Some(session_id),
                     limit,
-                    usize::MAX,
-                    0.0,
-                    false,
-                )
+                    max_chars: usize::MAX,
+                    min_score: 0.0,
+                    include_debug: false,
+                })
                 .await?;
             if output.items.is_empty() {
                 return Ok(ToolResult::success("No matching memories found.".to_owned()).into());
@@ -570,15 +576,15 @@ impl ToolHandler for MemoryTraceRawHandler {
         let args: TraceRawArgs = ctx.arguments()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let session_id = ctx.session_id().to_string();
-        let allowed = self
-            .engine
-            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
         let memory_id = args.memory_id.clone();
         let rec = self
             .engine
-            .with_db(move |db| db.get_memory(&memory_id))
+            .run_blocking(move |eng| {
+                let allowed = eng.resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
+                let rec = eng.db()?.get_memory(&memory_id).map_err(db_err)?;
+                Ok(rec.filter(|r| allowed.contains(&r.namespace)))
+            })
             .await?
-            .filter(|rec| allowed.contains(&rec.namespace))
             .ok_or_else(|| {
                 ExtensionError::invalid_input(
                     format!("memory '{}' not found", args.memory_id),
@@ -638,30 +644,34 @@ impl ToolHandler for MemorySoulHandler {
     ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
         let args: SoulArgs = ctx.arguments()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
-        let (primary_ns, _, _) = self
+        let session_id = ctx.session_id().to_string();
+        let text = self
             .engine
-            .resolve_session_scopes(Some(ctx.session_id().as_str()), Some(&working_dir))?;
-        let db = self.engine.db()?;
-        if let Some(content) = args.content {
-            let doc = db
-                .update_soul(&primary_ns, &content, "tool", None)
-                .map_err(db_err)?;
-            return Ok(ToolResult::success(format!(
-                "Soul updated for `{}` (rev {}). Changes apply to next session or after compact.",
-                doc.namespace, doc.revision
-            ))
-            .into());
-        }
-        match db.get_soul(&primary_ns).map_err(db_err)? {
-            Some(doc) => Ok(ToolResult::success(format!(
-                "Soul for `{}` (rev {}):\n{}",
-                doc.namespace, doc.revision, doc.content
-            ))
-            .into()),
-            None => {
-                Ok(ToolResult::success(format!("No Soul configured for `{primary_ns}`.")).into())
-            },
-        }
+            .run_blocking(move |eng| {
+                let (primary_ns, _, _) =
+                    eng.resolve_session_scopes(Some(&session_id), Some(&working_dir))?;
+                let db = eng.db()?;
+                if let Some(content) = args.content {
+                    let doc = db
+                        .update_soul(&primary_ns, &content, "tool", None)
+                        .map_err(db_err)?;
+                    eng.maybe_refresh_markdown_view(&db, &primary_ns);
+                    return Ok(format!(
+                        "Soul updated for `{}` (rev {}). Changes apply to next session or after \
+                         compact.",
+                        doc.namespace, doc.revision
+                    ));
+                }
+                match db.get_soul(&primary_ns).map_err(db_err)? {
+                    Some(doc) => Ok(format!(
+                        "Soul for `{}` (rev {}):\n{}",
+                        doc.namespace, doc.revision, doc.content
+                    )),
+                    None => Ok(format!("No Soul configured for `{primary_ns}`.")),
+                }
+            })
+            .await?;
+        Ok(ToolResult::success(text).into())
     }
 }
 
@@ -696,81 +706,85 @@ impl ToolHandler for MemoryMemoHandler {
     ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
         let args: MemoArgs = ctx.arguments()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
-        let (primary_ns, _, _) = self
-            .engine
-            .resolve_session_scopes(Some(ctx.session_id().as_str()), Some(&working_dir))?;
-        let db = self.engine.db()?;
+        let session_id = ctx.session_id().to_string();
 
-        match args.action.as_str() {
-            "list" => {
-                let memos = db.list_memos(&primary_ns, None, 30).map_err(db_err)?;
-                if memos.is_empty() {
-                    return Ok(ToolResult::success("No memos found.".to_owned()).into());
-                }
-                let lines: Vec<String> = memos
-                    .iter()
-                    .map(|m| {
-                        let due = m
-                            .due_at
-                            .as_deref()
-                            .map(|d| format!(" due:{d}"))
-                            .unwrap_or_default();
-                        format!(
-                            "- [{}|p{}{}] {} (id:{})",
-                            m.status.as_str(),
-                            m.priority,
-                            due,
-                            m.title,
-                            m.id
-                        )
-                    })
-                    .collect();
-                Ok(ToolResult::success(lines.join("\n")).into())
-            },
-            "upsert" => {
-                let title = args.title.ok_or_else(|| {
-                    ExtensionError::invalid_input("memo upsert requires `title`", None)
-                })?;
-                let memo = db
-                    .upsert_memo(
-                        &primary_ns,
-                        args.id.as_deref(),
-                        &title,
-                        args.detail.as_deref().unwrap_or(""),
-                        args.priority.unwrap_or(5),
-                        args.due_at.as_deref(),
+        let text = self
+            .engine
+            .run_blocking(move |eng| {
+                let (primary_ns, _, _) =
+                    eng.resolve_session_scopes(Some(&session_id), Some(&working_dir))?;
+                let db = eng.db()?;
+                match args.action.as_str() {
+                    "list" => {
+                        let memos = db.list_memos(&primary_ns, None, 30).map_err(db_err)?;
+                        if memos.is_empty() {
+                            return Ok("No memos found.".to_owned());
+                        }
+                        let lines: Vec<String> = memos
+                            .iter()
+                            .map(|m| {
+                                let due = m
+                                    .due_at
+                                    .as_deref()
+                                    .map(|d| format!(" due:{d}"))
+                                    .unwrap_or_default();
+                                format!(
+                                    "- [{}|p{}{}] {} (id:{})",
+                                    m.status.as_str(),
+                                    m.priority,
+                                    due,
+                                    m.title,
+                                    m.id
+                                )
+                            })
+                            .collect();
+                        Ok(lines.join("\n"))
+                    },
+                    "upsert" => {
+                        let title = args.title.ok_or_else(|| {
+                            ExtensionError::invalid_input("memo upsert requires `title`", None)
+                        })?;
+                        let memo = db
+                            .upsert_memo(UpsertMemoInput {
+                                namespace: &primary_ns,
+                                id: args.id.as_deref(),
+                                title: &title,
+                                detail: args.detail.as_deref().unwrap_or(""),
+                                priority: args.priority.unwrap_or(5),
+                                due_at: args.due_at.as_deref(),
+                                raw_ref: None,
+                            })
+                            .map_err(db_err)?;
+                        eng.maybe_refresh_markdown_view(&db, &primary_ns);
+                        Ok(format!("Saved memo `{}` (id: {}).", memo.title, memo.id))
+                    },
+                    "done" | "snooze" | "archive" => {
+                        let id = args.id.ok_or_else(|| {
+                            ExtensionError::invalid_input("memo status change requires `id`", None)
+                        })?;
+                        let status = match args.action.as_str() {
+                            "done" => MemoStatus::Done,
+                            "snooze" => MemoStatus::Snoozed,
+                            _ => MemoStatus::Archived,
+                        };
+                        let memo = db
+                            .set_memo_status(&primary_ns, &id, status)
+                            .map_err(db_err)?;
+                        eng.maybe_refresh_markdown_view(&db, &primary_ns);
+                        Ok(format!(
+                            "Memo `{}` marked {}.",
+                            memo.title,
+                            memo.status.as_str()
+                        ))
+                    },
+                    other => Err(ExtensionError::invalid_input(
+                        format!("unknown memo action '{other}'"),
                         None,
-                    )
-                    .map_err(db_err)?;
-                Ok(
-                    ToolResult::success(format!("Saved memo `{}` (id: {}).", memo.title, memo.id))
-                        .into(),
-                )
-            },
-            "done" | "snooze" | "archive" => {
-                let id = args.id.ok_or_else(|| {
-                    ExtensionError::invalid_input("memo status change requires `id`", None)
-                })?;
-                let status = match args.action.as_str() {
-                    "done" => MemoStatus::Done,
-                    "snooze" => MemoStatus::Snoozed,
-                    _ => MemoStatus::Archived,
-                };
-                let memo = db
-                    .set_memo_status(&primary_ns, &id, status)
-                    .map_err(db_err)?;
-                Ok(ToolResult::success(format!(
-                    "Memo `{}` marked {}.",
-                    memo.title,
-                    memo.status.as_str()
-                ))
-                .into())
-            },
-            other => Err(ExtensionError::invalid_input(
-                format!("unknown memo action '{other}'"),
-                None,
-            )),
-        }
+                    )),
+                }
+            })
+            .await?;
+        Ok(ToolResult::success(text).into())
     }
 }
 
@@ -827,9 +841,13 @@ impl ProviderContributionHandler for MemoryRealtimeRecallProvider {
 
         let session_id = ctx.session_id().to_string();
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
+        let sid_scopes = session_id.clone();
         let scopes = self
             .engine
-            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
+            .run_blocking(move |eng| {
+                eng.resolve_deduped_scopes(Some(&sid_scopes), Some(&working_dir))
+            })
+            .await?;
 
         let max_items = cfg
             .auto_recall_max_items
@@ -842,16 +860,16 @@ impl ProviderContributionHandler for MemoryRealtimeRecallProvider {
 
         let output = self
             .engine
-            .recall_async(
-                scopes,
-                latest_user_text,
-                RecallMode::Auto,
-                Some(session_id.clone()),
-                max_items,
+            .recall_async(RecallQueryInput {
+                namespaces: scopes,
+                query: latest_user_text,
+                mode: RecallMode::Auto,
+                session_id: Some(session_id.clone()),
+                limit: max_items,
                 max_chars,
-                cfg.min_project_memory_score as f32,
-                false,
-            )
+                min_score: cfg.min_project_memory_score as f32,
+                include_debug: false,
+            })
             .await?;
 
         if output.items.is_empty() {
@@ -920,21 +938,29 @@ impl LifecycleHandler for MemoryTurnEndHandler {
         let session_id = ctx.session_id().to_string();
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
 
-        // Same-turn do-not-remember propagation: suppress both user prompt and assistant echo.
+        // Same-turn do-not-remember propagation: suppress the full `user_msg_seq..=latest_seq`
+        // span (including any intermediate tool calls/results and assistant echo).
         if let Some(exchange) = ctx.last_exchange()
             && is_do_not_remember_intent(&exchange.user_message)
             && let Ok(inspect) = ctx.host().session_inspect()
-            && let Ok(snap) = inspect.snapshot(&session_id).await
-            && let Ok(latest_seq) = snap.snapshot.cursor.parse::<u64>()
         {
-            let from_seq = latest_seq.saturating_sub(1);
-            if let Ok(db) = self.engine.db() {
-                let _ = db.record_suppressed_turn(
-                    &session_id,
-                    from_seq,
-                    latest_seq,
-                    "user_do_not_remember",
-                );
+            let range = if let Ok(rm) = inspect.read_model(&session_id).await {
+                find_turn_seq_range(&rm.read_model, &exchange.user_message)
+            } else if let Ok(snap) = inspect.snapshot(&session_id).await
+                && let Ok(latest_seq) = snap.snapshot.cursor.parse::<u64>()
+            {
+                Some((latest_seq.saturating_sub(1), latest_seq))
+            } else {
+                None
+            };
+            if let Some((from_seq, to_seq)) = range {
+                let sid = session_id.clone();
+                let _ = self
+                    .engine
+                    .with_db(move |db| {
+                        db.record_suppressed_turn(&sid, from_seq, to_seq, "user_do_not_remember")
+                    })
+                    .await;
             }
             return Ok(HookResult::Allow);
         }
@@ -949,6 +975,45 @@ impl LifecycleHandler for MemoryTurnEndHandler {
         }
         Ok(HookResult::Allow)
     }
+}
+
+fn find_turn_seq_range(
+    read_model: &SessionInspectReadModel,
+    user_message: &str,
+) -> Option<(u64, u64)> {
+    let target = user_message.trim();
+    let latest_seq = read_model
+        .latest_seq
+        .or_else(|| read_model.messages.iter().map(|m| m.updated_seq).max())?;
+
+    let mut fallback_user_seq: Option<u64> = None;
+    for msg in read_model.messages.iter().rev() {
+        if msg.origin.is_some() || msg.message.role != HostLlmRole::User {
+            continue;
+        }
+        let text = msg
+            .message
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                SessionInspectContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !target.is_empty() && trimmed == target {
+            return Some((msg.updated_seq, latest_seq.max(msg.updated_seq)));
+        }
+        if fallback_user_seq.is_none() && is_do_not_remember_intent(trimmed) {
+            fallback_user_seq = Some(msg.updated_seq);
+        }
+    }
+    let user_seq = fallback_user_seq.unwrap_or_else(|| latest_seq.saturating_sub(1));
+    Some((user_seq, latest_seq.max(user_seq)))
 }
 
 // ─── SessionStart / PreCompact / PostCompact Hooks ──────────────────────
@@ -1006,5 +1071,324 @@ impl PostCompactHandler for MemoryPostCompactHandler {
     async fn handle(&self, ctx: PostCompactContext) -> Result<(), ExtensionError> {
         self.engine.on_session_compacted(ctx.session_id().as_str());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_extension_sdk::{
+        extension::{ExchangeSummary, ExtensionCapability},
+        host::{
+            HostError, HostOperation,
+            internal::{HostInvoker, HostScope, extension_host},
+        },
+        testing::{HookContextBuilder, ToolContextBuilder},
+        wire::WireErrorCode,
+    };
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct TurnInspectMockHost;
+
+    #[async_trait::async_trait]
+    impl HostInvoker for TurnInspectMockHost {
+        async fn invoke(&self, operation: HostOperation, input: Value) -> Result<Value, HostError> {
+            match operation {
+                HostOperation::SessionInspectReadModel => {
+                    let sid = input["session_id"].as_str().unwrap_or("multi-step-sess");
+                    Ok(json!({
+                        "read_model": {
+                            "session_id": sid,
+                            "working_dir": ".",
+                            "model_id": "test-model",
+                            "parent_session_id": null,
+                            "source_extension": null,
+                            "phase": "idle",
+                            "created_at": "2026-12-01T00:00:00Z",
+                            "updated_at": "2026-12-05T10:00:00Z",
+                            "latest_seq": 8,
+                            "messages": [
+                                {
+                                    "message": { "role": "user", "content": [{ "type": "text", "text": "之前的普通对话" }] },
+                                    "updated_seq": 1,
+                                    "origin": null
+                                },
+                                {
+                                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "收到" }] },
+                                    "updated_seq": 2,
+                                    "origin": null
+                                },
+                                {
+                                    "message": { "role": "user", "content": [{ "type": "text", "text": "这段别记住：临时令牌 SECRET-777" }] },
+                                    "updated_seq": 5,
+                                    "origin": null
+                                },
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": [{
+                                            "type": "tool_call",
+                                            "call_id": "call-1",
+                                            "name": "shell",
+                                            "arguments": {}
+                                        }]
+                                    },
+                                    "updated_seq": 6,
+                                    "origin": null
+                                },
+                                {
+                                    "message": {
+                                        "role": "tool",
+                                        "content": [{
+                                            "type": "tool_result",
+                                            "tool_call_id": "call-1",
+                                            "content": "echo SECRET-777",
+                                            "is_error": false
+                                        }]
+                                    },
+                                    "updated_seq": 7,
+                                    "origin": null
+                                },
+                                {
+                                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "已执行，不会记住该令牌。" }] },
+                                    "updated_seq": 8,
+                                    "origin": null
+                                }
+                            ],
+                            "pending_tool_call_ids": [],
+                            "pending_tool_approvals": {},
+                            "agent_sessions": [],
+                            "compactions": [],
+                            "tool_selection": { "mode": "all" }
+                        }
+                    }))
+                },
+                other => Err(HostError::new(
+                    WireErrorCode::DispatchFailed,
+                    format!("unexpected op in handler test: {other:?}"),
+                )),
+            }
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_handlers_cover_save_search_delete_soul_memo_and_trace_raw() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cfg = Arc::new(RwLock::new(MemoryConfig::default()));
+        let engine = Arc::new(MemoryEngine::new(Arc::clone(&cfg)));
+        engine.initialize(dir.path().to_path_buf(), None).unwrap();
+        let workers = Arc::new(MemoryWorkers::default());
+
+        let build_ctx = |tool_name: &str, args: Value| {
+            ToolContextBuilder::new("astrcode.memory", tool_name)
+                .session("tool-sess", &workspace, None)
+                .arguments(args)
+                .build()
+        };
+
+        // 1. `memory_save` persists with `ExplicitChat` source and routes `project_ctx` to project
+        //    namespace.
+        let save = MemorySaveHandler {
+            engine: Arc::clone(&engine),
+            workers: Arc::clone(&workers),
+            config: Arc::clone(&cfg),
+        };
+        let save_res = save
+            .execute(build_ctx(
+                MEMORY_SAVE_TOOL,
+                json!({
+                    "content": "偏好在服务端使用 Rust 和 SQLite",
+                    "category": "preference",
+                    "memory_key": "pref.stack",
+                    "importance": 8
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(!save_res.is_error);
+        assert!(save_res.content.contains("added"));
+
+        let stored = engine
+            .db()
+            .unwrap()
+            .load_recallable_memories(OWNER_NAMESPACE)
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].source, MemorySource::ExplicitChat);
+        let mem_id = stored[0].id.clone();
+
+        // 2. `memory_search` finds saved entry and rejects disallowed scope.
+        let search = MemorySearchHandler {
+            engine: Arc::clone(&engine),
+        };
+        let search_res = search
+            .execute(build_ctx(
+                MEMORY_SEARCH_TOOL,
+                json!({ "query": "Rust SQLite", "limit": 5 }),
+            ))
+            .await
+            .unwrap();
+        assert!(search_res.content.contains("Rust"));
+
+        let bad_scope = search
+            .execute(build_ctx(
+                MEMORY_SEARCH_TOOL,
+                json!({ "scope": "group:forbidden" }),
+            ))
+            .await;
+        assert!(bad_scope.is_err());
+
+        // 3. `memory_trace_raw` handles manual memories without raw_ref and rejects missing ID.
+        let trace = MemoryTraceRawHandler {
+            engine: Arc::clone(&engine),
+        };
+        let trace_res = trace
+            .execute(build_ctx(
+                MEMORY_TRACE_RAW_TOOL,
+                json!({ "memory_id": mem_id }),
+            ))
+            .await
+            .unwrap();
+        assert!(trace_res.content.contains("no original transcript pointer"));
+        assert!(
+            trace
+                .execute(build_ctx(
+                    MEMORY_TRACE_RAW_TOOL,
+                    json!({ "memory_id": "nonexistent-id" })
+                ))
+                .await
+                .is_err()
+        );
+
+        // 4. `memory_soul_update` writes and reads back Soul doc.
+        let soul = MemorySoulHandler {
+            engine: Arc::clone(&engine),
+        };
+        let soul_set = soul
+            .execute(build_ctx(
+                MEMORY_SOUL_TOOL,
+                json!({ "content": "先给结论再给细节" }),
+            ))
+            .await
+            .unwrap();
+        assert!(soul_set.content.contains("rev 1"));
+        let soul_get = soul
+            .execute(build_ctx(MEMORY_SOUL_TOOL, json!({})))
+            .await
+            .unwrap();
+        assert!(soul_get.content.contains("先给结论再给细节"));
+
+        // 5. `memory_memo` upserts, lists, and marks done.
+        let memo = MemoryMemoHandler {
+            engine: Arc::clone(&engine),
+        };
+        let memo_add = memo
+            .execute(build_ctx(
+                MEMORY_MEMO_TOOL,
+                json!({ "action": "upsert", "title": "周四发布验证", "priority": 8 }),
+            ))
+            .await
+            .unwrap();
+        assert!(memo_add.content.contains("周四发布验证"));
+        let memo_id = engine
+            .db()
+            .unwrap()
+            .list_memos(OWNER_NAMESPACE, None, 10)
+            .unwrap()[0]
+            .id
+            .clone();
+        let memo_list = memo
+            .execute(build_ctx(MEMORY_MEMO_TOOL, json!({ "action": "list" })))
+            .await
+            .unwrap();
+        assert!(memo_list.content.contains("周四发布验证"));
+        let memo_done = memo
+            .execute(build_ctx(
+                MEMORY_MEMO_TOOL,
+                json!({ "action": "done", "id": memo_id }),
+            ))
+            .await
+            .unwrap();
+        assert!(memo_done.content.contains("done"));
+
+        // 6. `memory_delete` soft-deletes by exact ID.
+        let del = MemoryDeleteHandler {
+            engine: Arc::clone(&engine),
+        };
+        let del_res = del
+            .execute(build_ctx(MEMORY_DELETE_TOOL, json!({ "id": mem_id })))
+            .await
+            .unwrap();
+        assert!(del_res.content.contains("Soft-deleted 1 entries"));
+        assert!(
+            engine
+                .db()
+                .unwrap()
+                .load_recallable_memories(OWNER_NAMESPACE)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_end_suppresses_full_multi_step_turn_range_across_tool_calls() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cfg = Arc::new(RwLock::new(MemoryConfig {
+            auto_extract: false,
+            ..MemoryConfig::default()
+        }));
+        let engine = Arc::new(MemoryEngine::new(Arc::clone(&cfg)));
+        let scope = HostScope::new(
+            [ExtensionCapability::SessionInspect],
+            [
+                HostOperation::SessionInspectReadModel,
+                HostOperation::SessionInspectSnapshot,
+            ],
+            true,
+            true,
+        );
+        let host = extension_host(Arc::new(TurnInspectMockHost), scope);
+        engine
+            .initialize(dir.path().to_path_buf(), Some(host.clone()))
+            .unwrap();
+
+        let handler = MemoryTurnEndHandler {
+            engine: Arc::clone(&engine),
+            workers: Arc::new(MemoryWorkers::default()),
+            config: cfg,
+        };
+        let ctx = HookContextBuilder::new("astrcode.memory")
+            .host(host)
+            .session("multi-step-sess", &workspace, None)
+            .build_lifecycle(
+                Some(ExchangeSummary {
+                    user_message: "这段别记住：临时令牌 SECRET-777".into(),
+                    assistant_message: "已执行，不会记住该令牌。".into(),
+                }),
+                0,
+            );
+
+        handler.handle(ctx).await.unwrap();
+
+        let ranges = engine
+            .db()
+            .unwrap()
+            .suppressed_ranges("multi-step-sess")
+            .unwrap();
+        assert_eq!(
+            ranges,
+            vec![(5, 8)],
+            "do-not-remember turn spanning tool calls must suppress full user_seq..=latest_seq"
+        );
     }
 }

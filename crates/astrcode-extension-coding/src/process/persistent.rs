@@ -16,12 +16,13 @@ use std::{
 use astrcode_extension_sdk::{
     extension::{ExtensionCall, ExtensionError, ToolContext, ToolHandler, ToolPlanContext},
     host::{
-        HOST_PROCESS_DEFAULT_TIMEOUT_MS, HOST_PROCESS_MAX_WAIT_MS, HostProcessLifetime,
-        HostProcessReadRequest, HostProcessStartRequest, HostProcessTargetRequest,
+        HOST_PROCESS_MAX_WAIT_MS, HostProcessLifetime, HostProcessReadRequest,
+        HostProcessStartRequest, HostProcessTargetRequest,
     },
     shell::{ShellFamily, ShellInfo, resolve_shell},
     tool::{HostResource, ToolDefinition, ToolExecutionResult, ToolOrigin, ToolPlan, ToolResult},
 };
+use base64::Engine as _;
 use serde::Deserialize;
 
 use super::shell::{
@@ -271,7 +272,7 @@ impl PersistentShellPool {
             prepare_shell_command(request.shell, request.command);
         let command_with_cwd = if !started_fresh {
             if let Some(cwd) = request.cwd {
-                prepend_cd(request.shell.family, cwd, &prepared_cmd)
+                prepend_cd(request.shell.family, cwd, &prepared_cmd)?
             } else {
                 prepared_cmd
             }
@@ -293,11 +294,9 @@ impl PersistentShellPool {
             return Err(error.into());
         }
 
-        let timeout_ms = request
+        let deadline = request
             .timeout_secs
-            .map(|secs| secs.saturating_mul(1_000))
-            .unwrap_or(HOST_PROCESS_DEFAULT_TIMEOUT_MS);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            .map(|secs| Instant::now() + Duration::from_millis(secs.saturating_mul(1_000)));
 
         let mut bounded = BoundedOutput::default();
         let mut sentinel_detector = SentinelDetector::new(&sentinel_marker);
@@ -306,22 +305,27 @@ impl PersistentShellPool {
         let mut dropped_bytes = 0usize;
 
         let outcome = loop {
-            let now = Instant::now();
-            if now >= deadline {
-                let _ = process
-                    .kill(HostProcessTargetRequest {
-                        id: process_id.clone(),
-                    })
-                    .await;
-                state.process_id = None;
-                state.in_flight = false;
-                break PersistentOutcome::TimedOut;
-            }
-            let remaining_ms = deadline.saturating_duration_since(now).as_millis();
-            let wait_ms = remaining_ms
-                .max(1)
-                .min(u128::from(POLL_SLICE_MS))
-                .min(u128::from(HOST_PROCESS_MAX_WAIT_MS)) as u64;
+            let wait_ms = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = process
+                        .kill(HostProcessTargetRequest {
+                            id: process_id.clone(),
+                        })
+                        .await;
+                    state.process_id = None;
+                    state.in_flight = false;
+                    break PersistentOutcome::TimedOut;
+                }
+                deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .max(1)
+                    .min(u128::from(POLL_SLICE_MS))
+                    .min(u128::from(HOST_PROCESS_MAX_WAIT_MS)) as u64
+            } else {
+                POLL_SLICE_MS.min(HOST_PROCESS_MAX_WAIT_MS)
+            };
             let chunk = match process
                 .read(HostProcessReadRequest {
                     id: process_id.clone(),
@@ -499,23 +503,43 @@ fn persistent_shell_args(shell: &ShellInfo) -> Vec<String> {
     }
 }
 
-fn prepend_cd(family: ShellFamily, cwd: &str, command: &str) -> String {
+fn prepend_cd(family: ShellFamily, cwd: &str, command: &str) -> Result<String, ExtensionError> {
     match family {
         ShellFamily::Posix | ShellFamily::Wsl => {
             let escaped = cwd.replace('\'', "'\\''");
-            format!("if cd -- '{escaped}'; then\n{command}\nfi")
+            Ok(format!("if cd -- '{escaped}'; then\n{command}\nfi"))
         },
         ShellFamily::PowerShell => {
             let escaped = cwd.replace('\'', "''");
-            format!(
+            Ok(format!(
                 "$__astrcode_cd_ok = $true\ntry {{ Set-Location -LiteralPath '{escaped}' \
                  -ErrorAction Stop }} catch {{ Write-Error $_; $__astrcode_cd_ok = $false; \
                  $global:LASTEXITCODE = 1 }}\nif ($__astrcode_cd_ok) {{\n{command}\n}}"
-            )
+            ))
         },
         ShellFamily::Cmd => {
-            let escaped = cwd.replace('"', "\"\"");
-            format!("cd /d \"{escaped}\"\nif not errorlevel 1 (\n{command}\n)")
+            if cwd.contains(['"', '\r', '\n', '\0']) {
+                return Err(invalid_input(
+                    "cwd cannot contain quotes, newlines, or NUL characters in cmd.exe",
+                    "pass a valid Windows directory path",
+                ));
+            }
+            // Never wrap `command` in `if not errorlevel 1 (...)`: any unescaped `)` inside
+            // `command` would prematurely close the parenthesized block in cmd.exe.
+            if !command.contains(['\r', '\n']) {
+                Ok(format!("cd /d \"{cwd}\"\r\nif not errorlevel 1 {command}"))
+            } else {
+                let mut script = format!(
+                    "set \"__astrcode_cd_ok=\"\r\ncd /d \"{cwd}\" && set \"__astrcode_cd_ok=1\""
+                );
+                for line in command.lines() {
+                    if !line.trim().is_empty() {
+                        script.push_str("\r\nif defined __astrcode_cd_ok ");
+                        script.push_str(line);
+                    }
+                }
+                Ok(script)
+            }
         },
     }
 }
@@ -537,7 +561,7 @@ pub(super) fn wrap_command_with_sentinel(
             // `Set-Location`, `$env:*`, and shell variables persist) while avoiding multi-line
             // block/quoting parser ambiguities. `Write-Output` shares the PowerShell success
             // stream so cmdlet output flushes strictly before the sentinel line.
-            let encoded = encode_base64(command.as_bytes());
+            let encoded = base64::engine::general_purpose::STANDARD.encode(command.as_bytes());
             format!(
                 "$global:LASTEXITCODE = 0; try {{ Invoke-Expression \
                  ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))); \
@@ -550,29 +574,6 @@ pub(super) fn wrap_command_with_sentinel(
         },
         ShellFamily::Cmd => format!("{command}\r\n@echo {sentinel_marker}%ERRORLEVEL%\r\n"),
     }
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 fn next_sentinel_token() -> String {
@@ -679,6 +680,24 @@ mod tests {
         let ps = wrap_command_with_sentinel(ShellFamily::PowerShell, "Get-Location", marker);
         assert!(ps.contains("$global:LASTEXITCODE"));
         assert!(ps.contains(marker));
+        assert!(ps.contains(&base64::engine::general_purpose::STANDARD.encode("Get-Location")));
+    }
+
+    #[test]
+    fn cmd_prepend_cd_avoids_parenthesized_blocks_and_rejects_unsafe_cwd() {
+        let single = prepend_cd(ShellFamily::Cmd, r"C:\work\proj", "echo (hello)").unwrap();
+        assert_eq!(
+            single,
+            "cd /d \"C:\\work\\proj\"\r\nif not errorlevel 1 echo (hello)"
+        );
+        assert!(!single.contains("if not errorlevel 1 ("));
+
+        let multi = prepend_cd(ShellFamily::Cmd, r"C:\work\proj", "echo a)\necho b)").unwrap();
+        assert!(multi.contains("if defined __astrcode_cd_ok echo a)"));
+        assert!(multi.contains("if defined __astrcode_cd_ok echo b)"));
+
+        assert!(prepend_cd(ShellFamily::Cmd, r#"C:\work" & calc"#, "echo ok").is_err());
+        assert!(prepend_cd(ShellFamily::Cmd, "C:\\work\necho hi", "echo ok").is_err());
     }
 
     #[test]

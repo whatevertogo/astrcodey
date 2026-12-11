@@ -56,13 +56,19 @@ impl SessionEventJournal for FileSystemSessionRepository {
                     started.source_extension.as_deref(),
                 )
                 .await?;
-            let created_dir = !tokio::fs::try_exists(&dir).await.unwrap_or(false);
-            tokio::fs::create_dir_all(&dir).await?;
+            if let Some(parent) = dir.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let created_dir = match tokio::fs::create_dir(&dir).await {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error.into()),
+            };
 
             let owner_lease = match SessionOwnerLease::acquire(&dir, &self.owner).await {
                 Ok(lease) => lease,
                 Err(error) => {
-                    if created_dir {
+                    if created_dir && !matches!(error, StorageError::LockError(_)) {
                         let _ = tokio::fs::remove_dir_all(&dir).await;
                     }
                     return Err(error);

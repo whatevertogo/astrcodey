@@ -187,7 +187,7 @@ impl Registrar {
 
     pub fn keybinding(&mut self, mut binding: Keybinding) {
         canonical_registration_name(&mut binding.key);
-        canonical_registration_name(&mut binding.command);
+        let _ = canonicalize_command_name(&mut binding.command);
         self.registrations.keybindings.push(binding);
     }
 
@@ -658,13 +658,19 @@ impl ExtensionRegistrations {
                 ));
             }
         }
-        for binding in &self.keybindings {
+        for binding in &mut self.keybindings {
             if binding.key.trim().is_empty() {
                 return Err(invalid_registration(
                     extension_id,
                     "keybinding key cannot be empty",
                 ));
             }
+            canonicalize_command_name(&mut binding.command).map_err(|reason| {
+                invalid_registration(
+                    extension_id,
+                    format!("keybinding `{}` {reason}", binding.key),
+                )
+            })?;
             if !command_names.contains(binding.command.as_str())
                 && self.command_discovery.is_empty()
             {
@@ -976,6 +982,41 @@ mod tests {
         registrar
             .finish(manifest("dynamic-keybinding-test").version("1.0.0").build())
             .expect("dynamic command target is validated at discovery time");
+    }
+
+    #[test]
+    fn keybinding_canonicalizes_command_names_to_match_registered_commands() {
+        for raw_target in ["/Review", "Review", "  /REVIEW  "] {
+            let mut registrar = Registrar::new();
+            registrar.command(
+                command("review").build(),
+                command_handler(|_| async { Ok(ExtensionCommandResult::handled("ok")) }),
+            );
+            registrar.keybinding(Keybinding {
+                key: "ctrl+r".into(),
+                command: raw_target.into(),
+                arguments: String::new(),
+                description: String::new(),
+            });
+            let (_, registrations) = registrar
+                .finish(manifest("keybinding-canon-test").version("1.0.0").build())
+                .expect("canonicalized keybinding command should match registered command");
+            assert_eq!(registrations.keybindings()[0].command, "review");
+        }
+
+        let mut bad_registrar = Registrar::new();
+        bad_registrar.command_discovery(Arc::new(EmptyCommandDiscovery));
+        bad_registrar.keybinding(Keybinding {
+            key: "ctrl+b".into(),
+            command: "has space".into(),
+            arguments: String::new(),
+            description: String::new(),
+        });
+        assert!(
+            bad_registrar
+                .finish(manifest("keybinding-bad-cmd-test").version("1.0.0").build())
+                .is_err()
+        );
     }
 
     #[test]

@@ -118,6 +118,13 @@ class ThreadedBinaryStdioTransportTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await too_long.aclose()
 
+    async def test_write_queue_is_bounded_and_aclose_does_not_deadlock(self) -> None:
+        transport = _ThreadedBinaryStdioTransport(io.BytesIO(b""), io.BytesIO())
+        try:
+            self.assertEqual(transport._write_q.maxsize, 256)
+        finally:
+            await asyncio.wait_for(transport.aclose(), timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

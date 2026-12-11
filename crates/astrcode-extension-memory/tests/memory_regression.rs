@@ -891,3 +891,253 @@ async fn http_local_potion_download_and_delete_roundtrip() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn session_bind_invalidates_preloaded_owner_profile_and_http_routes_handle_404_invalid_status_and_rollback()
+ {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let (_ext, regs, call) = boot_extension(
+        &temp,
+        json!({
+            "autoExtract": false,
+            "serviceAccessPolicy": [
+                {
+                    "extensionId": "astrcode.memory.group",
+                    "namespacePattern": "group:*",
+                    "allowRead": true,
+                    "allowWrite": true
+                }
+            ]
+        }),
+    )
+    .await;
+
+    let find_service = |key: &str| {
+        regs.services()
+            .iter()
+            .find(|reg| reg.key().to_string() == key)
+            .map(|reg| Arc::clone(reg.handler()))
+            .unwrap_or_else(|| panic!("missing service {key}"))
+    };
+    let invoke_http =
+        |method: ExtensionHttpMethod, path: &str, query: Option<&str>, body: Value| {
+            let route_reg = regs
+                .http_routes()
+                .iter()
+                .find(|r| r.route.method == method && r.route.path == path)
+                .unwrap_or_else(|| panic!("missing http route {method:?} {path}"));
+            let handler = Arc::clone(&route_reg.handler);
+            let route = route_reg.route.clone();
+            let mut req = ExtensionHttpRequest::new(method, path);
+            req.query = query.map(str::to_owned);
+            req.body = body;
+            let ctx = http_context(call.clone(), route, req, None);
+            async move { handler.handle(ctx).await.unwrap() }
+        };
+
+    let owner_ctx = || service_context(call.clone(), "astrcode.memory".into(), None, None);
+    let group_ctx = || service_context(call.clone(), "astrcode.memory.group".into(), None, None);
+
+    let soul_svc = find_service("memory.soul.update@1");
+    let upsert_svc = find_service("memory.record.upsert@1");
+    let bind_svc = find_service("memory.session.bind@1");
+
+    // 1. Seed owner Soul and private allergy.
+    soul_svc
+        .invoke(
+            owner_ctx(),
+            json!({ "namespace": "owner", "content": "OWNER_PRIVATE_SOUL_V1" }),
+        )
+        .await
+        .unwrap();
+    let rec = upsert_svc
+        .invoke(
+            owner_ctx(),
+            json!({
+                "namespace": "owner",
+                "kind": "semantic",
+                "domain": "health",
+                "memoryKey": "health.allergy.nut",
+                "content": "对核桃严重过敏",
+                "importance": 10
+            }),
+        )
+        .await
+        .unwrap();
+    let rec_id = rec["id"].as_str().unwrap().to_owned();
+
+    // 2. SessionStart preloads `owner` profile, then `session.bind` rebinds to `group:*`.
+    //    `PromptBuild` MUST NOT leak preloaded `owner` Soul or allergy.
+    let session_start = regs
+        .lifecycle()
+        .iter()
+        .find(|(ev, _, _, _)| {
+            *ev == astrcode_extension_sdk::extension::LifecycleEvent::SessionStart
+        })
+        .map(|(_, _, _, h)| Arc::clone(h))
+        .expect("SessionStart handler");
+    let prompt_build = Arc::clone(&regs.prompt_build()[0].1);
+
+    let start_ctx = HookContextBuilder::new("astrcode.memory")
+        .session("rebound-sess", &workspace, None)
+        .build_lifecycle(None, 0);
+    session_start.handle(start_ctx).await.unwrap();
+
+    bind_svc
+        .invoke(
+            group_ctx(),
+            json!({
+                "sessionId": "rebound-sess",
+                "namespace": "group:qq:safe_room",
+                "chatKind": "group",
+                "primarySubject": "group:qq:safe_room"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let pb_ctx = HookContextBuilder::new("astrcode.memory")
+        .session("rebound-sess", &workspace, None)
+        .build_prompt(Vec::new());
+    let contribs = prompt_build.handle(pb_ctx).await.unwrap();
+    let joined = contribs.additional_instructions.join("\n");
+    assert!(
+        !joined.contains("OWNER_PRIVATE_SOUL_V1") && !joined.contains("对核桃严重过敏"),
+        "rebound group session must not leak preloaded owner profile: {joined}"
+    );
+
+    // 3. HTTP 404 on unknown record / status / snapshot rollback.
+    let patch_404 = invoke_http(
+        ExtensionHttpMethod::Patch,
+        "/records",
+        None,
+        json!({ "namespace": "owner", "id": "missing-id", "content": "updated" }),
+    )
+    .await;
+    assert_eq!(patch_404.status, 404);
+
+    let status_404 = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/records/status",
+        None,
+        json!({ "namespace": "owner", "id": "missing-id", "status": "paused" }),
+    )
+    .await;
+    assert_eq!(status_404.status, 404);
+
+    let rollback_404 = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/profile/rollback",
+        None,
+        json!({ "namespace": "owner", "targetVersion": 999 }),
+    )
+    .await;
+    assert_eq!(rollback_404.status, 404);
+
+    // 4. `POST /profile/rebuild` + `POST /profile/rollback` take effect in `GET /profile`.
+    let rebuild_v1 = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/profile/rebuild",
+        None,
+        json!({ "namespace": "owner", "useLlm": false }),
+    )
+    .await;
+    assert_eq!(rebuild_v1.status, 200);
+    let v1_version = rebuild_v1.body["snapshot"]["version"].as_u64().unwrap();
+
+    soul_svc
+        .invoke(
+            owner_ctx(),
+            json!({ "namespace": "owner", "content": "OWNER_SOUL_V2_CHANGED" }),
+        )
+        .await
+        .unwrap();
+    let rebuild_v2 = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/profile/rebuild",
+        None,
+        json!({ "namespace": "owner", "useLlm": false }),
+    )
+    .await;
+    assert_eq!(rebuild_v2.status, 200);
+
+    let prof_v2 = invoke_http(
+        ExtensionHttpMethod::Get,
+        "/profile",
+        Some("namespace=owner"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(prof_v2.status, 200);
+    assert!(
+        prof_v2.body["compiled"]["promptText"]
+            .as_str()
+            .unwrap()
+            .contains("OWNER_SOUL_V2_CHANGED")
+    );
+
+    let rollback_ok = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/profile/rollback",
+        None,
+        json!({ "namespace": "owner", "targetVersion": v1_version }),
+    )
+    .await;
+    assert_eq!(rollback_ok.status, 200);
+
+    let prof_rolled = invoke_http(
+        ExtensionHttpMethod::Get,
+        "/profile",
+        Some("namespace=owner"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(prof_rolled.status, 200);
+    let rolled_prompt = prof_rolled.body["compiled"]["promptText"].as_str().unwrap();
+    assert!(
+        rolled_prompt.contains("OWNER_PRIVATE_SOUL_V1"),
+        "rolled back profile snapshot must take effect in GET /profile: {rolled_prompt}"
+    );
+
+    // 5. `GET /records?status=rejected` and `GET /records?status=deleted` return rows.
+    let set_rej = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/records/status",
+        None,
+        json!({ "namespace": "owner", "id": rec_id, "status": "rejected" }),
+    )
+    .await;
+    assert_eq!(set_rej.status, 200);
+
+    let rej_list = invoke_http(
+        ExtensionHttpMethod::Get,
+        "/records",
+        Some("namespace=owner&status=rejected&includeInvalid=true"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(rej_list.status, 200);
+    assert_eq!(rej_list.body["records"].as_array().unwrap().len(), 1);
+
+    let set_del = invoke_http(
+        ExtensionHttpMethod::Post,
+        "/records/status",
+        None,
+        json!({ "namespace": "owner", "id": rec_id, "status": "deleted" }),
+    )
+    .await;
+    assert_eq!(set_del.status, 200);
+
+    let del_list = invoke_http(
+        ExtensionHttpMethod::Get,
+        "/records",
+        Some("namespace=owner&status=deleted"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(del_list.status, 200);
+    assert_eq!(del_list.body["records"].as_array().unwrap().len(), 1);
+}

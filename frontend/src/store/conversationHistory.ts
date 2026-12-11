@@ -15,8 +15,28 @@ export interface TimelineWindow {
   detachedFromLatest: boolean
 }
 
-export function earliestConversationCursor(left: string, right: string) {
-  return BigInt(left) <= BigInt(right) ? left : right
+function parseCursorBigInt(value: string): bigint | null {
+  const trimmed = value.trim()
+  if (!/^-?\d+$/.test(trimmed)) return null
+  try {
+    return BigInt(trimmed)
+  } catch {
+    return null
+  }
+}
+
+export function earliestConversationCursor(
+  left: string,
+  right: string
+): string {
+  const leftNum = parseCursorBigInt(left)
+  const rightNum = parseCursorBigInt(right)
+  if (leftNum !== null && rightNum !== null) {
+    return leftNum <= rightNum ? left : right
+  }
+  if (leftNum !== null) return left
+  if (rightNum !== null) return right
+  return left <= right ? left : right
 }
 
 export function latestTimelineWindow(

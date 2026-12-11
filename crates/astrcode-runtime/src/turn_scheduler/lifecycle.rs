@@ -103,7 +103,14 @@ impl TurnScheduler {
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(FORCE_KILL_GRACE_MS + ABORT_WAIT_EXTRA_MS);
             let mut shutdown_turn = None;
-            while self.registry.has_active(session_id) && tokio::time::Instant::now() < deadline {
+            while self.registry.has_active(session_id) {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let notified = self.registry.notified_change();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.registry.active_is_finished(session_id) {
                     let turn_id = self
                         .registry
@@ -124,7 +131,8 @@ impl TurnScheduler {
                 {
                     shutdown_turn = Some(turn_id);
                 }
-                tokio::time::sleep(Duration::from_millis(ABORT_WAIT_POLL_MS)).await;
+                let wait_until = deadline.min(now + Duration::from_millis(ABORT_WAIT_POLL_MS));
+                let _ = tokio::time::timeout_at(wait_until, notified).await;
             }
             if self.registry.has_active(session_id) {
                 let turn_id = self
@@ -229,6 +237,9 @@ impl TurnScheduler {
         session_id: &SessionId,
     ) -> Result<bool, TurnScheduleError> {
         loop {
+            let notified = self.registry.notified_change();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let Some(turn_id) = self.registry.active_turn_id(session_id) else {
                 return Ok(false);
             };
@@ -244,7 +255,11 @@ impl TurnScheduler {
                     .await?;
                 return Ok(true);
             }
-            tokio::task::yield_now().await;
+            if self.registry.active_is_finished(session_id) || !self.registry.has_active(session_id)
+            {
+                continue;
+            }
+            notified.await;
         }
     }
 

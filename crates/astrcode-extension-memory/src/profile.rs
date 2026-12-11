@@ -4,7 +4,10 @@
 //! - Two-stage soft quotas + deterministic UUID tie-breaking + fingerprint excluding
 //!   `last_accessed_at` / `access_count` to preserve LLM Prefix Cache stability.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -15,8 +18,11 @@ use crate::{
     embedding::cosine_similarity,
     memory_index::{MultiNamespaceIndexCache, NamespaceIndex},
     model::{MemoStatus, MemoryDomain, MemoryKind, MemoryRecord},
-    tokenizer::token_jaccard,
+    tokenizer::tokenize_bm25,
 };
+
+const MAX_FROZEN_SESSIONS: usize = 128;
+const MAX_CLUSTER_INPUT: usize = 96;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,24 +33,69 @@ pub(crate) struct CompiledProfile {
     pub structured_json: String,
 }
 
-/// Session-scoped frozen resident block cache keyed by `(session_id, compact_epoch)` so
-/// mid-session writes or access reinforcement never invalidate the LLM Prefix Cache.
+struct FrozenSessionEntry {
+    epoch: u64,
+    compiled: Option<CompiledProfile>,
+    last_used_tick: u64,
+}
+
+#[derive(Default)]
+struct FreezeCacheState {
+    sessions: HashMap<String, FrozenSessionEntry>,
+    clock: u64,
+}
+
+impl FreezeCacheState {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn evict_if_full(&mut self, incoming_session: &str) {
+        if !self.sessions.contains_key(incoming_session)
+            && self.sessions.len() >= MAX_FROZEN_SESSIONS
+            && let Some(evict_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| k.clone())
+        {
+            self.sessions.remove(&evict_key);
+        }
+    }
+}
+
+/// Bounded session-scoped frozen resident block cache keyed by `session_id` + `compact_epoch`
+/// so mid-session writes or access reinforcement never invalidate the LLM Prefix Cache while
+/// preventing unbounded memory growth and stale epoch leaks.
 #[derive(Default)]
 pub(crate) struct SessionProfileFreezeCache {
-    epochs: Mutex<HashMap<String, u64>>,
-    frozen: Mutex<HashMap<(String, u64), CompiledProfile>>,
+    state: Mutex<FreezeCacheState>,
 }
 
 impl SessionProfileFreezeCache {
-    pub(crate) fn epoch(&self, session_id: &str) -> u64 {
-        self.epochs.lock().get(session_id).copied().unwrap_or(0)
+    pub(crate) fn advance_epoch(&self, session_id: &str) -> u64 {
+        let mut state = self.state.lock();
+        state.evict_if_full(session_id);
+        let tick = state.next_tick();
+        let entry = state
+            .sessions
+            .entry(session_id.to_owned())
+            .or_insert(FrozenSessionEntry {
+                epoch: 0,
+                compiled: None,
+                last_used_tick: tick,
+            });
+        entry.epoch = entry.epoch.wrapping_add(1);
+        entry.compiled = None;
+        entry.last_used_tick = tick;
+        entry.epoch
     }
 
-    pub(crate) fn advance_epoch(&self, session_id: &str) -> u64 {
-        let mut epochs = self.epochs.lock();
-        let next = epochs.get(session_id).copied().unwrap_or(0) + 1;
-        epochs.insert(session_id.to_owned(), next);
-        next
+    /// Invalidates any preloaded or frozen profile for `session_id` (e.g. when a session is
+    /// rebound to a different namespace via `memory.session.bind@1`).
+    pub(crate) fn invalidate_session(&self, session_id: &str) {
+        self.advance_epoch(session_id);
     }
 
     pub(crate) fn get_or_compile(
@@ -52,13 +103,40 @@ impl SessionProfileFreezeCache {
         session_id: &str,
         compile: impl FnOnce() -> DbResult<CompiledProfile>,
     ) -> DbResult<CompiledProfile> {
-        let epoch = self.epoch(session_id);
-        let key = (session_id.to_owned(), epoch);
-        if let Some(hit) = self.frozen.lock().get(&key).cloned() {
-            return Ok(hit);
-        }
+        let observed_epoch = {
+            let mut state = self.state.lock();
+            let tick = state.next_tick();
+            if let Some(entry) = state.sessions.get_mut(session_id) {
+                entry.last_used_tick = tick;
+                if let Some(ref hit) = entry.compiled {
+                    return Ok(hit.clone());
+                }
+                entry.epoch
+            } else {
+                0
+            }
+        };
+
         let compiled = compile()?;
-        self.frozen.lock().insert(key, compiled.clone());
+
+        let mut state = self.state.lock();
+        let current_epoch = state.sessions.get(session_id).map_or(0, |e| e.epoch);
+        if current_epoch == observed_epoch {
+            state.evict_if_full(session_id);
+            let tick = state.next_tick();
+            let entry = state
+                .sessions
+                .entry(session_id.to_owned())
+                .or_insert(FrozenSessionEntry {
+                    epoch: observed_epoch,
+                    compiled: None,
+                    last_used_tick: tick,
+                });
+            if entry.epoch == observed_epoch {
+                entry.compiled = Some(compiled.clone());
+                entry.last_used_tick = tick;
+            }
+        }
         Ok(compiled)
     }
 
@@ -67,22 +145,46 @@ impl SessionProfileFreezeCache {
         session_id: &str,
         compile: impl FnOnce() -> DbResult<CompiledProfile>,
     ) -> DbResult<()> {
-        let epoch = self.epoch(session_id);
-        let key = (session_id.to_owned(), epoch);
-        if self.frozen.lock().contains_key(&key) {
-            return Ok(());
-        }
-        let compiled = compile()?;
-        self.frozen.lock().insert(key, compiled);
+        let _ = self.get_or_compile(session_id, compile)?;
         Ok(())
     }
 
     pub(crate) fn reset(&self) {
-        self.epochs.lock().clear();
-        self.frozen.lock().clear();
+        self.state.lock().sessions.clear();
     }
 }
 
+struct LiveCompiledProfile {
+    compiled: CompiledProfile,
+    primary_fingerprint: String,
+    safety_lines: Vec<String>,
+    overlay_lines: Vec<String>,
+}
+
+/// Compiles the live resident profile purely from current database state (ignoring persisted
+/// snapshots). Used by `rebuild_profile_snapshot` so rebuilding always recomputes from live
+/// memories.
+pub(crate) fn compile_live_resident_profile(
+    db: &MemoryDb,
+    index_cache: &MultiNamespaceIndexCache,
+    primary_namespace: &str,
+    overlay_namespaces: &[String],
+    budget_chars: usize,
+) -> DbResult<CompiledProfile> {
+    compile_live_profile_parts(
+        db,
+        index_cache,
+        primary_namespace,
+        overlay_namespaces,
+        budget_chars,
+    )
+    .map(|parts| parts.compiled)
+}
+
+/// Compiles the resident profile for `PromptBuild` / `GET /profile`, applying an active
+/// `profile_snapshots` entry when either:
+/// - The latest snapshot is an explicit rollback (`rollback_to_v*`), OR
+/// - The latest snapshot matches the current primary-namespace corpus fingerprint.
 pub(crate) fn compile_resident_profile(
     db: &MemoryDb,
     index_cache: &MultiNamespaceIndexCache,
@@ -90,6 +192,82 @@ pub(crate) fn compile_resident_profile(
     overlay_namespaces: &[String],
     budget_chars: usize,
 ) -> DbResult<CompiledProfile> {
+    let budget = budget_chars.max(200);
+    let live = compile_live_profile_parts(
+        db,
+        index_cache,
+        primary_namespace,
+        overlay_namespaces,
+        budget,
+    )?;
+
+    if let Some(snap) = db.latest_profile_snapshot(primary_namespace)?
+        && !snap.rendered_prompt.trim().is_empty()
+        && (snap.reason.starts_with("rollback_to_v")
+            || snap.fingerprint == live.primary_fingerprint)
+    {
+        let mut prompt_text = snap.rendered_prompt.trim().to_owned();
+        if !prompt_text.ends_with('\n') {
+            prompt_text.push('\n');
+        }
+
+        // Preserve any active safety constraints added after the snapshot was captured.
+        let missing_safety: Vec<&String> = live
+            .safety_lines
+            .iter()
+            .filter(|line| !prompt_text.contains(line.trim()))
+            .collect();
+        if !missing_safety.is_empty() {
+            prompt_text.push_str("\n### Core Constraints & Safety\n");
+            for line in missing_safety {
+                prompt_text.push_str(line);
+            }
+        }
+
+        // Append overlay workspace context when compiling a multi-scope session over a
+        // primary-namespace snapshot.
+        if !live.overlay_lines.is_empty() {
+            let mut remaining = budget.saturating_sub(prompt_text.chars().count());
+            let mut added_header = false;
+            for line in &live.overlay_lines {
+                let len = line.chars().count();
+                let header_cost = if added_header { 0 } else { 24 };
+                if len + header_cost <= remaining {
+                    if !added_header {
+                        prompt_text.push_str("\n### Workspace Context\n");
+                        added_header = true;
+                        remaining = remaining.saturating_sub(header_cost);
+                    }
+                    prompt_text.push_str(line);
+                    remaining = remaining.saturating_sub(len);
+                }
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        update_len_prefixed(&mut hasher, live.compiled.fingerprint.as_bytes());
+        hasher.update(snap.version.to_le_bytes());
+        update_len_prefixed(&mut hasher, prompt_text.as_bytes());
+        let fingerprint = astrcode_extension_sdk::types::encode_lower_hex(&hasher.finalize());
+
+        return Ok(CompiledProfile {
+            fingerprint,
+            prompt_text,
+            catalog_summary: live.compiled.catalog_summary,
+            structured_json: snap.structured_json,
+        });
+    }
+
+    Ok(live.compiled)
+}
+
+fn compile_live_profile_parts(
+    db: &MemoryDb,
+    index_cache: &MultiNamespaceIndexCache,
+    primary_namespace: &str,
+    overlay_namespaces: &[String],
+    budget_chars: usize,
+) -> DbResult<LiveCompiledProfile> {
     let budget = budget_chars.max(200);
     let soul = db.get_soul(primary_namespace)?;
     let memos = db.list_memos(primary_namespace, Some(MemoStatus::Open), 20)?;
@@ -102,29 +280,40 @@ pub(crate) fn compile_resident_profile(
     }
 
     let mut all_records = Vec::new();
-    let mut loaded_indexes = Vec::new();
-    for ns in &all_scopes {
-        if let Ok(idx) = index_cache.get_or_load(db, ns) {
-            all_records.extend(idx.slot_notes.iter().cloned());
-            loaded_indexes.push(idx);
+    let mut primary_records = Vec::new();
+    let mut loaded_indexes = Vec::with_capacity(all_scopes.len());
+    for (idx_pos, ns) in all_scopes.iter().enumerate() {
+        let idx = index_cache.get_or_load(db, ns)?;
+        if idx_pos == 0 {
+            primary_records.extend(idx.slot_notes.iter().cloned());
         }
+        all_records.extend(idx.slot_notes.iter().cloned());
+        loaded_indexes.push(idx);
     }
 
     // Deterministic canonical ordering (explicitly excludes `last_accessed_at` / `access_count`).
-    all_records.sort_by(|a, b| {
-        priority_score(b)
-            .partial_cmp(&priority_score(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.recorded_at.cmp(&a.recorded_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let sort_canonical = |recs: &mut [MemoryRecord]| {
+        recs.sort_by(|a, b| {
+            priority_score(b)
+                .partial_cmp(&priority_score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.recorded_at.cmp(&a.recorded_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    };
+    sort_canonical(&mut all_records);
+    sort_canonical(&mut primary_records);
 
     // Partition into isolated Safety Domain (never clustered) vs Profile vs Relationships/Episodic.
     let mut safety_items: Vec<&MemoryRecord> = Vec::new();
     let mut profile_items: Vec<&MemoryRecord> = Vec::new();
     let mut relation_items: Vec<&MemoryRecord> = Vec::new();
+    let mut overlay_lines: Vec<String> = Vec::new();
 
     for rec in &all_records {
+        if rec.namespace != primary_namespace && !rec.domain.is_safety_domain() {
+            overlay_lines.push(format!("- {}\n", format_single_profile_line(rec)));
+        }
         if rec.domain.is_safety_domain() {
             safety_items.push(rec);
         } else if matches!(
@@ -141,11 +330,10 @@ pub(crate) fn compile_resident_profile(
         }
     }
 
-    // Compress non-safety profile items using anti-chaining agglomerative clustering (or lexical
-    // dedup).
-    let primary_idx = loaded_indexes.first().map(std::sync::Arc::as_ref);
-    let compressed_profile = compress_records_clustered(&profile_items, primary_idx);
-    let compressed_relations = compress_records_clustered(&relation_items, primary_idx);
+    // Compress non-safety profile items using anti-chaining agglomerative clustering across all
+    // loaded namespace vector spaces (or precomputed lexical token Jaccard).
+    let compressed_profile = compress_records_clustered(&profile_items, &loaded_indexes);
+    let compressed_relations = compress_records_clustered(&relation_items, &loaded_indexes);
 
     // Two-stage soft quota allocation.
     let q_soul_safety = (budget * 30) / 100;
@@ -161,10 +349,12 @@ pub(crate) fn compile_resident_profile(
         soul_safety_block.push_str(char_prefix(s.content.trim(), q_soul_safety / 2));
         soul_safety_block.push('\n');
     }
+    let mut safety_lines = Vec::new();
     if !safety_items.is_empty() {
         soul_safety_block.push_str("### Core Constraints & Safety\n");
         for item in &safety_items {
             let line = format!("- [{}] {}\n", item.domain.as_str(), item.content);
+            safety_lines.push(line.clone());
             if soul_safety_block.chars().count() + line.chars().count() <= q_soul_safety {
                 soul_safety_block.push_str(&line);
             }
@@ -262,13 +452,27 @@ pub(crate) fn compile_resident_profile(
         prompt_text.push('\n');
     }
 
-    // Deterministic Prefix-Cache-safe fingerprint (never depends on `last_accessed_at`).
-    let fingerprint = compute_profile_fingerprint(
+    // Deterministic Prefix-Cache-safe fingerprints (never depend on `last_accessed_at`).
+    let primary_fingerprint = compute_profile_fingerprint(
+        primary_namespace,
+        &[],
         soul.as_ref().map(|s| (s.revision, s.content.as_str())),
-        &all_records,
+        &primary_records,
         &memos,
         budget,
     );
+    let fingerprint = if overlay_namespaces.is_empty() {
+        primary_fingerprint.clone()
+    } else {
+        compute_profile_fingerprint(
+            primary_namespace,
+            overlay_namespaces,
+            soul.as_ref().map(|s| (s.revision, s.content.as_str())),
+            &all_records,
+            &memos,
+            budget,
+        )
+    };
 
     let structured_json = serde_json::to_string_pretty(&serde_json::json!({
         "namespace": primary_namespace,
@@ -289,11 +493,16 @@ pub(crate) fn compile_resident_profile(
     }))
     .unwrap_or_else(|_| "{}".to_owned());
 
-    Ok(CompiledProfile {
-        fingerprint,
-        prompt_text,
-        catalog_summary,
-        structured_json,
+    Ok(LiveCompiledProfile {
+        compiled: CompiledProfile {
+            fingerprint,
+            prompt_text,
+            catalog_summary,
+            structured_json,
+        },
+        primary_fingerprint,
+        safety_lines,
+        overlay_lines,
     })
 }
 
@@ -308,32 +517,43 @@ fn priority_score(rec: &MemoryRecord) -> f32 {
     imp * src * safety_boost
 }
 
-/// Anti-chaining agglomerative clustering:
-/// - Merges similar non-safety records while enforcing an all-members minimum cosine floor (`>=
-///   0.72 * min_sim`) so A~B and B~C can never chain unrelated A and C into one cluster.
+/// Anti-chaining agglomerative clustering using a precomputed O(M²) similarity matrix
+/// and incremental cluster-pair statistics:
+/// - Merges similar non-safety records while enforcing an all-members minimum floor (`>= 0.72 *
+///   min_sim`) so A~B and B~C can never chain unrelated A and C into one cluster.
 /// - Picks the medoid (highest average intra-cluster similarity) as lead sentence.
-/// - Falls back to lexical token Jaccard when vectors are unavailable.
+/// - Uses vector cosine similarity across all loaded namespaces, falling back to precomputed
+///   lexical token Jaccard when vectors are unavailable.
 fn compress_records_clustered(
     records: &[&MemoryRecord],
-    primary_idx: Option<&NamespaceIndex>,
+    loaded_indexes: &[Arc<NamespaceIndex>],
 ) -> Vec<String> {
     if records.is_empty() {
         return Vec::new();
     }
 
-    let id_to_slot: HashMap<&str, usize> = primary_idx
-        .map(|idx| {
-            idx.slot_notes
-                .iter()
-                .enumerate()
-                .map(|(s, r)| (r.id.as_str(), s))
-                .collect()
-        })
-        .unwrap_or_default();
+    let head = &records[..records.len().min(MAX_CLUSTER_INPUT)];
+    let tail = &records[head.len()..];
+    let m = head.len();
 
-    let use_vectors = primary_idx.is_some_and(|idx| idx.vector_space.is_populated());
+    let mut id_to_vec: HashMap<&str, &[f32]> = HashMap::new();
+    let mut populated_model_id: Option<&str> = None;
+    for idx in loaded_indexes {
+        if idx.vector_space.is_populated() {
+            if populated_model_id.is_none() {
+                populated_model_id = Some(idx.vector_space.model_id.as_str());
+            }
+            for (slot, rec) in idx.slot_notes.iter().enumerate() {
+                if let Some(vec) = idx.vector_space.vector_for_slot(slot) {
+                    id_to_vec.insert(rec.id.as_str(), vec);
+                }
+            }
+        }
+    }
+
+    let use_vectors = populated_model_id.is_some();
     let min_sim = if use_vectors {
-        if primary_idx.is_some_and(|i| i.vector_space.model_id.starts_with("local:potion")) {
+        if populated_model_id.is_some_and(|mid| mid.starts_with("local:potion")) {
             0.56_f32
         } else {
             0.65_f32
@@ -343,51 +563,71 @@ fn compress_records_clustered(
     };
     let floor_sim = 0.72 * min_sim;
 
-    let sim_between = |a: &MemoryRecord, b: &MemoryRecord| -> f32 {
-        if use_vectors
-            && let Some(idx) = primary_idx
-            && let (Some(&sa), Some(&sb)) =
-                (id_to_slot.get(a.id.as_str()), id_to_slot.get(b.id.as_str()))
-            && let (Some(va), Some(vb)) = (
-                idx.vector_space.vector_for_slot(sa),
-                idx.vector_space.vector_for_slot(sb),
-            )
-        {
-            return cosine_similarity(va, vb);
+    // Precompute token sets and vectors once in O(M).
+    let token_sets: Vec<HashSet<String>> = head
+        .iter()
+        .map(|r| tokenize_bm25(&r.content, true).into_iter().collect())
+        .collect();
+    let vecs: Vec<Option<&[f32]>> = head
+        .iter()
+        .map(|r| id_to_vec.get(r.id.as_str()).copied())
+        .collect();
+
+    let jaccard_precomputed = |a: usize, b: usize| -> f32 {
+        let sa = &token_sets[a];
+        let sb = &token_sets[b];
+        if sa.is_empty() || sb.is_empty() {
+            return 0.0;
         }
-        token_jaccard(&a.content, &b.content)
+        let inter = sa.intersection(sb).count() as f32;
+        let union = (sa.len() + sb.len()) as f32 - inter;
+        if union > 0.0 { inter / union } else { 0.0 }
     };
 
-    let mut clusters: Vec<Vec<usize>> = (0..records.len()).map(|i| vec![i]).collect();
+    // Precompute symmetric pairwise similarity matrix once in O(M²).
+    let mut sim_matrix = vec![0.0_f32; m * m];
+    for i in 0..m {
+        sim_matrix[i * m + i] = 1.0;
+        for j in (i + 1)..m {
+            let s = match (vecs[i], vecs[j]) {
+                (Some(va), Some(vb)) if va.len() == vb.len() => cosine_similarity(va, vb),
+                _ => jaccard_precomputed(i, j),
+            };
+            sim_matrix[i * m + j] = s;
+            sim_matrix[j * m + i] = s;
+        }
+    }
+
+    // Maintain incremental cluster-pair sum and min similarity across merges.
+    let mut pair_sum = sim_matrix.clone();
+    let mut pair_min = sim_matrix.clone();
+    let mut clusters: Vec<Vec<usize>> = (0..m).map(|i| vec![i]).collect();
+    let mut alive = vec![true; m];
 
     loop {
         let mut best_pair: Option<(usize, usize, f32)> = None;
-        for i in 0..clusters.len() {
-            for j in (i + 1)..clusters.len() {
-                if clusters[i].len() + clusters[j].len() > 4 {
+        for i in 0..m {
+            if !alive[i] {
+                continue;
+            }
+            let len_i = clusters[i].len();
+            if len_i >= 4 {
+                continue;
+            }
+            for j in (i + 1)..m {
+                if !alive[j] {
                     continue;
                 }
-                // Check all-pairs floor to prevent chaining drift.
-                let mut min_pair = f32::INFINITY;
-                let mut sum_pair = 0.0_f32;
-                let mut count = 0usize;
-                for &ai in &clusters[i] {
-                    for &bi in &clusters[j] {
-                        let s = sim_between(records[ai], records[bi]);
-                        min_pair = min_pair.min(s);
-                        sum_pair += s;
-                        count += 1;
-                    }
+                let len_j = clusters[j].len();
+                if len_i + len_j > 4 {
+                    continue;
                 }
-                let avg = if count > 0 {
-                    sum_pair / count as f32
-                } else {
-                    0.0
-                };
-                if avg >= min_sim
-                    && min_pair >= floor_sim
-                    && best_pair.is_none_or(|(_, _, best_s)| avg > best_s)
-                {
+                let min_p = pair_min[i * m + j];
+                if min_p < floor_sim {
+                    continue;
+                }
+                let avg = pair_sum[i * m + j] / ((len_i * len_j) as f32);
+                if avg >= min_sim && best_pair.is_none_or(|(_, _, best_s)| avg > best_s) {
                     best_pair = Some((i, j, avg));
                 }
             }
@@ -395,15 +635,32 @@ fn compress_records_clustered(
         let Some((i, j, _)) = best_pair else {
             break;
         };
-        let merged = clusters.remove(j);
+
+        let merged = std::mem::take(&mut clusters[j]);
         clusters[i].extend(merged);
+        alive[j] = false;
+
+        // Update cluster-pair statistics for the newly merged cluster `i` in O(M).
+        for k in 0..m {
+            if !alive[k] || k == i {
+                continue;
+            }
+            let new_sum = pair_sum[i * m + k] + pair_sum[j * m + k];
+            let new_min = pair_min[i * m + k].min(pair_min[j * m + k]);
+            pair_sum[i * m + k] = new_sum;
+            pair_sum[k * m + i] = new_sum;
+            pair_min[i * m + k] = new_min;
+            pair_min[k * m + i] = new_min;
+        }
     }
 
-    let mut out = Vec::with_capacity(clusters.len());
-    for cluster in clusters {
+    let mut out = Vec::with_capacity(m + tail.len());
+    for (ci, cluster) in clusters.into_iter().enumerate() {
+        if !alive[ci] || cluster.is_empty() {
+            continue;
+        }
         if cluster.len() == 1 {
-            let rec = records[cluster[0]];
-            out.push(format_single_profile_line(rec));
+            out.push(format_single_profile_line(head[cluster[0]]));
             continue;
         }
         // Select medoid with highest average similarity to cluster peers (tie-break by record ID).
@@ -413,30 +670,33 @@ fn compress_records_clustered(
             let avg = cluster
                 .iter()
                 .filter(|&&idx_j| idx_j != idx_i)
-                .map(|&idx_j| sim_between(records[idx_i], records[idx_j]))
+                .map(|&idx_j| sim_matrix[idx_i * m + idx_j])
                 .sum::<f32>()
                 / ((cluster.len() - 1) as f32);
             if avg > best_avg
-                || ((avg - best_avg).abs() < 1e-6
-                    && records[idx_i].id < records[cluster[medoid_pos]].id)
+                || ((avg - best_avg).abs() < 1e-6 && head[idx_i].id < head[cluster[medoid_pos]].id)
             {
                 best_avg = avg;
                 medoid_pos = pos;
             }
         }
-        let lead = records[cluster[medoid_pos]];
+        let lead_idx = cluster[medoid_pos];
+        let lead = head[lead_idx];
         let mut combined = format_single_profile_line(lead);
         for (pos, &idx_i) in cluster.iter().enumerate() {
             if pos == medoid_pos {
                 continue;
             }
-            let peer = records[idx_i];
-            if token_jaccard(&lead.content, &peer.content) < 0.78 {
+            let peer = head[idx_i];
+            if jaccard_precomputed(lead_idx, idx_i) < 0.78 {
                 combined.push_str("; ");
                 combined.push_str(char_prefix(&peer.content, 80));
             }
         }
         out.push(combined);
+    }
+    for rec in tail {
+        out.push(format_single_profile_line(rec));
     }
     out
 }
@@ -499,31 +759,57 @@ fn build_queryable_catalog(records: &[MemoryRecord], max_chars: usize) -> String
     }
 }
 
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 fn compute_profile_fingerprint(
+    primary_namespace: &str,
+    overlay_namespaces: &[String],
     soul: Option<(u64, &str)>,
     records: &[MemoryRecord],
     memos: &[crate::model::MemoItem],
     budget: usize,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(budget.to_le_bytes());
-    if let Some((rev, content)) = soul {
-        hasher.update(rev.to_le_bytes());
-        hasher.update(content.as_bytes());
+    hasher.update((budget as u64).to_le_bytes());
+    update_len_prefixed(&mut hasher, primary_namespace.as_bytes());
+    hasher.update((overlay_namespaces.len() as u64).to_le_bytes());
+    for ns in overlay_namespaces {
+        update_len_prefixed(&mut hasher, ns.as_bytes());
     }
+    match soul {
+        Some((rev, content)) => {
+            hasher.update([1u8]);
+            hasher.update(rev.to_le_bytes());
+            update_len_prefixed(&mut hasher, content.as_bytes());
+        },
+        None => hasher.update([0u8]),
+    }
+    hasher.update((records.len() as u64).to_le_bytes());
     for r in records {
-        hasher.update(r.id.as_bytes());
-        hasher.update(r.content.as_bytes());
-        hasher.update(r.domain.as_str().as_bytes());
+        update_len_prefixed(&mut hasher, r.id.as_bytes());
+        update_len_prefixed(&mut hasher, r.namespace.as_bytes());
+        update_len_prefixed(&mut hasher, r.content.as_bytes());
+        update_len_prefixed(&mut hasher, r.domain.as_str().as_bytes());
         hasher.update([r.importance]);
-        if let Some(ref k) = r.memory_key {
-            hasher.update(k.as_bytes());
+        update_len_prefixed(
+            &mut hasher,
+            r.memory_key.as_deref().unwrap_or("").as_bytes(),
+        );
+        hasher.update((r.entities.len() as u64).to_le_bytes());
+        for entity in &r.entities {
+            update_len_prefixed(&mut hasher, entity.as_bytes());
         }
     }
+    hasher.update((memos.len() as u64).to_le_bytes());
     for m in memos {
-        hasher.update(m.id.as_bytes());
-        hasher.update(m.title.as_bytes());
-        hasher.update(m.status.as_str().as_bytes());
+        update_len_prefixed(&mut hasher, m.id.as_bytes());
+        update_len_prefixed(&mut hasher, m.title.as_bytes());
+        update_len_prefixed(&mut hasher, m.status.as_str().as_bytes());
+        hasher.update([m.priority]);
+        update_len_prefixed(&mut hasher, m.due_at.as_deref().unwrap_or("").as_bytes());
     }
     astrcode_extension_sdk::types::encode_lower_hex(&hasher.finalize())
 }
@@ -561,34 +847,35 @@ mod tests {
                 triples: Vec::new(),
             })
             .unwrap();
-        db.upsert_memory(UpsertMemoryInput {
-            namespace: OWNER_NAMESPACE.to_owned(),
-            kind: MemoryKind::Semantic,
-            domain: MemoryDomain::Preference,
-            subject_id: OWNER_NAMESPACE.to_owned(),
-            actor_id: None,
-            memory_key: Some("pref.lang".to_owned()),
-            content: "偏好使用 Rust 开发核心服务".to_owned(),
-            importance: 8,
-            confidence: 1.0,
-            source: MemorySource::Manual,
-            soft_inferred: false,
-            occurred_at: None,
+        let pref = db
+            .upsert_memory(UpsertMemoryInput {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                kind: MemoryKind::Semantic,
+                domain: MemoryDomain::Preference,
+                subject_id: OWNER_NAMESPACE.to_owned(),
+                actor_id: None,
+                memory_key: Some("pref.lang".to_owned()),
+                content: "偏好使用 Rust 开发核心服务".to_owned(),
+                importance: 8,
+                confidence: 1.0,
+                source: MemorySource::Manual,
+                soft_inferred: false,
+                occurred_at: None,
+                raw_ref: None,
+                replaces: None,
+                entities: vec!["rust".to_owned()],
+                triples: Vec::new(),
+            })
+            .unwrap();
+        db.upsert_memo(crate::db::UpsertMemoInput {
+            namespace: OWNER_NAMESPACE,
+            id: None,
+            title: "周五续费云主机",
+            detail: "",
+            priority: 9,
+            due_at: Some("2026-12-11"),
             raw_ref: None,
-            replaces: None,
-            entities: vec!["rust".to_owned()],
-            triples: Vec::new(),
         })
-        .unwrap();
-        db.upsert_memo(
-            OWNER_NAMESPACE,
-            None,
-            "周五续费云主机",
-            "",
-            9,
-            Some("2026-12-11"),
-            None,
-        )
         .unwrap();
 
         let cache = MultiNamespaceIndexCache::default();
@@ -599,12 +886,145 @@ mod tests {
         assert!(first.prompt_text.contains("### Active Memos"));
         assert!(first.prompt_text.contains("### Queryable Catalog"));
 
-        // Access reinforcement updates `last_accessed_at` / `access_count`, but must NOT perturb
-        // the Prefix Cache fingerprint.
-        db.record_access_reinforcement(&[allergy.id], true).unwrap();
+        // Access reinforcement updates `last_accessed_at` / `access_count` on non-safety records,
+        // and must NOT perturb the Prefix Cache fingerprint.
+        db.record_access_reinforcement(&[allergy.id.clone(), pref.id.clone()], true)
+            .unwrap();
+        let refreshed_pref = db.get_memory(&pref.id).unwrap().unwrap();
+        assert_eq!(refreshed_pref.access_count, 1);
+        assert!(refreshed_pref.last_accessed_at.is_some());
         cache.invalidate(OWNER_NAMESPACE);
         let second = compile_resident_profile(&db, &cache, OWNER_NAMESPACE, &[], 2000).unwrap();
         assert_eq!(first.fingerprint, second.fingerprint);
         assert_eq!(first.prompt_text, second.prompt_text);
+    }
+
+    #[test]
+    fn compile_resident_profile_activates_snapshots_and_rollbacks_while_preserving_safety() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+        db.update_soul(OWNER_NAMESPACE, "保持简明专业", "test", None)
+            .unwrap();
+        db.upsert_memory(UpsertMemoryInput {
+            namespace: OWNER_NAMESPACE.to_owned(),
+            kind: MemoryKind::Semantic,
+            domain: MemoryDomain::Preference,
+            subject_id: OWNER_NAMESPACE.to_owned(),
+            actor_id: None,
+            memory_key: Some("pref.editor".to_owned()),
+            content: "偏好使用 Neovim 编辑代码".to_owned(),
+            importance: 8,
+            confidence: 1.0,
+            source: MemorySource::Manual,
+            soft_inferred: false,
+            occurred_at: None,
+            raw_ref: None,
+            replaces: None,
+            entities: vec!["neovim".to_owned()],
+            triples: Vec::new(),
+        })
+        .unwrap();
+
+        let cache = MultiNamespaceIndexCache::default();
+        let live_v1 =
+            compile_live_resident_profile(&db, &cache, OWNER_NAMESPACE, &[], 2000).unwrap();
+        let v1 = db
+            .save_profile_snapshot(
+                OWNER_NAMESPACE,
+                &live_v1.fingerprint,
+                &live_v1.structured_json,
+                "### Soul\nsnapshot-v1-body\n",
+                "manual_rebuild",
+            )
+            .unwrap();
+
+        // Matching fingerprint activates the persisted snapshot.
+        let active_v1 = compile_resident_profile(&db, &cache, OWNER_NAMESPACE, &[], 2000).unwrap();
+        assert!(active_v1.prompt_text.contains("snapshot-v1-body"));
+
+        // Adding a new safety constraint changes the live fingerprint -> live compilation wins
+        // until a rollback explicitly pins v1.
+        db.upsert_memory(UpsertMemoryInput {
+            namespace: OWNER_NAMESPACE.to_owned(),
+            kind: MemoryKind::Semantic,
+            domain: MemoryDomain::Health,
+            subject_id: OWNER_NAMESPACE.to_owned(),
+            actor_id: None,
+            memory_key: Some("health.allergy.shellfish".to_owned()),
+            content: "对海鲜严重过敏".to_owned(),
+            importance: 10,
+            confidence: 1.0,
+            source: MemorySource::Manual,
+            soft_inferred: false,
+            occurred_at: None,
+            raw_ref: None,
+            replaces: None,
+            entities: vec!["海鲜".to_owned()],
+            triples: Vec::new(),
+        })
+        .unwrap();
+        cache.invalidate(OWNER_NAMESPACE);
+
+        let after_change =
+            compile_resident_profile(&db, &cache, OWNER_NAMESPACE, &[], 2000).unwrap();
+        assert!(after_change.prompt_text.contains("Neovim"));
+        assert!(after_change.prompt_text.contains("海鲜严重过敏"));
+        assert!(!after_change.prompt_text.contains("snapshot-v1-body"));
+
+        // Rollback to v1 takes effect even though live fingerprint moved on, while preserving
+        // active safety constraints added after v1.
+        db.rollback_profile_snapshot(OWNER_NAMESPACE, v1.version)
+            .unwrap();
+        let rolled = compile_resident_profile(&db, &cache, OWNER_NAMESPACE, &[], 2000).unwrap();
+        assert!(rolled.prompt_text.contains("snapshot-v1-body"));
+        assert!(
+            rolled.prompt_text.contains("海鲜严重过敏"),
+            "safety constraints added after snapshot must remain present on rollback"
+        );
+    }
+
+    #[test]
+    fn freeze_cache_bounds_capacity_and_invalidates_rebound_sessions() {
+        let cache = SessionProfileFreezeCache::default();
+        for i in 0..(MAX_FROZEN_SESSIONS + 16) {
+            let sid = format!("sess-{i}");
+            let compiled = cache
+                .get_or_compile(&sid, || {
+                    Ok(CompiledProfile {
+                        fingerprint: format!("fp-{i}"),
+                        prompt_text: format!("prompt-{i}"),
+                        catalog_summary: String::new(),
+                        structured_json: "{}".to_owned(),
+                    })
+                })
+                .unwrap();
+            assert_eq!(compiled.fingerprint, format!("fp-{i}"));
+        }
+        assert!(cache.state.lock().sessions.len() <= MAX_FROZEN_SESSIONS);
+
+        let first = cache
+            .get_or_compile("bind-sess", || {
+                Ok(CompiledProfile {
+                    fingerprint: "owner-fp".to_owned(),
+                    prompt_text: "owner-secret".to_owned(),
+                    catalog_summary: String::new(),
+                    structured_json: "{}".to_owned(),
+                })
+            })
+            .unwrap();
+        assert_eq!(first.prompt_text, "owner-secret");
+
+        cache.invalidate_session("bind-sess");
+        let second = cache
+            .get_or_compile("bind-sess", || {
+                Ok(CompiledProfile {
+                    fingerprint: "group-fp".to_owned(),
+                    prompt_text: "group-safe".to_owned(),
+                    catalog_summary: String::new(),
+                    structured_json: "{}".to_owned(),
+                })
+            })
+            .unwrap();
+        assert_eq!(second.prompt_text, "group-safe");
     }
 }

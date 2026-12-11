@@ -11,7 +11,9 @@ A plan was produced during plan mode. You MUST follow this sequence:
 3. Wait for the user's response.
 4. Do not implement until the user approves the plan.
 
-If the user requests changes, update the plan artifact with `upsertSessionPlan` and present the revised plan again.
+If the user requests changes, switch back to plan mode via `switchMode("plan")` (with
+`requireApproval: true`), update the plan artifact with `upsertSessionPlan`, and exit plan mode
+again to present the revised plan.
 
 ---
 

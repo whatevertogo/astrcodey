@@ -1,4 +1,4 @@
-/// A simple LRU cache implementation with several bugs.
+//! A simple LRU cache implementation.
 use std::collections::HashMap;
 
 pub struct LruCache<K, V> {
@@ -17,7 +17,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruCache<K, V> {
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        // BUG 1: doesn't update access order on get
         self.map.get(key).map(|(v, _)| v)
     }
 
@@ -30,7 +29,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruCache<K, V> {
             return;
         }
 
-        // BUG 2: off-by-one — evicts when at capacity, should evict when OVER capacity
         if self.map.len() >= self.capacity {
             self.evict();
         }
@@ -47,7 +45,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruCache<K, V> {
     }
 
     fn evict(&mut self) {
-        // BUG 3: finds minimum counter but uses wrong variable for removal
         let mut min_key = None;
         let mut min_order = usize::MAX;
 
@@ -58,7 +55,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruCache<K, V> {
             }
         }
 
-        // This is correct, but combined with BUG 1, LRU semantics are broken
         if let Some(key) = min_key {
             self.map.remove(&key);
         }

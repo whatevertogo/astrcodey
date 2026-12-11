@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -89,6 +90,15 @@ pub(crate) async fn run_web_search(
         timeout: Duration::from_secs(config.request_timeout_secs.max(1)),
     };
 
+    let has_domain_filters = args
+        .allowed_domains
+        .as_ref()
+        .is_some_and(|domains| !domains.is_empty())
+        || args
+            .blocked_domains
+            .as_ref()
+            .is_some_and(|domains| !domains.is_empty());
+
     let mut hits = match effective_provider(config) {
         EffectiveSearchProvider::DeepSeek => {
             search_deepseek(&backend, config, &query, max_results).await?
@@ -100,10 +110,16 @@ pub(crate) async fn run_web_search(
             search_serper(&backend, api_key, &query, max_results).await?
         },
         EffectiveSearchProvider::DuckDuckGo => {
-            search_duckduckgo(&backend, &query, max_results).await?
+            let parse_limit = if has_domain_filters {
+                usize::MAX
+            } else {
+                max_results
+            };
+            search_duckduckgo(&backend, &query, parse_limit).await?
         },
     };
     apply_domain_filters(&mut hits, &args);
+    hits.truncate(max_results);
 
     Ok(WebSearchOutcome {
         query,
@@ -144,8 +160,8 @@ impl SearchNetworkBackend<'_> {
     }
 }
 
-fn validate_search_args(args: &WebSearchArgs) -> Result<(), SearchError> {
-    if args.query.trim().len() < MIN_QUERY_LEN {
+pub(crate) fn validate_search_args(args: &WebSearchArgs) -> Result<(), SearchError> {
+    if args.query.trim().chars().count() < MIN_QUERY_LEN {
         return Err(SearchError::QueryTooShort);
     }
     let allowed = args
@@ -398,18 +414,38 @@ fn response_preview(body: &[u8]) -> String {
     String::from_utf8_lossy(body).chars().take(4096).collect()
 }
 
+struct DuckDuckGoSelectors {
+    result: Selector,
+    title: Selector,
+    snippet: Option<Selector>,
+}
+
+static DDG_SELECTORS: OnceLock<Option<DuckDuckGoSelectors>> = OnceLock::new();
+
+fn ddg_selectors() -> Option<&'static DuckDuckGoSelectors> {
+    DDG_SELECTORS
+        .get_or_init(|| {
+            Some(DuckDuckGoSelectors {
+                result: Selector::parse("div.result").ok()?,
+                title: Selector::parse("a.result__a").ok()?,
+                snippet: Selector::parse("a.result__snippet, div.result__snippet").ok(),
+            })
+        })
+        .as_ref()
+}
+
 fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<SearchHit> {
-    let document = Html::parse_document(html);
-    let result_selector = Selector::parse("div.result").ok();
-    let title_selector = Selector::parse("a.result__a").ok();
-    let snippet_selector = Selector::parse("a.result__snippet, div.result__snippet").ok();
-    let (Some(result_selector), Some(title_selector)) = (result_selector, title_selector) else {
+    if max_results == 0 {
+        return Vec::new();
+    }
+    let Some(selectors) = ddg_selectors() else {
         return Vec::new();
     };
+    let document = Html::parse_document(html);
 
     let mut hits = Vec::new();
-    for result in document.select(&result_selector).take(max_results) {
-        let Some(title_link) = result.select(&title_selector).next() else {
+    for result in document.select(&selectors.result) {
+        let Some(title_link) = result.select(&selectors.title).next() else {
             continue;
         };
         let title = title_link.text().collect::<String>().trim().to_string();
@@ -422,7 +458,8 @@ fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<SearchHit> {
         if title.is_empty() || url.is_empty() {
             continue;
         }
-        let snippet = snippet_selector
+        let snippet = selectors
+            .snippet
             .as_ref()
             .and_then(|selector| result.select(selector).next())
             .map(|node| node.text().collect::<String>().trim().to_string())
@@ -432,6 +469,9 @@ fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<SearchHit> {
             url,
             snippet,
         });
+        if hits.len() >= max_results {
+            break;
+        }
     }
     hits
 }
@@ -461,23 +501,35 @@ fn domain_matches_any(url: &str, domains: &[String]) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let host = host.to_ascii_lowercase();
     domains.iter().any(|domain| {
-        let domain = domain.trim().to_ascii_lowercase();
-        host == domain || host.ends_with(&format!(".{domain}"))
+        let domain = domain.trim().trim_start_matches('.');
+        if domain.is_empty() {
+            return false;
+        }
+        if host.eq_ignore_ascii_case(domain) {
+            return true;
+        }
+        let Some(prefix_len) = host.len().checked_sub(domain.len()) else {
+            return false;
+        };
+        prefix_len > 0
+            && host.is_char_boundary(prefix_len)
+            && host.as_bytes()[prefix_len - 1] == b'.'
+            && host[prefix_len..].eq_ignore_ascii_case(domain)
     })
 }
 
 pub(crate) fn render_search_results(outcome: &WebSearchOutcome) -> String {
+    let current_month = current_month_year();
     if outcome.hits.is_empty() {
         return format!(
-            "No web results found for query `{}` ({}ms).",
+            "No web results found for query `{}` ({}ms; current month: {current_month}).",
             outcome.query, outcome.duration_ms
         );
     }
 
     let mut rendered = format!(
-        "Web search results for query: \"{}\" ({}ms)\n\n",
+        "Web search results for query: \"{}\" ({}ms; current month: {current_month})\n\n",
         outcome.query, outcome.duration_ms
     );
     rendered.push_str(
@@ -498,7 +550,7 @@ pub(crate) fn render_search_results(outcome: &WebSearchOutcome) -> String {
     rendered
 }
 
-pub(crate) fn current_month_year() -> String {
+fn current_month_year() -> String {
     jiff::ZonedDateTime::now().strftime("%B %Y").to_string()
 }
 
@@ -631,13 +683,25 @@ mod tests {
     fn parse_duckduckgo_html_extracts_results() {
         let html = r#"
         <div class="result">
+          <a class="result__a" href="">Missing URL</a>
+        </div>
+        <div class="result">
           <a class="result__a" href="https://example.com/a">Example A</a>
           <a class="result__snippet">First snippet</a>
         </div>
         "#;
-        let hits = parse_duckduckgo_html(html, 5);
+        let hits = parse_duckduckgo_html(html, 1);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Example A");
+
+        assert!(domain_matches_any(
+            "https://docs.example.com/guide",
+            &[".example.com".into()]
+        ));
+        assert!(!domain_matches_any(
+            "https://notexample.com/guide",
+            &["example.com".into()]
+        ));
     }
 
     #[test]

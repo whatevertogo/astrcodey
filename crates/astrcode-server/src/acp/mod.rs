@@ -34,7 +34,7 @@ use parking_lot::RwLock;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use self::events::ClientUpdateCapabilities;
-use crate::bootstrap::ServerApp;
+use crate::{bootstrap::ServerApp, http::ConversationTimelineReader};
 
 /// Serve a single ACP connection over any transport (stdio, WebSocket, or in-memory channel)
 /// against an already-owned [`ServerApp`].
@@ -44,6 +44,7 @@ use crate::bootstrap::ServerApp;
 /// concurrently. If `server_app`'s shutdown token is cancelled, the connection exits cleanly.
 pub(crate) async fn serve_acp_connection<T>(
     server_app: Arc<ServerApp>,
+    timeline: Option<Arc<dyn ConversationTimelineReader>>,
     transport: T,
 ) -> agent_client_protocol::Result<()>
 where
@@ -138,12 +139,13 @@ where
         .on_receive_request(
             {
                 let server_app = Arc::clone(&server_app);
+                let timeline = timeline.clone();
                 async move |req: DeleteSessionRequest,
                             responder: Responder<DeleteSessionResponse>,
                             _cx: ConnectionTo<Client>| {
                     respond_result(
                         responder,
-                        session::handle_delete_session(&server_app, req).await,
+                        session::handle_delete_session(&server_app, timeline.as_deref(), req).await,
                     )
                 }
             },
@@ -225,6 +227,7 @@ where
 pub async fn run_acp_server(server_app: Arc<ServerApp>) -> agent_client_protocol::Result<()> {
     let result = serve_acp_connection(
         Arc::clone(&server_app),
+        None,
         ByteStreams::new(
             tokio::io::stdout().compat_write(),
             tokio::io::stdin().compat(),

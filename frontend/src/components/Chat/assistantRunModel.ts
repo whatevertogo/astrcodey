@@ -230,8 +230,8 @@ export function buildMessageListItems(
 
   const lastItem = items[items.length - 1]
   const completedReply =
-    lastItem?.type === 'assistantRun'
-      ? assistantRunCompletedReply(lastItem.blocks)
+    lastItem?.type === 'assistantRun' && lastItem.actionBlocks
+      ? assistantRunCompletedReply(lastItem.actionBlocks)
       : null
   const hasInlineForkAction =
     completedReply != null && completedReply.storageSeq != null
@@ -256,10 +256,7 @@ function assistantExtractionFor(block: AssistantBlock): ThinkingExtraction {
     }
   }
   if (block.status === 'streaming') {
-    return {
-      visibleText: cachedThinkingExtraction(block.id, block.text).visibleText,
-      thinkingBlocks: [],
-    }
+    return cachedThinkingExtraction(block.id, block.text)
   }
   return extractThinkingBlocks(block.text)
 }

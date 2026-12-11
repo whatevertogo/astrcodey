@@ -150,6 +150,12 @@ pub(in crate::http) async fn session_stream(
     tracing::info!(session_id = %raw_session_id, cursor = ?query.cursor, "SSE stream connected");
     let session_id = SessionId::from(raw_session_id);
 
+    let event_bus = Arc::clone(http_state.app.event_bus());
+    // Subscribe BEFORE reading snapshot/replay so events or child spawns occurring
+    // between snapshot and subscribe are buffered in `event_rx` rather than lost.
+    let event_rx = event_bus.subscribe_conversation_events(&session_id);
+    let notification_rx = event_bus.subscribe_global_notifications();
+
     let snapshot = match http_state
         .app
         .runtime()
@@ -160,9 +166,10 @@ pub(in crate::http) async fn session_stream(
         Ok(snapshot) => snapshot,
         Err(error) => return session_read_error_response(error),
     };
+    let snapshot_seq = snapshot.stats.last_seq;
     let has_messages = snapshot.has_messages();
-    let agent_sessions = &snapshot.agent_sessions;
-    let child_sessions: Vec<SessionId> = agent_sessions
+    let child_sessions: Vec<SessionId> = snapshot
+        .agent_sessions
         .iter()
         .filter(|link| link.status == AgentSessionStatus::Running)
         .map(|link| link.child_session_id.clone())
@@ -172,12 +179,7 @@ pub(in crate::http) async fn session_stream(
         .map(|id| (id.clone(), Phase::Thinking))
         .collect();
     drop(snapshot);
-    let child_session_tracker = ChildSessionTracker::new(&child_sessions, last_child_phase);
 
-    let event_bus = Arc::clone(http_state.app.event_bus());
-    event_bus.register_conversation_children(&session_id, &child_sessions);
-    let event_rx = event_bus.subscribe_conversation_events(&session_id);
-    let notification_rx = event_bus.subscribe_global_notifications();
     let requested_cursor = query.cursor.as_deref().map(parse_replay_cursor).transpose();
     let replay_result = match requested_cursor {
         Ok(Some(cursor)) => replay_after_cursor(http_state.app.runtime(), &session_id, cursor)
@@ -186,20 +188,35 @@ pub(in crate::http) async fn session_stream(
         Ok(None) => Ok((Vec::new(), None)),
         Err(error) => Err(error),
     };
-    let (missed_events, requested_seq, replay_error) = match replay_result {
-        Ok((events, cursor)) => (events, cursor, false),
+    let (mut missed_events, requested_seq) = match replay_result {
+        Ok((events, cursor)) => (events, cursor),
         Err(error) => {
             if error.is_cursor_unavailable() {
                 tracing::info!(%session_id, %error, "SSE cursor requires rehydrate");
             } else {
                 tracing::warn!(%session_id, %error, "failed to replay SSE cursor");
             }
-            (Vec::new(), None, true)
+            // Rehydrate switches the client to a new snapshot/stream generation; emit only
+            // the marker and close immediately without setting up live state or holding a lease.
+            drop(lease);
+            let connected = Ok(SseEvent::default().comment("connected"));
+            let rehydrate =
+                conversation_sse_item(&session_id, "0", &ConversationDeltaDto::RehydrateRequired);
+            return Sse::new(stream::iter([connected, rehydrate]))
+                .keep_alive(KeepAlive::default())
+                .into_response();
         },
     };
+
+    let mut child_session_tracker = ChildSessionTracker::new(&child_sessions, last_child_phase);
+    for event in &missed_events {
+        child_session_tracker.update_from_parent_event(event);
+    }
+    let active_children = child_session_tracker.active_child_ids();
+    event_bus.register_conversation_children(&session_id, &active_children);
+
     let event_store = Arc::clone(http_state.app.runtime().event_store());
     let blob_store: Arc<dyn SessionBlobStore> = event_store;
-    let mut missed_events = missed_events;
     for event in &mut missed_events {
         if let Some(hydrated) =
             hydrate_event_for_http(&session_id, blob_store.as_ref(), event).await
@@ -212,9 +229,10 @@ pub(in crate::http) async fn session_stream(
         .filter_map(|event| event.seq)
         .max()
         .or(requested_seq);
+    let initial_cursor_seq = replay_max_seq.unwrap_or(snapshot_seq);
     let replayed_settlements = ReplayedSettlements::new(&missed_events);
     let replay_session_id = session_id.clone();
-    let mut replay_cursor = CachedCursor::new(requested_seq.unwrap_or(0));
+    let mut replay_cursor = CachedCursor::new(requested_seq.unwrap_or(snapshot_seq));
     let replay_stream = stream::iter(missed_events)
         .map(move |event| {
             let mut items = std::collections::VecDeque::new();
@@ -228,9 +246,6 @@ pub(in crate::http) async fn session_stream(
             items
         })
         .flat_map(stream::iter);
-    let replay_error_stream = stream::iter(replay_error.then(|| {
-        conversation_sse_item(&session_id, "0", &ConversationDeltaDto::RehydrateRequired)
-    }));
 
     let live_stream = stream::unfold(
         LiveStreamState {
@@ -247,7 +262,7 @@ pub(in crate::http) async fn session_stream(
             pending: std::collections::VecDeque::new(),
             has_messages,
             drained: false,
-            cursor: CachedCursor::new(replay_max_seq.unwrap_or(0)),
+            cursor: CachedCursor::new(initial_cursor_seq),
             child_sessions: child_session_tracker,
         },
         |mut state| async move {
@@ -279,15 +294,8 @@ pub(in crate::http) async fn session_stream(
             }
         },
     );
-    // Rehydrate switches the client to a new snapshot/stream generation. Do not
-    // poll the old live receiver after sending the marker, otherwise it could
-    // deliver deltas while the replacement snapshot is being installed.
-    let live_stream = live_stream.take(if replay_error { 0 } else { usize::MAX });
     let connected_stream = stream::iter([Ok(SseEvent::default().comment("connected"))]);
-    let stream = connected_stream
-        .chain(replay_error_stream)
-        .chain(replay_stream)
-        .chain(live_stream);
+    let stream = connected_stream.chain(replay_stream).chain(live_stream);
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -425,12 +433,7 @@ async fn push_live_input_sse_items(state: &mut LiveStreamState, input: LiveInput
             push_notification_sse_items(state, notification.as_ref());
         },
         LiveInput::Lagged => {
-            state.closing = true;
-            state.pending.push_back(conversation_sse_item(
-                &state.session_id,
-                state.cursor.as_str(),
-                &ConversationDeltaDto::RehydrateRequired,
-            ));
+            queue_lagged_rehydrate_and_close(state);
         },
     }
 }
@@ -515,6 +518,8 @@ fn push_notification_sse_items(state: &mut LiveStreamState, notification: &Runti
             schema_version,
             payload,
         } => {
+            // Current-session global custom events already arrive on `event_rx`; skip the
+            // global notification copy here to avoid duplicate delivery.
             if *session_id == state.session_id {
                 return;
             }

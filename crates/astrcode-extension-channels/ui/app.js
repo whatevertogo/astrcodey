@@ -173,11 +173,36 @@
     }
     if (state.config && state.config.enabled) {
       pollTimer = window.setInterval(function () {
-        if (document.visibilityState === 'hidden') return;
-        refreshRuntimeData().then(render).catch(function () {});
+        if (document.visibilityState === 'hidden' || state.drawer) return;
+        refreshRuntimeData()
+          .then(function () {
+            if (!state.drawer) render();
+          })
+          .catch(function () {});
       }, STATUS_POLL_MS);
     }
   }
+
+  function handleKeydown(e) {
+    if (e.key === 'Escape' && state.drawer && !state.drawer.saving) {
+      e.preventDefault();
+      state.drawer = null;
+      render();
+    }
+  }
+
+  window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('beforeunload', function () {
+    if (pollTimer) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (copyTimer) {
+      window.clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    window.removeEventListener('keydown', handleKeydown);
+  });
 
   async function handleCopy(key, text) {
     try {
@@ -209,7 +234,11 @@
       } else {
         await refreshRuntimeData();
         window.setTimeout(function () {
-          refreshRuntimeData().then(render).catch(function () {});
+          refreshRuntimeData()
+            .then(function () {
+              if (!state.drawer) render();
+            })
+            .catch(function () {});
         }, 650);
       }
     } catch (err) {
@@ -235,7 +264,11 @@
       if (state.config.enabled) {
         await refreshRuntimeData();
         window.setTimeout(function () {
-          refreshRuntimeData().then(render).catch(function () {});
+          refreshRuntimeData()
+            .then(function () {
+              if (!state.drawer) render();
+            })
+            .catch(function () {});
         }, 650);
       }
     } catch (err) {
@@ -281,11 +314,20 @@
     }
   }
 
+  function platformToConfigKey(platform) {
+    if (platform === 'qq_official') return 'qqOfficial';
+    return platform;
+  }
+
   async function handleAllowOrigin(entry) {
     if (!state.config || state.busyKey) return;
-    var key = entry.platform;
+    var key = platformToConfigKey(entry.platform);
     var section = state.config[key];
-    if (!section) return;
+    if (!section) {
+      state.feedback = { kind: 'error', message: '无法识别的通道平台：' + entry.platform };
+      render();
+      return;
+    }
     var list = (section.allowedOrigins || []).slice();
     if (list.indexOf(entry.umo) === -1) {
       list.push(entry.umo);
@@ -441,7 +483,6 @@
       groupRequireMention: Boolean(d.groupRequireMention),
       wakePrefixes: d.wakePrefixes || [],
       registerCommands: Boolean(d.registerCommands),
-      streaming: Boolean(d.streaming),
       sendTyping: Boolean(d.sendTyping),
       requestTimeoutSecs: Number(d.requestTimeoutSecs),
       pollTimeoutSecs: Number(d.pollTimeoutSecs),
@@ -498,13 +539,19 @@
       if (state.config.enabled) {
         await refreshRuntimeData();
         window.setTimeout(function () {
-          refreshRuntimeData().then(render).catch(function () {});
+          refreshRuntimeData()
+            .then(function () {
+              if (!state.drawer) render();
+            })
+            .catch(function () {});
         }, 650);
       }
     } catch (err) {
       drawer.error = err.message || String(err);
     } finally {
-      if (state.drawer) drawer.saving = false;
+      if (state.drawer === drawer) {
+        drawer.saving = false;
+      }
       render();
     }
   }
@@ -517,12 +564,19 @@
     drawer.error = null;
     render();
     try {
-      drawer.testResult = await astrcode.api('POST', '/test', buildDrawerTestPayload(drawer));
+      var res = await astrcode.api('POST', '/test', buildDrawerTestPayload(drawer));
+      if (state.drawer === drawer) {
+        drawer.testResult = res;
+      }
     } catch (err) {
-      drawer.testResult = { ok: false, channel: drawer.channel, message: err.message || String(err) };
+      if (state.drawer === drawer) {
+        drawer.testResult = { ok: false, channel: drawer.channel, message: err.message || String(err) };
+      }
     } finally {
-      if (state.drawer) drawer.testing = false;
-      render();
+      if (state.drawer === drawer) {
+        drawer.testing = false;
+        render();
+      }
     }
   }
 
@@ -887,8 +941,13 @@
             render();
           }),
           makeSwitchRow('启动时自动同步命令菜单', null, d.registerCommands, function (v) { d.registerCommands = v; render(); }),
-          makeSwitchRow('流式编辑输出 (streaming)', null, d.streaming, function (v) { d.streaming = v; render(); }),
-          makeSwitchRow('发送输入中状态 (sendTyping)', null, d.sendTyping, function (v) { d.sendTyping = v; render(); })
+          makeSwitchRow('发送输入中状态 (sendTyping)', null, d.sendTyping, function (v) { d.sendTyping = v; render(); }),
+          d.streaming
+            ? el('div', {
+                className: 'astr-muted',
+                text: '提示：配置中存在 streaming=true，但流式编辑输出暂未实现，当前将按完整回复发送。',
+              })
+            : null
         ),
         makeSecretEditor(
           'BotToken（@BotFather 令牌）',
@@ -1290,7 +1349,10 @@
         },
         {
           label: '回复交互',
-          value: (tg.streaming ? '流式输出' : '完整回复') + ' · ' + (tg.sendTyping ? '输入态' : '无输入态'),
+          value:
+            '完整回复 · ' +
+            (tg.sendTyping ? '输入态' : '无输入态') +
+            (tg.streaming ? '（streaming 暂未实现）' : ''),
         },
         { label: '访问策略', value: summarizeTelegramAccess(tg) },
       ],
@@ -1510,6 +1572,17 @@
         )
       )
     );
+
+    if (cfg && cfg.configError) {
+      root.appendChild(
+        el(
+          'div',
+          { className: 'astr-alert astr-alert-error' },
+          el('div', { style: { fontWeight: '600' }, text: '检测到配置文件存在异常字段，已仅恢复有效分段：' }),
+          el('div', { className: 'astr-mono', style: { marginTop: '4px' }, text: cfg.configError })
+        )
+      );
+    }
 
     if (state.feedback) {
       root.appendChild(

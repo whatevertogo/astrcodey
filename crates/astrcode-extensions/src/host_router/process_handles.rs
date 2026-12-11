@@ -20,7 +20,6 @@ use parking_lot::Mutex;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore},
-    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -175,7 +174,6 @@ struct ProcessOutputState {
 struct ProcessController {
     stdin: Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>,
     cancel: CancellationToken,
-    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 enum ProcessLifetimeOwner {
@@ -318,9 +316,77 @@ fn process_state(output: &ProcessOutputState) -> HostProcessState {
     }
 }
 
+struct InFlightStart {
+    session_id: String,
+    extension_instance_id: ExtensionInstanceId,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct ProcessRegistry {
+    entries: HashMap<String, Arc<ProcessEntry>>,
+    in_flight: HashMap<u64, InFlightStart>,
+    next_start_id: u64,
+}
+
+struct InFlightStartGuard<'a> {
+    registry: &'a Mutex<ProcessRegistry>,
+    start_id: u64,
+    active: bool,
+}
+
+impl<'a> InFlightStartGuard<'a> {
+    fn register(
+        registry: &'a Mutex<ProcessRegistry>,
+        session_id: &str,
+        extension_instance_id: ExtensionInstanceId,
+    ) -> Self {
+        let mut guard = registry.lock();
+        let start_id = guard.next_start_id;
+        guard.next_start_id = guard.next_start_id.wrapping_add(1);
+        guard.in_flight.insert(
+            start_id,
+            InFlightStart {
+                session_id: session_id.to_owned(),
+                extension_instance_id,
+                cancelled: false,
+            },
+        );
+        Self {
+            registry,
+            start_id,
+            active: true,
+        }
+    }
+
+    /// Atomically finishes the in-flight start and inserts `entry` unless a concurrent
+    /// `cleanup_session`/`cleanup_extension` cancelled it while spawning.
+    fn finish_and_insert(mut self, id: String, entry: Arc<ProcessEntry>) -> bool {
+        self.active = false;
+        let mut guard = self.registry.lock();
+        let cancelled = guard
+            .in_flight
+            .remove(&self.start_id)
+            .is_none_or(|state| state.cancelled);
+        if cancelled {
+            return false;
+        }
+        guard.entries.insert(id, entry);
+        true
+    }
+}
+
+impl Drop for InFlightStartGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.registry.lock().in_flight.remove(&self.start_id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProcessHandleStore {
-    entries: Mutex<HashMap<String, Arc<ProcessEntry>>>,
+    entries: Mutex<ProcessRegistry>,
     session_process_permits: Mutex<HashMap<String, Arc<Semaphore>>>,
     session_handle_permits: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
@@ -346,7 +412,14 @@ impl ProcessHandleStore {
             },
             HostProcessLifetime::Session => ProcessLifetimeOwner::Session,
         };
-        let cwd = resolve_cwd(working_dir, request.cwd.as_deref())?;
+        let in_flight =
+            InFlightStartGuard::register(&self.entries, session_id, extension_instance_id);
+        let working_dir = working_dir.map(str::to_owned);
+        let relative_cwd = request.cwd.clone();
+        let cwd = super::run_blocking_io(move || {
+            resolve_cwd(working_dir.as_deref(), relative_cwd.as_deref())
+        })
+        .await?;
         let handle_semaphore = self
             .session_handle_permits
             .lock()
@@ -398,18 +471,24 @@ impl ProcessHandleStore {
             controller: ProcessController {
                 stdin: Arc::clone(&stdin),
                 cancel: cancel.clone(),
-                task: Mutex::new(None),
             },
             handle_permit: Mutex::new(Some(handle_permit)),
         });
-        self.entries.lock().insert(id.clone(), Arc::clone(&entry));
+        if !in_flight.finish_and_insert(id.clone(), Arc::clone(&entry)) {
+            entry.release_handle_permit();
+            let _ = child.terminate(TERMINATION_GRACE).await;
+            drop(process_permit);
+            return Err(ErrorPayload::new(
+                WireErrorCode::Cancelled,
+                "process owner was cleaned up during startup",
+            ));
+        }
 
         let task_entry = Arc::clone(&entry);
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _permit = process_permit;
             run_pipe_process(task_entry, child, stdout, stderr, stdin, cancel, timeout).await;
         });
-        *entry.controller.task.lock() = Some(task);
         Ok(HostProcessHandleOutput { id })
     }
 
@@ -439,6 +518,7 @@ impl ProcessHandleStore {
                 let wait = tokio::time::sleep(Duration::from_millis(wait_ms));
                 tokio::pin!(wait);
                 tokio::select! {
+                    biased;
                     () = async {
                         match cancellation {
                             Some(token) => token.cancelled().await,
@@ -470,26 +550,38 @@ impl ProcessHandleStore {
         request: HostProcessInputRequest,
         session_id: &str,
         extension_instance_id: ExtensionInstanceId,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<(), ErrorPayload> {
         let entry = self.owned_entry(&request.id, session_id, extension_instance_id)?;
-        match request.action {
-            HostProcessInputAction::Write { input } => {
-                let mut stdin = entry.controller.stdin.lock().await;
-                let stdin = stdin
-                    .as_mut()
-                    .ok_or_else(|| process_not_running(&request.id))?;
-                stdin.write_all(input.as_bytes()).await.map_err(|error| {
-                    ErrorPayload::new(WireErrorCode::StdinFailed, error.to_string())
-                })?;
-                stdin.flush().await.map_err(|error| {
-                    ErrorPayload::new(WireErrorCode::StdinFailed, error.to_string())
-                })
-            },
-            HostProcessInputAction::Close => {
-                entry.controller.stdin.lock().await.take();
-                Ok(())
-            },
-        }
+        let deadline = tokio::time::Instant::now() + super::HOST_INVOKE_TIMEOUT;
+        let operation = async {
+            match request.action {
+                HostProcessInputAction::Write { input } => {
+                    let mut stdin = entry.controller.stdin.lock().await;
+                    let stdin = stdin
+                        .as_mut()
+                        .ok_or_else(|| process_not_running(&request.id))?;
+                    stdin.write_all(input.as_bytes()).await.map_err(|error| {
+                        ErrorPayload::new(WireErrorCode::StdinFailed, error.to_string())
+                    })?;
+                    stdin.flush().await.map_err(|error| {
+                        ErrorPayload::new(WireErrorCode::StdinFailed, error.to_string())
+                    })
+                },
+                HostProcessInputAction::Close => {
+                    entry.controller.stdin.lock().await.take();
+                    Ok(())
+                },
+            }
+        };
+        super::run_until_deadline(
+            operation,
+            deadline,
+            cancellation,
+            || ErrorPayload::new(WireErrorCode::Timeout, "process stdin write timed out"),
+            || ErrorPayload::new(WireErrorCode::Cancelled, "process stdin write cancelled"),
+        )
+        .await
     }
 
     pub(super) fn status(
@@ -537,6 +629,7 @@ impl ProcessHandleStore {
         let mut processes = self
             .entries
             .lock()
+            .entries
             .values()
             .filter(|entry| entry.is_owned_by(session_id, extension_instance_id))
             .map(|entry| entry.status())
@@ -546,19 +639,43 @@ impl ProcessHandleStore {
     }
 
     pub(super) fn cleanup_session(&self, session_id: &str) {
-        let entries = remove_matching(&self.entries, |entry| entry.session_id == session_id);
+        let entries = {
+            let mut registry = self.entries.lock();
+            for pending in registry.in_flight.values_mut() {
+                if pending.session_id == session_id {
+                    pending.cancelled = true;
+                }
+            }
+            registry
+                .entries
+                .extract_if(|_, entry| entry.session_id == session_id)
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
+        };
         self.session_process_permits.lock().remove(session_id);
         self.session_handle_permits.lock().remove(session_id);
         for entry in entries {
+            entry.release_handle_permit();
             entry.cancel(ProcessTermination::Killed);
         }
     }
 
     pub(super) fn cleanup_extension(&self, extension_instance_id: ExtensionInstanceId) {
-        let entries = remove_matching(&self.entries, |entry| {
-            entry.extension_instance_id == extension_instance_id
-        });
+        let entries = {
+            let mut registry = self.entries.lock();
+            for pending in registry.in_flight.values_mut() {
+                if pending.extension_instance_id == extension_instance_id {
+                    pending.cancelled = true;
+                }
+            }
+            registry
+                .entries
+                .extract_if(|_, entry| entry.extension_instance_id == extension_instance_id)
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
+        };
         for entry in entries {
+            entry.release_handle_permit();
             entry.cancel(ProcessTermination::Killed);
         }
     }
@@ -571,6 +688,7 @@ impl ProcessHandleStore {
     ) -> Result<Arc<ProcessEntry>, ErrorPayload> {
         self.entries
             .lock()
+            .entries
             .get(id)
             .filter(|entry| entry.is_owned_by(session_id, extension_instance_id))
             .cloned()
@@ -583,30 +701,46 @@ impl ProcessHandleStore {
         session_id: &str,
         extension_instance_id: ExtensionInstanceId,
     ) -> Result<Arc<ProcessEntry>, ErrorPayload> {
-        let mut entries = self.entries.lock();
-        let owned = entries
+        let mut registry = self.entries.lock();
+        let owned = registry
+            .entries
             .get(id)
             .is_some_and(|entry| entry.is_owned_by(session_id, extension_instance_id));
         if !owned {
             return Err(unknown_process(id));
         }
-        entries.remove(id).ok_or_else(|| unknown_process(id))
+        let removed = registry
+            .entries
+            .remove(id)
+            .ok_or_else(|| unknown_process(id))?;
+        drop(registry);
+        removed.release_handle_permit();
+        Ok(removed)
     }
 
     fn remove_entry_if_same(&self, id: &str, expected: &Arc<ProcessEntry>) {
-        let mut entries = self.entries.lock();
-        if entries
-            .get(id)
-            .is_some_and(|entry| Arc::ptr_eq(entry, expected))
-        {
-            entries.remove(id);
+        let removed = {
+            let mut registry = self.entries.lock();
+            if registry
+                .entries
+                .get(id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, expected))
+            {
+                registry.entries.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = removed {
+            entry.release_handle_permit();
         }
     }
 
     fn evict_oldest_finished_handle(&self, session_id: &str) -> bool {
         let victim_id = {
-            let entries = self.entries.lock();
-            entries
+            let registry = self.entries.lock();
+            registry
+                .entries
                 .values()
                 .filter(|entry| entry.session_id == session_id)
                 .filter_map(|entry| {
@@ -619,7 +753,7 @@ impl ProcessHandleStore {
         let Some(victim_id) = victim_id else {
             return false;
         };
-        let removed = self.entries.lock().remove(&victim_id);
+        let removed = self.entries.lock().entries.remove(&victim_id);
         if let Some(entry) = removed {
             // Release permit immediately so the next start does not race with task drop.
             entry.release_handle_permit();
@@ -632,7 +766,12 @@ impl ProcessHandleStore {
 
 impl Drop for ProcessHandleStore {
     fn drop(&mut self) {
-        for entry in self.entries.get_mut().drain().map(|(_, entry)| entry) {
+        let registry = self.entries.get_mut();
+        for pending in registry.in_flight.values_mut() {
+            pending.cancelled = true;
+        }
+        for (_, entry) in registry.entries.drain() {
+            entry.release_handle_permit();
             entry.cancel(ProcessTermination::Killed);
         }
     }
@@ -724,6 +863,7 @@ async fn requested_termination(
     deadline: Option<tokio::time::Instant>,
 ) -> ProcessTermination {
     tokio::select! {
+        biased;
         () = cancellation.cancelled() => entry
             .requested_termination
             .lock()
@@ -783,17 +923,6 @@ fn validate_start_request(
         .timeout_ms
         .map(|timeout| validated_timeout(Some(timeout)))
         .transpose()
-}
-
-fn remove_matching(
-    entries: &Mutex<HashMap<String, Arc<ProcessEntry>>>,
-    predicate: impl Fn(&ProcessEntry) -> bool,
-) -> Vec<Arc<ProcessEntry>> {
-    entries
-        .lock()
-        .extract_if(|_, entry| predicate(entry))
-        .map(|(_, entry)| entry)
-        .collect()
 }
 
 fn unknown_process(id: &str) -> ErrorPayload {
@@ -889,7 +1018,6 @@ mod tests {
                 controller: ProcessController {
                     stdin: Arc::new(AsyncMutex::new(None)),
                     cancel: CancellationToken::new(),
-                    task: Mutex::new(None),
                 },
                 handle_permit: Mutex::new(Some(permit)),
             })
@@ -898,14 +1026,22 @@ mod tests {
         let earlier = std::time::Instant::now();
         let older_done = make_entry("proc-1", false, Some(earlier));
         let still_running = make_entry("proc-2", true, None);
-        store.entries.lock().insert("proc-1".into(), older_done);
-        store.entries.lock().insert("proc-2".into(), still_running);
+        store
+            .entries
+            .lock()
+            .entries
+            .insert("proc-1".into(), older_done);
+        store
+            .entries
+            .lock()
+            .entries
+            .insert("proc-2".into(), still_running);
         assert_eq!(sem.available_permits(), 0);
 
         assert!(store.evict_oldest_finished_handle("session-lru"));
         assert_eq!(sem.available_permits(), 1);
-        assert!(store.entries.lock().contains_key("proc-2"));
-        assert!(!store.entries.lock().contains_key("proc-1"));
+        assert!(store.entries.lock().entries.contains_key("proc-2"));
+        assert!(!store.entries.lock().entries.contains_key("proc-1"));
         assert!(!store.evict_oldest_finished_handle("session-lru"));
     }
 
@@ -979,16 +1115,20 @@ mod tests {
             };
             assert_eq!(error.code_enum(), Some(WireErrorCode::Cancelled));
             assert!(store.list("session", owner).processes.is_empty());
-            let task = entry.controller.task.lock().take().unwrap();
-            tokio::time::timeout(Duration::from_secs(4), task)
-                .await
-                .unwrap()
-                .unwrap();
-            drop(entry);
             assert_eq!(
                 store.session_handle_permits.lock()["session"].available_permits(),
                 MAX_SESSION_PROCESS_HANDLES
             );
+            drop(entry);
+            let process_sem = Arc::clone(&store.session_process_permits.lock()["session"]);
+            let all_permits = tokio::time::timeout(
+                Duration::from_secs(4),
+                process_sem.acquire_many_owned(MAX_SESSION_PROCESSES as u32),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(all_permits);
             assert_eq!(
                 store.session_process_permits.lock()["session"].available_permits(),
                 MAX_SESSION_PROCESSES
@@ -1131,6 +1271,7 @@ mod tests {
                 HostProcessInputRequest::write(&stdin_process.id, "input through pipe"),
                 "session-a",
                 owner,
+                None,
             )
             .await
             .expect("write stdin");
@@ -1139,6 +1280,7 @@ mod tests {
                 HostProcessInputRequest::close(&stdin_process.id),
                 "session-a",
                 owner,
+                None,
             )
             .await
             .expect("close stdin");

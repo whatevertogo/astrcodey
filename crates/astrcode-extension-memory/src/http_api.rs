@@ -5,7 +5,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use astrcode_extension_sdk::extension::{
-    ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpResponse, HttpContext,
+    ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpRequest,
+    ExtensionHttpResponse, HttpContext,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -13,10 +14,11 @@ use serde_json::{Value, json};
 use crate::{
     config::{EmbeddingConfig, EmbeddingMode},
     consolidation,
+    db::UpsertMemoInput,
     embedding::{
         ApiEmbeddingBackend, EmbeddingBackend, LocalModelDownloadState, delete_local_potion_assets,
     },
-    engine::{MemoryEngine, db_err},
+    engine::{MemoryEngine, RecallQueryInput, db_err},
     model::{
         MemoStatus, MemoryDomain, MemoryKind, MemorySource, MemoryStatus, OWNER_NAMESPACE,
         RecallMode, UpsertMemoryInput, validate_namespace,
@@ -34,7 +36,25 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
     async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
         let req = ctx.request();
         let query = parse_query(req.query.as_deref());
+        match self.dispatch(req, &query).await {
+            Ok(resp) => Ok(resp),
+            Err(ExtensionError::NotFound(msg)) => {
+                Ok(ExtensionHttpResponse::error(404, "not_found", msg))
+            },
+            Err(ExtensionError::InvalidInput { code, message, .. }) => {
+                Ok(ExtensionHttpResponse::error(400, code, message))
+            },
+            Err(other) => Err(other),
+        }
+    }
+}
 
+impl MemoryHttpHandler {
+    async fn dispatch(
+        &self,
+        req: &ExtensionHttpRequest,
+        query: &HashMap<String, String>,
+    ) -> Result<ExtensionHttpResponse, ExtensionError> {
         match (req.method, req.path.as_str()) {
             (ExtensionHttpMethod::Get, "/overview") => self.handle_overview().await,
             (ExtensionHttpMethod::Get, "/models") => self.handle_models().await,
@@ -42,7 +62,7 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
             (ExtensionHttpMethod::Post, "/namespaces") => {
                 self.handle_create_namespace(&req.body).await
             },
-            (ExtensionHttpMethod::Get, "/records") => self.handle_list_records(&query).await,
+            (ExtensionHttpMethod::Get, "/records") => self.handle_list_records(query).await,
             (ExtensionHttpMethod::Post, "/records") => self.handle_create_record(&req.body).await,
             (ExtensionHttpMethod::Patch, "/records") => self.handle_update_record(&req.body).await,
             (ExtensionHttpMethod::Delete, "/records") => {
@@ -54,17 +74,17 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
             (ExtensionHttpMethod::Post, "/records/status") => {
                 self.handle_set_status(&req.body).await
             },
-            (ExtensionHttpMethod::Get, "/trash") => self.handle_list_trash(&query).await,
-            (ExtensionHttpMethod::Get, "/soul") => self.handle_get_soul(&query).await,
+            (ExtensionHttpMethod::Get, "/trash") => self.handle_list_trash(query).await,
+            (ExtensionHttpMethod::Get, "/soul") => self.handle_get_soul(query).await,
             (ExtensionHttpMethod::Put, "/soul") => self.handle_put_soul(&req.body).await,
-            (ExtensionHttpMethod::Get, "/profile") => self.handle_get_profile(&query).await,
+            (ExtensionHttpMethod::Get, "/profile") => self.handle_get_profile(query).await,
             (ExtensionHttpMethod::Post, "/profile/rebuild") => {
                 self.handle_rebuild_profile(&req.body).await
             },
             (ExtensionHttpMethod::Post, "/profile/rollback") => {
                 self.handle_rollback_profile(&req.body).await
             },
-            (ExtensionHttpMethod::Get, "/memos") => self.handle_list_memos(&query).await,
+            (ExtensionHttpMethod::Get, "/memos") => self.handle_list_memos(query).await,
             (ExtensionHttpMethod::Post, "/memos") => self.handle_upsert_memo(&req.body).await,
             (ExtensionHttpMethod::Patch, "/memos") => self.handle_memo_status(&req.body).await,
             (ExtensionHttpMethod::Post, "/debug/recall") => {
@@ -84,7 +104,7 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
                 self.handle_embedding_reindex().await
             },
             (ExtensionHttpMethod::Post, "/consolidate") => self.handle_consolidate(&req.body).await,
-            (ExtensionHttpMethod::Get, "/export") => self.handle_export(&query).await,
+            (ExtensionHttpMethod::Get, "/export") => self.handle_export(query).await,
             _ => Ok(ExtensionHttpResponse::error(
                 404,
                 "not_found",
@@ -92,12 +112,16 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
             )),
         }
     }
-}
 
-impl MemoryHttpHandler {
     async fn handle_overview(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let stats = self.engine.with_db(|db| db.overview_stats()).await?;
-        let (embed_status, indexed, total) = self.engine.embedding_status()?;
+        let (stats, embed_status, indexed, total) = self
+            .engine
+            .run_blocking(|eng| {
+                let stats = eng.db()?.overview_stats().map_err(db_err)?;
+                let (embed_status, indexed, total) = eng.embedding_status()?;
+                Ok((stats, embed_status, indexed, total))
+            })
+            .await?;
         let backfill_running = self
             .engine
             .backfill_flag()
@@ -418,7 +442,14 @@ impl MemoryHttpHandler {
         };
         let soul = self
             .engine
-            .with_db(move |db| db.update_soul(&req.namespace, &req.content, "webui", None))
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let soul = db
+                    .update_soul(&req.namespace, &req.content, "webui", None)
+                    .map_err(db_err)?;
+                eng.maybe_refresh_markdown_view(&db, &req.namespace);
+                Ok(soul)
+            })
             .await?;
         ok_json(json!({ "soul": soul }))
     }
@@ -542,16 +573,21 @@ impl MemoryHttpHandler {
         };
         let memo = self
             .engine
-            .with_db(move |db| {
-                db.upsert_memo(
-                    &req.namespace,
-                    req.id.as_deref(),
-                    &req.title,
-                    &req.detail,
-                    req.priority,
-                    req.due_at.as_deref(),
-                    None,
-                )
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let memo = db
+                    .upsert_memo(UpsertMemoInput {
+                        namespace: &req.namespace,
+                        id: req.id.as_deref(),
+                        title: &req.title,
+                        detail: &req.detail,
+                        priority: req.priority,
+                        due_at: req.due_at.as_deref(),
+                        raw_ref: None,
+                    })
+                    .map_err(db_err)?;
+                eng.maybe_refresh_markdown_view(&db, &req.namespace);
+                Ok(memo)
             })
             .await?;
         ok_json(json!({ "memo": memo }))
@@ -574,7 +610,14 @@ impl MemoryHttpHandler {
         };
         let memo = self
             .engine
-            .with_db(move |db| db.set_memo_status(&req.namespace, &req.id, req.status))
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let memo = db
+                    .set_memo_status(&req.namespace, &req.id, req.status)
+                    .map_err(db_err)?;
+                eng.maybe_refresh_markdown_view(&db, &req.namespace);
+                Ok(memo)
+            })
             .await?;
         ok_json(json!({ "memo": memo }))
     }
@@ -611,25 +654,37 @@ impl MemoryHttpHandler {
                 16
             })
             .clamp(1, 32);
-        let min_score = req.min_score.unwrap_or(cfg.min_project_memory_score as f32);
+        let max_chars = if req.mode == RecallMode::Auto {
+            cfg.auto_recall_max_chars
+        } else {
+            usize::MAX
+        };
+        let min_score = req.min_score.unwrap_or(if req.mode == RecallMode::Auto {
+            cfg.min_project_memory_score as f32
+        } else {
+            0.0
+        });
         let output = self
             .engine
-            .recall_async(
-                req.namespaces,
-                req.query,
-                req.mode,
-                None,
+            .recall_async(RecallQueryInput {
+                namespaces: req.namespaces,
+                query: req.query,
+                mode: req.mode,
+                session_id: None,
                 limit,
-                cfg.auto_recall_max_chars,
+                max_chars,
                 min_score,
-                true,
-            )
+                include_debug: true,
+            })
             .await?;
         ok_json(serde_json::to_value(output).unwrap_or_default())
     }
 
     async fn handle_embedding_status(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let (status, indexed, total) = self.engine.embedding_status()?;
+        let (status, indexed, total) = self
+            .engine
+            .run_blocking(|eng| eng.embedding_status())
+            .await?;
         let backfill_running = self
             .engine
             .backfill_flag()
@@ -667,14 +722,22 @@ impl MemoryHttpHandler {
         if let Some(u) = req.api_base_url.filter(|s| !s.trim().is_empty()) {
             cfg.api_base_url = Some(u);
         }
-        if let Some(k) = req.api_key.filter(|s| !s.trim().is_empty()) {
+        let explicit_key = req.api_key.filter(|s| !s.trim().is_empty());
+        let explicit_env = req.api_key_env.filter(|s| !s.trim().is_empty());
+        if let Some(k) = explicit_key {
             cfg.api_key = Some(k);
+        } else if explicit_env.is_some() {
+            // Clear saved literal key when testing a newly specified `apiKeyEnv`.
+            cfg.api_key = None;
         }
-        if let Some(e) = req.api_key_env.filter(|s| !s.trim().is_empty()) {
+        if let Some(e) = explicit_env {
             cfg.api_key_env = Some(e);
         }
         if let Some(m) = req.api_model.filter(|s| !s.trim().is_empty()) {
             cfg.api_model = Some(m);
+        }
+        if let Err(err) = cfg.validate() {
+            return ok_json(json!({ "ok": false, "message": err.to_string() }));
         }
         let backend = match ApiEmbeddingBackend::from_config(&cfg) {
             Ok(b) => b,
@@ -728,7 +791,10 @@ impl MemoryHttpHandler {
             base_url,
             target_dir,
         )?;
-        let status = hub.status();
+        let status = self
+            .engine
+            .run_blocking(|eng| Ok(eng.embeddings()?.status()))
+            .await?;
         ok_json(json!({
             "ok": true,
             "started": started,
@@ -746,11 +812,11 @@ impl MemoryHttpHandler {
         let hub = self.engine.embeddings()?;
         let target_dir = hub.local_dir_for(&cfg.embedding);
 
-        // Cancel any in-flight download, wait briefly for open file handles to drop, and release
-        // the active backend before deleting local cache files (required on Windows).
+        // Cancel any in-flight download, wait for open file handles and blocking builders to
+        // finish, and release the active backend before deleting local cache files (Windows).
         if let Some(ctrl) = hub.cancel_download() {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(3), ctrl.wait_finished()).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), ctrl.wait_finished())
+                .await;
         }
         hub.release_active_backend();
 
@@ -761,8 +827,13 @@ impl MemoryHttpHandler {
                 .map_err(|e| ExtensionError::Internal(e.to_string()))?;
 
         hub.set_download_state(LocalModelDownloadState::idle());
-        self.engine.reconfigure_embeddings();
-        let status = hub.status();
+        let status = self
+            .engine
+            .run_blocking(|eng| {
+                eng.reconfigure_embeddings();
+                Ok(eng.embeddings()?.status())
+            })
+            .await?;
         let message = if deleted_files.is_empty() {
             "本地目录中未找到已下载的 potion-multilingual-128M 模型文件。".to_owned()
         } else {
@@ -783,7 +854,12 @@ impl MemoryHttpHandler {
     }
 
     async fn handle_embedding_reindex(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        self.engine.reconfigure_embeddings();
+        self.engine
+            .run_blocking(|eng| {
+                eng.reconfigure_embeddings();
+                Ok(())
+            })
+            .await?;
         self.workers.request_vector_backfill();
         ok_json(json!({ "ok": true, "message": "Vector backfill queued." }))
     }

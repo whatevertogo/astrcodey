@@ -1,4 +1,11 @@
-import { memo, useCallback, useState, type ReactNode } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import {
   useElapsedSeconds,
   runningElapsedLabel,
@@ -24,10 +31,10 @@ import {
   assistantRunCopyText,
   buildAssistantRunModel,
   collectResolvedWorkbenchViews,
+  durationSecondsFor,
   groupProcessEntries,
   resolveToolWorkbenchView,
   type AssistantLikeBlock,
-  type AssistantRunSegment,
   type ProcessEntry,
   type ProcessTimelineNode,
   type ResolvedToolWorkbenchView,
@@ -53,14 +60,32 @@ function AssistantRunActions({
 }) {
   const forkSession = useAppStore((state) => state.forkSession)
   const [copied, setCopied] = useState(false)
-  const handleCopy = useCallback(() => {
-    void navigator.clipboard
-      .writeText(copyText)
-      .then(() => {
-        setCopied(true)
-        window.setTimeout(() => setCopied(false), 2000)
-      })
-      .catch(() => undefined)
+  const resetTimerRef = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = null
+      }
+    },
+    []
+  )
+
+  const handleCopy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(copyText)
+      setCopied(true)
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
+      }
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null
+        setCopied(false)
+      }, 2000)
+    } catch {
+      // Clipboard API may be unavailable or denied in restricted contexts.
+    }
   }, [copyText])
 
   return (
@@ -75,7 +100,7 @@ function AssistantRunActions({
           ghostIconButton,
           'h-7 gap-1.5 rounded-md px-2 text-[12px] font-medium'
         )}
-        onClick={handleCopy}
+        onClick={() => void handleCopy()}
         aria-label={copied ? '已复制' : '复制此 Turn'}
       >
         <Icon name="copy" size={15} />
@@ -105,11 +130,13 @@ function AssistantRunActions({
 function InlineActionTrigger({
   className,
   title,
+  ariaLabel,
   onActivate,
   children,
 }: {
   className?: string
   title?: string
+  ariaLabel?: string
   onActivate: () => void
   children: ReactNode
 }) {
@@ -119,6 +146,7 @@ function InlineActionTrigger({
       tabIndex={0}
       className={className}
       title={title}
+      aria-label={ariaLabel ?? title}
       onClick={(event) => {
         event.preventDefault()
         event.stopPropagation()
@@ -153,7 +181,7 @@ function ActivitySummaryContent({
   onOpenWorkbenchView: () => void
 }) {
   const streaming = activity.block.status === 'running'
-  const elapsed = useElapsedSeconds(streaming)
+  const elapsed = useElapsedSeconds(streaming && activity.kind === 'command')
   const workingDir = useAppStore((s) => s.workingDir)
   const openFile = useWorkspaceStore((s) => s.openFile)
   const openDiff = useWorkspaceStore((s) => s.openDiff)
@@ -416,7 +444,7 @@ function ProcessSummary({
   return (
     <GuardedDetails
       className={cn(
-        'group bg-transparent border-none rounded-0 overflow-visible',
+        'group bg-transparent border-none rounded-none overflow-visible',
         hasFollowingContent ? 'mb-2.5' : 'my-2'
       )}
       open={open}
@@ -493,7 +521,9 @@ function ProcessSummary({
                 key={node.id}
                 node={node}
                 sessionId={sessionId}
-                forceOpen={forceOpen}
+                forceOpen={node.activities.some((activity) =>
+                  toolNeedsAttention(activity.block)
+                )}
               />
             )
           })}
@@ -503,15 +533,29 @@ function ProcessSummary({
   )
 }
 
-function segmentNeedsAttention(segment: AssistantRunSegment) {
-  if (segment.type !== 'process') return false
-  return (
-    segment.hasAttention ||
-    segment.entries.some(
-      (entry) =>
-        entry.type === 'tool' && toolNeedsAttention(entry.activity.block)
-    )
+function entriesNeedAttention(entries: readonly ProcessEntry[]): boolean {
+  return entries.some(
+    (entry) => entry.type === 'tool' && toolNeedsAttention(entry.activity.block)
   )
+}
+
+function entriesSummaryMetrics(entries: readonly ProcessEntry[]): {
+  hasStreamingWork: boolean
+  durationSeconds: number
+} {
+  let hasStreamingWork = false
+  let durationSeconds = 0
+  for (const entry of entries) {
+    if (entry.type === 'thinking') {
+      if (entry.entry.streaming) hasStreamingWork = true
+      continue
+    }
+    if (!toolCallIsTerminal(entry.activity.block.status)) {
+      hasStreamingWork = true
+    }
+    durationSeconds += durationSecondsFor(entry.activity)
+  }
+  return { hasStreamingWork, durationSeconds }
 }
 
 function isPendingAskUserEntry(entry: ProcessEntry): boolean {
@@ -563,7 +607,7 @@ function AssistantRunMessage({
   return (
     <div className="flex items-start animate-message-enter motion-reduce:animate-none">
       <div className="min-w-0 flex-1 pt-0.5">
-        <div className="relative min-w-0 max-w-full overflow-wrap-anywhere bg-transparent py-2 text-text-primary prose-chat">
+        <div className="relative min-w-0 max-w-full wrap-anywhere bg-transparent py-2 text-text-primary prose-chat">
           {runModel.segments.map((segment, index) => {
             if (segment.type === 'content') {
               return (
@@ -576,13 +620,13 @@ function AssistantRunMessage({
             }
 
             const nextSegment = runModel.segments[index + 1]
-            const forceOpen = segmentNeedsAttention(segment)
             const pendingAskUser = segment.entries.filter(
               isPendingAskUserEntry
             ) as Extract<ProcessEntry, { type: 'tool' }>[]
             const remainingEntries = segment.entries.filter(
               (entry) => !isPendingAskUserEntry(entry)
             )
+            const forceOpen = entriesNeedAttention(remainingEntries)
 
             return (
               <div key={segment.id} className="space-y-2">
@@ -592,7 +636,9 @@ function AssistantRunMessage({
                 />
                 {remainingEntries.length > 0 ? (
                   <ProcessSummary
-                    title={processSummaryTitle(segment)}
+                    title={processSummaryTitle(
+                      entriesSummaryMetrics(remainingEntries)
+                    )}
                     entries={remainingEntries}
                     sessionId={sessionId}
                     hasFollowingContent={nextSegment?.type === 'content'}

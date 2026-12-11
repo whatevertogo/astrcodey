@@ -61,11 +61,6 @@ export function WindowTitleBar({
           shortcut: 'Ctrl+K',
           onSelect: onOpenSearch,
         },
-        {
-          label: 'Toggle Workspace Panel',
-          shortcut: 'Ctrl+\\',
-          onSelect: onToggleDock,
-        },
       ],
     },
     {

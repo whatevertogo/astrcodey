@@ -703,19 +703,20 @@ impl PerHookCounter {
     fn get_or(&self, extension_id: &str, fallback: u32) -> u32 {
         self.0
             .as_ref()
-            .and_then(|counts| {
+            .map(|counts| {
                 counts
                     .lock()
-                    .ok()
-                    .map(|map| map.get(extension_id).copied().unwrap_or(0))
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(extension_id)
+                    .copied()
+                    .unwrap_or(0)
             })
             .unwrap_or(fallback)
     }
 
     fn increment(&self, extension_id: &str) {
-        if let Some(counts) = &self.0
-            && let Ok(mut map) = counts.lock()
-        {
+        if let Some(counts) = &self.0 {
+            let mut map = counts.lock().unwrap_or_else(|error| error.into_inner());
             *map.entry(extension_id.to_owned()).or_insert(0) += 1;
         }
     }
@@ -1456,5 +1457,24 @@ mod tests {
         let error = serde_json::from_value::<ContinueAfterStopLimit>(serde_json::json!(-2))
             .expect_err("negative values other than -1 should be invalid");
         assert!(error.to_string().contains("must be -1"));
+    }
+
+    #[test]
+    fn per_hook_counter_recovers_from_poisoned_lock() {
+        let counts = Arc::new(Mutex::new(HashMap::from([("ext-a".to_owned(), 2_u32)])));
+        let poisoned = Arc::clone(&counts);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison per-hook counter lock");
+        })
+        .join();
+        assert!(counts.is_poisoned());
+
+        let counter = PerHookCounter(Some(counts));
+        assert_eq!(counter.get_or("ext-a", 99), 2);
+        counter.increment("ext-a");
+        assert_eq!(counter.get_or("ext-a", 99), 3);
+        counter.increment("ext-b");
+        assert_eq!(counter.get_or("ext-b", 99), 1);
     }
 }

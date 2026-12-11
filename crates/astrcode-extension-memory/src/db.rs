@@ -45,11 +45,31 @@ pub(crate) enum MemoryDbError {
     InvalidInput(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("corrupt stored data: {0}")]
     CorruptData(String),
 }
 
 pub(crate) type DbResult<T> = Result<T, MemoryDbError>;
+
+pub(crate) struct NamespaceSnapshot {
+    pub trust_level: TrustLevel,
+    pub slot_notes: Vec<MemoryRecord>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub vectors: BTreeMap<String, Vec<f32>>,
+}
+
+pub(crate) struct UpsertMemoInput<'a> {
+    pub namespace: &'a str,
+    pub id: Option<&'a str>,
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub priority: u8,
+    pub due_at: Option<&'a str>,
+    pub raw_ref: Option<&'a RawRef>,
+}
 
 pub(crate) struct MemoryDb {
     root_dir: PathBuf,
@@ -95,48 +115,14 @@ impl MemoryDb {
         display_name: Option<&str>,
         trust_override: Option<TrustLevel>,
     ) -> DbResult<(NamespaceInfo, bool)> {
-        let kind = validate_namespace(namespace).map_err(MemoryDbError::InvalidInput)?;
-        let now = now_rfc3339();
         let conn = self.conn.lock();
-
-        if let Some(existing) = query_namespace(&conn, namespace)? {
-            if let Some(name) = display_name
-                && !name.trim().is_empty()
-                && existing.display_name != name.trim()
-            {
-                conn.execute(
-                    "UPDATE namespaces SET display_name = ?1, updated_at = ?2 WHERE namespace = ?3",
-                    params![name.trim(), now, namespace],
-                )?;
-                let updated = query_namespace(&conn, namespace)?
-                    .ok_or_else(|| MemoryDbError::NotFound(namespace.to_owned()))?;
-                return Ok((updated, false));
-            }
-            return Ok((existing, false));
-        }
-
-        let trust = trust_override.unwrap_or_else(|| kind.default_trust());
-        let display = display_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(namespace);
-
-        conn.execute(
-            "INSERT INTO namespaces(namespace, kind, owner_extension, display_name, trust_level, \
-             created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![
-                namespace,
-                kind.as_str(),
-                owner_extension,
-                display,
-                trust.as_str(),
-                now
-            ],
-        )?;
-        let created = query_namespace(&conn, namespace)?
-            .ok_or_else(|| MemoryDbError::NotFound(namespace.to_owned()))?;
-        Ok((created, true))
+        ensure_namespace_tx(
+            &conn,
+            namespace,
+            owner_extension,
+            display_name,
+            trust_override,
+        )
     }
 
     pub(crate) fn list_namespaces(&self) -> DbResult<Vec<NamespaceInfo>> {
@@ -152,24 +138,7 @@ impl MemoryDb {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub(crate) fn namespace_trust(&self, namespace: &str) -> DbResult<TrustLevel> {
-        let conn = self.conn.lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT trust_level FROM namespaces WHERE namespace = ?1",
-                params![namespace],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(s) => TrustLevel::parse(&s).ok_or_else(|| {
-                MemoryDbError::CorruptData(format!("invalid trust_level '{s}' for {namespace}"))
-            }),
-            None => validate_namespace(namespace)
-                .map(NamespaceKind::default_trust)
-                .map_err(MemoryDbError::InvalidInput),
-        }
-    }
+    // ─── Session Bindings ───────────────────────────────────────────────
 
     pub(crate) fn bind_session(
         &self,
@@ -185,14 +154,35 @@ impl MemoryDb {
                 "session_id cannot be empty".to_owned(),
             ));
         }
-        self.ensure_namespace(namespace, bound_by, None, None)?;
+        validate_namespace(namespace).map_err(MemoryDbError::InvalidInput)?;
         for extra in overlay_scopes {
-            self.ensure_namespace(extra, bound_by, None, None)?;
+            validate_namespace(extra).map_err(MemoryDbError::InvalidInput)?;
         }
         let now = now_rfc3339();
         let overlay_json = serde_json::to_string(overlay_scopes)?;
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let existing_bound_by: Option<String> = tx
+            .query_row(
+                "SELECT bound_by FROM session_bindings WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(ref existing_owner) = existing_bound_by
+            && existing_owner != bound_by
+            && bound_by != EXTENSION_ID
+        {
+            return Err(MemoryDbError::PermissionDenied(format!(
+                "session '{session_id}' is already bound by '{existing_owner}'"
+            )));
+        }
+
+        // Only ensure the primary namespace (caller has Write permission); read-only
+        // `overlay_scopes` are validated above and never auto-created.
+        ensure_namespace_tx(&tx, namespace, bound_by, None, None)?;
+        tx.execute(
             "INSERT INTO session_bindings(session_id, namespace, overlay_scopes, chat_kind, \
              primary_subject, bound_by, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -213,6 +203,7 @@ impl MemoryDb {
                 now
             ],
         )?;
+        tx.commit()?;
         Ok(SessionBinding {
             session_id: session_id.to_owned(),
             namespace: namespace.to_owned(),
@@ -299,7 +290,13 @@ impl MemoryDb {
 
         // 1. Rejection tombstone check: never resurrect previously rejected soft preferences.
         if input.soft_inferred
-            && is_fingerprint_rejected(&tx, &input.namespace, &content_fp, memory_key.as_deref())?
+            && is_fingerprint_rejected(
+                &tx,
+                &input.namespace,
+                &input.subject_id,
+                &content_fp,
+                memory_key.as_deref(),
+            )?
         {
             tx.commit()?;
             return Ok(UpsertMemoryOutcome {
@@ -341,7 +338,13 @@ impl MemoryDb {
             {
                 find_by_substring_tx(&tx, &input.namespace, rep)?
             } else {
-                find_similar_active_tx(&tx, &input.namespace, input.kind, &content)?
+                find_similar_active_tx(
+                    &tx,
+                    &input.namespace,
+                    &input.subject_id,
+                    input.kind,
+                    &content,
+                )?
             };
 
             if let Some(existing) = candidate {
@@ -373,28 +376,39 @@ impl MemoryDb {
                     tx.execute(
                         "UPDATE memories SET content = ?1, status = ?2, evidence_count = ?3, \
                          evidence_refs = ?4,
-                         entities_json = ?5, updated_at = ?6 WHERE id = ?7",
+                         entities_json = ?5, content_fingerprint = ?6, updated_at = ?7 WHERE id = \
+                         ?8",
                         params![
                             content,
                             new_status.as_str(),
                             new_count,
                             refs_json,
                             entities_json,
+                            content_fp,
                             now,
                             existing.id
                         ],
                     )?;
+                    tx.execute(
+                        "DELETE FROM memory_vectors WHERE memory_id = ?1",
+                        params![existing.id],
+                    )?;
                     close_edges_for_memory_tx(&tx, &existing.id, &now)?;
                     project_graph_for_memory_tx(
                         &tx,
-                        &existing.id,
-                        &input.namespace,
-                        &input.subject_id,
-                        importance,
-                        &entities,
-                        &input.triples,
-                        &now,
+                        GraphProjectionInput {
+                            memory_id: &existing.id,
+                            namespace: &input.namespace,
+                            subject_id: &input.subject_id,
+                            importance,
+                            entities: &entities,
+                            triples: &input.triples,
+                            now: &now,
+                        },
                     )?;
+                    if new_status != MemoryStatus::Usable {
+                        close_edges_for_memory_tx(&tx, &existing.id, &now)?;
+                    }
                     tx.commit()?;
                     return Ok(UpsertMemoryOutcome {
                         id: existing.id,
@@ -476,14 +490,19 @@ impl MemoryDb {
 
         project_graph_for_memory_tx(
             &tx,
-            &id,
-            &input.namespace,
-            &input.subject_id,
-            importance,
-            &entities,
-            &input.triples,
-            &now,
+            GraphProjectionInput {
+                memory_id: &id,
+                namespace: &input.namespace,
+                subject_id: &input.subject_id,
+                importance,
+                entities: &entities,
+                triples: &input.triples,
+                now: &now,
+            },
         )?;
+        if initial_status != MemoryStatus::Usable {
+            close_edges_for_memory_tx(&tx, &id, &now)?;
+        }
 
         tx.commit()?;
         Ok(UpsertMemoryOutcome {
@@ -538,17 +557,26 @@ impl MemoryDb {
                 id
             ],
         )?;
+        tx.execute(
+            "DELETE FROM memory_vectors WHERE memory_id = ?1",
+            params![id],
+        )?;
         close_edges_for_memory_tx(&tx, id, &now)?;
         project_graph_for_memory_tx(
             &tx,
-            id,
-            &existing.namespace,
-            &existing.subject_id,
-            importance,
-            &entities,
-            &[],
-            &now,
+            GraphProjectionInput {
+                memory_id: id,
+                namespace: &existing.namespace,
+                subject_id: &existing.subject_id,
+                importance,
+                entities: &entities,
+                triples: &[],
+                now: &now,
+            },
         )?;
+        if existing.status != MemoryStatus::Usable {
+            close_edges_for_memory_tx(&tx, id, &now)?;
+        }
         let updated =
             get_memory_tx(&tx, id)?.ok_or_else(|| MemoryDbError::NotFound(id.to_owned()))?;
         tx.commit()?;
@@ -584,13 +612,36 @@ impl MemoryDb {
             | MemoryStatus::Paused
             | MemoryStatus::Archived => None,
         };
-        tx.execute(
-            "UPDATE memories SET status = ?1, invalid_at = ?2, rejected_fingerprints = ?3, \
-             updated_at = ?4
-             WHERE id = ?5",
-            params![status.as_str(), invalid_at, fps_json, now, id],
-        )?;
-        if invalid_at.is_some() {
+        let clear_key = if matches!(status, MemoryStatus::Usable | MemoryStatus::Paused)
+            && existing.kind == MemoryKind::Semantic
+            && let Some(ref key) = existing.memory_key
+        {
+            find_active_by_slot(&tx, &existing.namespace, &existing.subject_id, key)?
+                .is_some_and(|other| other.id != existing.id)
+        } else {
+            false
+        };
+        if clear_key {
+            tx.execute(
+                "UPDATE memories SET status = ?1, invalid_at = ?2, memory_key = NULL, \
+                 rejected_fingerprints = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![status.as_str(), invalid_at, fps_json, now, id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE memories SET status = ?1, invalid_at = ?2, rejected_fingerprints = ?3, \
+                 updated_at = ?4
+                 WHERE id = ?5",
+                params![status.as_str(), invalid_at, fps_json, now, id],
+            )?;
+        }
+        if status == MemoryStatus::Usable {
+            tx.execute(
+                "UPDATE graph_edges SET invalid_at = NULL WHERE source_memory_id = ?1",
+                params![id],
+            )?;
+        } else {
             close_edges_for_memory_tx(&tx, id, &now)?;
         }
         let updated =
@@ -720,13 +771,14 @@ impl MemoryDb {
                 continue;
             }
             // If an active slot now occupies the same memory_key, restore without key collision.
-            let clear_key = rec.kind == MemoryKind::Semantic
-                && rec.memory_key.as_deref().is_some_and(|k| {
-                    find_active_by_slot(&tx, &rec.namespace, &rec.subject_id, k)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                });
+            let clear_key = if rec.kind == MemoryKind::Semantic
+                && let Some(ref key) = rec.memory_key
+            {
+                find_active_by_slot(&tx, &rec.namespace, &rec.subject_id, key)?
+                    .is_some_and(|other| other.id != rec.id)
+            } else {
+                false
+            };
             if clear_key {
                 tx.execute(
                     "UPDATE memories SET status = 'usable', invalid_at = NULL, memory_key = NULL, \
@@ -806,43 +858,45 @@ impl MemoryDb {
         self.list_memories(namespace, None, Some(MemoryStatus::Usable), false, 50_000)
     }
 
+    /// Loads trust level, recallable memories, active graph, and vectors for `namespace`
+    /// inside a single read transaction so `NamespaceIndex::build` observes an atomic snapshot.
+    pub(crate) fn load_namespace_snapshot(
+        &self,
+        namespace: &str,
+        active_model_id: Option<&str>,
+    ) -> DbResult<NamespaceSnapshot> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let trust_level = namespace_trust_tx(&tx, namespace)?;
+        let slot_notes = list_memories_tx(
+            &tx,
+            namespace,
+            None,
+            Some(MemoryStatus::Usable),
+            false,
+            50_000,
+        )?;
+        let (nodes, edges) = load_active_graph_tx(&tx, namespace)?;
+        let vectors = match active_model_id {
+            Some(mid) => load_vectors_for_namespace_tx(&tx, namespace, mid)?,
+            None => BTreeMap::new(),
+        };
+        Ok(NamespaceSnapshot {
+            trust_level,
+            slot_notes,
+            nodes,
+            edges,
+            vectors,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn load_active_graph(
         &self,
         namespace: &str,
     ) -> DbResult<(Vec<GraphNode>, Vec<GraphEdge>)> {
         let conn = self.conn.lock();
-        let mut node_stmt = conn.prepare(
-            "SELECT id, norm_name, subject_id
-             FROM graph_nodes WHERE namespace = ?1",
-        )?;
-        let nodes = node_stmt
-            .query_map(params![namespace], |row| {
-                Ok(GraphNode {
-                    id: row.get(0)?,
-                    norm_name: row.get(1)?,
-                    subject_id: row.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let mut edge_stmt = conn.prepare(
-            "SELECT source_node_id, target_node_id, weight, confidence, source_memory_id, \
-             invalid_at
-             FROM graph_edges WHERE namespace = ?1 AND invalid_at IS NULL",
-        )?;
-        let edges = edge_stmt
-            .query_map(params![namespace], |row| {
-                Ok(GraphEdge {
-                    source_node_id: row.get(0)?,
-                    target_node_id: row.get(1)?,
-                    weight: row.get::<_, f64>(2)? as f32,
-                    confidence: row.get::<_, f64>(3)? as f32,
-                    source_memory_id: row.get(4)?,
-                    invalid_at: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((nodes, edges))
+        load_active_graph_tx(&conn, namespace)
     }
 
     pub(crate) fn find_similar_contents(
@@ -899,28 +953,50 @@ impl MemoryDb {
         Ok(())
     }
 
-    /// Archives stale, low-activity non-safety episodic memories older than `max_age_days`.
-    pub(crate) fn run_decay_and_archive(&self, max_age_days: u64) -> DbResult<usize> {
+    /// Archives stale, low-activity non-safety episodic memories older than `max_age_days`,
+    /// closing their graph edges and returning the affected namespaces for cache invalidation.
+    pub(crate) fn run_decay_and_archive(&self, max_age_days: u64) -> DbResult<Vec<String>> {
         let now = Timestamp::now();
+        let clamped_hours =
+            i64::try_from(max_age_days.min(36_500).saturating_mul(24)).unwrap_or(36_500 * 24);
         let cutoff = now
-            .checked_sub(jiff::Span::new().hours((max_age_days * 24) as i64))
+            .checked_sub(jiff::Span::new().hours(clamped_hours))
             .unwrap_or(now);
         let cutoff_str = format_rfc3339(cutoff);
         let now_str = format_rfc3339(now);
-        let conn = self.conn.lock();
-        let changed = conn.execute(
-            "UPDATE memories
-             SET status = 'archived', updated_at = ?1
-             WHERE kind = 'episodic'
-               AND status = 'usable'
-               AND invalid_at IS NULL
-               AND domain NOT IN ('health', 'constraint')
-               AND importance <= 5
-               AND access_count = 0
-               AND recorded_at < ?2",
-            params![now_str, cutoff_str],
-        )?;
-        Ok(changed)
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let targets: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, namespace FROM memories
+                 WHERE kind = 'episodic'
+                   AND status = 'usable'
+                   AND invalid_at IS NULL
+                   AND domain NOT IN ('health', 'constraint')
+                   AND importance <= 5
+                   AND access_count = 0
+                   AND recorded_at < ?1",
+            )?;
+            stmt.query_map(params![cutoff_str], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if targets.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let mut affected = HashSet::new();
+        for (id, ns) in targets {
+            tx.execute(
+                "UPDATE memories SET status = 'archived', updated_at = ?1 WHERE id = ?2",
+                params![now_str, id],
+            )?;
+            close_edges_for_memory_tx(&tx, &id, &now_str)?;
+            affected.insert(ns);
+        }
+        tx.commit()?;
+        Ok(affected.into_iter().collect())
     }
 
     // ─── Vectors (Isolated by model_id) ─────────────────────────────────
@@ -946,33 +1022,14 @@ impl MemoryDb {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_vectors_for_namespace(
         &self,
         namespace: &str,
         model_id: &str,
     ) -> DbResult<BTreeMap<String, Vec<f32>>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT v.memory_id, v.dims, v.vector_blob
-             FROM memory_vectors v
-             INNER JOIN memories m ON m.id = v.memory_id
-             WHERE m.namespace = ?1 AND m.status = 'usable' AND m.invalid_at IS NULL
-               AND v.model_id = ?2",
-        )?;
-        let mut out = BTreeMap::new();
-        for row in stmt.query_map(params![namespace, model_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)? as usize,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })? {
-            let (id, dims, blob) = row?;
-            if let Some(vec) = le_bytes_to_f32_vec(&blob, dims) {
-                out.insert(id, vec);
-            }
-        }
-        Ok(out)
+        load_vectors_for_namespace_tx(&conn, namespace, model_id)
     }
 
     pub(crate) fn records_missing_vectors(
@@ -998,6 +1055,16 @@ impl MemoryDb {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn count_recallable_memories(&self) -> DbResult<usize> {
+        let conn = self.conn.lock();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE status = 'usable' AND invalid_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as usize)
     }
 
     pub(crate) fn count_vector_coverage(&self, model_id: &str) -> DbResult<(usize, usize)> {
@@ -1141,6 +1208,33 @@ impl MemoryDb {
         })
     }
 
+    pub(crate) fn latest_profile_snapshot(
+        &self,
+        namespace: &str,
+    ) -> DbResult<Option<ProfileSnapshot>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, namespace, version, fingerprint, structured_json, rendered_prompt, \
+             reason, created_at
+             FROM profile_snapshots WHERE namespace = ?1 ORDER BY version DESC LIMIT 1",
+            params![namespace],
+            |row| {
+                Ok(ProfileSnapshot {
+                    id: row.get(0)?,
+                    namespace: row.get(1)?,
+                    version: row.get::<_, i64>(2)? as u64,
+                    fingerprint: row.get(3)?,
+                    structured_json: row.get(4)?,
+                    rendered_prompt: row.get(5)?,
+                    reason: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub(crate) fn list_profile_snapshots(&self, namespace: &str) -> DbResult<Vec<ProfileSnapshot>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1187,45 +1281,36 @@ impl MemoryDb {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn upsert_memo(
-        &self,
-        namespace: &str,
-        id: Option<&str>,
-        title: &str,
-        detail: &str,
-        priority: u8,
-        due_at: Option<&str>,
-        raw_ref: Option<&RawRef>,
-    ) -> DbResult<MemoItem> {
-        let title = title.trim();
+    pub(crate) fn upsert_memo(&self, input: UpsertMemoInput<'_>) -> DbResult<MemoItem> {
+        let title = input.title.trim();
         if title.is_empty() {
             return Err(MemoryDbError::InvalidInput(
                 "memo title cannot be empty".to_owned(),
             ));
         }
-        self.ensure_namespace(namespace, EXTENSION_ID, None, None)?;
+        self.ensure_namespace(input.namespace, EXTENSION_ID, None, None)?;
         let now = now_rfc3339();
-        let priority = priority.clamp(1, 10);
+        let priority = input.priority.clamp(1, 10);
         let conn = self.conn.lock();
-        if let Some(existing_id) = id {
+        if let Some(existing_id) = input.id {
             let updated = conn.execute(
                 "UPDATE memos SET title = ?1, detail = ?2, priority = ?3, due_at = ?4, updated_at \
                  = ?5
                  WHERE id = ?6 AND namespace = ?7",
                 params![
                     title,
-                    detail.trim(),
+                    input.detail.trim(),
                     i64::from(priority),
-                    due_at,
+                    input.due_at,
                     now,
                     existing_id,
-                    namespace
+                    input.namespace
                 ],
             )?;
             if updated == 0 {
                 return Err(MemoryDbError::NotFound(format!(
-                    "memo '{existing_id}' in '{namespace}'"
+                    "memo '{existing_id}' in '{}'",
+                    input.namespace
                 )));
             }
             return query_memo(&conn, existing_id)?
@@ -1238,14 +1323,14 @@ impl MemoryDb {
              VALUES(?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![
                 memo_id,
-                namespace,
+                input.namespace,
                 title,
-                detail.trim(),
+                input.detail.trim(),
                 i64::from(priority),
-                due_at,
-                raw_ref.map(|r| r.session_id.as_str()),
-                raw_ref.map(|r| r.seq_from as i64),
-                raw_ref.map(|r| r.seq_to as i64),
+                input.due_at,
+                input.raw_ref.map(|r| r.session_id.as_str()),
+                input.raw_ref.map(|r| r.seq_from as i64),
+                input.raw_ref.map(|r| r.seq_to as i64),
                 now
             ],
         )?;
@@ -1461,6 +1546,7 @@ impl MemoryDb {
     }
 
     pub(crate) fn write_markdown_view(&self, namespace: &str) -> DbResult<()> {
+        validate_namespace(namespace).map_err(MemoryDbError::InvalidInput)?;
         let md = self.export_markdown(Some(namespace))?;
         let target = if namespace == OWNER_NAMESPACE {
             self.root_dir.join("MEMORY.md")
@@ -1594,6 +1680,12 @@ fn reinforce_or_promote_existing(
          ?4 WHERE id = ?5",
         params![new_status.as_str(), new_count, refs_json, now, existing.id],
     )?;
+    if existing.status != MemoryStatus::Usable && new_status == MemoryStatus::Usable {
+        tx.execute(
+            "UPDATE graph_edges SET invalid_at = NULL WHERE source_memory_id = ?1",
+            params![existing.id],
+        )?;
+    }
     Ok(UpsertMemoryOutcome {
         id: existing.id.clone(),
         action,
@@ -1602,17 +1694,160 @@ fn reinforce_or_promote_existing(
     })
 }
 
+fn ensure_namespace_tx(
+    conn: &Connection,
+    namespace: &str,
+    owner_extension: &str,
+    display_name: Option<&str>,
+    trust_override: Option<TrustLevel>,
+) -> DbResult<(NamespaceInfo, bool)> {
+    let kind = validate_namespace(namespace).map_err(MemoryDbError::InvalidInput)?;
+    if kind == NamespaceKind::Group && trust_override == Some(TrustLevel::Trusted) {
+        return Err(MemoryDbError::InvalidInput(
+            "group namespaces cannot be marked trusted".to_owned(),
+        ));
+    }
+    let now = now_rfc3339();
+
+    if let Some(existing) = query_namespace(conn, namespace)? {
+        if let Some(name) = display_name
+            && !name.trim().is_empty()
+            && existing.display_name != name.trim()
+        {
+            conn.execute(
+                "UPDATE namespaces SET display_name = ?1, updated_at = ?2 WHERE namespace = ?3",
+                params![name.trim(), now, namespace],
+            )?;
+            let updated = query_namespace(conn, namespace)?
+                .ok_or_else(|| MemoryDbError::NotFound(namespace.to_owned()))?;
+            return Ok((updated, false));
+        }
+        return Ok((existing, false));
+    }
+
+    let trust = trust_override.unwrap_or_else(|| kind.default_trust());
+    let display = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(namespace);
+
+    conn.execute(
+        "INSERT INTO namespaces(namespace, kind, owner_extension, display_name, trust_level, \
+         created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        params![
+            namespace,
+            kind.as_str(),
+            owner_extension,
+            display,
+            trust.as_str(),
+            now
+        ],
+    )?;
+    let created = query_namespace(conn, namespace)?
+        .ok_or_else(|| MemoryDbError::NotFound(namespace.to_owned()))?;
+    Ok((created, true))
+}
+
+fn namespace_trust_tx(conn: &Connection, namespace: &str) -> DbResult<TrustLevel> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT trust_level FROM namespaces WHERE namespace = ?1",
+            params![namespace],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(s) => TrustLevel::parse(&s).ok_or_else(|| {
+            MemoryDbError::CorruptData(format!("invalid trust_level '{s}' for {namespace}"))
+        }),
+        None => validate_namespace(namespace)
+            .map(NamespaceKind::default_trust)
+            .map_err(MemoryDbError::InvalidInput),
+    }
+}
+
+fn load_active_graph_tx(
+    conn: &Connection,
+    namespace: &str,
+) -> DbResult<(Vec<GraphNode>, Vec<GraphEdge>)> {
+    let mut node_stmt = conn.prepare(
+        "SELECT id, norm_name, subject_id
+         FROM graph_nodes WHERE namespace = ?1",
+    )?;
+    let nodes = node_stmt
+        .query_map(params![namespace], |row| {
+            Ok(GraphNode {
+                id: row.get(0)?,
+                norm_name: row.get(1)?,
+                subject_id: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut edge_stmt = conn.prepare(
+        "SELECT e.source_node_id, e.target_node_id, e.weight, e.confidence, e.source_memory_id, \
+         e.invalid_at
+         FROM graph_edges e
+         INNER JOIN memories m ON m.id = e.source_memory_id
+         WHERE e.namespace = ?1 AND e.invalid_at IS NULL
+           AND m.status = 'usable' AND m.invalid_at IS NULL",
+    )?;
+    let edges = edge_stmt
+        .query_map(params![namespace], |row| {
+            Ok(GraphEdge {
+                source_node_id: row.get(0)?,
+                target_node_id: row.get(1)?,
+                weight: row.get::<_, f64>(2)? as f32,
+                confidence: row.get::<_, f64>(3)? as f32,
+                source_memory_id: row.get(4)?,
+                invalid_at: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((nodes, edges))
+}
+
+fn load_vectors_for_namespace_tx(
+    conn: &Connection,
+    namespace: &str,
+    model_id: &str,
+) -> DbResult<BTreeMap<String, Vec<f32>>> {
+    let mut stmt = conn.prepare(
+        "SELECT v.memory_id, v.dims, v.vector_blob
+         FROM memory_vectors v
+         INNER JOIN memories m ON m.id = v.memory_id
+         WHERE m.namespace = ?1 AND m.status = 'usable' AND m.invalid_at IS NULL
+           AND v.model_id = ?2",
+    )?;
+    let mut out = BTreeMap::new();
+    for row in stmt.query_map(params![namespace, model_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)? as usize,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    })? {
+        let (id, dims, blob) = row?;
+        if let Some(vec) = le_bytes_to_f32_vec(&blob, dims) {
+            out.insert(id, vec);
+        }
+    }
+    Ok(out)
+}
+
 fn is_fingerprint_rejected(
     tx: &Transaction<'_>,
     namespace: &str,
+    subject_id: &str,
     content_fp: &str,
     memory_key: Option<&str>,
 ) -> DbResult<bool> {
     let mut stmt = tx.prepare(
         "SELECT memory_key, rejected_fingerprints FROM memories
-         WHERE namespace = ?1 AND status = 'rejected'",
+         WHERE namespace = ?1 AND subject_id = ?2 AND status = 'rejected'",
     )?;
-    for row in stmt.query_map(params![namespace], |row| {
+    for row in stmt.query_map(params![namespace, subject_id], |row| {
         Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
     })? {
         let (key_opt, fps_raw) = row?;
@@ -1621,9 +1856,8 @@ fn is_fingerprint_rejected(
         {
             return Ok(true);
         }
-        if let Ok(fps) = serde_json::from_str::<Vec<String>>(&fps_raw)
-            && fps.iter().any(|fp| fp == content_fp)
-        {
+        let fps: Vec<String> = serde_json::from_str(&fps_raw)?;
+        if fps.iter().any(|fp| fp == content_fp) {
             return Ok(true);
         }
     }
@@ -1733,17 +1967,29 @@ fn upsert_graph_node_tx(
     Ok(Some(node_id))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct GraphProjectionInput<'a> {
+    memory_id: &'a str,
+    namespace: &'a str,
+    subject_id: &'a str,
+    importance: u8,
+    entities: &'a [String],
+    triples: &'a [crate::model::TripleInput],
+    now: &'a str,
+}
+
 fn project_graph_for_memory_tx(
     tx: &Transaction<'_>,
-    memory_id: &str,
-    namespace: &str,
-    subject_id: &str,
-    importance: u8,
-    entities: &[String],
-    triples: &[crate::model::TripleInput],
-    now: &str,
+    input: GraphProjectionInput<'_>,
 ) -> DbResult<()> {
+    let GraphProjectionInput {
+        memory_id,
+        namespace,
+        subject_id,
+        importance,
+        entities,
+        triples,
+        now,
+    } = input;
     let salience = (f32::from(importance) / 10.0).clamp(0.2, 1.0);
 
     let insert_edge = |tx: &Transaction<'_>,
@@ -1914,6 +2160,7 @@ fn find_by_substring_tx(
 fn find_similar_active_tx(
     conn: &Connection,
     namespace: &str,
+    subject_id: &str,
     kind: MemoryKind,
     content: &str,
 ) -> DbResult<Option<MemoryRecord>> {
@@ -1924,7 +2171,9 @@ fn find_similar_active_tx(
     let active = list_memories_tx(conn, namespace, Some(kind), None, false, 2000)?;
     let mut best: Option<(f32, MemoryRecord)> = None;
     for rec in active {
-        if !matches!(rec.status, MemoryStatus::Usable | MemoryStatus::Pending) {
+        if rec.subject_id != subject_id
+            || !matches!(rec.status, MemoryStatus::Usable | MemoryStatus::Pending)
+        {
             continue;
         }
         let norm_old = normalize_content(&rec.content);
@@ -1972,7 +2221,9 @@ fn list_memories_tx(
     if status.is_some() {
         sql.push_str(" AND status = ?3");
     }
-    if !include_invalid {
+    let effective_include_invalid =
+        include_invalid || matches!(status, Some(MemoryStatus::Rejected | MemoryStatus::Deleted));
+    if !effective_include_invalid {
         sql.push_str(" AND invalid_at IS NULL");
     }
     sql.push_str(" ORDER BY recorded_at DESC, id ASC LIMIT ?4");
@@ -2003,8 +2254,13 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> DbResult<MemoryRecord> {
     let kind = MemoryKind::parse(&kind_raw)
         .ok_or_else(|| MemoryDbError::CorruptData(format!("invalid memory kind '{kind_raw}'")))?;
     let domain_raw: String = row.get(3)?;
-    let domain = MemoryDomain::parse_or_legacy(&domain_raw);
+    let domain = MemoryDomain::parse_stored(&domain_raw).ok_or_else(|| {
+        MemoryDbError::CorruptData(format!("invalid memory domain '{domain_raw}'"))
+    })?;
     let source_raw: String = row.get(10)?;
+    let source = MemorySource::parse_stored(&source_raw).ok_or_else(|| {
+        MemoryDbError::CorruptData(format!("invalid memory source '{source_raw}'"))
+    })?;
     let status_raw: String = row.get(11)?;
     let status = MemoryStatus::parse(&status_raw).ok_or_else(|| {
         MemoryDbError::CorruptData(format!("invalid memory status '{status_raw}'"))
@@ -2029,7 +2285,7 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> DbResult<MemoryRecord> {
         content: row.get(7)?,
         importance: row.get::<_, i64>(8)?.clamp(1, 10) as u8,
         confidence: row.get::<_, f64>(9)? as f32,
-        source: MemorySource::parse(&source_raw),
+        source,
         status,
         evidence_count: row.get::<_, i64>(12)?.max(0) as u32,
         evidence_refs,
@@ -2481,5 +2737,162 @@ mod tests {
             .unwrap();
         assert_eq!(rolled.version, 3);
         assert_eq!(rolled.rendered_prompt, "v1 prompt");
+    }
+
+    #[test]
+    fn update_memory_content_deletes_stale_vectors() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+
+        let rec = db
+            .upsert_memory(sample_input("喜欢喝拿铁", Some("preference.drink")))
+            .unwrap();
+        db.upsert_vector(&rec.id, "local-potion", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        assert!(
+            db.load_vectors_for_namespace(OWNER_NAMESPACE, "local-potion")
+                .unwrap()
+                .contains_key(&rec.id)
+        );
+        assert!(
+            db.records_missing_vectors("local-potion", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.update_memory_content(OWNER_NAMESPACE, &rec.id, "改为喝无糖乌龙茶", None, None)
+            .unwrap();
+
+        assert!(
+            db.load_vectors_for_namespace(OWNER_NAMESPACE, "local-potion")
+                .unwrap()
+                .is_empty(),
+            "stale vector must be deleted when content changes"
+        );
+        let missing = db.records_missing_vectors("local-potion", 10).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, rec.id);
+    }
+
+    #[test]
+    fn set_memory_status_avoids_slot_collision_closes_edges_and_lists_invalid_statuses() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+
+        let first = db
+            .upsert_memory(sample_input("早期偏好冰美式", Some("preference.coffee")))
+            .unwrap();
+        let second = db
+            .upsert_memory(sample_input("后来改喝热乌龙茶", Some("preference.coffee")))
+            .unwrap();
+        assert_eq!(second.previous_id.as_deref(), Some(first.id.as_str()));
+
+        // Re-activating superseded `first` must clear its colliding `memory_key` instead of
+        // hitting a SQLite UNIQUE constraint error.
+        let reactivated = db
+            .set_memory_status(OWNER_NAMESPACE, &first.id, MemoryStatus::Usable)
+            .unwrap();
+        assert_eq!(reactivated.status, MemoryStatus::Usable);
+        assert!(reactivated.memory_key.is_none());
+
+        // Pausing `second` must close its active graph edges.
+        db.set_memory_status(OWNER_NAMESPACE, &second.id, MemoryStatus::Paused)
+            .unwrap();
+        let (_, edges_after_pause) = db.load_active_graph(OWNER_NAMESPACE).unwrap();
+        assert!(
+            edges_after_pause
+                .iter()
+                .all(|e| e.source_memory_id != second.id),
+            "paused memory must have no active graph edges"
+        );
+
+        // Listing Rejected / Deleted by status must return rows even when include_invalid=false.
+        db.set_memory_status(OWNER_NAMESPACE, &first.id, MemoryStatus::Rejected)
+            .unwrap();
+        db.set_memory_status(OWNER_NAMESPACE, &second.id, MemoryStatus::Deleted)
+            .unwrap();
+        let rejected = db
+            .list_memories(
+                OWNER_NAMESPACE,
+                None,
+                Some(MemoryStatus::Rejected),
+                false,
+                20,
+            )
+            .unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, first.id);
+
+        let deleted = db
+            .list_memories(
+                OWNER_NAMESPACE,
+                None,
+                Some(MemoryStatus::Deleted),
+                false,
+                20,
+            )
+            .unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, second.id);
+    }
+
+    #[test]
+    fn group_trust_escalation_session_bind_and_subject_isolation_are_enforced() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+
+        // Group namespaces cannot be escalated to Trusted.
+        assert!(
+            db.ensure_namespace(
+                "group:qq_1",
+                "plugin-a",
+                Some("QQ"),
+                Some(TrustLevel::Trusted)
+            )
+            .is_err()
+        );
+
+        // bind_session does not auto-create overlay_scopes and rejects hijacking by another caller.
+        let overlays = vec!["custom:other:readonly".to_owned()];
+        db.bind_session(
+            "sess-owned",
+            "group:qq_1",
+            &overlays,
+            "group",
+            "group:qq_1",
+            "plugin-a",
+        )
+        .unwrap();
+        let namespaces = db.list_namespaces().unwrap();
+        assert!(
+            !namespaces
+                .iter()
+                .any(|n| n.namespace == "custom:other:readonly"),
+            "read-only overlay_scopes must not be auto-created"
+        );
+        let hijack = db.bind_session(
+            "sess-owned",
+            "group:qq_2",
+            &[],
+            "group",
+            "group:qq_2",
+            "plugin-b",
+        );
+        assert!(matches!(hijack, Err(MemoryDbError::PermissionDenied(_))));
+
+        // Rejecting or adding a memory for Alice must not lock or overwrite Bob's subject.
+        let mut alice = sample_input("偏爱清淡低糖饮食", Some("preference.diet"));
+        alice.namespace = "group:qq_1".to_owned();
+        alice.subject_id = "user:alice".to_owned();
+        alice.soft_inferred = true;
+        let a_rec = db.upsert_memory(alice.clone()).unwrap();
+        db.set_memory_status("group:qq_1", &a_rec.id, MemoryStatus::Rejected)
+            .unwrap();
+
+        let mut bob = alice.clone();
+        bob.subject_id = "user:bob".to_owned();
+        let b_rec = db.upsert_memory(bob).unwrap();
+        assert_eq!(b_rec.action, "added");
+        assert_eq!(b_rec.status, MemoryStatus::Pending);
     }
 }

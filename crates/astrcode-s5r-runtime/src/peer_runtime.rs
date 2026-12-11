@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -34,11 +34,14 @@ use crate::{
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 const WRITE_QUEUE_CAPACITY: usize = 256;
+const DEFERRED_WRITE_LIMIT: usize = 64;
+const BACKPRESSURE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_BUFFER_CAPACITY: usize = 32;
 const STREAM_FORWARD_BUFFER_CAPACITY: usize = 256;
 const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const CANCELLED_REQUEST_CAPACITY: usize = COMMAND_QUEUE_CAPACITY;
+const CANCELLED_REQUEST_CAPACITY: usize = COMMAND_QUEUE_CAPACITY * 4;
+const CANCELLED_QUEUE_COMPACT_MULTIPLIER: usize = 2;
 const MAX_IN_FLIGHT_REQUESTS: usize = COMMAND_QUEUE_CAPACITY;
 
 type UnaryResult = Result<Value, ErrorPayload>;
@@ -78,30 +81,65 @@ impl PendingStream {
 
 #[derive(Default)]
 struct CancelledRequests {
-    ids: HashSet<String>,
-    order: VecDeque<String>,
+    ids: HashMap<String, u64>,
+    /// FIFO insertion log `(generation, id)`; entries removed early are skipped lazily.
+    order: VecDeque<(u64, String)>,
+    next_generation: u64,
 }
 
 impl CancelledRequests {
     fn insert(&mut self, id: String) {
-        if !self.ids.insert(id.clone()) {
+        if self.ids.contains_key(&id) {
             return;
         }
-        self.order.push_back(id);
-        while self.ids.len() > CANCELLED_REQUEST_CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.ids.remove(&oldest);
-            }
-        }
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.ids.insert(id.clone(), generation);
+        self.order.push_back((generation, id));
+        self.evict_if_needed();
+        self.compact_order_if_needed();
     }
 
     fn contains(&self, id: &str) -> bool {
-        self.ids.contains(id)
+        self.ids.contains_key(id)
     }
 
     fn remove(&mut self, id: &str) {
-        if self.ids.remove(id) {
-            self.order.retain(|existing| existing != id);
+        if self.ids.remove(id).is_some() {
+            self.drain_stale_front();
+            self.compact_order_if_needed();
+        }
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.ids.len() > CANCELLED_REQUEST_CAPACITY {
+            let Some((generation, oldest)) = self.order.pop_front() else {
+                break;
+            };
+            if self.ids.get(&oldest).copied() == Some(generation) {
+                self.ids.remove(&oldest);
+            }
+        }
+        self.drain_stale_front();
+    }
+
+    fn drain_stale_front(&mut self) {
+        while let Some((generation, front)) = self.order.front() {
+            if self.ids.get(front).copied() == Some(*generation) {
+                break;
+            }
+            self.order.pop_front();
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.ids.is_empty() {
+            self.order.clear();
+            return;
+        }
+        if self.order.len() > CANCELLED_REQUEST_CAPACITY * CANCELLED_QUEUE_COMPACT_MULTIPLIER {
+            self.order
+                .retain(|(generation, id)| self.ids.get(id).copied() == Some(*generation));
         }
     }
 }
@@ -133,6 +171,7 @@ enum ControlCommand {
 enum TaskCompletion {
     Inbound(String),
     StreamForward,
+    DeferredWrite,
 }
 
 struct WriteRequest {
@@ -144,16 +183,67 @@ struct WriteRequest {
 #[derive(Clone)]
 struct WritePump {
     sender: mpsc::Sender<WriteRequest>,
+    deferred_permits: Arc<Semaphore>,
 }
 
 impl WritePump {
-    fn try_write(&self, message: WireMessage) -> Result<(), PeerError> {
-        self.sender
-            .try_send(WriteRequest {
-                message,
-                written: None,
-            })
-            .map_err(write_queue_error)
+    fn new(sender: mpsc::Sender<WriteRequest>) -> Self {
+        Self {
+            sender,
+            deferred_permits: Arc::new(Semaphore::new(DEFERRED_WRITE_LIMIT)),
+        }
+    }
+
+    /// Enqueues a non-fatal control or rejection frame without tearing down the peer on transient
+    /// write-queue bursts: fast-paths via `try_send`, otherwise offloads a bounded async send.
+    fn enqueue_best_effort(
+        &self,
+        message: WireMessage,
+        label: &'static str,
+        tasks: &mut JoinSet<Result<TaskCompletion, PeerError>>,
+    ) -> Result<(), PeerError> {
+        let request = WriteRequest {
+            message,
+            written: None,
+        };
+        match self.sender.try_send(request) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                let Ok(permit) = Arc::clone(&self.deferred_permits).try_acquire_owned() else {
+                    tracing::warn!(
+                        frame = label,
+                        "dropping S5R control/rejection frame because deferred write backlog is \
+                         full"
+                    );
+                    return Ok(());
+                };
+                let sender = self.sender.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    match timeout(BACKPRESSURE_WRITE_TIMEOUT, sender.send(request)).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(_)) => {
+                            tracing::warn!(
+                                frame = label,
+                                "dropping deferred S5R frame because write pump closed"
+                            );
+                        },
+                        Err(_) => {
+                            tracing::warn!(
+                                frame = label,
+                                timeout_ms = BACKPRESSURE_WRITE_TIMEOUT.as_millis() as u64,
+                                "dropping S5R frame after write queue remained full"
+                            );
+                        },
+                    }
+                    Ok(TaskCompletion::DeferredWrite)
+                });
+                Ok(())
+            },
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(PeerError::Protocol("peer write pump is unavailable".into()))
+            },
+        }
     }
 
     fn try_write_with_receipt(
@@ -526,7 +616,7 @@ where
         state,
         command_rx,
         control_rx,
-        write_pump: WritePump { sender: write_tx },
+        write_pump: WritePump::new(write_tx),
         write_rx: Some(write_rx),
         handle: handle.clone(),
         inbound_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
@@ -572,7 +662,7 @@ where
                 () = shutdown.cancelled() => break Ok(()),
                 Some(control) = self.control_rx.recv() => {
                     if let Err(error) = self
-                        .handle_control(control, &mut pending, &mut cancelled)
+                        .handle_control(control, &mut pending, &mut cancelled, &mut tasks)
                     {
                         break Err(error);
                     }
@@ -592,7 +682,7 @@ where
                         Ok(Ok(TaskCompletion::Inbound(id))) => {
                             inbound.remove(&id);
                         }
-                        Ok(Ok(TaskCompletion::StreamForward)) => {}
+                        Ok(Ok(TaskCompletion::StreamForward | TaskCompletion::DeferredWrite)) => {}
                         Ok(Err(error)) => break Err(error),
                         Err(error) => {
                             break Err(PeerError::Protocol(format!(
@@ -744,6 +834,7 @@ where
         control: ControlCommand,
         pending: &mut HashMap<String, PendingRequest>,
         cancelled: &mut CancelledRequests,
+        tasks: &mut JoinSet<Result<TaskCompletion, PeerError>>,
     ) -> Result<(), PeerError> {
         match control {
             ControlCommand::Cancel { id, reason } => {
@@ -751,10 +842,14 @@ where
                     return Ok(());
                 }
                 cancelled.insert(id.clone());
-                self.write_pump.try_write(WireMessage::Cancel(CancelMsg {
-                    id,
-                    reason: reason.into(),
-                }))?;
+                self.write_pump.enqueue_best_effort(
+                    WireMessage::Cancel(CancelMsg {
+                        id,
+                        reason: reason.into(),
+                    }),
+                    "cancel",
+                    tasks,
+                )?;
             },
         }
         Ok(())
@@ -785,32 +880,43 @@ where
             },
             WireMessage::Invoke(request) => {
                 if inbound.contains_key(&request.id) {
-                    self.write_pump.try_write(failed_result(
-                        request.id,
-                        WireErrorCode::DuplicateRequestId,
-                        "duplicate inbound request id",
-                    ))?;
+                    self.write_pump.enqueue_best_effort(
+                        failed_result(
+                            request.id,
+                            WireErrorCode::DuplicateRequestId,
+                            "duplicate inbound request id",
+                        ),
+                        "duplicate_request_rejection",
+                        tasks,
+                    )?;
                     return Ok(());
                 }
                 if let Err(error) =
                     validate_inbound_features(&request, &self.state.negotiated_features, pending)
                 {
-                    self.write_pump
-                        .try_write(WireMessage::Result(ResultMsg::failure(
+                    self.write_pump.enqueue_best_effort(
+                        WireMessage::Result(ResultMsg::failure(
                             request.id,
                             ResultKind::Invoke,
                             error,
-                        )))?;
+                        )),
+                        "feature_validation_rejection",
+                        tasks,
+                    )?;
                     return Ok(());
                 }
                 let permit = match Arc::clone(&self.inbound_permits).try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
-                        self.write_pump.try_write(failed_result(
-                            request.id,
-                            WireErrorCode::PeerOverloaded,
-                            "peer has reached its in-flight request limit",
-                        ))?;
+                        self.write_pump.enqueue_best_effort(
+                            failed_result(
+                                request.id,
+                                WireErrorCode::PeerOverloaded,
+                                "peer has reached its in-flight request limit",
+                            ),
+                            "overload_rejection",
+                            tasks,
+                        )?;
                         return Ok(());
                     },
                 };
@@ -867,13 +973,12 @@ where
     };
     match response {
         Ok(InvocationResponse::Unary(output)) if !wants_stream => {
-            write_pump
-                .write(WireMessage::Result(ResultMsg::success(
-                    id.clone(),
-                    ResultKind::Invoke,
-                    output,
-                )))
-                .await?;
+            write_unless_cancelled(
+                &write_pump,
+                &cancellation,
+                WireMessage::Result(ResultMsg::success(id.clone(), ResultKind::Invoke, output)),
+            )
+            .await?;
         },
         Ok(InvocationResponse::Stream(mut stream)) if wants_stream => {
             let mut started = false;
@@ -902,37 +1007,60 @@ where
                 };
                 let event = validate_outbound_stream_event(event, &mut started);
                 let terminal = event.is_terminal();
-                write_pump
-                    .write(WireMessage::Stream(StreamMsg {
+                if !write_unless_cancelled(
+                    &write_pump,
+                    &cancellation,
+                    WireMessage::Stream(StreamMsg {
                         id: id.clone(),
                         event,
-                    }))
-                    .await?;
+                    }),
+                )
+                .await?
+                {
+                    break;
+                }
                 if terminal {
                     break;
                 }
             }
         },
         Ok(_) => {
-            write_pump
-                .write(failed_result(
+            write_unless_cancelled(
+                &write_pump,
+                &cancellation,
+                failed_result(
                     id.clone(),
                     WireErrorCode::InvalidResponse,
                     "handler response mode does not match invoke mode",
-                ))
-                .await?;
+                ),
+            )
+            .await?;
         },
         Err(error) => {
-            write_pump
-                .write(WireMessage::Result(ResultMsg::failure(
-                    id.clone(),
-                    ResultKind::Invoke,
-                    error,
-                )))
-                .await?;
+            write_unless_cancelled(
+                &write_pump,
+                &cancellation,
+                WireMessage::Result(ResultMsg::failure(id.clone(), ResultKind::Invoke, error)),
+            )
+            .await?;
         },
     }
     Ok(id)
+}
+
+async fn write_unless_cancelled(
+    write_pump: &WritePump,
+    cancellation: &InvocationCancellation,
+    message: WireMessage,
+) -> Result<bool, PeerError> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Ok(false),
+        result = write_pump.write(message) => {
+            result?;
+            Ok(true)
+        },
+    }
 }
 
 fn validate_outbound_stream_event(event: ModelStreamEvent, started: &mut bool) -> ModelStreamEvent {
@@ -1074,23 +1202,27 @@ async fn forward_stream(
     control_tx: mpsc::UnboundedSender<ControlCommand>,
 ) {
     while let Some(event) = input.recv().await {
-        if timeout(STREAM_BACKPRESSURE_TIMEOUT, output.send(event))
-            .await
-            .is_err()
-        {
-            tracing::warn!(stream_id = %id, "S5R stream exceeded its backpressure deadline");
-            set_stream_failure(
-                &failure,
-                ErrorPayload::new(
-                    WireErrorCode::BackpressureTimeout,
-                    "stream consumer did not release capacity before the backpressure deadline",
-                ),
-            );
-            let _ = control_tx.send(ControlCommand::Cancel {
-                id: id.clone(),
-                reason: "backpressure_timeout",
-            });
-            break;
+        match timeout(STREAM_BACKPRESSURE_TIMEOUT, output.send(event)).await {
+            Ok(Ok(())) => {},
+            Ok(Err(_)) => {
+                // Consumer dropped `PeerStream`; stop forwarding immediately.
+                break;
+            },
+            Err(_) => {
+                tracing::warn!(stream_id = %id, "S5R stream exceeded its backpressure deadline");
+                set_stream_failure(
+                    &failure,
+                    ErrorPayload::new(
+                        WireErrorCode::BackpressureTimeout,
+                        "stream consumer did not release capacity before the backpressure deadline",
+                    ),
+                );
+                let _ = control_tx.send(ControlCommand::Cancel {
+                    id: id.clone(),
+                    reason: "backpressure_timeout",
+                });
+                break;
+            },
         }
     }
 }
@@ -1175,14 +1307,6 @@ where
         }
     }
     Ok(())
-}
-
-fn write_queue_error(error: mpsc::error::TrySendError<WriteRequest>) -> PeerError {
-    let message = match error {
-        mpsc::error::TrySendError::Full(_) => "peer write queue is full",
-        mpsc::error::TrySendError::Closed(_) => "peer write pump is unavailable",
-    };
-    PeerError::Protocol(message.into())
 }
 
 fn write_queue_rejection(
@@ -1490,12 +1614,12 @@ mod tests {
     impl FrameTransport for ChannelTransport {
         async fn read_frame(&self) -> Result<Vec<u8>, FrameError> {
             self.read_gate.wait_if_armed().await?;
-            self.inbound.lock().await.recv().await.ok_or_else(|| {
-                FrameError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "in-memory peer closed",
-                ))
-            })
+            self.inbound
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or(FrameError::Closed)
         }
 
         async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError> {
@@ -1897,8 +2021,9 @@ mod tests {
                 "the rejected stream must request cancellation only once: {id}"
             );
 
+            let mut tasks = JoinSet::new();
             host_driver
-                .handle_control(control, &mut pending, &mut cancelled)
+                .handle_control(control, &mut pending, &mut cancelled, &mut tasks)
                 .expect("cancel control should own pending removal");
             assert!(!pending.contains_key(id), "case: {id}");
             assert!(cancelled.contains(id), "case: {id}");
@@ -2453,5 +2578,205 @@ mod tests {
         cancelled.insert("reused".into());
         assert_eq!(cancelled.order.len(), 1);
         assert!(cancelled.contains("reused"));
+
+        // Re-inserting an ID after non-front removal must not be evicted by its stale entry.
+        let mut ring = CancelledRequests::default();
+        ring.insert("keep-me".into());
+        ring.insert("reused-mid".into());
+        ring.remove("reused-mid");
+        ring.insert("reused-mid".into());
+        for idx in 0..(CANCELLED_REQUEST_CAPACITY - 1) {
+            ring.insert(format!("filler-{idx}"));
+        }
+        assert!(ring.contains("reused-mid"));
+    }
+
+    #[tokio::test]
+    async fn control_write_full_queue_defers_instead_of_killing_driver() {
+        let ReadyPeerPair {
+            host_handle,
+            mut host_driver,
+            ..
+        } = ready_peer_pair(BTreeSet::new()).await;
+        let mut write_rx = host_driver.write_rx.take().expect("driver write queue");
+
+        // Saturate the write pump queue completely.
+        for idx in 0..WRITE_QUEUE_CAPACITY {
+            host_driver
+                .write_pump
+                .sender
+                .try_send(WriteRequest {
+                    message: WireMessage::Cancel(CancelMsg {
+                        id: format!("fill-{idx}"),
+                        reason: "fill".into(),
+                    }),
+                    written: None,
+                })
+                .expect("fill write queue");
+        }
+
+        let (response_tx, _response_rx) = oneshot::channel();
+        let permit = Arc::clone(&host_handle.outbound_permits)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let mut pending = HashMap::from([(
+            "req-overflow".to_owned(),
+            PendingRequest::Unary {
+                response: response_tx,
+                _permit: permit,
+            },
+        )]);
+        let mut cancelled = CancelledRequests::default();
+        let mut tasks = JoinSet::new();
+
+        host_driver
+            .handle_control(
+                ControlCommand::Cancel {
+                    id: "req-overflow".into(),
+                    reason: "caller_dropped",
+                },
+                &mut pending,
+                &mut cancelled,
+                &mut tasks,
+            )
+            .expect("full write queue must not tear down peer driver");
+        assert!(cancelled.contains("req-overflow"));
+        assert_eq!(tasks.len(), 1);
+
+        // Drain all pre-filled slots so the deferred cancel frame flushes through.
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            write_rx.try_recv().unwrap();
+        }
+        let joined = timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(joined, TaskCompletion::DeferredWrite));
+        let delivered = write_rx.try_recv().expect("deferred cancel frame");
+        assert!(matches!(
+            delivered.message,
+            WireMessage::Cancel(cancel) if cancel.id == "req-overflow"
+        ));
+    }
+
+    #[tokio::test]
+    async fn forward_stream_exits_immediately_when_consumer_is_dropped() {
+        let (input_tx, input_rx) = mpsc::channel(4);
+        let (output_tx, output_rx) = mpsc::channel(4);
+        let failure = Arc::new(Mutex::new(None));
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+
+        drop(output_rx);
+        input_tx
+            .send(ModelStreamEvent::ContentDelta {
+                content: "chunk-1".into(),
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(ModelStreamEvent::ContentDelta {
+                content: "chunk-2".into(),
+            })
+            .await
+            .unwrap();
+
+        timeout(
+            Duration::from_secs(1),
+            forward_stream(
+                "stream-dropped".into(),
+                input_rx,
+                output_tx,
+                Arc::clone(&failure),
+                control_tx,
+            ),
+        )
+        .await
+        .expect("forward_stream must exit immediately when output receiver is dropped");
+
+        // Must not fabricate a BackpressureTimeout or spin through remaining buffered chunks.
+        assert!(failure.lock().unwrap().is_none());
+        assert!(control_rx.try_recv().is_err());
+        assert!(
+            input_tx
+                .try_send(ModelStreamEvent::ContentDelta {
+                    content: "after-exit".into(),
+                })
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_inbound_stream_unblocks_on_cancellation_while_write_queue_is_full() {
+        struct InfiniteStreamHandler {
+            stream_started: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl PeerInvokeHandler for InfiniteStreamHandler {
+            async fn invoke(
+                &self,
+                _invocation: InboundInvoke,
+            ) -> Result<InvocationResponse, ErrorPayload> {
+                let (tx, rx) = mpsc::channel(2);
+                tx.try_send(ModelStreamEvent::Started).unwrap();
+                tx.try_send(ModelStreamEvent::ContentDelta {
+                    content: "chunk".into(),
+                })
+                .unwrap();
+                self.stream_started.notify_one();
+                Ok(InvocationResponse::Stream(model_event_stream(rx)))
+            }
+        }
+
+        let ReadyPeerPair { host_handle, .. } = ready_peer_pair(BTreeSet::new()).await;
+        let (write_tx, _write_rx) = mpsc::channel(1);
+        // Fill the single write-queue slot so `write_pump.write(...)` blocks pending.
+        write_tx
+            .try_send(WriteRequest {
+                message: WireMessage::Cancel(CancelMsg {
+                    id: "blocker".into(),
+                    reason: "block".into(),
+                }),
+                written: None,
+            })
+            .unwrap();
+        let write_pump = WritePump::new(write_tx);
+        let cancellation = InvocationCancellation::default();
+        let stream_started = Arc::new(Notify::new());
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.acquire_owned().await.unwrap();
+        let inbound_task = tokio::spawn(run_inbound(
+            write_pump,
+            Arc::new(InfiniteStreamHandler {
+                stream_started: Arc::clone(&stream_started),
+            }),
+            InboundInvoke {
+                request: InvokeMsg {
+                    id: "stream-1".into(),
+                    operation: "test.stream".into(),
+                    input: Value::Null,
+                    stream: true,
+                    parent_invoke_id: None,
+                },
+                cancellation: cancellation.clone(),
+                nested: host_handle,
+            },
+            permit,
+        ));
+
+        timeout(Duration::from_secs(1), stream_started.notified())
+            .await
+            .expect("stream handler should start");
+        tokio::task::yield_now().await;
+        cancellation.cancel("peer_cancelled");
+        let completed_id = timeout(Duration::from_secs(1), inbound_task)
+            .await
+            .expect("cancelled inbound stream must not hang on full write queue")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed_id, "stream-1");
     }
 }

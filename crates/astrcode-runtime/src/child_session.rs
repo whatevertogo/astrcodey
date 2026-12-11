@@ -22,10 +22,12 @@ use astrcode_session_projection::{
     session_lineage::{ParentChainWalkError, collect_parent_chain},
 };
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use self::completion::{ChildSessionCompletionGuard, build_background_agent_notification};
+use self::completion::{
+    ChildSessionCompletionGuard, CompletionRetrySchedule, build_background_agent_notification,
+};
 use crate::{
     delivery_gates::SessionOperationGuard,
     session_manager::{SessionManager, SessionManagerError},
@@ -263,12 +265,19 @@ struct ClaimedCompletionGuards {
     shutdown_requested_by_cascade: bool,
 }
 
-#[derive(Default)]
 struct CompletionClaims {
     active: AtomicUsize,
+    state_changed: Arc<Notify>,
 }
 
 impl CompletionClaims {
+    fn new(state_changed: Arc<Notify>) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            state_changed,
+        }
+    }
+
     fn acquire(self: &Arc<Self>, count: usize) -> CompletionClaimLease {
         self.active.fetch_add(count, Ordering::AcqRel);
         CompletionClaimLease {
@@ -323,6 +332,7 @@ impl Drop for CompletionClaimLease {
         if self.count > 0 {
             self.claims.active.fetch_sub(self.count, Ordering::AcqRel);
         }
+        self.claims.state_changed.notify_waiters();
     }
 }
 
@@ -331,6 +341,7 @@ pub struct ChildSessionCoordinator {
     session_manager: Arc<SessionManager>,
     by_parent: Arc<Mutex<HashMap<SessionId, CompletionGuards>>>,
     completion_claims: Arc<CompletionClaims>,
+    completion_state_changed: Arc<Notify>,
     completed_tx: mpsc::UnboundedSender<SessionId>,
     completed_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionId>>>,
     watcher_shutdown: CancellationToken,
@@ -342,10 +353,14 @@ pub struct ChildSessionCoordinator {
 impl ChildSessionCoordinator {
     pub(crate) fn new(session_manager: Arc<SessionManager>) -> Self {
         let (completed_tx, completed_rx) = mpsc::unbounded_channel();
+        let completion_state_changed = Arc::new(Notify::new());
         Self {
             session_manager,
             by_parent: Arc::new(Mutex::new(HashMap::new())),
-            completion_claims: Arc::new(CompletionClaims::default()),
+            completion_claims: Arc::new(CompletionClaims::new(Arc::clone(
+                &completion_state_changed,
+            ))),
+            completion_state_changed,
             completed_tx,
             completed_rx: Mutex::new(Some(completed_rx)),
             watcher_shutdown: CancellationToken::new(),
@@ -409,8 +424,12 @@ impl ChildSessionCoordinator {
 
     pub(crate) async fn drain_completion_guards_for_shutdown(&self, scheduler: &TurnScheduler) {
         const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
+        const SHUTDOWN_RETRY_INTERVAL: Duration = Duration::from_millis(50);
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         loop {
+            let notified = self.completion_state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let parent_ids: Vec<_> = {
                 let by_parent = self.by_parent.lock();
                 if by_parent.is_empty() && self.completion_claims.is_idle() {
@@ -421,11 +440,16 @@ impl ChildSessionCoordinator {
             for parent_id in parent_ids {
                 self.drain_completed(scheduler, &parent_id).await;
             }
-            if tokio::time::Instant::now() >= deadline {
+            if self.by_parent.lock().is_empty() && self.completion_claims.is_idle() {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 tracing::error!("timed out draining child completion guards during shutdown");
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let wait_until = deadline.min(now + SHUTDOWN_RETRY_INTERVAL);
+            let _ = tokio::time::timeout_at(wait_until, notified).await;
         }
     }
 
@@ -555,12 +579,22 @@ impl ChildSessionCoordinator {
             .filter(|dir| !dir.is_empty())
         {
             Some(dir) => {
-                if !std::path::Path::new(dir).is_dir() {
+                let dir_owned = dir.to_owned();
+                let probe_dir = dir_owned.clone();
+                let is_dir =
+                    tokio::task::spawn_blocking(move || std::path::Path::new(&probe_dir).is_dir())
+                        .await
+                        .map_err(|error| {
+                            SessionApiError::internal_msg(format!(
+                                "child working_dir check task failed: {error}"
+                            ))
+                        })?;
+                if !is_dir {
                     return Err(SessionApiError::InvalidInput(format!(
-                        "child working_dir does not exist or is not a directory: {dir}"
+                        "child working_dir does not exist or is not a directory: {dir_owned}"
                     )));
                 }
-                dir.to_owned()
+                dir_owned
             },
             None => parent_model.identity.working_dir.clone(),
         };
@@ -660,7 +694,7 @@ impl ChildSessionCoordinator {
         target_sid: &SessionId,
         user_prompt: String,
     ) -> Result<String, SessionApiError> {
-        let owner_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
+        let owner_admission = scheduler.admit_owned().map_err(map_turn_schedule_error)?;
         let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
         let (_turn_id, guard) = self
             .start_guarded_child_turn(
@@ -738,11 +772,11 @@ impl ChildSessionCoordinator {
         tool_call_id: Option<String>,
         terminal_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     ) -> Result<(TurnId, Arc<ChildSessionCompletionGuard>), SessionApiError> {
-        let guard_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
+        let guard_admission = scheduler.admit_owned().map_err(map_turn_schedule_error)?;
         let operation = scheduler
             .begin_session_operation(target_sid)
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
         let started = scheduler
             .start_with_completion_in_admitted_operation(
                 &operation,
@@ -978,7 +1012,9 @@ impl ChildSessionCoordinator {
             {
                 Ok(operation) => operation,
                 Err(error) => {
-                    self.schedule_completion_retry(&candidate);
+                    if !self.schedule_completion_retry(&candidate) {
+                        self.remove_completion_guard(parent_sid, &candidate);
+                    }
                     tracing::debug!(
                         child_session_id = %candidate.child_session_id(),
                         %error,
@@ -1051,7 +1087,12 @@ impl ChildSessionCoordinator {
             .push(Arc::clone(&guard));
         #[cfg(any(test, feature = "testing"))]
         self.test_pauses.wait(TestPauseKind::Registration).await;
-        guard.start(admission, handle, self.completed_tx.clone());
+        guard.start(
+            admission,
+            handle,
+            self.completed_tx.clone(),
+            Arc::clone(&self.completion_state_changed),
+        );
         guard
     }
 
@@ -1141,6 +1182,25 @@ impl ChildSessionCoordinator {
         claim
     }
 
+    fn remove_completion_guard(
+        &self,
+        parent_sid: &SessionId,
+        target: &Arc<ChildSessionCompletionGuard>,
+    ) {
+        let mut by_parent = self.by_parent.lock();
+        let remove_parent = if let Some(guards) = by_parent.get_mut(parent_sid) {
+            guards.retain(|guard| !Arc::ptr_eq(guard, target));
+            guards.is_empty()
+        } else {
+            false
+        };
+        if remove_parent {
+            by_parent.remove(parent_sid);
+        }
+        drop(by_parent);
+        self.completion_state_changed.notify_waiters();
+    }
+
     fn restore_completion_guard(&self, guard: Arc<ChildSessionCompletionGuard>) {
         let parent_session_id = guard.parent_session_id().clone();
         self.by_parent
@@ -1148,11 +1208,34 @@ impl ChildSessionCoordinator {
             .entry(parent_session_id)
             .or_default()
             .push(Arc::clone(&guard));
-        self.schedule_completion_retry(&guard);
+        if !self.schedule_completion_retry(&guard) {
+            self.remove_completion_guard(guard.parent_session_id(), &guard);
+        }
     }
 
-    fn schedule_completion_retry(&self, guard: &ChildSessionCompletionGuard) {
-        let delay = Duration::from_millis(guard.retry_delay_ms());
+    fn schedule_completion_retry(&self, guard: &Arc<ChildSessionCompletionGuard>) -> bool {
+        let (delay, attempt, slot) = match guard.begin_completion_retry() {
+            CompletionRetrySchedule::Scheduled {
+                delay,
+                attempt,
+                slot,
+            } => (delay, attempt, slot),
+            CompletionRetrySchedule::AlreadyScheduled => return true,
+            CompletionRetrySchedule::Exhausted { attempts } => {
+                tracing::error!(
+                    parent_session_id = %guard.parent_session_id(),
+                    child_session_id = %guard.child_session_id(),
+                    turn_id = %guard.turn_id(),
+                    attempts,
+                    "abandoning child completion guard after exhausting retry cap"
+                );
+                guard.finish_terminal(Err(format!(
+                    "child completion retry cap ({attempts}) exhausted"
+                )));
+                self.completion_state_changed.notify_waiters();
+                return false;
+            },
+        };
         let parent_session_id = guard.parent_session_id().clone();
         let completed_tx = self.completed_tx.clone();
         let shutdown = self.watcher_shutdown.clone();
@@ -1160,6 +1243,7 @@ impl ChildSessionCoordinator {
             .session_manager
             .owned_tasks()
             .spawn_named("child_completion_retry", async move {
+                let _slot = slot;
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {
                         let _ = completed_tx.send(parent_session_id);
@@ -1169,8 +1253,9 @@ impl ChildSessionCoordinator {
             })
             .is_err()
         {
-            tracing::debug!("child completion retry rejected during shutdown");
+            tracing::debug!(attempt, "child completion retry rejected during shutdown");
         }
+        true
     }
 
     fn restore_claimed_guards(&self, guards: Vec<ClaimedCompletionGuard>) {
@@ -1585,10 +1670,22 @@ impl ChildSessionCoordinator {
         &self,
         guard: &ChildSessionCompletionGuard,
     ) -> bool {
-        self.session_manager
+        match self
+            .session_manager
             .has_durable_turn_completion(guard.child_session_id(), guard.turn_id())
             .await
-            .unwrap_or(false)
+        {
+            Ok(settled) => settled,
+            Err(error) => {
+                tracing::warn!(
+                    child_session_id = %guard.child_session_id(),
+                    turn_id = %guard.turn_id(),
+                    %error,
+                    "failed to check durable child turn completion; treating as unsettled"
+                );
+                false
+            },
+        }
     }
 
     async fn claim_guards_deep(
@@ -1811,7 +1908,7 @@ impl ChildSessionCoordinator {
 /// 子会话通常在父会话的 `agent` tool call 执行期间被派生，此时父 transcript 尾部包含尚未产生
 /// 全部 `ToolResult` 的 `Assistant(ToolCall)` 批次。本函数剥离尾部未闭合的工具调用批次，
 /// 避免把悬空 `tool_use` 送给 provider 导致协议拒绝，同时保留此前完整前缀以命中 KV cache。
-fn completed_fork_prefix(
+pub(crate) fn completed_fork_prefix(
     entries: &[astrcode_session_projection::SequencedLlmMessage],
 ) -> Vec<astrcode_core::llm::TranscriptMessage> {
     use astrcode_core::llm::{LlmContent, LlmRole, TranscriptMessage};
@@ -1888,10 +1985,15 @@ fn parent_chain_walk_api_error(error: ParentChainWalkError<SessionApiError>) -> 
 
 pub(crate) fn map_turn_schedule_error(error: TurnScheduleError) -> SessionApiError {
     match error {
-        TurnScheduleError::SessionNotFound(message) => SessionApiError::NotFound(message),
-        TurnScheduleError::SessionManager(error) if error.is_not_found() => {
-            SessionApiError::NotFound(error.to_string())
+        TurnScheduleError::TurnAlreadyRunning | TurnScheduleError::QueueFull { .. } => {
+            SessionApiError::SessionBusy(error.to_string())
         },
+        TurnScheduleError::NoActiveTurn => SessionApiError::NoActiveTurn(error.to_string()),
+        TurnScheduleError::EmptyInput | TurnScheduleError::InputTooLarge { .. } => {
+            SessionApiError::InvalidInput(error.to_string())
+        },
+        TurnScheduleError::SessionNotFound(message) => SessionApiError::NotFound(message),
+        TurnScheduleError::SessionManager(error) => map_session_storage_error(error),
         error => SessionApiError::internal(error),
     }
 }
@@ -1899,6 +2001,8 @@ pub(crate) fn map_turn_schedule_error(error: TurnScheduleError) -> SessionApiErr
 pub(crate) fn map_session_storage_error(error: SessionManagerError) -> SessionApiError {
     match error {
         error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
+        SessionManagerError::InvalidCursor(message)
+        | SessionManagerError::InvalidRequest(message) => SessionApiError::InvalidInput(message),
         SessionManagerError::Storage(astrcode_storage::StorageError::Unsupported(reason)) => {
             SessionApiError::Unsupported(reason)
         },
@@ -1987,5 +2091,39 @@ mod tests {
             },
             _ => panic!("expected completed child settlement"),
         }
+    }
+
+    #[test]
+    fn map_turn_schedule_error_preserves_structured_api_error_variants() {
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::TurnAlreadyRunning),
+            SessionApiError::SessionBusy(_)
+        ));
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::QueueFull { max: 32 }),
+            SessionApiError::SessionBusy(_)
+        ));
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::NoActiveTurn),
+            SessionApiError::NoActiveTurn(_)
+        ));
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::EmptyInput),
+            SessionApiError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::InputTooLarge { actual: 2, max: 1 }),
+            SessionApiError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::SessionNotFound("s1".into())),
+            SessionApiError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_turn_schedule_error(TurnScheduleError::SessionManager(
+                SessionManagerError::InvalidRequest("bad".into())
+            )),
+            SessionApiError::InvalidInput(_)
+        ));
     }
 }

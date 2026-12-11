@@ -891,3 +891,46 @@ fn enhance_open_error_preserves_underlying_io_message() {
     let msg = super::enhance_open_error(std::path::Path::new("/tmp/s.jsonl"), err);
     assert!(msg.contains("custom-open-failure"), "{msg}");
 }
+
+#[tokio::test]
+async fn blank_lines_advance_reported_line_numbers_on_parse_errors() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("blank-lines.jsonl");
+    let session_id = SessionId::new("blank-lines");
+    let started = serde_json::to_string(&StoredEvent::new(0, started_event(&session_id))).unwrap();
+    // Line 1: valid SessionStarted; Line 2: blank; Line 3: corrupt JSON.
+    std::fs::write(&path, format!("{started}\n\nnot-json\n")).unwrap();
+
+    let err = EventLog::open_with_projection(path.clone(), session_id)
+        .await
+        .err()
+        .expect("corrupt line after blank line must fail");
+    match err {
+        StorageError::CorruptLog(message) => {
+            assert!(
+                message.contains(&format!("{}:3 ", path.display())),
+                "expected physical line number 3, got: {message}"
+            );
+        },
+        other => panic!("expected CorruptLog, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn close_releases_writer_handle_even_when_final_sync_fails() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("close-sync-fail.jsonl");
+    let session_id = SessionId::new("close-sync-fail");
+    let (log, _, _) = EventLog::create(path.clone(), started_event(&session_id))
+        .await
+        .unwrap();
+    append_one(&log, user_event(&session_id, "dirty-before-close"))
+        .await
+        .unwrap();
+    log.fail_next_sync().await.unwrap();
+
+    log.close().await;
+    // Writer handle must already be closed synchronously so deleting the file succeeds on Windows.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+}

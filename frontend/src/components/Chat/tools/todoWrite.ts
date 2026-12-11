@@ -5,7 +5,7 @@ type TodoStatus = 'pending' | 'in_progress' | 'completed'
 
 interface TodoItem {
   content: string
-  activeForm: string
+  activeForm?: string
   status: TodoStatus
   executor?: string
   agentType?: string
@@ -32,13 +32,20 @@ function parseTodoItem(value: unknown): TodoItem | undefined {
         ? record.active_form.trim()
         : ''
   const status = todoStatus(record.status)
-  if (!content || !activeForm || !status) return undefined
+  if (!content || !status) return undefined
   const executor =
     typeof record.executor === 'string' ? record.executor : undefined
   const agentType =
     typeof record.agentType === 'string' ? record.agentType : undefined
   const mode = typeof record.mode === 'string' ? record.mode : undefined
-  return { content, activeForm, status, executor, agentType, mode }
+  return {
+    content,
+    activeForm: activeForm || undefined,
+    status,
+    executor,
+    agentType,
+    mode,
+  }
 }
 
 function executorTag(item: TodoItem): string {

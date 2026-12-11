@@ -1,4 +1,4 @@
-use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata, ToolPromptTag};
+use astrcode_core::tool::{ToolDefinition, ToolOrigin, ToolPromptMetadata, ToolPromptTag};
 
 use super::SystemPromptInput;
 
@@ -7,6 +7,7 @@ const TOOL_GUIDANCE_BASE: &str = "Read before you write; search before you ask.\
 const TOOL_GUIDANCE_WITH_DEFERRED_MCP: &str =
     "Read before you write; search before you ask.\nMatching workflow → `Skill` | Deferred MCP → \
      `tool_search_tool` (not for local tools) | Substantial independent subtask → `agent`";
+const TOOL_SECTION_BUILTIN: &str = "Built-in Tools";
 const TOOL_SECTION_AGENT_COLLABORATION: &str = "Agent Collaboration Tools";
 const TOOL_SECTION_EXTERNAL_MCP: &str = "External MCP Tools";
 const TOOL_SECTION_EXTENSION: &str = "Extension Tools";
@@ -22,27 +23,43 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
         return None;
     }
 
-    let is_collab = |tool: &&ToolDefinition| {
+    let is_collab = |tool: &ToolDefinition| {
         input
             .tool_prompt_metadata
             .get(&tool.name)
-            .map(|metadata| metadata.has_tag(ToolPromptTag::Collaboration))
-            .unwrap_or(false)
+            .is_some_and(|metadata| metadata.has_tag(ToolPromptTag::Collaboration))
     };
+    let is_deferred = |tool: &ToolDefinition| {
+        input
+            .tool_prompt_metadata
+            .get(&tool.name)
+            .and_then(|metadata| metadata.deferred_discovery_group.as_deref())
+            .is_some()
+    };
+
+    let mut builtin_tools = Vec::new();
     let mut collab = Vec::new();
-    let mut mcp_tools = Vec::new();
+    let mut deferred_tools = Vec::new();
     let mut extension_tools = Vec::new();
     for tool in input.tools {
-        if is_collab(&tool) {
+        if is_collab(tool) {
             collab.push(tool);
-        } else if tool.name.starts_with("mcp__") {
-            mcp_tools.push(tool);
+        } else if is_deferred(tool) {
+            deferred_tools.push(tool);
         } else {
-            extension_tools.push(tool);
+            match tool.origin {
+                ToolOrigin::Bundled => builtin_tools.push(tool),
+                ToolOrigin::Extension => extension_tools.push(tool),
+            }
         }
     }
 
     let mut lines = Vec::new();
+    if !builtin_tools.is_empty() {
+        push_tool_section(&mut lines, TOOL_SECTION_BUILTIN, None);
+        push_tool_list_entries(&mut lines, &builtin_tools);
+    }
+
     if !collab.is_empty() {
         push_tool_section(
             &mut lines,
@@ -52,25 +69,15 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
         push_tool_list_entries(&mut lines, &collab);
     }
 
-    let mut has_deferred_mcp = false;
-    if !mcp_tools.is_empty() {
-        let is_deferred = |tool: &&ToolDefinition| {
-            input
-                .tool_prompt_metadata
-                .get(&tool.name)
-                .and_then(|metadata| metadata.deferred_discovery_group.as_deref())
-                .is_some()
-        };
-        has_deferred_mcp = mcp_tools.iter().any(is_deferred);
+    let has_deferred_mcp = !deferred_tools.is_empty();
+    if has_deferred_mcp {
         push_tool_section(
             &mut lines,
             TOOL_SECTION_EXTERNAL_MCP,
-            has_deferred_mcp.then_some(TOOL_DEFERRED_MCP_GUIDANCE),
+            Some(TOOL_DEFERRED_MCP_GUIDANCE),
         );
-        for tool in &mcp_tools {
-            if is_deferred(tool)
-                && let Some(summary) = concise_deferred_summary(&tool.description)
-            {
+        for tool in &deferred_tools {
+            if let Some(summary) = concise_deferred_summary(&tool.description) {
                 lines.push(format!("- `{}` — {summary}", tool.name));
             } else {
                 lines.push(format!("- `{}`", tool.name));
@@ -179,4 +186,120 @@ fn build_detailed_guide(metadata: &ToolPromptMetadata) -> Option<String> {
     }
     let body = parts.join("\n\n");
     (!body.trim().is_empty()).then_some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn make_tool(name: &str, description: &str, origin: ToolOrigin) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            parameters: Default::default(),
+            strict: false,
+            origin,
+        }
+    }
+
+    fn base_input<'a>(
+        tools: &'a [ToolDefinition],
+        metadata: HashMap<String, ToolPromptMetadata>,
+    ) -> SystemPromptInput<'a> {
+        SystemPromptInput {
+            working_dir: "/test".into(),
+            os: "linux".into(),
+            shell: "bash".into(),
+            current_date: None,
+            git_context: None,
+            gh_cli_available: false,
+            identity: None,
+            user_rules: None,
+            project_rules: None,
+            tools,
+            tool_prompt_metadata: metadata,
+            extension_blocks: Vec::new(),
+            extra_instructions: None,
+        }
+    }
+
+    #[test]
+    fn classifies_by_origin_and_deferred_metadata_not_name_prefix() {
+        let tools = [
+            make_tool("read", "Read files.", ToolOrigin::Bundled),
+            make_tool("shell", "Run shell.", ToolOrigin::Bundled),
+            make_tool(
+                "mcp__eager_local",
+                "Local tool whose name starts with mcp__.",
+                ToolOrigin::Bundled,
+            ),
+            make_tool(
+                "remote_lookup",
+                "Deferred remote tool without mcp__ prefix.",
+                ToolOrigin::Extension,
+            ),
+            make_tool(
+                "custom_ext_tool",
+                "Regular extension tool.",
+                ToolOrigin::Extension,
+            ),
+            make_tool("agent", "Delegate work.", ToolOrigin::Bundled),
+        ];
+        let metadata = HashMap::from([
+            (
+                "remote_lookup".into(),
+                ToolPromptMetadata::default().deferred_discovery_group("mcp"),
+            ),
+            (
+                "agent".into(),
+                ToolPromptMetadata::new("").prompt_tag(ToolPromptTag::Collaboration),
+            ),
+        ]);
+        let summary = tool_summary(&base_input(&tools, metadata)).expect("tool summary");
+
+        let builtin_pos = summary.find("Built-in Tools").expect("Built-in Tools");
+        let collab_pos = summary
+            .find("Agent Collaboration Tools")
+            .expect("Agent Collaboration Tools");
+        let mcp_pos = summary
+            .find("External MCP Tools")
+            .expect("External MCP Tools");
+        let ext_pos = summary.find("Extension Tools").expect("Extension Tools");
+
+        assert!(builtin_pos < collab_pos);
+        assert!(collab_pos < mcp_pos);
+        assert!(mcp_pos < ext_pos);
+
+        let builtin_section = &summary[builtin_pos..collab_pos];
+        assert!(builtin_section.contains("- `read`"));
+        assert!(builtin_section.contains("- `shell`"));
+        assert!(builtin_section.contains("- `mcp__eager_local`"));
+        assert!(!builtin_section.contains("custom_ext_tool"));
+
+        let mcp_section = &summary[mcp_pos..ext_pos];
+        assert!(
+            mcp_section.contains("- `remote_lookup` — Deferred remote tool without mcp__ prefix.")
+        );
+        assert!(!mcp_section.contains("mcp__eager_local"));
+
+        let ext_section = &summary[ext_pos..];
+        assert!(ext_section.contains("- `custom_ext_tool`"));
+        assert!(!ext_section.contains("- `read`"));
+    }
+
+    #[test]
+    fn bundled_only_tools_do_not_emit_extension_tools_section() {
+        let tools = [
+            make_tool("read", "Read files.", ToolOrigin::Bundled),
+            make_tool("write", "Write files.", ToolOrigin::Bundled),
+        ];
+        let summary = tool_summary(&base_input(&tools, HashMap::new())).expect("tool summary");
+        assert!(summary.contains("Built-in Tools"));
+        assert!(summary.contains("- `read`"));
+        assert!(summary.contains("- `write`"));
+        assert!(!summary.contains("Extension Tools"));
+        assert!(!summary.contains("External MCP Tools"));
+    }
 }

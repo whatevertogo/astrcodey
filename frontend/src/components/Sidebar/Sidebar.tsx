@@ -203,15 +203,20 @@ export default function Sidebar({
   })
 
   useEffect(() => {
-    window.localStorage.setItem(
-      COLLAPSED_PROJECTS_STORAGE_KEY,
-      JSON.stringify([...visibleCollapsedProjectDirs])
-    )
+    try {
+      window.localStorage.setItem(
+        COLLAPSED_PROJECTS_STORAGE_KEY,
+        JSON.stringify([...visibleCollapsedProjectDirs])
+      )
+    } catch {
+      // Ignore storage errors (e.g. private mode or quota exceeded).
+    }
   }, [visibleCollapsedProjectDirs])
 
   const handleNewProject = useCallback(
     async (dir: string) => {
-      await createSession(dir)
+      const ok = await createSession(dir)
+      if (!ok) return
       onOpenChat()
       setShowNewProject(false)
     },

@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 import unittest
 from dataclasses import dataclass
-from typing import Annotated, Literal, Optional, TypedDict
+from typing import Annotated, Any, Literal, Optional, TypedDict
 
 from s5r import WorkerInvocationContext, parse_docstring, schema_from_callable
 
@@ -24,6 +24,29 @@ class _FilterOptions(TypedDict, total=False):
 class _RangeConfig:
     start: int
     end: int = 10
+
+
+@dataclass
+class _Point:
+    x: int
+    y: int
+
+
+@dataclass
+class _Segment:
+    start: _Point
+    end: _Point
+
+
+@dataclass
+class _RecursiveNode:
+    value: int
+    next: _RecursiveNode | None = None
+
+
+class _RecursiveDict(TypedDict, total=False):
+    label: str
+    child: _RecursiveDict
 
 
 class SchemaGeneratorTest(unittest.TestCase):
@@ -177,6 +200,72 @@ class SchemaGeneratorTest(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             schema_from_callable(bad_args)
+
+    def test_typed_context_param_is_not_hijacked_as_worker_context(self) -> None:
+        def with_str_context(context: str, query: str) -> str:
+            return f"{context}:{query}"
+
+        schema, takes_context = schema_from_callable(with_str_context)
+        self.assertFalse(takes_context)
+        self.assertEqual(schema["required"], ["context", "query"])
+        self.assertEqual(schema["properties"]["context"], {"type": "string"})
+
+        def with_int_ctx(ctx: int, query: str) -> str:
+            return f"{ctx}:{query}"
+
+        schema, takes_context = schema_from_callable(with_int_ctx)
+        self.assertFalse(takes_context)
+        self.assertEqual(schema["required"], ["ctx", "query"])
+        self.assertEqual(schema["properties"]["ctx"], {"type": "integer"})
+
+        def with_untyped_context(context, query: str) -> str:
+            return query
+
+        schema, takes_context = schema_from_callable(with_untyped_context)
+        self.assertTrue(takes_context)
+        self.assertNotIn("context", schema["properties"])
+        self.assertEqual(schema["required"], ["query"])
+
+        def with_any_ctx(ctx: Any, query: str) -> str:
+            return query
+
+        schema, takes_context = schema_from_callable(with_any_ctx)
+        self.assertTrue(takes_context)
+        self.assertNotIn("ctx", schema["properties"])
+
+    def test_recursive_types_raise_type_error_while_dags_succeed(self) -> None:
+        def dag_tool(seg: _Segment) -> str:
+            return ""
+
+        schema, _ = schema_from_callable(dag_tool)
+        self.assertEqual(schema["properties"]["seg"]["required"], ["start", "end"])
+        self.assertEqual(
+            schema["properties"]["seg"]["properties"]["start"]["required"], ["x", "y"]
+        )
+
+        def recursive_dc(node: _RecursiveNode) -> str:
+            return ""
+
+        with self.assertRaises(TypeError) as dc_err:
+            schema_from_callable(recursive_dc)
+        self.assertIn("recursive", str(dc_err.exception))
+
+        def recursive_td(node: _RecursiveDict) -> str:
+            return ""
+
+        with self.assertRaises(TypeError) as td_err:
+            schema_from_callable(recursive_td)
+        self.assertIn("recursive", str(td_err.exception))
+
+    def test_unresolvable_return_annotation_preserves_parameter_hints(self) -> None:
+        def tool_with_missing_return(query: str, count: int = 3) -> "MissingReturnType":  # type: ignore[name-defined]
+            return None  # type: ignore[return-value]
+
+        schema, takes_context = schema_from_callable(tool_with_missing_return)
+        self.assertFalse(takes_context)
+        self.assertEqual(schema["required"], ["query"])
+        self.assertEqual(schema["properties"]["query"], {"type": "string"})
+        self.assertEqual(schema["properties"]["count"], {"type": "integer"})
 
 
 if __name__ == "__main__":

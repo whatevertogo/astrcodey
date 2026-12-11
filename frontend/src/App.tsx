@@ -1,8 +1,18 @@
-import { lazy, Suspense, useCallback, useEffect } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useAppStore } from './store/conversation'
 import { useNavigationStore, type MainView } from './store/navigation'
 import { useWorkspaceStore } from './store/workspace'
+import { getHostBridge } from './lib/hostBridge'
 import Sidebar from './components/Sidebar/Sidebar'
+import NewProjectModal from './components/Sidebar/NewProjectModal'
 import ChatView from './components/Chat/ChatView'
 import ConnectingScreen from './components/ConnectingScreen'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -88,6 +98,11 @@ export default function App() {
   })
 
   const isResizing = isSidebarResizing || isDockResizing
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false)
+  const bridge = useMemo(() => getHostBridge(), [])
+  const prevSessionIdRef = useRef<string | null>(null)
+  const prevPhaseRef = useRef(phase)
+  const prevMutationCountRef = useRef(settledMutationCount)
 
   useEffect(() => {
     void initServer()
@@ -99,11 +114,27 @@ export default function App() {
     }
   }, [activeSessionId, recordSessionVisit])
 
-  // Event-driven workspace sync: refresh changed files & active tab on turn completion,
-  // settled mutating tool calls, or window refocus (no OS file watcher needed).
+  // Event-driven workspace sync: refresh changed files & active tab on session switch,
+  // turn completion (active -> idle), settled mutating tool calls, or window refocus.
   useEffect(() => {
-    if (!activeSessionId) return
-    scheduleWorkspaceRefresh(activeSessionId)
+    if (!activeSessionId) {
+      prevSessionIdRef.current = null
+      prevPhaseRef.current = phase
+      prevMutationCountRef.current = settledMutationCount
+      return
+    }
+    const sessionChanged = prevSessionIdRef.current !== activeSessionId
+    const turnCompleted = prevPhaseRef.current !== 'idle' && phase === 'idle'
+    const mutationSettled =
+      prevMutationCountRef.current !== settledMutationCount
+
+    prevSessionIdRef.current = activeSessionId
+    prevPhaseRef.current = phase
+    prevMutationCountRef.current = settledMutationCount
+
+    if (sessionChanged || turnCompleted || mutationSettled) {
+      scheduleWorkspaceRefresh(activeSessionId)
+    }
   }, [activeSessionId, phase, settledMutationCount, scheduleWorkspaceRefresh])
 
   useEffect(() => {
@@ -187,8 +218,41 @@ export default function App() {
     if (targetDir) {
       openView({ kind: 'chat' })
       void createSession(targetDir)
+    } else {
+      setShowNewProjectModal(true)
     }
   }, [activeSessionId, createSession, openView, sessions, workingDir])
+
+  const handleConfirmNewProject = useCallback(
+    async (dir: string) => {
+      const ok = await createSession(dir)
+      if (!ok) return
+      openView({ kind: 'chat' })
+      setShowNewProjectModal(false)
+    },
+    [createSession, openView]
+  )
+
+  const handleOpenPlugins = useCallback(
+    () => openView({ kind: 'plugins' }),
+    [openView]
+  )
+  const handleOpenSettings = useCallback(
+    () => openView({ kind: 'settings' }),
+    [openView]
+  )
+  const handleOpenExtensionView = useCallback(
+    (extensionId: string, viewId: string) =>
+      openView({ kind: 'extension', extensionId, viewId }),
+    [openView]
+  )
+  const handleRunCommand = useCallback(
+    (commandName: string) => {
+      openView({ kind: 'chat' })
+      void executeExtensionCommand(commandName)
+    },
+    [executeExtensionCommand, openView]
+  )
 
   if (connectionStatus !== 'connected') {
     return <ConnectingScreen />
@@ -309,7 +373,6 @@ export default function App() {
                   />
                 )}
               </Suspense>
-              <TransientHintDialog />
             </div>
           )}
 
@@ -353,19 +416,25 @@ export default function App() {
             </div>
           )}
 
+          <TransientHintDialog />
+
+          {showNewProjectModal && (
+            <NewProjectModal
+              onConfirm={handleConfirmNewProject}
+              onCancel={() => setShowNewProjectModal(false)}
+              canBrowse={bridge.canSelectDirectory}
+              onSelectDirectory={bridge.selectDirectory}
+            />
+          )}
+
           <CommandPalette
             onNewConversation={handleCreateConversation}
             onSelectSession={handleOpenSession}
-            onOpenExtensionView={(extensionId, viewId) =>
-              openView({ kind: 'extension', extensionId, viewId })
-            }
-            onOpenPlugins={() => openView({ kind: 'plugins' })}
-            onOpenSettings={() => openView({ kind: 'settings' })}
+            onOpenExtensionView={handleOpenExtensionView}
+            onOpenPlugins={handleOpenPlugins}
+            onOpenSettings={handleOpenSettings}
             onToggleDock={toggleDock}
-            onRunCommand={(commandName) => {
-              openView({ kind: 'chat' })
-              void executeExtensionCommand(commandName)
-            }}
+            onRunCommand={handleRunCommand}
           />
         </div>
       </div>

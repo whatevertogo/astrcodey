@@ -42,21 +42,8 @@ pub(super) async fn invoke(
     )
 }
 
-fn validate_extension_id(extension_id: &str) -> Result<(), ErrorPayload> {
-    if extension_id.is_empty()
-        || matches!(extension_id, "." | "..")
-        || extension_id.contains(['/', '\\', '\0'])
-    {
-        return Err(ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            "invalid extension_id for storage scope",
-        ));
-    }
-    Ok(())
-}
-
-fn kv_root(global_store_dir: Option<&Path>, extension_id: &str) -> Result<PathBuf, ErrorPayload> {
-    validate_extension_id(extension_id)?;
+fn kv_root(global_store_dir: Option<&Path>, ctx: &InvokeContext) -> Result<PathBuf, ErrorPayload> {
+    let extension_id = ctx.require_extension_id()?;
     let base = global_store_dir
         .ok_or_else(|| backend_unavailable("global_store_dir backend is not configured"))?;
     Ok(extension_data_dir(base, extension_id).join("kv"))
@@ -64,14 +51,14 @@ fn kv_root(global_store_dir: Option<&Path>, extension_id: &str) -> Result<PathBu
 
 fn key_path(
     global_store_dir: Option<&Path>,
-    extension_id: &str,
+    ctx: &InvokeContext,
     key: &str,
 ) -> Result<PathBuf, ErrorPayload> {
     // Re-validate at the filesystem boundary before any read/write/delete; wire deserializers
     // cannot be the sole guard against corrupt/legacy callers.
     validate_storage_key(key)
         .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
-    Ok(kv_root(global_store_dir, extension_id)?.join(format!("{key}.json")))
+    Ok(kv_root(global_store_dir, ctx)?.join(format!("{key}.json")))
 }
 
 async fn get_value(
@@ -81,7 +68,7 @@ async fn get_value(
     write_gates: &SessionStateWriteGates,
 ) -> Result<HostStorageGetOutput, ErrorPayload> {
     let key = request.key;
-    let path = key_path(global_store_dir, &ctx.extension_id, &key)?;
+    let path = key_path(global_store_dir, ctx, &key)?;
     let value = read_gated_bounded_bytes(
         &path,
         HOST_STORAGE_VALUE_MAX_BYTES,
@@ -119,7 +106,7 @@ async fn set_value(
             format!("storage value exceeds {HOST_STORAGE_VALUE_MAX_BYTES} bytes"),
         ));
     }
-    let path = key_path(global_store_dir, &ctx.extension_id, &request.key)?;
+    let path = key_path(global_store_dir, ctx, &request.key)?;
     write_gated_atomic(
         &path,
         serialized,
@@ -137,7 +124,7 @@ async fn delete_value(
     global_store_dir: Option<&Path>,
     write_gates: &SessionStateWriteGates,
 ) -> Result<HostStorageDeleteOutput, ErrorPayload> {
-    let path = key_path(global_store_dir, &ctx.extension_id, &request.key)?;
+    let path = key_path(global_store_dir, ctx, &request.key)?;
     let guard = write_gates.lock(&path).await;
     let deleted =
         run_blocking_io_to_completion(ctx.tasks.as_ref(), "plugin-storage-delete", move || {
@@ -165,7 +152,7 @@ async fn list_keys(
             "storage prefix must not contain path separators or NUL bytes",
         ));
     }
-    let kv_dir = kv_root(global_store_dir, &ctx.extension_id)?;
+    let kv_dir = kv_root(global_store_dir, ctx)?;
     let prefix = request.prefix;
     let keys = run_blocking_io(move || {
         let entries = match std::fs::read_dir(&kv_dir) {

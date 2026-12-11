@@ -27,13 +27,14 @@ use tokio::{
 // Re-export for use in lib.rs
 pub(crate) use self::error::McpPoolError;
 use crate::{
-    config::McpServerConfig,
+    config::{McpServerConfig, McpServerTransport},
     http_client::HttpPooledClient,
     protocol::{self, CallToolResult, JsonRpcResponse, McpTool},
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const STDERR_TAIL_BYTES: usize = 8192;
+const STDOUT_CHANNEL_CAPACITY: usize = 64;
 
 mod error {
     #[derive(Debug, thiserror::Error)]
@@ -91,8 +92,6 @@ mod error {
             url: String,
             body: String,
         },
-        #[error("MCP server '{server}' not found in pool")]
-        ServerNotFound { server: String },
         #[error("a pooled MCP stdio server process is no longer running")]
         UnhealthyProcess,
     }
@@ -104,31 +103,17 @@ mod error {
 /// run in parallel.
 pub(crate) struct McpProcessPool {
     pool: AsyncMutex<HashMap<ServerId, Arc<PooledClient>>>,
+    init_locks: AsyncMutex<HashMap<ServerId, Arc<AsyncMutex<()>>>>,
     timeout: Duration,
 }
 
-/// Unique identifier for a server config (transport + connection params).
+/// Structural identifier for a server config (transport + connection params).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ServerId(String);
+struct ServerId(McpServerTransport);
 
 impl ServerId {
     fn from_config(server: &McpServerConfig) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        server.transport.hash(&mut hasher);
-        match server.transport {
-            crate::config::McpTransport::Stdio => {
-                server.command.hash(&mut hasher);
-                server.args.hash(&mut hasher);
-                server.env.hash(&mut hasher);
-                server.cwd.hash(&mut hasher);
-            },
-            crate::config::McpTransport::Http => {
-                server.url.hash(&mut hasher);
-                server.headers.hash(&mut hasher);
-            },
-        }
-        Self(format!("{:x}", hasher.finish()))
+        Self(server.transport.clone())
     }
 }
 
@@ -142,7 +127,7 @@ struct StdioPooledClient {
     /// Child process handle. Wrapped in Option so shutdown can take it.
     child: std::sync::Mutex<Option<Child>>,
     stdin: AsyncMutex<Option<tokio::process::ChildStdin>>,
-    responses: AsyncMutex<mpsc::UnboundedReceiver<Result<JsonRpcResponse, McpPoolError>>>,
+    responses: AsyncMutex<mpsc::Receiver<Result<JsonRpcResponse, McpPoolError>>>,
     request_lock: AsyncMutex<()>,
     next_id: AtomicU64,
     timeout: Duration,
@@ -170,6 +155,7 @@ impl McpProcessPool {
     pub(crate) fn new(timeout: Duration) -> Self {
         Self {
             pool: AsyncMutex::new(HashMap::new()),
+            init_locks: AsyncMutex::new(HashMap::new()),
             timeout,
         }
     }
@@ -245,13 +231,7 @@ impl McpProcessPool {
         &self,
         server: &McpServerConfig,
     ) -> Result<(ServerId, Arc<PooledClient>), McpPoolError> {
-        self.ensure_pooled(server).await?;
-        let id = ServerId::from_config(server);
-        let entry = self.pool.lock().await.get(&id).cloned();
-        let entry = entry.ok_or_else(|| McpPoolError::ServerNotFound {
-            server: server.name.clone(),
-        })?;
-        Ok((id, entry))
+        self.ensure_pooled(server).await
     }
 
     /// Probe initialized MCP connections without silently respawning them.
@@ -277,6 +257,7 @@ impl McpProcessPool {
             let mut pool = self.pool.lock().await;
             pool.drain().map(|(_, entry)| entry).collect::<Vec<_>>()
         };
+        self.init_locks.lock().await.clear();
         shutdown_all(entries).await;
     }
 
@@ -298,6 +279,10 @@ impl McpProcessPool {
                 .filter_map(|id| pool.remove(&id))
                 .collect::<Vec<_>>()
         };
+        self.init_locks
+            .lock()
+            .await
+            .retain(|id, _| active.contains(id));
         shutdown_all(stale).await;
     }
 
@@ -315,19 +300,38 @@ impl McpProcessPool {
     }
 
     /// Ensure a server has a live pooled client. If the current one is dead,
-    /// respawn and reinitialize.
-    async fn ensure_pooled(&self, server: &McpServerConfig) -> Result<(), McpPoolError> {
+    /// respawn and reinitialize with per-server deduplication.
+    async fn ensure_pooled(
+        &self,
+        server: &McpServerConfig,
+    ) -> Result<(ServerId, Arc<PooledClient>), McpPoolError> {
         let id = ServerId::from_config(server);
+        if let Some(entry) = self.live_entry(&id).await {
+            return Ok((id, entry));
+        }
+
+        let init_lock = {
+            let mut locks = self.init_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let _init = init_lock.lock().await;
+
         let removed = {
             let mut pool = self.pool.lock().await;
             match pool.get(&id) {
                 Some(entry) => match entry.as_ref() {
-                    PooledClient::Stdio(client) if client_healthy(client) => return Ok(()),
+                    PooledClient::Stdio(client) if client_healthy(client) => {
+                        return Ok((id, Arc::clone(entry)));
+                    },
                     PooledClient::Stdio(_) => pool.remove(&id),
                     PooledClient::Http(_) => {
                         // HTTP health is validated by requests; session-expired responses
                         // evict the entry and force a fresh initialize on retry.
-                        return Ok(());
+                        return Ok((id, Arc::clone(entry)));
                     },
                 },
                 None => None,
@@ -337,30 +341,44 @@ impl McpProcessPool {
             shutdown_pooled(removed).await;
         }
 
-        let candidate = match server.transport {
-            crate::config::McpTransport::Stdio => {
-                let client = spawn_stdio(server, self.timeout).await?;
+        let candidate = match &server.transport {
+            McpServerTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                let client = spawn_stdio(
+                    &server.name,
+                    command,
+                    args,
+                    env,
+                    cwd.as_deref(),
+                    self.timeout,
+                )
+                .await?;
                 Arc::new(PooledClient::Stdio(Box::new(client)))
             },
-            crate::config::McpTransport::Http => {
-                let client = HttpPooledClient::initialize(server, self.timeout).await?;
+            McpServerTransport::Http { url, headers } => {
+                let client = HttpPooledClient::initialize(url, headers, self.timeout).await?;
                 Arc::new(PooledClient::Http(Box::new(client)))
             },
         };
-        let discarded = {
-            let mut pool = self.pool.lock().await;
-            match pool.entry(id) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(candidate);
-                    None
-                },
-                std::collections::hash_map::Entry::Occupied(_) => Some(candidate),
-            }
-        };
-        if let Some(discarded) = discarded {
-            shutdown_pooled(discarded).await;
+        self.pool
+            .lock()
+            .await
+            .insert(id.clone(), Arc::clone(&candidate));
+        Ok((id, candidate))
+    }
+
+    async fn live_entry(&self, id: &ServerId) -> Option<Arc<PooledClient>> {
+        let pool = self.pool.lock().await;
+        let entry = pool.get(id)?;
+        match entry.as_ref() {
+            PooledClient::Stdio(client) if client_healthy(client) => Some(Arc::clone(entry)),
+            PooledClient::Stdio(_) => None,
+            PooledClient::Http(_) => Some(Arc::clone(entry)),
         }
-        Ok(())
     }
 }
 
@@ -490,19 +508,23 @@ async fn shutdown_all(clients: Vec<Arc<PooledClient>>) {
 // ─── Stdio client ────────────────────────────────────────────────────────
 
 async fn spawn_stdio(
-    server: &McpServerConfig,
+    server_name: &str,
+    command_bin: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    cwd: Option<&std::path::Path>,
     timeout: Duration,
 ) -> Result<StdioPooledClient, McpPoolError> {
-    let mut command = Command::new(&server.command);
+    let mut command = Command::new(command_bin);
     command
-        .args(&server.args)
-        .envs(&server.env)
+        .args(args)
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     hide_command_window(&mut command);
-    if let Some(cwd) = &server.cwd {
+    if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
 
@@ -518,14 +540,14 @@ async fn spawn_stdio(
     }
 
     let mut child = command.spawn().map_err(|source| McpPoolError::Spawn {
-        server: server.name.clone(),
+        server: server_name.to_owned(),
         source,
     })?;
-    let stdin = take_pipe(child.stdin.take(), &server.name, "stdin")?;
-    let stdout = take_pipe(child.stdout.take(), &server.name, "stdout")?;
-    let stderr = take_pipe(child.stderr.take(), &server.name, "stderr")?;
+    let stdin = take_pipe(child.stdin.take(), server_name, "stdin")?;
+    let stdout = take_pipe(child.stdout.take(), server_name, "stdout")?;
+    let stderr = take_pipe(child.stderr.take(), server_name, "stderr")?;
 
-    let (tx, responses) = mpsc::unbounded_channel();
+    let (tx, responses) = mpsc::channel(STDOUT_CHANNEL_CAPACITY);
     let stdout_task = tokio::spawn(read_stdout(stdout, tx));
     let stderr_buffer = Arc::new(AsyncMutex::new(TailBuffer::new(STDERR_TAIL_BYTES)));
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_buffer)));
@@ -588,8 +610,9 @@ async fn send_stdio(client: &StdioPooledClient, message: Value) -> Result<(), Mc
 
 async fn read_result_stdio(client: &StdioPooledClient, id: u64) -> Result<Value, McpPoolError> {
     let mut responses = client.responses.lock().await;
+    let deadline = tokio::time::Instant::now() + client.timeout;
     loop {
-        let received = tokio::time::timeout(client.timeout, responses.recv()).await;
+        let received = tokio::time::timeout_at(deadline, responses.recv()).await;
         let received = match received {
             Ok(r) => r,
             Err(_) => {
@@ -637,7 +660,7 @@ async fn stderr_tail_stdio(client: &StdioPooledClient) -> String {
 
 async fn read_stdout(
     stdout: tokio::process::ChildStdout,
-    tx: mpsc::UnboundedSender<Result<JsonRpcResponse, McpPoolError>>,
+    tx: mpsc::Sender<Result<JsonRpcResponse, McpPoolError>>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
     loop {
@@ -649,13 +672,13 @@ async fn read_stdout(
                         source,
                     }
                 });
-                if tx.send(parsed).is_err() {
+                if tx.send(parsed).await.is_err() {
                     return;
                 }
             },
             Ok(None) => return,
             Err(error) => {
-                let _ = tx.send(Err(McpPoolError::Stdout(error)));
+                let _ = tx.send(Err(McpPoolError::Stdout(error))).await;
                 return;
             },
         }
@@ -733,7 +756,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::McpTransport;
+    use crate::config::McpServerTransport;
 
     #[tokio::test]
     async fn concurrent_workspace_refreshes_share_one_initialization_attempt() {
@@ -864,11 +887,11 @@ mod tests {
         let server = TestHttpServer::start(vec![
             TestResponse::initialize("session-1"),
             TestResponse::accepted(),
-            TestResponse::tool_list(),
-            TestResponse::tool_list(),
+            TestResponse::tool_list(2),
+            TestResponse::tool_list(3),
             TestResponse::json(json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": 4,
                 "result": {
                     "content": [{"type": "text", "text": "called"}],
                     "isError": false
@@ -912,7 +935,7 @@ mod tests {
             TestResponse::status(reqwest::StatusCode::NOT_FOUND, "expired"),
             TestResponse::initialize("session-2"),
             TestResponse::accepted(),
-            TestResponse::tool_list(),
+            TestResponse::tool_list(2),
         ])
         .await;
         let config = http_server_config(&server);
@@ -1013,13 +1036,10 @@ mod tests {
     fn http_server_config(server: &TestHttpServer) -> McpServerConfig {
         McpServerConfig {
             name: "http-fake".into(),
-            transport: McpTransport::Http,
-            command: String::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: None,
-            url: Some(server.url()),
-            headers: BTreeMap::new(),
+            transport: McpServerTransport::Http {
+                url: server.url(),
+                headers: BTreeMap::new(),
+            },
         }
     }
 
@@ -1045,10 +1065,10 @@ mod tests {
             .header("Mcp-Session-Id", session_id)
         }
 
-        fn tool_list() -> Self {
+        fn tool_list(id: u64) -> Self {
             Self::json(json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": id,
                 "result": {"tools": [{"name": "echo"}]}
             }))
         }
@@ -1154,13 +1174,12 @@ mod tests {
         FakeStdioServer {
             config: McpServerConfig {
                 name: "fake".into(),
-                transport: McpTransport::Stdio,
-                command: exe.to_string_lossy().to_string(),
-                args: Vec::new(),
-                env,
-                cwd: None,
-                url: None,
-                headers: BTreeMap::new(),
+                transport: McpServerTransport::Stdio {
+                    command: exe.to_string_lossy().to_string(),
+                    args: Vec::new(),
+                    env,
+                    cwd: None,
+                },
             },
             marker,
             _temp: temp,

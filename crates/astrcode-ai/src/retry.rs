@@ -62,7 +62,11 @@ impl RetryPolicy {
         let jitter = base / 4;
         let span = jitter.saturating_mul(2);
         let offset = random_jitter(span);
-        Duration::from_millis(base.saturating_sub(jitter).saturating_add(offset))
+        let jittered = base
+            .saturating_sub(jitter)
+            .saturating_add(offset)
+            .min(self.max_delay_ms);
+        Duration::from_millis(jittered)
     }
 
     /// 计算 HTTP 重试退避：尊重 `Retry-After`（受 `max_delay_ms` 封顶），并与指数退避取较大值。
@@ -99,8 +103,10 @@ mod tests {
             max_delay_ms: 2_000,
             max_transport_retries: 0,
         };
-        assert!(policy.delay(5).as_millis() <= 2_500);
-        assert!(policy.delay(100).as_millis() <= 2_500);
+        for _ in 0..100 {
+            assert!(policy.delay(5).as_millis() <= policy.max_delay_ms as u128);
+            assert!(policy.delay(100).as_millis() <= policy.max_delay_ms as u128);
+        }
     }
 
     #[test]

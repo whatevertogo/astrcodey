@@ -178,7 +178,10 @@ impl ChannelStatusTracker {
                     cfg.qq.ws_path
                 ),
             ),
-            QqTransportMode::ForwardWs => ("forwardWs", cfg.qq.ws_url.clone().unwrap_or_default()),
+            QqTransportMode::ForwardWs => (
+                "forwardWs",
+                sanitize_url_for_display(cfg.qq.ws_url.as_deref().unwrap_or_default()),
+            ),
         };
         let (official_mode, official_endpoint) = match cfg.qq_official.mode {
             QqOfficialTransportMode::Webhook => (
@@ -462,6 +465,107 @@ pub(crate) fn sanitize_secret(text: &str, secret: &str) -> String {
         return text.to_owned();
     }
     text.replace(trimmed, "***")
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "key",
+        "auth",
+        "pass",
+        "pwd",
+        "sig",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Scrub userinfo credentials and sensitive query parameters from a URL for safe logging/display.
+///
+/// URLs without userinfo or sensitive query parameters are returned unchanged.
+pub(crate) fn sanitize_url_for_display(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        // Fallback for malformed URLs: drop query/fragment and mask any userinfo prefix.
+        let without_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if let Some((scheme_and_sep, rest)) = without_qf.split_once("://")
+            && let Some((_, host_part)) = rest.split_once('@')
+        {
+            return format!("{scheme_and_sep}://***@{host_part}");
+        }
+        return without_qf.to_owned();
+    };
+
+    let mut modified = false;
+    if !parsed.username().is_empty() {
+        let _ = parsed.set_username("redacted");
+        modified = true;
+    }
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("redacted"));
+        modified = true;
+    }
+
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if pairs
+        .iter()
+        .any(|(k, v)| !v.is_empty() && is_sensitive_query_key(k))
+    {
+        modified = true;
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            if !v.is_empty() && is_sensitive_query_key(&k) {
+                serializer.append_pair(&k, "redacted");
+            } else {
+                serializer.append_pair(&k, &v);
+            }
+        }
+        let encoded = serializer.finish();
+        parsed.set_query(Some(&encoded));
+    }
+
+    if modified {
+        parsed.into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Scrub explicit secrets plus any credentials embedded in `raw_url` from a diagnostic message.
+pub(crate) fn sanitize_url_and_secrets(
+    text: &str,
+    raw_url: &str,
+    extra_secrets: &[&str],
+) -> String {
+    let mut scrubbed = text.to_owned();
+    let trimmed_url = raw_url.trim();
+    let safe_url = sanitize_url_for_display(trimmed_url);
+    if !trimmed_url.is_empty() && safe_url != trimmed_url {
+        scrubbed = scrubbed.replace(trimmed_url, &safe_url);
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed_url) {
+        if let Some(password) = parsed.password().filter(|p| !p.is_empty()) {
+            scrubbed = sanitize_secret(&scrubbed, password);
+        }
+        for (key, value) in parsed.query_pairs() {
+            if !value.is_empty() && is_sensitive_query_key(&key) {
+                scrubbed = sanitize_secret(&scrubbed, &value);
+            }
+        }
+    }
+    for secret in extra_secrets {
+        scrubbed = sanitize_secret(&scrubbed, secret);
+    }
+    scrubbed
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {

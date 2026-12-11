@@ -10,7 +10,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     common::{
-        ConnectionSnapshot, HttpPostRequest, append_comma_header, build_client, spawn_stream_task,
+        ConnectionSnapshot, HttpPostRequest, append_comma_header, build_client, ensure_header,
+        spawn_stream_task,
     },
     strict_tools::{StrictToolProvider, prepare_strict_tools},
     wire::anthropic as anthropic_wire,
@@ -40,12 +41,24 @@ fn resolve_deferred_tools_support(base_url: &str, model_id: &str) -> AnthropicDe
     }
 }
 
+fn parse_major_version(part: &str) -> Option<u32> {
+    let digits = part.strip_prefix(['v', 'V']).unwrap_or(part);
+    parse_short_version_number(digits)
+}
+
+fn parse_short_version_number(part: &str) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok().filter(|n| *n < 100)
+}
+
 fn is_claude_4_5_or_newer(model_id: &str) -> bool {
     let mut parts = model_id.split(['-', '.', '_', '/', ':']);
     if !parts.any(|part| part.eq_ignore_ascii_case("claude")) {
         return false;
     }
-    let Some(major) = parts.find_map(|part| part.parse::<u32>().ok()) else {
+    let Some(major) = parts.find_map(parse_major_version) else {
         return false;
     };
     if major > 4 {
@@ -57,8 +70,7 @@ fn is_claude_4_5_or_newer(model_id: &str) -> bool {
     // 跳过 8 位日期后缀（如 `claude-sonnet-4-20250514`），只把两位以内数字视作次版本号。
     let minor = parts
         .next()
-        .and_then(|part| part.parse::<u32>().ok())
-        .filter(|n| *n < 100)
+        .and_then(parse_short_version_number)
         .unwrap_or(0);
     minor >= 5
 }
@@ -81,7 +93,6 @@ pub(crate) struct AnthropicProvider {
     endpoint: String,
     count_tokens_endpoint: String,
     base_snapshot: ConnectionSnapshot,
-    count_snapshot: ConnectionSnapshot,
     deferred_tools_support: AnthropicDeferredToolsSupport,
 }
 
@@ -95,10 +106,9 @@ impl AnthropicProvider {
         let client = build_client(&config)?;
         let endpoint = anthropic_wire::endpoint_url(&config.base_url);
         let count_tokens_endpoint = anthropic_wire::count_tokens_endpoint(&config.base_url);
-        let base_snapshot = ConnectionSnapshot::from_config(&config);
-        let mut count_snapshot = base_snapshot.clone();
-        crate::common::ensure_header(
-            &mut count_snapshot.headers,
+        let mut base_snapshot = ConnectionSnapshot::from_config(&config);
+        ensure_header(
+            &mut base_snapshot.headers,
             "anthropic-version",
             anthropic_wire::body::ANTHROPIC_API_VERSION,
         );
@@ -114,7 +124,6 @@ impl AnthropicProvider {
             endpoint,
             count_tokens_endpoint,
             base_snapshot,
-            count_snapshot,
             deferred_tools_support,
         })
     }
@@ -244,7 +253,7 @@ impl LlmProvider for AnthropicProvider {
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
-        let snapshot = self.count_snapshot.clone();
+        let snapshot = self.base_snapshot.clone();
         let value = HttpPostRequest {
             client: self.client.clone(),
             endpoint: self.count_tokens_endpoint.clone(),
@@ -457,6 +466,36 @@ mod tests {
                 AnthropicDeferredToolsSupport::Unsupported,
             ),
             (
+                "https://api.anthropic.com/v1",
+                "claude-v3-5",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-v3-7",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-v3-5",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-v4-5",
+                AnthropicDeferredToolsSupport::AnthropicBeta,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-4-v5",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-20250514",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
                 "https://api.deepseek.com/anthropic",
                 "deepseek-flash",
                 AnthropicDeferredToolsSupport::Native,
@@ -539,5 +578,42 @@ mod tests {
         let serialized_tools = parsed["tools"].as_array().unwrap();
         assert_eq!(serialized_tools.len(), 1);
         assert!(serialized_tools[0].get("defer_loading").is_none());
+    }
+
+    #[test]
+    fn base_snapshot_includes_anthropic_version_once_and_respects_custom_override() {
+        let default_provider = AnthropicProvider::new(
+            LlmClientConfig::default(),
+            "claude-opus-4-6".into(),
+            4096,
+            200_000,
+        )
+        .unwrap();
+        let default_versions: Vec<_> = default_provider
+            .base_snapshot
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+            .collect();
+        assert_eq!(default_versions.len(), 1);
+        assert_eq!(
+            default_versions[0].1,
+            anthropic_wire::body::ANTHROPIC_API_VERSION
+        );
+
+        let mut custom_cfg = LlmClientConfig::default();
+        custom_cfg
+            .extra_headers
+            .insert("Anthropic-Version".into(), "2024-01-01".into());
+        let custom_provider =
+            AnthropicProvider::new(custom_cfg, "claude-opus-4-6".into(), 4096, 200_000).unwrap();
+        let custom_versions: Vec<_> = custom_provider
+            .base_snapshot
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+            .collect();
+        assert_eq!(custom_versions.len(), 1);
+        assert_eq!(custom_versions[0].1, "2024-01-01");
     }
 }

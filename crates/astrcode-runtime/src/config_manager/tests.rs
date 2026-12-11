@@ -301,6 +301,19 @@ async fn cancelled_config_request_is_owned_through_publication_and_shutdown() {
             json!({ "shellTimeoutSecs": 180 }),
         )]))
     );
+
+    let post_drain: Result<(), ConfigUpdateError<()>> = manager
+        .update_and_save(|candidate| {
+            candidate.runtime.compact_threshold_percent = Some(50.0);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        post_drain,
+        Err(ConfigUpdateError::Transaction(
+            super::ConfigTransactionError::RuntimeStopped
+        ))
+    ));
 }
 
 #[tokio::test]

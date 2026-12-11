@@ -121,18 +121,18 @@ pub(crate) fn render_composer_popup(
         if matches.is_empty() {
             return;
         }
-        let max_visible = matches
-            .len()
-            .min(composer_area.y.saturating_sub(3) as usize);
+        let max_visible = 8usize.min(composer_area.y.saturating_sub(3) as usize);
         if max_visible == 0 {
             return;
         }
         let selected = state.composer.mention_selected.min(matches.len() - 1);
+        let (start, end) = sliding_window(matches.len(), selected, max_visible);
+        let visible_rows = end - start;
         let inner = render_composer_popup_frame(
             frame,
             composer_area,
             composer_area.width.min(68).min(bounds.width),
-            max_visible,
+            visible_rows,
             palette.accent(),
             format!(
                 " @files · query: {} ",
@@ -146,13 +146,12 @@ pub(crate) fn render_composer_popup(
         );
 
         let width = inner.width as usize;
-        let lines: Vec<Line<'static>> = matches
+        let lines: Vec<Line<'static>> = matches[start..end]
             .iter()
-            .take(max_visible)
             .enumerate()
-            .map(|(i, path)| {
+            .map(|(offset, path)| {
                 let clipped = truncate_to_width(path, width.saturating_sub(4));
-                if i == selected {
+                if start + offset == selected {
                     selected_row_line(&clipped, width, palette)
                 } else {
                     Line::from(vec![

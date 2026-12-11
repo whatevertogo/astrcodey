@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
-    io,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -191,12 +190,7 @@ where
         available_operations,
     });
     let driver_result = match driver.run(handler).await {
-        Ok(()) => Ok(()),
-        Err(astrcode_s5r_runtime::PeerError::Frame(FrameError::Io(error)))
-            if error.kind() == io::ErrorKind::UnexpectedEof =>
-        {
-            Ok(())
-        },
+        Ok(()) | Err(astrcode_s5r_runtime::PeerError::Frame(FrameError::Closed)) => Ok(()),
         Err(error) => Err(peer_error_to_payload(error)),
     };
 
@@ -851,6 +845,7 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
         let raw_input = event.get("input").cloned().unwrap_or(event);
         let input: CustomEventDeliveryInput = parse_json("custom event delivery", raw_input)?;
         require_non_empty(&input.session_id, "custom event", "session_id")?;
+        let _ = input.durable;
 
         let call = self.build_scoped_call(api, cancellation, true, false);
         let ctx = custom_event_context(
@@ -875,7 +870,7 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "on", rename_all = "snake_case")]
+#[serde(tag = "on", rename_all = "snake_case", deny_unknown_fields)]
 enum CommandWireEvent {
     Command { input: CommandWireInput },
     CommandComplete { input: CommandCompletionWireInput },
@@ -885,12 +880,22 @@ impl CommandWireEvent {
     fn into_parts(self) -> (CommandWireInput, Option<usize>) {
         match self {
             Self::Command { input } => (input, None),
-            Self::CommandComplete { input } => (input.base, Some(input.cursor)),
+            Self::CommandComplete { input } => (
+                CommandWireInput {
+                    command_name: input.command_name,
+                    argument: input.argument,
+                    working_dir: input.working_dir,
+                    session_id: input.session_id,
+                    model: input.model,
+                },
+                Some(input.cursor),
+            ),
         }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommandWireInput {
     command_name: String,
     argument: String,
@@ -900,13 +905,18 @@ struct CommandWireInput {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommandCompletionWireInput {
-    #[serde(flatten)]
-    base: CommandWireInput,
+    command_name: String,
+    argument: String,
+    working_dir: String,
+    session_id: String,
+    model: ModelSelection,
     cursor: usize,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CustomEventDeliveryInput {
     event_id: String,
     session_id: String,
@@ -921,6 +931,8 @@ struct CustomEventDeliveryInput {
     causation_id: Option<String>,
     #[serde(default)]
     cascade_depth: u8,
+    #[serde(default)]
+    durable: Option<bool>,
     #[serde(default)]
     payload: Value,
 }
@@ -1020,8 +1032,7 @@ mod tests {
     use astrcode_s5r_runtime::{
         HostInitialization, InvocationResponse, Peer as HostPeer, PeerInvokeHandler,
         wire::{
-            FeatureName, PeerInfo,
-            frame::FrameError,
+            BufferedFrameTransport, FeatureName, PeerInfo,
             protocol::{
                 CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING,
                 ErrorPayload,
@@ -1032,61 +1043,19 @@ mod tests {
 
     use super::*;
 
-    struct DuplexTransport {
-        reader: Arc<tokio::sync::Mutex<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
-        writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>>,
-    }
+    type DuplexTransport = BufferedFrameTransport<
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    >;
 
-    impl DuplexTransport {
-        fn pair() -> (Self, Self) {
-            let (left, right) = tokio::io::duplex(64 * 1024);
-            let (lr, lw) = tokio::io::split(left);
-            let (rr, rw) = tokio::io::split(right);
-            (
-                Self {
-                    reader: Arc::new(tokio::sync::Mutex::new(lr)),
-                    writer: Arc::new(tokio::sync::Mutex::new(lw)),
-                },
-                Self {
-                    reader: Arc::new(tokio::sync::Mutex::new(rr)),
-                    writer: Arc::new(tokio::sync::Mutex::new(rw)),
-                },
-            )
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl FrameTransport for DuplexTransport {
-        async fn read_frame(&self) -> Result<Vec<u8>, FrameError> {
-            use tokio::io::AsyncReadExt;
-            let mut header = Vec::new();
-            let mut reader = self.reader.lock().await;
-            loop {
-                let byte = reader.read_u8().await?;
-                if byte == b'\n' {
-                    break;
-                }
-                header.push(byte);
-            }
-            let size = std::str::from_utf8(&header)
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-            let mut payload = vec![0; size];
-            reader.read_exact(&mut payload).await?;
-            Ok(payload)
-        }
-
-        async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError> {
-            use tokio::io::AsyncWriteExt;
-            let mut writer = self.writer.lock().await;
-            writer
-                .write_all(format!("{}\n", payload.len()).as_bytes())
-                .await?;
-            writer.write_all(payload).await?;
-            writer.flush().await?;
-            Ok(())
-        }
+    fn duplex_transport_pair() -> (DuplexTransport, DuplexTransport) {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (lr, lw) = tokio::io::split(left);
+        let (rr, rw) = tokio::io::split(right);
+        (
+            BufferedFrameTransport::from_io(lr, lw),
+            BufferedFrameTransport::from_io(rr, rw),
+        )
     }
 
     #[derive(Default)]
@@ -1235,7 +1204,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_transport_drives_full_sdk_extension_lifecycle_and_handlers() {
-        let (host_transport, worker_transport) = DuplexTransport::pair();
+        let (host_transport, worker_transport) = duplex_transport_pair();
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_task = tokio::spawn(run_transport(
             worker_transport,
@@ -1383,5 +1352,189 @@ mod tests {
         host_driver_task.abort();
         worker_task.await.unwrap().unwrap();
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_transport_reports_mid_frame_truncation_as_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (host_read, host_write) = tokio::io::split(left);
+        let (worker_read, worker_write) = tokio::io::split(right);
+        let raw_host_write = Arc::new(tokio::sync::Mutex::new(host_write));
+
+        struct SharedWriter(Arc<tokio::sync::Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>>);
+
+        impl tokio::io::AsyncWrite for SharedWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let Ok(mut guard) = self.0.try_lock() else {
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                };
+                std::pin::Pin::new(&mut *guard).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let Ok(mut guard) = self.0.try_lock() else {
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                };
+                std::pin::Pin::new(&mut *guard).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let Ok(mut guard) = self.0.try_lock() else {
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                };
+                std::pin::Pin::new(&mut *guard).poll_shutdown(cx)
+            }
+        }
+
+        struct MinimalExt;
+
+        impl Extension for MinimalExt {
+            fn manifest(&self) -> astrcode_extension_sdk::extension::ExtensionManifest {
+                manifest("minimal-ext").version("0.1.0").build()
+            }
+        }
+
+        let worker_transport = BufferedFrameTransport::from_io(worker_read, worker_write);
+        let worker_task = tokio::spawn(run_transport(worker_transport, MinimalExt));
+
+        let host_transport =
+            BufferedFrameTransport::from_io(host_read, SharedWriter(Arc::clone(&raw_host_write)));
+        let host_peer = HostPeer::new(
+            host_transport,
+            PeerInfo {
+                name: "host".into(),
+                version: Some("1".into()),
+            },
+        );
+        let (host_peer, _, _) = host_peer
+            .initialize(HostInitialization::new("init-trunc", "minimal-ext"))
+            .await
+            .unwrap();
+        let host_peer = host_peer.activate("act-trunc", Value::Null).await.unwrap();
+        drop(host_peer);
+
+        // Write a truncated frame header+partial payload and immediately close the stream.
+        {
+            let mut writer = raw_host_write.lock().await;
+            writer.write_all(b"32\n{\"partial\"").await.unwrap();
+            writer.flush().await.unwrap();
+            writer.shutdown().await.unwrap();
+        }
+        drop(raw_host_write);
+
+        let result = worker_task.await.unwrap();
+        assert!(
+            result.is_err(),
+            "mid-frame truncation must fail run_transport instead of exiting cleanly"
+        );
+    }
+
+    #[test]
+    fn command_and_custom_event_wire_inputs_are_strict_and_accept_durable_flag() {
+        let cmd: CommandWireEvent = serde_json::from_value(json!({
+            "on": "command",
+            "input": {
+                "command_name": "hi",
+                "argument": "world",
+                "working_dir": "/ws",
+                "session_id": "s-1",
+                "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" }
+            }
+        }))
+        .unwrap();
+        let (cmd_input, cursor) = cmd.into_parts();
+        assert_eq!(cmd_input.command_name, "hi");
+        assert_eq!(cursor, None);
+
+        let complete: CommandWireEvent = serde_json::from_value(json!({
+            "on": "command_complete",
+            "input": {
+                "command_name": "hi",
+                "argument": "wo",
+                "cursor": 2,
+                "working_dir": "/ws",
+                "session_id": "s-1",
+                "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" }
+            }
+        }))
+        .unwrap();
+        let (complete_input, cursor) = complete.into_parts();
+        assert_eq!(complete_input.argument, "wo");
+        assert_eq!(cursor, Some(2));
+
+        assert!(
+            serde_json::from_value::<CommandWireEvent>(json!({
+                "on": "command",
+                "input": {
+                    "command_name": "hi",
+                    "argument": "world",
+                    "working_dir": "/ws",
+                    "session_id": "s-1",
+                    "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" },
+                    "unexpected": true
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<CommandWireEvent>(json!({
+                "on": "command_complete",
+                "input": {
+                    "command_name": "hi",
+                    "argument": "wo",
+                    "cursor": 2,
+                    "working_dir": "/ws",
+                    "session_id": "s-1",
+                    "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" },
+                    "unexpected": true
+                }
+            }))
+            .is_err()
+        );
+
+        let event: CustomEventDeliveryInput = serde_json::from_value(json!({
+            "event_id": "evt-1",
+            "session_id": "s-1",
+            "turn_id": "t-1",
+            "seq": 42,
+            "source_extension_id": "producer",
+            "event_type": "review.done",
+            "schema_version": 1,
+            "causation_id": null,
+            "cascade_depth": 0,
+            "durable": true,
+            "payload": { "ok": true }
+        }))
+        .unwrap();
+        assert_eq!(event.durable, Some(true));
+        assert_eq!(event.seq, Some(42));
+
+        assert!(
+            serde_json::from_value::<CustomEventDeliveryInput>(json!({
+                "event_id": "evt-1",
+                "session_id": "s-1",
+                "source_extension_id": "producer",
+                "event_type": "review.done",
+                "schema_version": 1,
+                "durable": false,
+                "extra": 123
+            }))
+            .is_err()
+        );
     }
 }

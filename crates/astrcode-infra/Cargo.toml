@@ -9,7 +9,7 @@ description = "Process-level directory primitives and optional logging initializ
 
 [features]
 default = []
-daemon = ["dep:serde", "dep:serde_json"]
+daemon = ["dep:serde", "dep:serde_json", "dep:tracing"]
 daemon-client = ["daemon", "dep:futures-util", "dep:tokio", "dep:tokio-tungstenite"]
 log = [
     "dep:jiff",

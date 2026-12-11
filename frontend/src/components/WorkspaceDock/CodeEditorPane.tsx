@@ -5,6 +5,7 @@ import {
   RangeSetBuilder,
   StateEffect,
   StateField,
+  Transaction,
 } from '@codemirror/state'
 import {
   Decoration,
@@ -140,21 +141,32 @@ export function CodeEditorPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, path, readOnly, doc?.loading, doc?.error, doc?.isBinary])
 
-  // Sync external reloads into existing EditorView without destroying cursor/scroll unnecessarily.
+  const externalRevision = doc?.externalRevision
+  const docLoading = doc?.loading
+  const docIsBinary = doc?.isBinary
+
+  // Sync external reloads into existing EditorView without running on every keystroke.
   useEffect(() => {
     const view = viewRef.current
-    if (!view || !doc || doc.loading || doc.isBinary) return
+    if (!view || docLoading || docIsBinary || externalRevision == null) return
+    const latestDoc = selectSessionFileDoc(
+      useWorkspaceStore.getState(),
+      sessionId,
+      path
+    )
+    if (!latestDoc) return
     const currentText = view.state.doc.toString()
-    if (currentText === doc.content) return
+    if (currentText === latestDoc.content) return
     applyingExternalRef.current = true
     try {
       view.dispatch({
-        changes: { from: 0, to: currentText.length, insert: doc.content },
+        changes: { from: 0, to: currentText.length, insert: latestDoc.content },
+        annotations: Transaction.addToHistory.of(false),
       })
     } finally {
       applyingExternalRef.current = false
     }
-  }, [doc])
+  }, [sessionId, path, externalRevision, docLoading, docIsBinary])
 
   // Scroll to and highlight requested line range (#Lstart-end).
   useEffect(() => {

@@ -179,8 +179,8 @@ impl PendingRegistry {
         answers: HashMap<String, String>,
     ) -> Result<(), ResolveError> {
         let key = PendingKey::new(session_id, call_id);
-        {
-            let state = self.state.lock();
+        let entry = {
+            let mut state = self.state.lock();
             let Some(entry) = state.pending.get(&key) else {
                 return Err(state.missing_error(&key));
             };
@@ -188,8 +188,16 @@ impl PendingRegistry {
                 .question
                 .validate_answers(&answers)
                 .map_err(ResolveError::InvalidAnswers)?;
-        }
-        self.resolve(&key, Resolution::Answered(answers))
+            let Some(entry) = state.pending.remove(&key) else {
+                return Err(state.missing_error(&key));
+            };
+            state
+                .resolved
+                .insert(key.clone(), Arc::clone(&entry.registration));
+            entry
+        };
+        finish_entry(key, entry, Resolution::Answered(answers));
+        Ok(())
     }
 
     pub(crate) fn reject(&self, session_id: &str, call_id: &str) -> Result<(), ResolveError> {
@@ -204,21 +212,35 @@ impl PendingRegistry {
         call_id: &str,
     ) -> Result<(), ResolveError> {
         let key = PendingKey::new(session_id, call_id);
-        let question = {
-            let state = self.state.lock();
+        let (entry, answers) = {
+            let mut state = self.state.lock();
             let Some(entry) = state.pending.get(&key) else {
                 return Err(state.missing_error(&key));
             };
-            entry.question.clone()
+            let Some(answers) = entry.question.auto_recommended_answers() else {
+                return Err(ResolveError::NoRecommended);
+            };
+            let Some(entry) = state.pending.remove(&key) else {
+                return Err(state.missing_error(&key));
+            };
+            state
+                .resolved
+                .insert(key.clone(), Arc::clone(&entry.registration));
+            (entry, answers)
         };
-        let Some(answers) = question.auto_recommended_answers() else {
-            return Err(ResolveError::NoRecommended);
-        };
-        self.resolve(&key, Resolution::AutoAnswered(answers))
+        finish_entry(key, entry, Resolution::AutoAnswered(answers));
+        Ok(())
     }
 
     pub(crate) fn timeout(&self, session_id: &str, call_id: &str) -> Result<(), ResolveError> {
         self.resolve(&PendingKey::new(session_id, call_id), Resolution::TimedOut)
+    }
+
+    pub(crate) fn cancel(&self, session_id: &str, call_id: &str) -> Result<(), ResolveError> {
+        self.resolve(
+            &PendingKey::new(session_id, call_id),
+            Resolution::TurnCancelled,
+        )
     }
 
     pub(crate) fn shutdown_session(&self, session_id: &str) {
@@ -276,24 +298,29 @@ impl PendingRegistry {
         }
     }
 
-    fn resolve_registered(&self, key: &PendingKey, registration: &Arc<()>, resolution: Resolution) {
+    fn cancel_and_forget_registered(&self, key: &PendingKey, registration: &Arc<()>) {
         let entry = {
             let mut state = self.state.lock();
-            let Some(entry) = state.pending.get(key) else {
-                return;
-            };
-            if !Arc::ptr_eq(&entry.registration, registration) {
-                return;
-            }
-            let Some(entry) = state.pending.remove(key) else {
-                return;
-            };
-            state
+            if state
                 .resolved
-                .insert(key.clone(), Arc::clone(&entry.registration));
-            entry
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, registration))
+            {
+                state.resolved.remove(key);
+            }
+            let matches_pending = state
+                .pending
+                .get(key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.registration, registration));
+            if matches_pending {
+                state.pending.remove(key)
+            } else {
+                None
+            }
         };
-        finish_entry(key.clone(), entry, resolution);
+        if let Some(entry) = entry {
+            finish_entry(key.clone(), entry, Resolution::TurnCancelled);
+        }
     }
 
     fn forget_resolved(&self, key: &PendingKey, registration: &Arc<()>) {
@@ -349,7 +376,6 @@ impl Drop for PendingGuard {
             return;
         };
         self.registry
-            .resolve_registered(&key, &self.registration, Resolution::TurnCancelled);
-        self.registry.forget_resolved(&key, &self.registration);
+            .cancel_and_forget_registered(&key, &self.registration);
     }
 }

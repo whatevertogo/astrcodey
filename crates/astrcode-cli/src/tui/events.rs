@@ -20,7 +20,7 @@ use crate::{
     transport::RuntimeStreamEvent,
     tui::{
         commands::{RegisteredKeybinding, SlashCommandSpec},
-        state::{ActiveModal, AppState, ApprovalModal, SessionEntry},
+        state::{AppState, ApprovalModal, SessionEntry},
         transcript::{
             ChildAgentStep, NoticeTone, ToolStatus, extract_diff_data, first_line_preview,
             summarize_tool_call, summarize_tool_result,
@@ -79,11 +79,6 @@ pub(crate) fn apply_command_surface(state: &mut AppState, surface: InteractiveCo
         .commands
         .into_iter()
         .map(|info| SlashCommandSpec {
-            usage: if info.needs_argument {
-                format!("/{} <args>", info.name)
-            } else {
-                format!("/{}", info.name)
-            },
             name: info.name,
             description: info.description,
             needs_argument: info.needs_argument,
@@ -277,13 +272,11 @@ fn apply_session_event(state: &mut AppState, event: &Event) {
                     .transcript
                     .ensure_tool_mut(call_id.as_str(), tool_name, summary.clone());
             card.summary = summary.clone();
-            if let Some(val) = parsed.as_ref() {
-                if tool_name == "upsertSessionPlan"
-                    && let Some(plan) = val.get("content").and_then(Value::as_str)
-                {
-                    card.plan_content = Some(plan.to_string());
-                }
-                card.arguments_preview = format_arguments_preview(val);
+            if let Some(val) = parsed.as_ref()
+                && tool_name == "upsertSessionPlan"
+                && let Some(plan) = val.get("content").and_then(Value::as_str)
+            {
+                card.plan_content = Some(plan.to_string());
             }
             state.status_text = format!("Pending {summary}");
         },
@@ -304,25 +297,19 @@ fn apply_session_event(state: &mut AppState, event: &Event) {
                 .ensure_tool_mut(call_id.as_str(), tool_name, summary);
             card.status = ToolStatus::PendingApproval;
             let arguments_preview = format_arguments_preview(arguments);
-            card.arguments_preview = arguments_preview.clone();
 
-            state.modal = Some(ActiveModal::Approval(ApprovalModal {
+            state.enqueue_approval(ApprovalModal {
                 call_id: call_id.to_string(),
                 tool_name: tool_name.clone(),
                 prompt: prompt.clone(),
                 rule_key: rule_key.clone(),
                 arguments_preview,
                 selected: 0,
-            }));
+            });
             state.status_text = format!("Approval required · {tool_name}");
         },
         EventPayload::Durable(DurableEventPayload::ToolApprovalResolved { call_id, .. }) => {
-            if matches!(
-                &state.modal,
-                Some(ActiveModal::Approval(modal)) if modal.call_id == call_id.as_str()
-            ) {
-                state.modal = None;
-            }
+            state.resolve_approval_modal(call_id.as_str());
             if let Some(card) = state.transcript.tool_mut(call_id.as_str())
                 && card.status == ToolStatus::PendingApproval
             {
@@ -376,7 +363,6 @@ fn apply_session_event(state: &mut AppState, event: &Event) {
             );
 
             card.duration_ms = result.duration_ms;
-            card.presentation = result.presentation();
             card.diff = extract_diff_data(result);
             if let Some(plan) = result.metadata.get("planContent").and_then(Value::as_str)
                 && !plan.trim().is_empty()
@@ -602,7 +588,10 @@ fn apply_session_resumed(state: &mut AppState, session_id: &str, read_model: &Se
     state.set_working_dir(read_model.identity.working_dir.clone());
     state.model_name = read_model.identity.model_id.clone();
     state.is_streaming = false;
+    state.context_used_tokens = 0;
+    state.context_window_tokens = 0;
     state.modal = None;
+    state.pending_approvals.clear();
     state.tool_names.clear();
     state.child_session_map.clear();
     state.transcript.clear();
@@ -680,7 +669,6 @@ fn apply_session_resumed(state: &mut AppState, session_id: &str, read_model: &Se
                 {
                     card.plan_content = Some(plan.to_string());
                 }
-                card.arguments_preview = format_arguments_preview(arguments);
             },
             TranscriptItem::ToolResult {
                 tool_call_id,
@@ -755,7 +743,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::tui::transcript::TranscriptEntry;
+    use crate::tui::{state::ActiveModal, transcript::TranscriptEntry};
 
     fn test_system_prompt() -> PersistedSystemPrompt {
         PersistedSystemPrompt {
@@ -908,11 +896,44 @@ mod tests {
         );
         assert!(matches!(state.modal, Some(ActiveModal::Approval(_))));
 
+        // Second concurrent approval queues behind the first instead of overwriting it.
+        send_durable(
+            &mut state,
+            "s1",
+            DurableEventPayload::ToolApprovalRequested {
+                call_id: "c2".into(),
+                tool_name: "shell".into(),
+                prompt: "Allow running git status?".into(),
+                rule_key: Some("shell:git".into()),
+                source: ApprovalSource::Core,
+                arguments: serde_json::json!({ "command": "git status" }),
+            },
+        );
+        assert!(matches!(
+            &state.modal,
+            Some(ActiveModal::Approval(modal)) if modal.call_id == "c1"
+        ));
+        assert_eq!(state.pending_approvals.len(), 1);
+
         send_durable(
             &mut state,
             "s1",
             DurableEventPayload::ToolApprovalResolved {
                 call_id: "c1".into(),
+                decision: astrcode_core::permission::ApprovalDecision::AllowOnce,
+                detail: None,
+            },
+        );
+        assert!(matches!(
+            &state.modal,
+            Some(ActiveModal::Approval(modal)) if modal.call_id == "c2"
+        ));
+
+        send_durable(
+            &mut state,
+            "s1",
+            DurableEventPayload::ToolApprovalResolved {
+                call_id: "c2".into(),
                 decision: astrcode_core::permission::ApprovalDecision::AllowOnce,
                 detail: None,
             },

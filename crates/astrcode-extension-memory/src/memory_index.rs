@@ -3,15 +3,15 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use jiff::Timestamp;
-use parking_lot::RwLock;
+use jiff::{Timestamp, ZonedDateTime, civil, tz::TimeZone};
+use parking_lot::Mutex;
 
 use crate::{
-    db::{DbResult, MemoryDb, char_prefix},
+    db::{DbResult, MemoryDb, NamespaceSnapshot, char_prefix},
     embedding::cosine_similarity,
     model::{
         GraphEdge, GraphNode, MemoryKind, MemoryRecord, RecallCandidateDebug, RecallItem,
@@ -292,13 +292,13 @@ impl NamespaceIndex {
         namespace: &str,
         active_model_id: Option<&str>,
     ) -> DbResult<Self> {
-        let trust_level = db.namespace_trust(namespace)?;
-        let slot_notes = db.load_recallable_memories(namespace)?;
-        let (nodes, edges) = db.load_active_graph(namespace)?;
-        let vectors = match active_model_id {
-            Some(mid) => db.load_vectors_for_namespace(namespace, mid)?,
-            None => std::collections::BTreeMap::new(),
-        };
+        let NamespaceSnapshot {
+            trust_level,
+            slot_notes,
+            nodes,
+            edges,
+            vectors,
+        } = db.load_namespace_snapshot(namespace, active_model_id)?;
 
         let mut id_to_slot = HashMap::with_capacity(slot_notes.len());
         let mut bm25_postings: HashMap<String, Vec<(u32, u16)>> = HashMap::new();
@@ -479,12 +479,14 @@ impl NamespaceIndex {
             out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             out
         });
+        let kept_slots: HashSet<u32> = ranked.iter().map(|&(slot, _)| slot).collect();
+        match_counts.retain(|slot, _| kept_slots.contains(slot));
         (ranked, unique_count, match_counts)
     }
 
-    fn score_vectors(&self, query_vec: &[f32]) -> (Vec<(u32, f32)>, f32) {
+    fn score_vectors(&self, query_vec: &[f32]) -> Vec<(u32, f32)> {
         if !self.vector_space.is_populated() || query_vec.len() != self.vector_space.dims {
-            return (Vec::new(), 0.0);
+            return Vec::new();
         }
         let mut sims = Vec::with_capacity(self.slot_notes.len());
         for slot in 0..self.slot_notes.len() {
@@ -493,51 +495,59 @@ impl NamespaceIndex {
             }
         }
         sims.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        // Background similarity = median of tail outside Top-3 (or full median for small sets).
-        let bg_sim = if sims.len() <= 3 {
-            sims.last().map(|s| s.1).unwrap_or(0.0)
-        } else {
-            let tail = &sims[3..];
-            tail[tail.len() / 2].1
-        };
-        (sims, bg_sim)
+        sims
     }
 }
 
-/// Lazy-loaded LRU cache of per-namespace in-memory indexes.
+struct CachedNamespaceEntry {
+    index: Arc<NamespaceIndex>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct IndexCacheState {
+    entries: HashMap<String, CachedNamespaceEntry>,
+    model_id: Option<String>,
+    global_gen: u64,
+    ns_gens: HashMap<String, u64>,
+    clock: u64,
+}
+
+/// Lazy-loaded LRU cache of per-namespace in-memory indexes with single-lock generation checks
+/// preventing stale concurrent builds from overwriting newer invalidations or model switches.
+#[derive(Default)]
 pub(crate) struct MultiNamespaceIndexCache {
-    cache: RwLock<HashMap<String, Arc<NamespaceIndex>>>,
-    order: RwLock<VecDeque<String>>,
-    model_id: RwLock<Option<String>>,
-}
-
-impl Default for MultiNamespaceIndexCache {
-    fn default() -> Self {
-        Self {
-            cache: RwLock::new(HashMap::new()),
-            order: RwLock::new(VecDeque::new()),
-            model_id: RwLock::new(None),
-        }
-    }
+    state: Mutex<IndexCacheState>,
 }
 
 impl MultiNamespaceIndexCache {
     pub(crate) fn set_active_model_id(&self, model_id: Option<String>) {
-        let mut cur = self.model_id.write();
-        if *cur != model_id {
-            *cur = model_id;
-            self.cache.write().clear();
-            self.order.write().clear();
+        let mut state = self.state.lock();
+        if state.model_id != model_id {
+            state.model_id = model_id;
+            state.global_gen = state.global_gen.wrapping_add(1);
+            state.entries.clear();
+            state.ns_gens.clear();
         }
     }
 
     pub(crate) fn invalidate(&self, namespace: &str) {
-        self.cache.write().remove(namespace);
+        let mut state = self.state.lock();
+        state.entries.remove(namespace);
+        let generation = state.ns_gens.entry(namespace.to_owned()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        if state.ns_gens.len() > MAX_CACHED_NAMESPACES * 8 {
+            state.global_gen = state.global_gen.wrapping_add(1);
+            let cached_keys: HashSet<String> = state.entries.keys().cloned().collect();
+            state.ns_gens.retain(|k, _| cached_keys.contains(k));
+        }
     }
 
     pub(crate) fn invalidate_all(&self) {
-        self.cache.write().clear();
-        self.order.write().clear();
+        let mut state = self.state.lock();
+        state.global_gen = state.global_gen.wrapping_add(1);
+        state.entries.clear();
+        state.ns_gens.clear();
     }
 
     pub(crate) fn get_or_load(
@@ -545,20 +555,47 @@ impl MultiNamespaceIndexCache {
         db: &MemoryDb,
         namespace: &str,
     ) -> DbResult<Arc<NamespaceIndex>> {
-        if let Some(hit) = self.cache.read().get(namespace).cloned() {
-            return Ok(hit);
-        }
-        let model_id = self.model_id.read().clone();
+        let (observed_global_gen, observed_ns_gen, model_id) = {
+            let mut state = self.state.lock();
+            let next_tick = state.clock.wrapping_add(1);
+            if let Some(entry) = state.entries.get_mut(namespace) {
+                entry.tick = next_tick;
+                let hit = Arc::clone(&entry.index);
+                state.clock = next_tick;
+                return Ok(hit);
+            }
+            let ns_gen = state.ns_gens.get(namespace).copied().unwrap_or(0);
+            (state.global_gen, ns_gen, state.model_id.clone())
+        };
+
         let built = Arc::new(NamespaceIndex::build(db, namespace, model_id.as_deref())?);
-        let mut cache = self.cache.write();
-        let mut order = self.order.write();
-        if cache.len() >= MAX_CACHED_NAMESPACES
-            && let Some(old) = order.pop_front()
+
+        let mut state = self.state.lock();
+        let current_ns_gen = state.ns_gens.get(namespace).copied().unwrap_or(0);
+        if state.global_gen == observed_global_gen
+            && current_ns_gen == observed_ns_gen
+            && state.model_id == model_id
         {
-            cache.remove(&old);
+            if !state.entries.contains_key(namespace)
+                && state.entries.len() >= MAX_CACHED_NAMESPACES
+                && let Some(evict_key) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.tick)
+                    .map(|(k, _)| k.clone())
+            {
+                state.entries.remove(&evict_key);
+            }
+            state.clock = state.clock.wrapping_add(1);
+            let tick = state.clock;
+            state.entries.insert(
+                namespace.to_owned(),
+                CachedNamespaceEntry {
+                    index: Arc::clone(&built),
+                    tick,
+                },
+            );
         }
-        cache.insert(namespace.to_owned(), Arc::clone(&built));
-        order.push_back(namespace.to_owned());
         Ok(built)
     }
 }
@@ -620,12 +657,11 @@ pub(crate) fn execute_recall(
     let temporal_intent = detect_temporal_intent(&cleaned);
     let immediate_cmd = req.mode == RecallMode::Auto && is_immediate_tool_command(&cleaned);
 
-    // Load all requested namespace indexes upfront.
+    // Load all requested namespace indexes upfront; propagate DB/corruption errors.
     let mut ns_indexes = Vec::with_capacity(req.namespaces.len());
     for ns in req.namespaces {
-        if let Ok(idx) = cache.get_or_load(db, ns)
-            && !idx.slot_notes.is_empty()
-        {
+        let idx = cache.get_or_load(db, ns)?;
+        if !idx.slot_notes.is_empty() {
             ns_indexes.push(idx);
         }
     }
@@ -639,24 +675,41 @@ pub(crate) fn execute_recall(
         });
     }
 
-    let now_ts = Timestamp::now();
-    let mut admitted_pool: Vec<ScoredCandidate<'_>> = Vec::new();
-    let mut debug_rows: Vec<RecallCandidateDebug> = Vec::new();
-    let mut max_bg_sim = 0.0_f32;
+    struct NsSignals {
+        bm25_map: HashMap<u32, f32>,
+        idf_cov_map: HashMap<u32, f32>,
+        idf_max_map: HashMap<u32, f32>,
+        cjk2_map: HashMap<u32, f32>,
+        cjk2_query_unique: usize,
+        cjk2_match_counts: HashMap<u32, usize>,
+        vec_ranked: Vec<(u32, f32)>,
+        vec_map: HashMap<u32, f32>,
+        graph_map: HashMap<u32, f32>,
+    }
 
-    for idx in &ns_indexes {
+    // Pass 1: score raw signals per namespace, then compute global cross-namespace maxima and
+    // ranks so a weak lone hit in one namespace never normalizes to 1.0 against strong hits in
+    // another namespace.
+    let mut per_ns = Vec::with_capacity(ns_indexes.len());
+    let mut all_bm25: Vec<((usize, u32), f32)> = Vec::new();
+    let mut all_cjk2: Vec<((usize, u32), f32)> = Vec::new();
+    let mut all_vec: Vec<((usize, u32), f32)> = Vec::new();
+    let mut all_graph: Vec<((usize, u32), f32)> = Vec::new();
+    let mut total_docs = 0usize;
+
+    for (ns_pos, idx) in ns_indexes.iter().enumerate() {
+        total_docs += idx.slot_notes.len();
         let (bm25_map, idf_cov_map, idf_max_map) = idx.score_bm25(&query_tokens);
         let (cjk2_ranked, cjk2_query_unique, cjk2_match_counts) = idx.score_cjk2(&query_bigrams);
         let cjk2_map: HashMap<u32, f32> = cjk2_ranked.iter().copied().collect();
 
-        let (vec_ranked, bg_sim) = match req.query_vector {
+        let vec_ranked = match req.query_vector {
             Some(qv) => idx.score_vectors(qv),
-            None => (Vec::new(), 0.0),
+            None => Vec::new(),
         };
-        max_bg_sim = max_bg_sim.max(bg_sim);
         let vec_map: HashMap<u32, f32> = vec_ranked.iter().copied().collect();
 
-        // Seed slots from top lexical/vector hits for graph backflow attenuation.
+        // Seed slots from top lexical hits for graph backflow attenuation.
         let mut seed_slots = HashSet::new();
         for (&slot, &sc) in &bm25_map {
             if sc > 0.0 {
@@ -668,55 +721,111 @@ pub(crate) fn execute_recall(
         }
         let graph_map = idx.graph.score_query(&query_lower, &seed_slots);
 
-        // Compute normalized ranks for RRF.
-        let bm25_ranks = ranks_from_map(&bm25_map);
-        let cjk2_ranks = ranks_from_slice(&cjk2_ranked);
-        let vec_ranks = ranks_from_slice(&vec_ranked);
-        let graph_ranks = ranks_from_map(&graph_map);
+        for (&slot, &sc) in &bm25_map {
+            all_bm25.push(((ns_pos, slot), sc));
+        }
+        for &(slot, sc) in &cjk2_ranked {
+            all_cjk2.push(((ns_pos, slot), sc));
+        }
+        for &(slot, sim) in &vec_ranked {
+            all_vec.push(((ns_pos, slot), sim));
+        }
+        for (&slot, &sc) in &graph_map {
+            all_graph.push(((ns_pos, slot), sc));
+        }
 
-        let bm25_max = bm25_map.values().copied().fold(0.0_f32, f32::max).max(1e-6);
-        let cjk2_max = cjk2_ranked.first().map(|x| x.1).unwrap_or(0.0).max(1e-6);
-        let graph_max = graph_map
-            .values()
-            .copied()
-            .fold(0.0_f32, f32::max)
-            .max(1e-6);
-        let has_vec = !vec_ranked.is_empty();
+        per_ns.push(NsSignals {
+            bm25_map,
+            idf_cov_map,
+            idf_max_map,
+            cjk2_map,
+            cjk2_query_unique,
+            cjk2_match_counts,
+            vec_ranked,
+            vec_map,
+            graph_map,
+        });
+    }
 
-        // Collect union of candidate slots touched by any signal.
+    let global_bm25_max = all_bm25
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(0.0_f32, f32::max)
+        .max(1e-6);
+    let global_cjk2_max = all_cjk2
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(0.0_f32, f32::max)
+        .max(1e-6);
+    let global_graph_max = all_graph
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(0.0_f32, f32::max)
+        .max(1e-6);
+
+    let bm25_ranks = global_ranks(all_bm25);
+    let cjk2_ranks = global_ranks(all_cjk2);
+    let graph_ranks = global_ranks(all_graph);
+
+    all_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let has_vec = !all_vec.is_empty();
+    let global_bg_sim = if all_vec.len() <= 3 {
+        all_vec.last().map(|x| x.1).unwrap_or(0.0)
+    } else {
+        let tail = &all_vec[3..];
+        tail[tail.len() / 2].1
+    };
+    let vec_ranks: HashMap<(usize, u32), usize> = all_vec
+        .iter()
+        .enumerate()
+        .map(|(rank, &(key, _))| (key, rank + 1))
+        .collect();
+
+    let now_ts = Timestamp::now();
+    let mut admitted_pool: Vec<ScoredCandidate<'_>> = Vec::new();
+    let mut debug_rows: Vec<RecallCandidateDebug> = Vec::new();
+    let multi_doc = total_docs >= 4;
+
+    // Pass 2: normalize and gate every candidate against cross-namespace totals.
+    for (ns_pos, (idx, sig)) in ns_indexes.iter().zip(&per_ns).enumerate() {
         let mut candidate_slots = HashSet::new();
-        candidate_slots.extend(bm25_map.keys().copied());
-        candidate_slots.extend(cjk2_map.keys().copied());
-        candidate_slots.extend(graph_map.keys().copied());
-        for &(slot, sim) in vec_ranked.iter().take(48) {
+        candidate_slots.extend(sig.bm25_map.keys().copied());
+        candidate_slots.extend(sig.cjk2_map.keys().copied());
+        candidate_slots.extend(sig.graph_map.keys().copied());
+        for &(slot, sim) in sig.vec_ranked.iter().take(48) {
             if sim > 0.25 {
                 candidate_slots.insert(slot);
             }
         }
 
         for slot in candidate_slots {
+            let key = (ns_pos, slot);
             let rec = &idx.slot_notes[slot as usize];
-            let bm25_raw = bm25_map.get(&slot).copied().unwrap_or(0.0);
-            let bm25_norm = bm25_raw / bm25_max;
-            let cjk2_raw = cjk2_map.get(&slot).copied().unwrap_or(0.0);
+            let bm25_raw = sig.bm25_map.get(&slot).copied().unwrap_or(0.0);
+            let bm25_norm = bm25_raw / global_bm25_max;
+            let cjk2_raw = sig.cjk2_map.get(&slot).copied().unwrap_or(0.0);
             let cjk2_norm = if cjk2_raw > 0.0 {
-                cjk2_raw / cjk2_max
+                cjk2_raw / global_cjk2_max
             } else {
                 0.0
             };
-            let vec_sim = vec_map.get(&slot).copied().unwrap_or(0.0);
-            let vec_margin = if has_vec { vec_sim - bg_sim } else { 0.0 };
-            let graph_raw = graph_map.get(&slot).copied().unwrap_or(0.0);
+            let vec_sim = sig.vec_map.get(&slot).copied().unwrap_or(0.0);
+            let vec_margin = if has_vec {
+                vec_sim - global_bg_sim
+            } else {
+                0.0
+            };
+            let graph_raw = sig.graph_map.get(&slot).copied().unwrap_or(0.0);
             let graph_norm = if graph_raw > 0.0 {
-                graph_raw / graph_max
+                graph_raw / global_graph_max
             } else {
                 0.0
             };
-            let idf_cov = idf_cov_map.get(&slot).copied().unwrap_or(0.0);
-            let idf_max_ratio = idf_max_map.get(&slot).copied().unwrap_or(0.0);
-            let cjk2_cov = if cjk2_query_unique > 0 {
-                (cjk2_match_counts.get(&slot).copied().unwrap_or(0) as f32)
-                    / (cjk2_query_unique as f32)
+            let idf_cov = sig.idf_cov_map.get(&slot).copied().unwrap_or(0.0);
+            let idf_max_ratio = sig.idf_max_map.get(&slot).copied().unwrap_or(0.0);
+            let cjk2_cov = if cjk2_raw > 0.0 && sig.cjk2_query_unique > 0 {
+                (sig.cjk2_match_counts.get(&slot).copied().unwrap_or(0) as f32)
+                    / (sig.cjk2_query_unique as f32)
             } else {
                 0.0
             };
@@ -732,19 +841,19 @@ pub(crate) fn execute_recall(
                     let w_sum = w_bm25 + w_vec + w_cjk2 + w_graph;
 
                     let mut rrf = 0.0_f32;
-                    if let Some(&r) = bm25_ranks.get(&slot) {
+                    if let Some(&r) = bm25_ranks.get(&key) {
                         rrf += (w_bm25 / w_sum)
                             * (1.0 / (RRF_K + r as f32) * RRF_K * 0.5 + bm25_norm * 0.5);
                     }
-                    if has_vec && let Some(&r) = vec_ranks.get(&slot) {
+                    if has_vec && let Some(&r) = vec_ranks.get(&key) {
                         rrf += (w_vec / w_sum)
                             * (1.0 / (RRF_K + r as f32) * RRF_K * 0.5 + vec_sim.max(0.0) * 0.5);
                     }
-                    if let Some(&r) = cjk2_ranks.get(&slot) {
+                    if let Some(&r) = cjk2_ranks.get(&key) {
                         rrf += (w_cjk2 / w_sum)
                             * (1.0 / (RRF_K + r as f32) * RRF_K * 0.5 + cjk2_norm * 0.5);
                     }
-                    if let Some(&r) = graph_ranks.get(&slot) {
+                    if let Some(&r) = graph_ranks.get(&key) {
                         rrf += (w_graph / w_sum)
                             * (1.0 / (RRF_K + r as f32) * RRF_K * 0.5 + graph_norm * 0.5);
                     }
@@ -802,19 +911,23 @@ pub(crate) fn execute_recall(
                     } else {
                         // Lexical/hybrid path: require meaningful query IDF/CJK coverage so
                         // 1-2 incidental generic words never trigger false injection.
-                        let multi_doc = idx.slot_notes.len() >= 4;
                         let coverage = idf_cov.max(cjk2_cov);
+                        let passes_graph = graph_raw >= GRAPH_ADMISSION_THRESHOLD;
                         let passes_idf = !multi_doc
                             || coverage >= 0.28
                             || (idf_max_ratio >= 0.85 && coverage >= 0.18)
-                            || graph_raw >= GRAPH_ADMISSION_THRESHOLD;
+                            || passes_graph;
                         if !passes_idf {
                             rejected_gate = Some("gate2_low_idf_coverage");
                         } else if has_vec
                             && bm25_raw == 0.0
                             && cjk2_raw == 0.0
+                            && !passes_graph
                             && vec_margin < 0.035
                         {
+                            // Genuine 2-hop graph bridges (`passes_graph`) intentionally lack
+                            // direct lexical/vector overlap and must
+                            // not be vetoed here.
                             rejected_gate = Some("gate3_hybrid_vector_margin");
                         }
                     }
@@ -920,7 +1033,7 @@ pub(crate) fn execute_recall(
     Ok(RecallOutput {
         mode: req.mode,
         items,
-        background_similarity: max_bg_sim,
+        background_similarity: global_bg_sim,
         skipped_reason: None,
         candidates: req.include_debug.then_some(debug_rows),
     })
@@ -984,12 +1097,37 @@ fn matches_any_hard_qualifier(content: &str, qualifiers: &[String]) -> bool {
         .any(|q| query_matches_node_name(&lower, q))
 }
 
+fn parse_temporal_anchor(raw: &str) -> Option<Timestamp> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = trimmed.parse::<Timestamp>() {
+        return Some(ts);
+    }
+    if let Ok(zoned) = trimmed.parse::<ZonedDateTime>() {
+        return Some(zoned.timestamp());
+    }
+    if let Ok(date) = trimmed.parse::<civil::Date>() {
+        let dt = date.at(12, 0, 0, 0);
+        return TimeZone::UTC.to_timestamp(dt).ok();
+    }
+    if let Ok(dt) = trimmed.parse::<civil::DateTime>() {
+        return TimeZone::UTC.to_timestamp(dt).ok();
+    }
+    None
+}
+
 fn compute_temporal_boost(rec: &MemoryRecord, intent: TemporalIntent, now: Timestamp) -> f32 {
     if intent == TemporalIntent::None {
         return 0.0;
     }
-    let anchor = rec.occurred_at.as_deref().unwrap_or(&rec.recorded_at);
-    let Ok(ts) = anchor.parse::<Timestamp>() else {
+    let Some(ts) = rec
+        .occurred_at
+        .as_deref()
+        .and_then(parse_temporal_anchor)
+        .or_else(|| parse_temporal_anchor(&rec.recorded_at))
+    else {
         return 0.0;
     };
     let age_days = ((now.as_second() - ts.as_second()) as f32 / 86_400.0).max(0.0);
@@ -1007,17 +1145,12 @@ fn compute_temporal_boost(rec: &MemoryRecord, intent: TemporalIntent, now: Times
     }
 }
 
-fn ranks_from_map(map: &HashMap<u32, f32>) -> HashMap<u32, usize> {
-    let mut pairs: Vec<(u32, f32)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+fn global_ranks(mut pairs: Vec<((usize, u32), f32)>) -> HashMap<(usize, u32), usize> {
     pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    ranks_from_slice(&pairs)
-}
-
-fn ranks_from_slice(ranked: &[(u32, f32)]) -> HashMap<u32, usize> {
-    ranked
-        .iter()
+    pairs
+        .into_iter()
         .enumerate()
-        .map(|(rank, &(slot, _))| (slot, rank + 1))
+        .map(|(rank, (key, _))| (key, rank + 1))
         .collect()
 }
 
@@ -1174,6 +1307,254 @@ mod tests {
             res_unrelated.items.is_empty(),
             "unrelated query should be gated out, got: {:?}",
             res_unrelated.items
+        );
+    }
+
+    #[test]
+    fn temporal_boost_parses_date_only_occurred_at() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+
+        let recent_id = db
+            .upsert_memory(UpsertMemoryInput {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                kind: MemoryKind::Episodic,
+                domain: MemoryDomain::General,
+                subject_id: OWNER_NAMESPACE.to_owned(),
+                actor_id: None,
+                memory_key: None,
+                content: "去医院做了年度体检".to_owned(),
+                importance: 7,
+                confidence: 1.0,
+                source: MemorySource::Manual,
+                soft_inferred: false,
+                occurred_at: Some("2026-12-09".to_owned()),
+                raw_ref: None,
+                replaces: None,
+                entities: Vec::new(),
+                triples: Vec::new(),
+            })
+            .unwrap()
+            .id;
+        let old_id = db
+            .upsert_memory(UpsertMemoryInput {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                kind: MemoryKind::Episodic,
+                domain: MemoryDomain::General,
+                subject_id: OWNER_NAMESPACE.to_owned(),
+                actor_id: None,
+                memory_key: None,
+                content: "第一次去医院体检".to_owned(),
+                importance: 7,
+                confidence: 1.0,
+                source: MemorySource::Manual,
+                soft_inferred: false,
+                occurred_at: Some("2025-01-01".to_owned()),
+                raw_ref: None,
+                replaces: None,
+                entities: Vec::new(),
+                triples: Vec::new(),
+            })
+            .unwrap()
+            .id;
+
+        let recent = db.get_memory(&recent_id).unwrap().unwrap();
+        let older = db.get_memory(&old_id).unwrap().unwrap();
+        let now: Timestamp = "2026-12-11T12:00:00Z".parse().unwrap();
+
+        let latest_recent = compute_temporal_boost(&recent, TemporalIntent::LatestFirst, now);
+        let latest_older = compute_temporal_boost(&older, TemporalIntent::LatestFirst, now);
+        assert!(
+            latest_recent > 0.15,
+            "date-only YYYY-MM-DD must receive positive LatestFirst boost, got {latest_recent}"
+        );
+        assert!(latest_recent > latest_older);
+
+        assert!(
+            compute_temporal_boost(&recent, TemporalIntent::RecentWindow { days: 14 }, now) > 0.15
+        );
+        assert_eq!(
+            compute_temporal_boost(&older, TemporalIntent::RecentWindow { days: 14 }, now),
+            0.0
+        );
+
+        let earliest_older = compute_temporal_boost(&older, TemporalIntent::EarliestFirst, now);
+        let earliest_recent = compute_temporal_boost(&recent, TemporalIntent::EarliestFirst, now);
+        assert!(earliest_older > earliest_recent);
+    }
+
+    #[test]
+    fn two_hop_graph_bridge_passes_gate3_and_cross_namespace_bm25_uses_global_max() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+
+        let hiker_id = insert_note(
+            &db,
+            "朋友周明远热爱高海拔徒步",
+            vec!["周明远", "徒步"],
+            vec![TripleInput {
+                source: "徒步".into(),
+                relation: "enthusiast".into(),
+                target: "周明远".into(),
+                source_type: Some("entity".into()),
+                target_type: Some("person".into()),
+                confidence: 1.0,
+            }],
+        );
+        let bridge_id = insert_note(
+            &db,
+            "团子是一只金色柯基犬",
+            vec!["周明远", "团子", "柯基"],
+            vec![
+                TripleInput {
+                    source: "周明远".into(),
+                    relation: "owns_pet".into(),
+                    target: "柯基".into(),
+                    source_type: Some("person".into()),
+                    target_type: Some("pet".into()),
+                    confidence: 1.0,
+                },
+                TripleInput {
+                    source: "周明远".into(),
+                    relation: "pet_name".into(),
+                    target: "团子".into(),
+                    source_type: Some("person".into()),
+                    target_type: Some("pet".into()),
+                    confidence: 1.0,
+                },
+            ],
+        );
+        let noise_ids = [
+            insert_note(&db, "代码审查需要补充边界测试", vec!["测试"], Vec::new()),
+            insert_note(&db, "会议室在三楼东侧走廊尽头", vec!["会议室"], Vec::new()),
+            insert_note(&db, "本地缓存目录位于用户主目录", vec!["缓存"], Vec::new()),
+            insert_note(&db, "部署流水线每天凌晨自动执行", vec!["部署"], Vec::new()),
+        ];
+
+        // Populate vectors so Gate 3 (`has_vec`) is active; give `bridge_id` orthogonal vector
+        // (`vec_margin <= 0.0`) so only the 2-hop graph signal can admit it.
+        db.upsert_vector(&hiker_id, "test-vec", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        db.upsert_vector(&bridge_id, "test-vec", &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+        for nid in &noise_ids {
+            db.upsert_vector(nid, "test-vec", &[0.1, 0.0, 0.995, 0.0])
+                .unwrap();
+        }
+
+        let cache = MultiNamespaceIndexCache::default();
+        cache.set_active_model_id(Some("test-vec".to_owned()));
+        let scopes = vec![OWNER_NAMESPACE.to_owned()];
+        let qvec = [1.0_f32, 0.0, 0.0, 0.0];
+        let res = execute_recall(
+            &db,
+            &cache,
+            RecallRequest {
+                namespaces: &scopes,
+                query: "高海拔徒步",
+                query_vector: Some(&qvec),
+                mode: RecallMode::Auto,
+                limit: 5,
+                max_chars: 2000,
+                min_query_chars: 2,
+                min_score: 0.02,
+                cooled_down_ids: &HashSet::new(),
+                include_debug: true,
+            },
+        )
+        .unwrap();
+        let bridge_dbg = res
+            .candidates
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == bridge_id)
+            .expect("2-hop bridge candidate must be scored");
+        assert!(
+            bridge_dbg.signals.graph >= GRAPH_ADMISSION_THRESHOLD,
+            "expected 2-hop graph score >= threshold, got {:?}",
+            bridge_dbg.signals
+        );
+        assert_ne!(
+            bridge_dbg.rejected_gate.as_deref(),
+            Some("gate3_hybrid_vector_margin"),
+            "genuine 2-hop graph bridge must not be vetoed by Gate 3 vector margin"
+        );
+        assert!(bridge_dbg.admitted, "2-hop bridge should be admitted");
+
+        // Cross-namespace global BM25 normalization: a lone weak 1-term hit in a secondary
+        // namespace must NOT be inflated to `bm25 == 1.0` against a strong 4-term hit in owner.
+        db.upsert_memory(UpsertMemoryInput {
+            namespace: OWNER_NAMESPACE.to_owned(),
+            kind: MemoryKind::Semantic,
+            domain: MemoryDomain::ProjectCtx,
+            subject_id: OWNER_NAMESPACE.to_owned(),
+            actor_id: None,
+            memory_key: None,
+            content: "rust sqlite rusqlite wal checkpoint tuning".to_owned(),
+            importance: 8,
+            confidence: 1.0,
+            source: MemorySource::Manual,
+            soft_inferred: false,
+            occurred_at: None,
+            raw_ref: None,
+            replaces: None,
+            entities: Vec::new(),
+            triples: Vec::new(),
+        })
+        .unwrap();
+        let weak_id = db
+            .upsert_memory(UpsertMemoryInput {
+                namespace: "group:secondary".to_owned(),
+                kind: MemoryKind::Semantic,
+                domain: MemoryDomain::General,
+                subject_id: "group:secondary".to_owned(),
+                actor_id: None,
+                memory_key: None,
+                content: "rust notes".to_owned(),
+                importance: 5,
+                confidence: 1.0,
+                source: MemorySource::Manual,
+                soft_inferred: false,
+                occurred_at: None,
+                raw_ref: None,
+                replaces: None,
+                entities: Vec::new(),
+                triples: Vec::new(),
+            })
+            .unwrap()
+            .id;
+
+        let cross_cache = MultiNamespaceIndexCache::default();
+        let cross_scopes = vec![OWNER_NAMESPACE.to_owned(), "group:secondary".to_owned()];
+        let cross = execute_recall(
+            &db,
+            &cross_cache,
+            RecallRequest {
+                namespaces: &cross_scopes,
+                query: "rust sqlite rusqlite wal checkpoint",
+                query_vector: None,
+                mode: RecallMode::Explicit,
+                limit: 5,
+                max_chars: 2000,
+                min_query_chars: 2,
+                min_score: 0.0,
+                cooled_down_ids: &HashSet::new(),
+                include_debug: true,
+            },
+        )
+        .unwrap();
+        let weak_dbg = cross
+            .candidates
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == weak_id)
+            .expect("secondary namespace candidate should be scored");
+        assert!(
+            weak_dbg.signals.bm25 < 0.75,
+            "weak secondary-namespace hit must not inflate to 1.0, got {}",
+            weak_dbg.signals.bm25
         );
     }
 }

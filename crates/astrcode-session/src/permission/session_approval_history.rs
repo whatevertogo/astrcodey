@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use astrcode_core::permission::ApprovalDecision;
+use astrcode_core::permission::{ApprovalDecision, ApprovalMode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -24,8 +24,28 @@ struct ApprovalHistoryFile {
 /// - `record_decision` 写盘失败时不更新内存且返回 `Err`，但保持 `Ready`，避免单次瞬态 I/O
 ///   锁死整个会话。
 pub(crate) struct ApprovalHistoryStore {
-    inner: Mutex<ApprovalHistoryFile>,
+    inner: Mutex<ApprovalHistoryState>,
     persistence: AsyncMutex<ApprovalHistoryPersistence>,
+}
+
+enum ApprovalHistoryState {
+    Uninitialized,
+    Ready(ApprovalHistoryFile),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalMemoryLookup {
+    AllowedAlways,
+    DeniedAlways,
+    NotRemembered,
+    Uninitialized,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequirementMemoryDecision {
+    Allow,
+    Deny { reason: String },
+    Ask,
 }
 
 enum ApprovalHistoryPersistence {
@@ -69,13 +89,25 @@ impl ApprovalHistoryError {
 impl Default for ApprovalHistoryStore {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(ApprovalHistoryFile::default()),
+            inner: Mutex::new(ApprovalHistoryState::Uninitialized),
             persistence: AsyncMutex::new(ApprovalHistoryPersistence::Uninitialized),
         }
     }
 }
 
 impl ApprovalHistoryStore {
+    #[cfg(test)]
+    pub(crate) fn in_memory_ready() -> Self {
+        Self {
+            inner: Mutex::new(ApprovalHistoryState::Ready(ApprovalHistoryFile::default())),
+            persistence: AsyncMutex::new(ApprovalHistoryPersistence::Ready(None)),
+        }
+    }
+
+    pub(crate) fn is_initialized(&self) -> bool {
+        matches!(*self.inner.lock(), ApprovalHistoryState::Ready(_))
+    }
+
     pub(crate) async fn ensure_loaded(
         &self,
         path: Option<&Path>,
@@ -103,17 +135,69 @@ impl ApprovalHistoryStore {
             None => ApprovalHistoryFile::default(),
         };
 
-        *self.inner.lock() = history;
+        *self.inner.lock() = ApprovalHistoryState::Ready(history);
         *persistence = ApprovalHistoryPersistence::Ready(path.map(Path::to_path_buf));
         Ok(())
     }
 
-    pub(crate) fn is_allowed_always(&self, rule_key: &str) -> bool {
-        self.inner.lock().allowed_always.contains(rule_key)
+    pub(crate) fn lookup(&self, rule_key: &str) -> ApprovalMemoryLookup {
+        let guard = self.inner.lock();
+        match &*guard {
+            ApprovalHistoryState::Uninitialized => ApprovalMemoryLookup::Uninitialized,
+            ApprovalHistoryState::Ready(history) => {
+                if history.denied_always.contains(rule_key) {
+                    ApprovalMemoryLookup::DeniedAlways
+                } else if history.allowed_always.contains(rule_key) {
+                    ApprovalMemoryLookup::AllowedAlways
+                } else {
+                    ApprovalMemoryLookup::NotRemembered
+                }
+            },
+        }
     }
 
-    pub(crate) fn is_denied_always(&self, rule_key: &str) -> bool {
-        self.inner.lock().denied_always.contains(rule_key)
+    /// 统一解析单条审批要求：未初始化 fail-closed、`DenyAlways` 优先于 Yolo、
+    /// `AllowAlways` 与 Yolo 仅跳过交互弹窗。
+    pub(crate) fn resolve_requirement(
+        &self,
+        rule_key: Option<&str>,
+        approval_mode: ApprovalMode,
+        rule_scope_label: Option<&str>,
+    ) -> RequirementMemoryDecision {
+        let Some(key) = rule_key else {
+            if !self.is_initialized() {
+                return RequirementMemoryDecision::Deny {
+                    reason: ApprovalHistoryError::uninitialized().to_string(),
+                };
+            }
+            return if approval_mode == ApprovalMode::Yolo {
+                RequirementMemoryDecision::Allow
+            } else {
+                RequirementMemoryDecision::Ask
+            };
+        };
+        match self.lookup(key) {
+            ApprovalMemoryLookup::Uninitialized => RequirementMemoryDecision::Deny {
+                reason: ApprovalHistoryError::uninitialized().to_string(),
+            },
+            ApprovalMemoryLookup::DeniedAlways => {
+                let reason = match rule_scope_label {
+                    Some(scope) => {
+                        format!("Denied by session approval memory for {scope} rule `{key}`")
+                    },
+                    None => format!("Denied by session approval memory ({key})"),
+                };
+                RequirementMemoryDecision::Deny { reason }
+            },
+            ApprovalMemoryLookup::AllowedAlways => RequirementMemoryDecision::Allow,
+            ApprovalMemoryLookup::NotRemembered => {
+                if approval_mode == ApprovalMode::Yolo {
+                    RequirementMemoryDecision::Allow
+                } else {
+                    RequirementMemoryDecision::Ask
+                }
+            },
+        }
     }
 
     pub(crate) async fn record_decision(
@@ -139,12 +223,17 @@ impl ApprovalHistoryStore {
             },
         };
 
-        let mut candidate = self.inner.lock().clone();
+        let mut candidate = match &*self.inner.lock() {
+            ApprovalHistoryState::Ready(history) => history.clone(),
+            ApprovalHistoryState::Uninitialized => {
+                return Err(ApprovalHistoryError::uninitialized());
+            },
+        };
         candidate.record_decision(key, decision);
         if let Some(path) = path.as_deref() {
             persist_history(path, &candidate).await?;
         }
-        *self.inner.lock() = candidate;
+        *self.inner.lock() = ApprovalHistoryState::Ready(candidate);
         Ok(())
     }
 }
@@ -219,7 +308,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("failed to parse"));
-        assert!(!corrupt_store.is_allowed_always("tool:shell"));
+        assert_eq!(
+            corrupt_store.lookup("tool:shell"),
+            ApprovalMemoryLookup::Uninitialized
+        );
+        assert!(matches!(
+            corrupt_store.resolve_requirement(Some("tool:shell"), ApprovalMode::Yolo, None),
+            RequirementMemoryDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            corrupt_store.resolve_requirement(None, ApprovalMode::Yolo, None),
+            RequirementMemoryDecision::Deny { .. }
+        ));
 
         let persisted_path = temp.path().join("persisted.json");
         let persisted_store = ApprovalHistoryStore::default();
@@ -236,7 +336,10 @@ mod tests {
             .ensure_loaded(Some(&persisted_path))
             .await
             .unwrap();
-        assert!(reloaded_store.is_allowed_always("tool:shell"));
+        assert_eq!(
+            reloaded_store.lookup("tool:shell"),
+            ApprovalMemoryLookup::AllowedAlways
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -275,8 +378,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("failed to create directory"));
-        assert!(persistence_store.is_allowed_always("tool:shell"));
-        assert!(!persistence_store.is_denied_always("tool:shell"));
+        assert_eq!(
+            persistence_store.lookup("tool:shell"),
+            ApprovalMemoryLookup::AllowedAlways
+        );
 
         // Once the transient I/O block clears, the store recovers without restarting the session.
         tokio::fs::remove_file(&blocked_parent).await.unwrap();
@@ -287,7 +392,14 @@ mod tests {
             .record_decision(Some("tool:shell"), ApprovalDecision::DenyAlways)
             .await
             .unwrap();
-        assert!(persistence_store.is_denied_always("tool:shell"));
+        assert_eq!(
+            persistence_store.lookup("tool:shell"),
+            ApprovalMemoryLookup::DeniedAlways
+        );
+        assert!(matches!(
+            persistence_store.resolve_requirement(Some("tool:shell"), ApprovalMode::Yolo, None),
+            RequirementMemoryDecision::Deny { .. }
+        ));
 
         let cleanup_parent = temp.path().join("rename-failure");
         tokio::fs::create_dir(&cleanup_parent).await.unwrap();
@@ -303,7 +415,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("failed to replace"));
-        assert!(!cleanup_store.is_allowed_always("tool:shell"));
+        assert_eq!(
+            cleanup_store.lookup("tool:shell"),
+            ApprovalMemoryLookup::NotRemembered
+        );
         let mut entries = tokio::fs::read_dir(&cleanup_parent).await.unwrap();
         assert_eq!(
             entries.next_entry().await.unwrap().unwrap().path(),

@@ -949,4 +949,223 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn host_request_validators_and_serde_enforce_documented_bounds() {
+        use crate::wire::operation::ValidateHostRequest;
+
+        let mut net = HostNetworkRequest::get("https://example.com");
+        assert!(net.validate().is_ok());
+        net.max_bytes = HOST_NETWORK_MAX_BYTES + 1;
+        assert!(net.validate().is_err());
+        net.max_bytes = HOST_NETWORK_MAX_BYTES;
+        net.timeout_ms = 0;
+        assert!(net.validate().is_err());
+        net.timeout_ms = HOST_NETWORK_MAX_TIMEOUT_MS + 1;
+        assert!(net.validate().is_err());
+        for bad_net in [
+            json!({ "url": "https://example.com", "max_bytes": HOST_NETWORK_MAX_BYTES + 1 }),
+            json!({ "url": "https://example.com", "timeout_ms": 0 }),
+            json!({ "url": "https://example.com", "timeout_ms": HOST_NETWORK_MAX_TIMEOUT_MS + 1 }),
+        ] {
+            assert!(
+                serde_json::from_value::<HostNetworkRequest>(bad_net.clone()).is_err(),
+                "accepted invalid network request: {bad_net}"
+            );
+        }
+
+        let mut proc_spawn = HostProcessRequest::new("true");
+        assert!(proc_spawn.validate().is_ok());
+        proc_spawn.timeout_ms = Some(0);
+        assert!(proc_spawn.validate().is_err());
+        proc_spawn.timeout_ms = Some(HOST_PROCESS_MAX_TIMEOUT_MS + 1);
+        assert!(proc_spawn.validate().is_err());
+        proc_spawn.timeout_ms = Some(HOST_PROCESS_MAX_TIMEOUT_MS);
+        assert!(proc_spawn.validate().is_ok());
+        for timeout_ms in [0, HOST_PROCESS_MAX_TIMEOUT_MS + 1] {
+            assert!(
+                serde_json::from_value::<HostProcessRequest>(json!({
+                    "command": "true",
+                    "timeout_ms": timeout_ms
+                }))
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<HostProcessStartRequest>(json!({
+                    "command": "true",
+                    "timeout_ms": timeout_ms
+                }))
+                .is_err()
+            );
+        }
+
+        let mut proc_start = HostProcessStartRequest::new("cat");
+        assert!(proc_start.validate().is_ok());
+        proc_start.timeout_ms = Some(0);
+        assert!(proc_start.validate().is_err());
+        proc_start.timeout_ms = Some(HOST_PROCESS_MAX_TIMEOUT_MS + 1);
+        assert!(proc_start.validate().is_err());
+
+        let proc_read_zero = HostProcessReadRequest {
+            id: "p1".into(),
+            wait_ms: Some(0),
+        };
+        assert!(proc_read_zero.validate().is_ok());
+        let proc_read_over = HostProcessReadRequest {
+            id: "p1".into(),
+            wait_ms: Some(HOST_PROCESS_MAX_WAIT_MS + 1),
+        };
+        assert!(proc_read_over.validate().is_err());
+        assert!(
+            serde_json::from_value::<HostProcessReadRequest>(json!({
+                "id": "p1",
+                "wait_ms": HOST_PROCESS_MAX_WAIT_MS + 1
+            }))
+            .is_err()
+        );
+
+        assert!(
+            serde_json::from_value::<HostSessionSummary>(json!({
+                "session_id": "s1",
+                "parent_session_id": null,
+                "source_extension": null,
+                "working_dir": "/ws",
+                "model_id": "m",
+                "created_at": "2026-08-06T00:00:00Z",
+                "updated_at": "2026-08-06T00:00:00Z",
+                "latest_cursor": "1",
+                "extra": true
+            }))
+            .is_err()
+        );
+
+        assert!(
+            HostConfigureSessionModelRequest::for_model("s1", "p", "m")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            HostConfigureSessionModelRequest::for_preference("s1", "fast")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            HostConfigureSessionModelRequest::inherit_default("s1")
+                .validate()
+                .is_ok()
+        );
+        for invalid_model in [
+            HostConfigureSessionModelRequest {
+                target_session_id: " ".into(),
+                profile_name: None,
+                model_id: None,
+                model_preference: None,
+                inherit_default: true,
+            },
+            HostConfigureSessionModelRequest {
+                target_session_id: "s1".into(),
+                profile_name: Some("p".into()),
+                model_id: Some("m".into()),
+                model_preference: None,
+                inherit_default: true,
+            },
+            HostConfigureSessionModelRequest {
+                target_session_id: "s1".into(),
+                profile_name: Some("p".into()),
+                model_id: None,
+                model_preference: None,
+                inherit_default: false,
+            },
+            HostConfigureSessionModelRequest {
+                target_session_id: "s1".into(),
+                profile_name: Some("p".into()),
+                model_id: Some("m".into()),
+                model_preference: Some("pref".into()),
+                inherit_default: false,
+            },
+            HostConfigureSessionModelRequest {
+                target_session_id: "s1".into(),
+                profile_name: None,
+                model_id: None,
+                model_preference: None,
+                inherit_default: false,
+            },
+        ] {
+            assert!(
+                invalid_model.validate().is_err(),
+                "accepted invalid model request: {invalid_model:?}"
+            );
+        }
+
+        let valid_single_edit = HostWorkspaceEditRequest {
+            path: "a.rs".into(),
+            old_text: Some("old".into()),
+            new_text: Some("new".into()),
+            replace_all: false,
+            edits: Vec::new(),
+        };
+        assert!(valid_single_edit.validate().is_ok());
+        let valid_batch_edit = HostWorkspaceEditRequest {
+            path: "a.rs".into(),
+            old_text: None,
+            new_text: None,
+            replace_all: false,
+            edits: vec![HostWorkspaceTextEdit {
+                old_text: "old".into(),
+                new_text: "new".into(),
+                replace_all: false,
+            }],
+        };
+        assert!(valid_batch_edit.validate().is_ok());
+        for invalid_edit in [
+            HostWorkspaceEditRequest {
+                path: "a.rs".into(),
+                old_text: Some("old".into()),
+                new_text: Some("new".into()),
+                replace_all: false,
+                edits: vec![HostWorkspaceTextEdit {
+                    old_text: "a".into(),
+                    new_text: "b".into(),
+                    replace_all: false,
+                }],
+            },
+            HostWorkspaceEditRequest {
+                path: "a.rs".into(),
+                old_text: Some("old".into()),
+                new_text: None,
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            HostWorkspaceEditRequest {
+                path: "a.rs".into(),
+                old_text: None,
+                new_text: None,
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            HostWorkspaceEditRequest {
+                path: "a.rs".into(),
+                old_text: Some(String::new()),
+                new_text: Some("new".into()),
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            HostWorkspaceEditRequest {
+                path: "a.rs".into(),
+                old_text: None,
+                new_text: None,
+                replace_all: false,
+                edits: vec![HostWorkspaceTextEdit {
+                    old_text: String::new(),
+                    new_text: "b".into(),
+                    replace_all: false,
+                }],
+            },
+        ] {
+            assert!(
+                invalid_edit.validate().is_err(),
+                "accepted invalid workspace edit request: {invalid_edit:?}"
+            );
+        }
+    }
 }

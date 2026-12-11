@@ -34,16 +34,16 @@ impl FetchUrlCache {
 
     pub(crate) fn get(&mut self, url: &str) -> Option<FetchCacheEntry> {
         self.evict_expired();
-        let entry = self.entries.get(url)?;
-        if entry.cached_at.elapsed() > self.ttl {
-            self.remove(url);
-            return None;
-        }
-        Some(entry.clone())
+        self.entries.get(url).cloned()
     }
 
     pub(crate) fn insert(&mut self, url: String, entry: FetchCacheEntry) {
         self.evict_expired();
+        if entry.bytes > self.max_bytes {
+            // Do not evict existing valid entries for a single item that can never fit.
+            self.remove(&url);
+            return;
+        }
         if let Some(previous) = self.entries.remove(&url) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
         }
@@ -104,5 +104,34 @@ mod tests {
             },
         );
         assert!(cache.get("https://example.com").is_none());
+    }
+
+    #[test]
+    fn oversized_entry_does_not_evict_existing_cache_entries() {
+        let mut cache = FetchUrlCache::new(60, 8, 100);
+        cache.insert(
+            "https://example.com/small".into(),
+            FetchCacheEntry {
+                content: "small".into(),
+                final_url: "https://example.com/small".into(),
+                content_type: "text/plain".into(),
+                status_code: 200,
+                bytes: 50,
+                cached_at: Instant::now(),
+            },
+        );
+        cache.insert(
+            "https://example.com/huge".into(),
+            FetchCacheEntry {
+                content: "x".repeat(200),
+                final_url: "https://example.com/huge".into(),
+                content_type: "text/plain".into(),
+                status_code: 200,
+                bytes: 200,
+                cached_at: Instant::now(),
+            },
+        );
+        assert!(cache.get("https://example.com/small").is_some());
+        assert!(cache.get("https://example.com/huge").is_none());
     }
 }

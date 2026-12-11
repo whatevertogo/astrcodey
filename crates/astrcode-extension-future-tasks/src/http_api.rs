@@ -21,9 +21,12 @@ pub(crate) struct FutureTasksHttpHandler {
 #[async_trait::async_trait]
 impl ExtensionHttpHandler for FutureTasksHttpHandler {
     async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
+        if !self.runtime.is_active() {
+            return Ok(runtime_unavailable_response());
+        }
         let req = ctx.request();
         let route_path = ctx.route().path.as_str();
-        match (req.method, route_path) {
+        let result = match (req.method, route_path) {
             (ExtensionHttpMethod::Get, "/overview") => self.handle_overview().await,
             (ExtensionHttpMethod::Get, "/tasks") => self.handle_list_tasks().await,
             (ExtensionHttpMethod::Post, "/tasks") => self.handle_create_task(&ctx).await,
@@ -44,8 +47,20 @@ impl ExtensionHttpHandler for FutureTasksHttpHandler {
                 "unknown future-tasks route: {:?} {}",
                 req.method, req.path
             ))),
+        };
+        match result {
+            Err(ExtensionError::Draining { .. }) => Ok(runtime_unavailable_response()),
+            other => other,
         }
     }
+}
+
+fn runtime_unavailable_response() -> ExtensionHttpResponse {
+    ExtensionHttpResponse::error(
+        503,
+        "future_tasks_not_running",
+        "future tasks runtime is not active",
+    )
 }
 
 impl FutureTasksHttpHandler {
@@ -232,5 +247,35 @@ mod tests {
         let del_res = handler.handle(del_ctx).await.unwrap();
         assert_eq!(del_res.status, 200);
         assert_eq!(del_res.body["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn http_routes_return_503_when_runtime_is_stopped() {
+        let handler = FutureTasksHttpHandler {
+            runtime: Arc::new(FutureTaskRuntime::default()),
+        };
+        let overview_res = handler
+            .handle(build_ctx(
+                ExtensionHttpMethod::Get,
+                "/overview",
+                "/overview",
+                None,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(overview_res.status, 503);
+
+        let runs_res = handler
+            .handle(build_ctx(
+                ExtensionHttpMethod::Get,
+                "/runs",
+                "/runs",
+                None,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(runs_res.status, 503);
     }
 }

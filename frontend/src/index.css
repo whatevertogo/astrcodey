@@ -48,12 +48,6 @@
   --animate-message-enter: fadeSlideUp 320ms cubic-bezier(0.2, 1, 0.32, 1);
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
 :root {
   --app-bg: #f7f3ed;
   --panel-bg: #f8f4ee;
@@ -82,6 +76,20 @@
   --code-border: #e8e8e8;
   --code-label: #737373;
   --code-text: #262626;
+  --editor-selection: rgba(98, 90, 138, 0.2);
+  --diff-added-bg: rgba(21, 128, 61, 0.11);
+  --diff-removed-bg: rgba(220, 38, 38, 0.1);
+  --syntax-keyword: #7c3aed;
+  --syntax-type: #9a5b13;
+  --syntax-function: #1d4ed8;
+  --syntax-string: #15803d;
+  --syntax-number: #c2410c;
+  --syntax-comment: #6b7280;
+  --syntax-property: #0f766e;
+  --syntax-operator: #4b5563;
+  --syntax-meta: #b45309;
+  --syntax-heading: #1f2937;
+  --syntax-link: var(--link);
   --shadow-soft: 0 1px 3px rgba(73, 62, 92, 0.06);
   --shadow-composer-shell: 0 16px 46px rgba(73, 62, 92, 0.08);
   --shadow-focus-accent: 0 0 0 3px rgba(101, 93, 138, 0.08);
@@ -151,6 +159,20 @@
   --code-border: rgba(255, 255, 255, 0.08);
   --code-label: #7a808d;
   --code-text: #d7dce5;
+  --editor-selection: rgba(110, 168, 254, 0.24);
+  --diff-added-bg: rgba(34, 197, 94, 0.14);
+  --diff-removed-bg: rgba(248, 113, 113, 0.13);
+  --syntax-keyword: #c792ea;
+  --syntax-type: #e5c07b;
+  --syntax-function: #82aaff;
+  --syntax-string: #a5d687;
+  --syntax-number: #f78c6c;
+  --syntax-comment: #7c8496;
+  --syntax-property: #7fdbca;
+  --syntax-operator: #89ddff;
+  --syntax-meta: #e07a47;
+  --syntax-heading: #eceef2;
+  --syntax-link: var(--link);
   --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-composer-shell: 0 16px 40px rgba(0, 0, 0, 0.35);
   --shadow-focus-accent: 0 0 0 2px rgba(255, 255, 255, 0.07);
@@ -175,29 +197,63 @@
   --prose-table-header: #e4e7ed;
 }
 
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  height: 100%;
-  width: 100%;
-  overflow: hidden;
-  background: var(--app-bg);
-  color: var(--text-primary);
-  font-family:
-    'Inter',
-    -apple-system,
-    BlinkMacSystemFont,
-    'Segoe UI',
-    Roboto,
-    'PingFang SC',
-    'Microsoft YaHei UI',
-    'Microsoft YaHei',
-    sans-serif;
-  font-size: 15px;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--app-bg);
+    color: var(--text-primary);
+    font-family:
+      'Inter',
+      -apple-system,
+      BlinkMacSystemFont,
+      'Segoe UI',
+      Roboto,
+      'PingFang SC',
+      'Microsoft YaHei UI',
+      'Microsoft YaHei',
+      sans-serif;
+    font-size: 15px;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button {
+    cursor: pointer;
+    border: none;
+    background: none;
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    padding: 0;
+  }
+
+  textarea {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+    outline: none;
+    resize: none;
+  }
+
+  code,
+  pre {
+    font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+    font-size: 13px;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -273,10 +329,10 @@ body,
   overflow: auto;
 }
 .review-diff-host .cm-changedLine {
-  background-color: rgba(34, 197, 94, 0.14);
+  background-color: var(--diff-added-bg);
 }
 .review-diff-host .cm-deletedChunk {
-  background-color: rgba(248, 113, 113, 0.13);
+  background-color: var(--diff-removed-bg);
 }
 .review-diff-host .cm-collapsedLines {
   padding: 3px 12px;
@@ -341,151 +397,125 @@ body,
   }
 }
 
-@layer base {
-  button {
-    cursor: pointer;
-    border: none;
-    background: none;
+@layer components {
+  .prose-chat {
+    font-size: 15px;
+    line-height: 1.7;
+  }
+
+  .prose-chat p {
+    margin: 0 0 16px;
+    line-height: 1.7;
+  }
+  .prose-chat p:last-child {
+    margin-bottom: 0;
+  }
+  .prose-chat ul,
+  .prose-chat ol {
+    margin: 8px 0 16px;
+    padding-left: 24px;
+  }
+  .prose-chat ul {
+    list-style-type: disc;
+    list-style-position: outside;
+  }
+  .prose-chat ol {
+    list-style-type: decimal;
+    list-style-position: outside;
+  }
+  .prose-chat li {
+    margin-bottom: 6px;
+    line-height: 1.7;
+  }
+  .prose-chat strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+  .prose-chat h1,
+  .prose-chat h2,
+  .prose-chat h3 {
+    font-family: var(--font-outfit);
+    margin: 28px 0 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.4;
+  }
+  .prose-chat h1 {
+    font-size: 1.5em;
+  }
+  .prose-chat h2 {
+    font-size: 1.25em;
+  }
+  .prose-chat h3 {
+    font-size: 1.1em;
+  }
+  .prose-chat code {
+    background: var(--prose-code-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--prose-code-border);
+    border-radius: 4px;
+    padding: 2px 5px;
+    font-size: 14px;
+    white-space: break-spaces;
+    overflow-wrap: anywhere;
+  }
+  .prose-chat pre code {
+    background: transparent;
     color: inherit;
-    font-family: inherit;
-    font-size: inherit;
+    border: none;
+    border-radius: 0;
     padding: 0;
-  }
-
-  textarea {
-    font-family: inherit;
     font-size: inherit;
-    color: inherit;
-    background: none;
-    border: none;
-    outline: none;
-    resize: none;
+    white-space: pre;
+    overflow-wrap: normal;
   }
-}
-
-code,
-pre {
-  font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
-  font-size: 13px;
-}
-
-.prose-chat {
-  font-size: 15px;
-  line-height: 1.7;
-}
-
-.prose-chat p {
-  margin: 0 0 16px;
-  line-height: 1.7;
-}
-.prose-chat p:last-child {
-  margin-bottom: 0;
-}
-.prose-chat ul,
-.prose-chat ol {
-  margin: 8px 0 16px;
-  padding-left: 24px;
-}
-.prose-chat ul {
-  list-style-type: disc;
-  list-style-position: outside;
-}
-.prose-chat ol {
-  list-style-type: decimal;
-  list-style-position: outside;
-}
-.prose-chat li {
-  margin-bottom: 6px;
-  line-height: 1.7;
-}
-.prose-chat strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-.prose-chat h1,
-.prose-chat h2,
-.prose-chat h3 {
-  font-family: var(--font-outfit);
-  margin: 28px 0 14px;
-  font-weight: 600;
-  color: var(--text-primary);
-  line-height: 1.4;
-}
-.prose-chat h1 {
-  font-size: 1.5em;
-}
-.prose-chat h2 {
-  font-size: 1.25em;
-}
-.prose-chat h3 {
-  font-size: 1.1em;
-}
-.prose-chat code {
-  background: var(--prose-code-bg) !important;
-  color: var(--text-primary) !important;
-  border: 1px solid var(--prose-code-border) !important;
-  border-radius: 4px !important;
-  padding: 2px 5px !important;
-  font-size: 14px !important;
-  white-space: break-spaces;
-  overflow-wrap: anywhere;
-}
-.prose-chat pre code {
-  background: transparent !important;
-  color: inherit !important;
-  border: none !important;
-  border-radius: 0 !important;
-  padding: 0 !important;
-  font-size: inherit !important;
-  white-space: pre;
-  overflow-wrap: normal;
-}
-.prose-chat hr {
-  margin: 24px 0;
-  border: none;
-  border-top: 1px solid var(--prose-divider);
-}
-.prose-chat input[type='checkbox'] {
-  margin: 0 8px 0 0;
-  accent-color: var(--accent);
-}
-.prose-chat li:has(> input[type='checkbox']) {
-  list-style: none;
-  margin-left: -24px;
-  padding-left: 4px;
-}
-.prose-chat blockquote {
-  margin: 16px 0;
-  padding: 8px 16px;
-  border-left: 3px solid var(--prose-blockquote-border);
-  color: var(--text-secondary);
-}
-.prose-chat a {
-  color: var(--link);
-  text-decoration: none;
-}
-.prose-chat a:hover {
-  text-decoration: underline;
-}
-.prose-chat table {
-  margin: 16px 0;
-  display: block;
-  max-width: 100%;
-  overflow-x: auto;
-  border-collapse: collapse;
-  width: 100%;
-  font-size: 13px;
-  line-height: 1.6;
-}
-.prose-chat th {
-  text-align: left;
-  padding: 8px 12px;
-  font-weight: 600;
-  color: var(--prose-table-header);
-  border-bottom: 1px solid var(--prose-table-border);
-}
-.prose-chat td {
-  padding: 8px 12px;
-  border-top: 1px solid var(--prose-table-row-border);
-  color: var(--text-secondary);
+  .prose-chat hr {
+    margin: 24px 0;
+    border: none;
+    border-top: 1px solid var(--prose-divider);
+  }
+  .prose-chat input[type='checkbox'] {
+    margin: 0 8px 0 0;
+    accent-color: var(--accent);
+  }
+  .prose-chat li:has(> input[type='checkbox']) {
+    list-style: none;
+    margin-left: -24px;
+    padding-left: 4px;
+  }
+  .prose-chat blockquote {
+    margin: 16px 0;
+    padding: 8px 16px;
+    border-left: 3px solid var(--prose-blockquote-border);
+    color: var(--text-secondary);
+  }
+  .prose-chat a {
+    color: var(--link);
+    text-decoration: none;
+  }
+  .prose-chat a:hover {
+    text-decoration: underline;
+  }
+  .prose-chat table {
+    margin: 16px 0;
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .prose-chat th {
+    text-align: left;
+    padding: 8px 12px;
+    font-weight: 600;
+    color: var(--prose-table-header);
+    border-bottom: 1px solid var(--prose-table-border);
+  }
+  .prose-chat td {
+    padding: 8px 12px;
+    border-top: 1px solid var(--prose-table-row-border);
+    color: var(--text-secondary);
+  }
 }

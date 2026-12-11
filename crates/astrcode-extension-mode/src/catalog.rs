@@ -1,6 +1,6 @@
 //! Mode types, catalog, and built-in mode definitions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,8 +32,15 @@ impl std::fmt::Display for ModeId {
     }
 }
 
-/// Tools blocked in plan mode.
-const PLAN_RESTRICTED_TOOLS: &[&str] = &["write", "edit", "patch", "shell", "shell_poll"];
+/// Tools blocked in plan mode (kept sorted for deterministic reporting).
+const PLAN_RESTRICTED_TOOLS: &[&str] = &[
+    "edit",
+    "patch",
+    "shell",
+    "shell_poll",
+    "shell_session",
+    "write",
+];
 
 /// Declarative definition of an agent running mode.
 #[derive(Debug, Clone)]
@@ -41,7 +48,7 @@ pub(crate) struct ModeSpec {
     pub id: ModeId,
     pub name: String,
     /// Tool names that are blocked in this mode.
-    pub restricted_tools: HashSet<String>,
+    pub restricted_tools: BTreeSet<String>,
     /// Mode IDs this mode can transition to.
     pub allowed_transitions: Vec<ModeId>,
     /// Whether this mode requires a plan artifact to exist before allowing exit.
@@ -97,7 +104,7 @@ fn builtin_mode_specs() -> Vec<ModeSpec> {
         ModeSpec {
             id: ModeId::code(),
             name: "Code".into(),
-            restricted_tools: HashSet::new(),
+            restricted_tools: BTreeSet::new(),
             allowed_transitions: transitions.clone(),
             requires_plan_artifact: false,
         },
@@ -126,9 +133,19 @@ mod tests {
     fn plan_mode_restricts_write_tools() {
         let catalog = builtin_catalog();
         let plan = catalog.get(&ModeId::plan()).unwrap();
-        assert!(plan.restricted_tools.contains("write"));
-        assert!(plan.restricted_tools.contains("shell"));
-        assert!(plan.restricted_tools.contains("shell_poll"));
+        for tool in [
+            "edit",
+            "patch",
+            "shell",
+            "shell_poll",
+            "shell_session",
+            "write",
+        ] {
+            assert!(
+                plan.restricted_tools.contains(tool),
+                "plan mode must restrict {tool}"
+            );
+        }
     }
 
     #[test]

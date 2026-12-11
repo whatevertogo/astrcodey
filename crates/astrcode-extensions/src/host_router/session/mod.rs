@@ -4,7 +4,7 @@ mod control;
 mod history;
 mod root;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use astrcode_core::{
     config::{ModelSelection, SessionModelTarget},
@@ -31,7 +31,10 @@ use astrcode_extension_sdk::{
 };
 use astrcode_storage::{EventReader, SessionReader, StorageError};
 
-use super::{HostPayload, InvokeContext, backend_unavailable, route_ops, session_inspect};
+use super::{
+    HOST_INVOKE_TIMEOUT, HostPayload, InvokeContext, backend_unavailable, route_ops,
+    session_inspect, wire_payload,
+};
 
 pub(super) struct SessionGroup {
     event_reader: Option<Arc<dyn EventReader>>,
@@ -68,19 +71,19 @@ impl SessionGroup {
                 root::create_root_session(operation, request, ctx)
             },
             SessionRootState => operations::SessionRootState => |request| {
-                self.root_session_state(request, ctx)
+                self.root_session_state(operation, request, ctx)
             },
             SessionRootSubmitTurn => operations::SessionRootSubmitTurn => |request| {
-                self.submit_root_turn(request, ctx)
+                self.submit_root_turn(operation, request, ctx)
             },
             SessionRootDispose => operations::SessionRootDispose => |request| {
-                self.dispose_root_session(request, ctx)
+                self.dispose_root_session(operation, request, ctx)
             },
             SessionRootFork => operations::SessionRootFork => |request| {
-                self.fork_root_session(request, ctx)
+                self.fork_root_session(operation, request, ctx)
             },
             SessionRootConfigureModel => operations::SessionRootConfigureModel => |request| {
-                self.configure_root_session_model(request, ctx)
+                self.configure_root_session_model(operation, request, ctx)
             },
             SessionControlCreate => operations::SessionControlCreate => |request| {
                 control::create_session(operation, request, ctx)
@@ -212,20 +215,21 @@ pub(in crate::host_router) fn phase_output(phase: Phase) -> SessionPhaseDto {
     }
 }
 
-/// 只读会话 API 的 StorageError 映射：身份与能力类错误保持稳定码，其余读失败
-/// 统一为 `read_failed`（可重试）。
-fn storage_read_error(error: StorageError) -> ErrorPayload {
-    match error {
-        StorageError::InvalidId(message) => ErrorPayload::new(WireErrorCode::InvalidInput, message),
-        StorageError::NotFound(session_id) => ErrorPayload::new(
-            WireErrorCode::SessionNotFound,
-            format!("session not found: {session_id}"),
-        ),
-        StorageError::Unsupported(message) => {
-            ErrorPayload::new(WireErrorCode::Unsupported, message)
-        },
-        error => ErrorPayload::new(WireErrorCode::ReadFailed, error.to_string()).retryable(true),
-    }
+/// Bounds session storage reads with `HOST_INVOKE_TIMEOUT` and maps `StorageError` through
+/// the single-point `wire_payload` registry.
+async fn storage_call<T, F>(operation: HostOperation, future: F) -> Result<T, ErrorPayload>
+where
+    F: Future<Output = Result<T, StorageError>>,
+{
+    tokio::time::timeout(HOST_INVOKE_TIMEOUT, future)
+        .await
+        .map_err(|_| {
+            ErrorPayload::new(
+                WireErrorCode::Timeout,
+                format!("{} timed out", operation.wire_name()),
+            )
+        })?
+        .map_err(wire_payload)
 }
 
 /// handler 上下文里 `wait_for_result` 会与 admission permit 形成互等:handler 持有 permit

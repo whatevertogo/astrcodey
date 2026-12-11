@@ -703,7 +703,7 @@ fn render_completed(output: ProcessPresentation, intent: Option<String>) -> Tool
             HostProcessState::Running {} => "running",
             HostProcessState::TimedOut { .. } => "timed_out",
             HostProcessState::Killed { .. } | HostProcessState::Cancelled { .. } => "cancelled",
-            HostProcessState::Exited { status: Some(0) } if !semantic_error => "succeeded",
+            HostProcessState::Exited { status: Some(0) } => "succeeded",
             HostProcessState::Exited { .. } => "failed",
         }
     };

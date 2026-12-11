@@ -49,6 +49,50 @@ assert.match(resultMarkup, /more at byte 40/)
 const readContext = toolContext('read', { path: 'src/lib.rs' }, {})
 assert.equal(getToolRenderer(readContext)?.id, 'builtin:read')
 
+const globContext = toolContext(
+  'glob',
+  { pattern: '**/*.rs', path: 'crates' },
+  { pattern: '**/*.rs', returned: 2, totalMatches: 4 },
+  'crates/a.rs\ncrates/b.rs'
+)
+const globRenderer = getToolRenderer(globContext)
+assert.equal(globRenderer?.id, 'builtin:glob')
+const globMarkup = renderToStaticMarkup(globRenderer.render?.(globContext))
+assert.match(globMarkup, /\*\*\/\*\.rs/)
+assert.match(globMarkup, /2\/4/)
+
+const streamingTodoContext = {
+  block: {
+    kind: 'toolCall',
+    id: 'todo-streaming',
+    name: 'todoWrite',
+    arguments: '{}',
+    argumentsJson: {},
+    text: 'raw streaming fallback',
+    status: 'running',
+    metadata: {},
+  },
+  args: {},
+  meta: {},
+}
+const todoRenderer = getToolRenderer(streamingTodoContext)
+assert.equal(todoRenderer?.id, 'builtin:todoWrite')
+assert.equal(
+  todoRenderer?.render?.(streamingTodoContext),
+  null,
+  'streaming todoWrite without parsed items must return null to suppress raw fallback'
+)
+
+const todoWithoutActiveForm = toolContext(
+  'todoWrite',
+  { todos: [{ content: 'Verify fixes', status: 'in_progress' }] },
+  {}
+)
+const todoMarkup = renderToStaticMarkup(
+  todoRenderer?.render?.(todoWithoutActiveForm)
+)
+assert.match(todoMarkup, /Verify fixes/)
+
 const shellContext = toolContext(
   'shell',
   { command: 'echo ok', timeout: 30 },
@@ -114,11 +158,29 @@ const approvalMarkup = renderToStaticMarkup(
     toolName: 'shell',
     approval: {
       callId: 'runtime-call',
-      prompt: 'Allow process?',
-      effectiveArguments: { command: 'echo effective' },
+      prompt: 'Allow process?\necho original',
+      effectiveArguments: {
+        command: 'echo effective',
+        intent: 'run workspace check',
+      },
     },
-    args: { command: 'echo original' },
   })
 )
+assert.match(approvalMarkup, /Allow process\?/)
+assert.match(approvalMarkup, /run workspace check/)
 assert.match(approvalMarkup, /echo effective/)
+assert.match(approvalMarkup, /允许一次/)
 assert.doesNotMatch(approvalMarkup, /echo original/)
+
+const promptFallbackApprovalMarkup = renderToStaticMarkup(
+  createElement(ToolApprovalCard, {
+    sessionId: 'session',
+    toolName: 'shell',
+    approval: {
+      callId: 'runtime-call-2',
+      prompt: 'Run shell command?\necho from-prompt',
+    },
+  })
+)
+assert.match(promptFallbackApprovalMarkup, /执行 Shell 命令需要你的确认/)
+assert.match(promptFallbackApprovalMarkup, /echo from-prompt/)

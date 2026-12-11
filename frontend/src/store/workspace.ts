@@ -63,6 +63,7 @@ export interface WorkspaceFileDoc {
   error: string | null
   externalModified: boolean
   conflictEtag: string | null
+  externalRevision: number
   revealRange?: WorkspaceRevealRange
 }
 
@@ -145,11 +146,14 @@ class KeyedRequestGate {
 }
 
 let revealNonceCounter = 0
+let fileExternalRevisionCounter = 0
 const changesRefreshTimers = new Map<string, number>()
 const changesRequests = new KeyedRequestGate()
 const diffRequests = new KeyedRequestGate()
+const fileRequests = new KeyedRequestGate()
+const fileProbeRequests = new KeyedRequestGate()
 
-function diffRequestKey(sessionId: string, path: string): string {
+function sessionPathKey(sessionId: string, path: string): string {
   return `${sessionId}\0${path}`
 }
 
@@ -190,6 +194,7 @@ function createLoadingFileDoc(
     error: null,
     externalModified: false,
     conflictEtag: null,
+    externalRevision: 0,
     revealRange,
   }
 }
@@ -340,17 +345,32 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     })
   }
 
+  const mutateExistingSession = (
+    sessionId: string,
+    updater: (current: SessionWorkspaceState) => SessionWorkspaceState
+  ) => {
+    set((state) => {
+      const current = state.bySession[sessionId]
+      if (!current) return state
+      const next = updater(current)
+      if (next === current) return state
+      return { bySession: { ...state.bySession, [sessionId]: next } }
+    })
+  }
+
   const patchFileDoc = (
     sessionId: string,
     path: string,
     updater: (doc: WorkspaceFileDoc) => WorkspaceFileDoc
   ) => {
-    mutateSession(sessionId, (session) => {
+    mutateExistingSession(sessionId, (session) => {
       const existing = session.filesByPath[path]
       if (!existing) return session
+      const next = updater(existing)
+      if (next === existing) return session
       return {
         ...session,
-        filesByPath: { ...session.filesByPath, [path]: updater(existing) },
+        filesByPath: { ...session.filesByPath, [path]: next },
       }
     })
   }
@@ -358,9 +378,11 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
   const setDiffDoc = (
     sessionId: string,
     path: string,
-    doc: WorkspaceDiffDoc
+    doc: WorkspaceDiffDoc,
+    onlyIfExisting = false
   ) => {
-    mutateSession(sessionId, (session) => ({
+    const apply = onlyIfExisting ? mutateExistingSession : mutateSession
+    apply(sessionId, (session) => ({
       ...session,
       diffsByPath: { ...session.diffsByPath, [path]: doc },
     }))
@@ -435,6 +457,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
 
     async reloadFile(sessionId, path) {
       const tabId = fileTabId(path)
+      const reqKey = sessionPathKey(sessionId, path)
+      fileProbeRequests.abort(reqKey)
+      const { signal, seq } = fileRequests.begin(reqKey)
+
       mutateSession(sessionId, (session) => {
         const existing = session.filesByPath[path]
         return {
@@ -449,8 +475,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       })
 
       try {
-        const response = await api.readWorkspaceFile(sessionId, path)
-        mutateSession(sessionId, (session) => ({
+        const response = await api.readWorkspaceFile(sessionId, path, signal)
+        if (!fileRequests.isCurrent(reqKey, seq)) return
+        fileRequests.finish(reqKey, seq)
+        if (!(sessionId in get().bySession)) return
+        const nextRevision = ++fileExternalRevisionCounter
+        mutateExistingSession(sessionId, (session) => ({
           ...session,
           tabs: setFileTabDirty(session.tabs, tabId, false),
           filesByPath: {
@@ -469,11 +499,14 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
               error: null,
               externalModified: false,
               conflictEtag: null,
+              externalRevision: nextRevision,
               revealRange: session.filesByPath[path]?.revealRange,
             },
           },
         }))
       } catch (error) {
+        if (isAbortError(error) || !fileRequests.isCurrent(reqKey, seq)) return
+        fileRequests.finish(reqKey, seq)
         patchFileDoc(sessionId, path, (doc) => ({
           ...doc,
           loading: false,
@@ -484,7 +517,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
 
     updateDraft(sessionId, path, content) {
       const tabId = fileTabId(path)
-      mutateSession(sessionId, (session) => {
+      fileRequests.abort(sessionPathKey(sessionId, path))
+      mutateExistingSession(sessionId, (session) => {
         const existing = session.filesByPath[path]
         if (!existing || existing.content === content) return session
         const dirty = content !== existing.savedContent
@@ -507,6 +541,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         return false
       }
       const tabId = fileTabId(path)
+      const reqKey = sessionPathKey(sessionId, path)
+      fileRequests.abort(reqKey)
+      fileProbeRequests.abort(reqKey)
       patchFileDoc(sessionId, path, (doc) => ({
         ...doc,
         saving: true,
@@ -519,7 +556,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           content: current.content,
           expectedEtag: force ? undefined : current.etag || undefined,
         })
-        mutateSession(sessionId, (session) => {
+        if (!(sessionId in get().bySession)) return false
+        mutateExistingSession(sessionId, (session) => {
           const doc = session.filesByPath[path]
           if (!doc) return session
           const stillDirty = doc.content !== current.content
@@ -609,7 +647,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       if (!force && existing && (existing.loading || existing.diff != null)) {
         return
       }
-      const reqKey = diffRequestKey(sessionId, path)
+      const reqKey = sessionPathKey(sessionId, path)
       const { signal, seq } = diffRequests.begin(reqKey)
 
       setDiffDoc(sessionId, path, {
@@ -623,21 +661,31 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         const diff = await api.getWorkspaceFileDiff(sessionId, path, signal)
         if (!diffRequests.isCurrent(reqKey, seq)) return
         diffRequests.finish(reqKey, seq)
-        setDiffDoc(sessionId, path, {
+        setDiffDoc(
+          sessionId,
           path,
-          diff,
-          loading: false,
-          error: null,
-        })
+          {
+            path,
+            diff,
+            loading: false,
+            error: null,
+          },
+          true
+        )
       } catch (error) {
         if (isAbortError(error) || !diffRequests.isCurrent(reqKey, seq)) return
         diffRequests.finish(reqKey, seq)
-        setDiffDoc(sessionId, path, {
+        setDiffDoc(
+          sessionId,
           path,
-          diff: null,
-          loading: false,
-          error: errorMessage(error),
-        })
+          {
+            path,
+            diff: null,
+            loading: false,
+            error: errorMessage(error),
+          },
+          true
+        )
       }
     },
 
@@ -669,15 +717,57 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     closeTab(sessionId, tabId) {
-      mutateSession(sessionId, (session) => {
+      const existingSession = get().bySession[sessionId]
+      const closingTab = existingSession?.tabs.find((tab) => tab.id === tabId)
+      if (!closingTab) return
+
+      if (closingTab.kind === 'file') {
+        const reqKey = sessionPathKey(sessionId, closingTab.path)
+        fileRequests.abort(reqKey)
+        fileProbeRequests.abort(reqKey)
+      } else if (closingTab.kind === 'diff') {
+        diffRequests.abortByPrefix(`${sessionId}\0`)
+      }
+
+      mutateExistingSession(sessionId, (session) => {
         const index = session.tabs.findIndex((tab) => tab.id === tabId)
         if (index < 0) return session
+        const removed = session.tabs[index]
         const nextTabs = session.tabs.filter((tab) => tab.id !== tabId)
         const nextActive =
           session.activeTabId === tabId
             ? (nextTabs[Math.min(index, nextTabs.length - 1)]?.id ?? null)
             : session.activeTabId
-        return { ...session, tabs: nextTabs, activeTabId: nextActive }
+
+        let nextFilesByPath = session.filesByPath
+        let nextDiffsByPath = session.diffsByPath
+        let nextSelectedDiffPath = session.selectedDiffPath
+
+        if (
+          removed.kind === 'file' &&
+          !nextTabs.some(
+            (tab) => tab.kind === 'file' && tab.path === removed.path
+          ) &&
+          removed.path in session.filesByPath
+        ) {
+          nextFilesByPath = { ...session.filesByPath }
+          delete nextFilesByPath[removed.path]
+        } else if (
+          removed.kind === 'diff' &&
+          !nextTabs.some((tab) => tab.kind === 'diff')
+        ) {
+          nextDiffsByPath = {}
+          nextSelectedDiffPath = null
+        }
+
+        return {
+          ...session,
+          tabs: nextTabs,
+          activeTabId: nextActive,
+          filesByPath: nextFilesByPath,
+          diffsByPath: nextDiffsByPath,
+          selectedDiffPath: nextSelectedDiffPath,
+        }
       })
     },
 
@@ -694,7 +784,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         const changes = await api.getWorkspaceChanges(sessionId, signal)
         if (!changesRequests.isCurrent(sessionId, seq)) return
         changesRequests.finish(sessionId, seq)
-        mutateSession(sessionId, (session) => {
+        mutateExistingSession(sessionId, (session) => {
           const validSelected =
             session.selectedDiffPath &&
             changes.files.some((f) => f.path === session.selectedDiffPath)
@@ -713,7 +803,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           return
         }
         changesRequests.finish(sessionId, seq)
-        mutateSession(sessionId, (session) => ({
+        mutateExistingSession(sessionId, (session) => ({
           ...session,
           changesLoading: false,
           changesError: errorMessage(error),
@@ -732,7 +822,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
 
         if (!useNavigationStore.getState().dockOpen) return
 
-        const session = getSessionState(get().bySession, sessionId)
+        const session = get().bySession[sessionId]
+        if (!session) return
         const activeTab = session.tabs.find((t) => t.id === session.activeTabId)
         if (!activeTab) return
 
@@ -743,23 +834,50 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
 
         // Only sync the currently visible file tab to avoid an N-request fan-out across background tabs.
         if (activeTab.kind === 'file') {
-          const doc = session.filesByPath[activeTab.path]
+          const targetPath = activeTab.path
+          const doc = session.filesByPath[targetPath]
           if (!doc || doc.loading || doc.saving) return
           if (!activeTab.dirty) {
-            void get().reloadFile(sessionId, activeTab.path)
+            void get().reloadFile(sessionId, targetPath)
           } else {
+            const reqKey = sessionPathKey(sessionId, targetPath)
+            const { signal, seq } = fileProbeRequests.begin(reqKey)
             void api
-              .readWorkspaceFile(sessionId, activeTab.path)
+              .readWorkspaceFile(sessionId, targetPath, signal)
               .then((latest) => {
-                if (latest.etag && latest.etag !== doc.etag) {
-                  patchFileDoc(sessionId, activeTab.path, (cur) => ({
-                    ...cur,
-                    externalModified: true,
-                    conflictEtag: latest.etag,
-                  }))
+                if (!fileProbeRequests.isCurrent(reqKey, seq)) return
+                fileProbeRequests.finish(reqKey, seq)
+                const latestSession = get().bySession[sessionId]
+                if (!latestSession) return
+                const latestTab = latestSession.tabs.find(
+                  (tab) => tab.kind === 'file' && tab.path === targetPath
+                )
+                const latestDoc = latestSession.filesByPath[targetPath]
+                if (
+                  !latestTab ||
+                  latestTab.kind !== 'file' ||
+                  !latestTab.dirty ||
+                  !latestDoc ||
+                  latestDoc.loading ||
+                  latestDoc.saving
+                ) {
+                  return
+                }
+                if (latest.etag && latest.etag !== latestDoc.etag) {
+                  patchFileDoc(sessionId, targetPath, (cur) =>
+                    cur.loading || cur.saving || cur.etag === latest.etag
+                      ? cur
+                      : {
+                          ...cur,
+                          externalModified: true,
+                          conflictEtag: latest.etag,
+                        }
+                  )
                 }
               })
-              .catch(() => {})
+              .catch(() => {
+                fileProbeRequests.finish(reqKey, seq)
+              })
           }
         }
       }, 320)
@@ -774,6 +892,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       }
       changesRequests.abort(sessionId)
       diffRequests.abortByPrefix(`${sessionId}\0`)
+      fileRequests.abortByPrefix(`${sessionId}\0`)
+      fileProbeRequests.abortByPrefix(`${sessionId}\0`)
       set((state) => {
         if (!(sessionId in state.bySession)) return state
         const nextBySession = { ...state.bySession }

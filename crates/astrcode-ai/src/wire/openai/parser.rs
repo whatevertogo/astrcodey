@@ -230,33 +230,32 @@ impl PartialToolCall {
         fallback: impl FnOnce() -> String,
         tx: &mpsc::UnboundedSender<LlmEvent>,
         saw_tool_call: &mut bool,
-    ) -> Option<&str> {
+    ) -> bool {
         if self.started {
-            return self.emitted_call_id.as_deref();
+            return true;
         }
-        let name = self.name.clone()?;
+        let Some(name) = self.name.as_deref().filter(|name| !name.is_empty()) else {
+            return true;
+        };
         let call_id = self.resolved_call_id(fallback);
         self.started = true;
         *saw_tool_call = true;
-        send_event(
+        self.emitted_call_id = Some(call_id.clone());
+        if !send_event(
             tx,
             LlmEvent::ToolCallStart {
                 call_id: call_id.clone(),
-                name,
+                name: name.to_owned(),
                 arguments: String::new(),
             },
-        );
+        ) {
+            return false;
+        }
         if !self.pending_arguments.is_empty() {
             let delta = std::mem::take(&mut self.pending_arguments);
-            send_event(
-                tx,
-                LlmEvent::ToolCallDelta {
-                    call_id: call_id.clone(),
-                    delta,
-                },
-            );
+            return send_event(tx, LlmEvent::ToolCallDelta { call_id, delta });
         }
-        Some(self.emitted_call_id.insert(call_id).as_str())
+        true
     }
 
     fn push_arguments(
@@ -264,9 +263,9 @@ impl PartialToolCall {
         fallback: impl FnOnce() -> String,
         arguments: String,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         if arguments.is_empty() {
-            return;
+            return true;
         }
         if self.started {
             send_event(
@@ -275,9 +274,10 @@ impl PartialToolCall {
                     call_id: self.resolved_call_id(fallback),
                     delta: arguments,
                 },
-            );
+            )
         } else {
             self.pending_arguments.push_str(&arguments);
+            true
         }
     }
 
@@ -299,6 +299,12 @@ impl PartialToolCall {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningSource {
+    Scalar,
+    Details,
+}
+
 /// 标准 OpenAI 格式的流累积器。
 pub(crate) struct StandardAccumulator {
     text: TextDeltaAccumulator,
@@ -309,6 +315,8 @@ pub(crate) struct StandardAccumulator {
     cache_usage_reported: bool,
     /// 累计的 reasoning 文本，用于 diff 提取增量。
     reasoning_accumulated: TextDeltaAccumulator,
+    /// 锁定本流使用的思考字段来源，避免同时下发标量字段与 `reasoning_details` 时重复输出。
+    reasoning_source: Option<ReasoningSource>,
     saw_tool_call: bool,
 }
 
@@ -322,6 +330,7 @@ impl Default for StandardAccumulator {
             finish_reason: None,
             cache_usage_reported: false,
             reasoning_accumulated: TextDeltaAccumulator::non_retaining(),
+            reasoning_source: None,
             saw_tool_call: false,
         }
     }
@@ -354,7 +363,7 @@ impl StandardAccumulator {
         fallback_id: Option<&str>,
         function: ChatFunctionDelta<'_>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         let partial = self.tool_calls.entry(index).or_default();
         if let Some(id) = id {
             partial.call_id = Some(id.into_owned());
@@ -363,170 +372,195 @@ impl StandardAccumulator {
         {
             partial.call_id = Some(fallback_id.to_string());
         }
-        if let Some(name) = function.name {
+        if let Some(name) = function.name.filter(|name| !name.is_empty()) {
             partial.name = Some(name.into_owned());
         }
 
         let arguments = function.arguments.and_then(raw_argument_fragment);
-        partial.try_start(|| index.to_string(), tx, &mut self.saw_tool_call);
-        if let Some(arguments) = arguments {
-            partial.push_arguments(|| index.to_string(), arguments, tx);
+        if !partial.try_start(|| index.to_string(), tx, &mut self.saw_tool_call) {
+            return false;
         }
+        if let Some(arguments) = arguments {
+            return partial.push_arguments(|| index.to_string(), arguments, tx);
+        }
+        true
     }
 
     fn report_usage_once(
         &mut self,
         usage: Option<OpenAiUsageWire>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         if !self.cache_usage_reported
             && let Some(usage) = usage.and_then(OpenAiUsageWire::into_token_usage)
         {
-            send_event(tx, LlmEvent::Usage { usage });
+            if !send_event(tx, LlmEvent::Usage { usage }) {
+                return false;
+            }
             self.cache_usage_reported = true;
         }
+        true
     }
 
     fn ingest_chat_completion(
         &mut self,
         chunk: ChatCompletionChunk<'_>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         let usage = chunk
             .usage
             .or_else(|| chunk.response.as_ref().and_then(|r| r.usage));
-        self.report_usage_once(usage, tx);
+        if !self.report_usage_once(usage, tx) {
+            return false;
+        }
         for choice in chunk.choices {
             if let Some(delta) = choice.delta {
                 if let Some(content) = delta.content
                     && let Some(incremental) = self.text.push(content)
+                    && !send_event(tx, LlmEvent::ContentDelta { delta: incremental })
                 {
-                    send_event(tx, LlmEvent::ContentDelta { delta: incremental });
+                    return false;
                 }
-                if let Some(reasoning) = delta
+                let scalar_reasoning = delta
                     .reasoning_content
-                    .or(delta.reasoning)
-                    .or(delta.thinking)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| delta.reasoning.filter(|s| !s.is_empty()))
+                    .or_else(|| delta.thinking.filter(|s| !s.is_empty()));
+                let reasoning = match self.reasoning_source {
+                    Some(ReasoningSource::Scalar) => scalar_reasoning,
+                    Some(ReasoningSource::Details) => {
+                        collect_reasoning_details(delta.reasoning_details)
+                    },
+                    None => {
+                        if let Some(scalar) = scalar_reasoning {
+                            self.reasoning_source = Some(ReasoningSource::Scalar);
+                            Some(scalar)
+                        } else if let Some(details) =
+                            collect_reasoning_details(delta.reasoning_details)
+                        {
+                            self.reasoning_source = Some(ReasoningSource::Details);
+                            Some(details)
+                        } else {
+                            None
+                        }
+                    },
+                };
+                if let Some(reasoning) = reasoning
                     && let Some(incremental) = self.reasoning_accumulated.push(reasoning)
+                    && !send_event(tx, LlmEvent::ThinkingDelta { delta: incremental })
                 {
-                    send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
-                }
-                // Some providers emit cumulative reasoning_details[].text.
-                let mut texts = delta.reasoning_details.into_iter().filter_map(|d| d.text);
-                if let Some(first) = texts.next() {
-                    let combined = match texts.next() {
-                        None => first,
-                        Some(second) => {
-                            let mut joined = String::with_capacity(first.len() + second.len());
-                            joined.push_str(&first);
-                            joined.push_str(&second);
-                            for next in texts {
-                                joined.push_str(&next);
-                            }
-                            Cow::Owned(joined)
-                        },
-                    };
-                    if let Some(incremental) = self.reasoning_accumulated.push(combined) {
-                        send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
-                    }
+                    return false;
                 }
                 for tc in delta.tool_calls {
                     if let Some(function) = tc.function {
                         let idx = tc.index.unwrap_or(0);
-                        self.ingest_tool_call_like_delta(idx, tc.id, None, function, tx);
+                        if !self.ingest_tool_call_like_delta(idx, tc.id, None, function, tx) {
+                            return false;
+                        }
                     }
                 }
-                if let Some(function_call) = delta.function_call {
-                    self.ingest_tool_call_like_delta(
+                if let Some(function_call) = delta.function_call
+                    && !self.ingest_tool_call_like_delta(
                         0,
                         None,
                         Some("function_call"),
                         function_call,
                         tx,
-                    );
+                    )
+                {
+                    return false;
                 }
             }
             if let Some(finish) = choice.finish_reason {
                 self.finish_reason = Some(finish.into_owned());
             }
         }
+        true
     }
 
     fn ingest_responses(
         &mut self,
         event: ResponsesStreamEvent<'_>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         let usage = event
             .usage
             .or_else(|| event.response.as_ref().and_then(|r| r.usage));
-        self.report_usage_once(usage, tx);
+        if !self.report_usage_once(usage, tx) {
+            return false;
+        }
         let Some(event_type) = event.kind.as_deref() else {
-            return;
+            return true;
         };
         match event_type {
             "response.output_text.delta" => {
                 if let Some(delta) = event.delta.and_then(decode_raw_json_str)
                     && let Some(incremental) = self.text.push(delta)
                 {
-                    send_event(tx, LlmEvent::ContentDelta { delta: incremental });
+                    return send_event(tx, LlmEvent::ContentDelta { delta: incremental });
                 }
+                true
             },
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = event.delta.and_then(decode_raw_json_str)
                     && let Some(incremental) = self.reasoning_accumulated.push(delta)
                 {
-                    send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
+                    return send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
                 }
+                true
             },
             "response.output_item.added" => {
                 let Some(item) = event.item else {
-                    return;
+                    return true;
                 };
                 if item.kind.as_deref() != Some("function_call") {
-                    return;
+                    return true;
                 }
-                let Some(item_id) = item.id.or(event.item_id) else {
+                let Some(item_id) = item
+                    .id
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| event.item_id.filter(|id| !id.is_empty()))
+                else {
                     tracing::warn!(
                         "OpenAI Responses output_item.added function_call missing item id; \
                          skipping event"
                     );
-                    return;
+                    return true;
                 };
                 let call_id = item
                     .call_id
+                    .filter(|id| !id.is_empty())
                     .map(Cow::into_owned)
                     .unwrap_or_else(|| item_id.as_ref().to_owned());
-                let name = match item.name {
-                    Some(name) => name.into_owned(),
-                    None => {
-                        tracing::warn!(
-                            "OpenAI Responses output_item.added function_call missing `name`"
-                        );
-                        String::new()
-                    },
-                };
+                let name = item
+                    .name
+                    .filter(|name| !name.is_empty())
+                    .map(Cow::into_owned);
+                if name.is_none() {
+                    tracing::warn!(
+                        item_id = item_id.as_ref(),
+                        "OpenAI Responses output_item.added function_call missing or empty \
+                         `name`; deferring tool call start"
+                    );
+                }
                 let item_arguments = item.arguments.and_then(raw_argument_fragment);
                 let item_id_ref = item_id.as_ref();
                 self.with_response_tool_item(item_id_ref, |partial, saw_tool_call| {
                     partial.call_id = Some(call_id);
-                    partial.name = Some(name);
-                    if let Some(call_id) =
-                        partial.try_start(|| item_id_ref.to_string(), tx, saw_tool_call)
-                        && let Some(arguments) = item_arguments
+                    if let Some(name) = name {
+                        partial.name = Some(name);
+                    }
+                    if !partial.try_start(|| item_id_ref.to_string(), tx, saw_tool_call) {
+                        return false;
+                    }
+                    if let Some(arguments) = item_arguments
                         && !arguments.is_empty()
                     {
-                        let call_id = call_id.to_string();
                         partial.arguments_delta_seen = true;
-                        send_event(
-                            tx,
-                            LlmEvent::ToolCallDelta {
-                                call_id,
-                                delta: arguments,
-                            },
-                        );
+                        return partial.push_arguments(|| item_id_ref.to_string(), arguments, tx);
                     }
-                });
+                    true
+                })
             },
             "response.function_call_arguments.delta" => {
                 let Some(item_id) = event.item_id.as_deref().filter(|id| !id.is_empty()) else {
@@ -534,17 +568,21 @@ impl StandardAccumulator {
                         "OpenAI Responses function_call_arguments.delta missing `item_id`; \
                          skipping event"
                     );
-                    return;
+                    return true;
                 };
                 if let Some(delta) = event.delta.and_then(raw_argument_fragment) {
                     if delta.is_empty() {
-                        return;
+                        return true;
                     }
-                    self.with_response_tool_item(item_id, |partial, _| {
+                    return self.with_response_tool_item(item_id, |partial, _| {
+                        if partial.completed {
+                            return true;
+                        }
                         partial.arguments_delta_seen = true;
-                        partial.push_arguments(|| item_id.to_string(), delta, tx);
+                        partial.push_arguments(|| item_id.to_string(), delta, tx)
                     });
                 }
+                true
             },
             "response.function_call_arguments.done" => {
                 let Some(item_id) = event.item_id.as_deref().filter(|id| !id.is_empty()) else {
@@ -552,44 +590,57 @@ impl StandardAccumulator {
                         "OpenAI Responses function_call_arguments.done missing `item_id`; \
                          skipping event"
                     );
-                    return;
+                    return true;
                 };
-                let call_id_override = event.call_id;
-                let name_override = event.name;
+                let call_id_override = event.call_id.filter(|id| !id.is_empty());
+                let name_override = event.name.filter(|name| !name.is_empty());
                 let done_arguments = event.arguments;
                 self.with_response_tool_item(item_id, |partial, saw_tool_call| {
+                    if partial.completed {
+                        return true;
+                    }
                     if let Some(call_id) = call_id_override {
                         partial.call_id = Some(call_id.into_owned());
                     }
                     if let Some(name) = name_override {
                         partial.name = Some(name.into_owned());
                     }
-                    let call_id = partial
-                        .try_start(|| item_id.to_string(), tx, saw_tool_call)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| partial.resolved_call_id(|| item_id.to_string()));
+                    if !partial.try_start(|| item_id.to_string(), tx, saw_tool_call) {
+                        return false;
+                    }
+                    if !partial.started {
+                        tracing::warn!(
+                            item_id,
+                            "OpenAI Responses function_call_arguments.done for unstarted tool \
+                             call (missing `name`); skipping event"
+                        );
+                        return true;
+                    }
                     if !partial.arguments_delta_seen
                         && let Some(arguments) = done_arguments.and_then(raw_argument_fragment)
                         && !arguments.is_empty()
                     {
-                        send_event(
+                        partial.arguments_delta_seen = true;
+                        let call_id = partial.resolved_call_id(|| item_id.to_string());
+                        if !send_event(
                             tx,
                             LlmEvent::ToolCallDelta {
-                                call_id: call_id.clone(),
+                                call_id,
                                 delta: arguments,
                             },
-                        );
+                        ) {
+                            return false;
+                        }
                     }
-                    partial.completed = true;
-                    send_event(tx, LlmEvent::ToolCallArgumentsCompleted { call_id });
-                });
+                    partial.complete_if_started(|| item_id.to_string(), tx)
+                })
             },
             "response.completed" if !self.done.sent() => {
-                self.emit_pending_tool_completions(tx);
-                self.done.emit(tx, "stop");
+                self.emit_pending_tool_completions(tx) && self.done.emit(tx, "stop")
             },
             _ => {
                 tracing::debug!("Ignoring unknown OpenAI Responses event type: {event_type}");
+                true
             },
         }
     }
@@ -598,18 +649,39 @@ impl StandardAccumulator {
         self.done.sent()
     }
 
-    fn emit_pending_tool_completions(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) {
+    fn emit_pending_tool_completions(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) -> bool {
         for (index, partial) in &mut self.tool_calls {
             if !partial.complete_if_started(|| index.to_string(), tx) {
-                return;
+                return false;
             }
         }
         for (item_id, partial) in &mut self.response_tool_items {
             if !partial.complete_if_started(|| item_id.clone(), tx) {
-                return;
+                return false;
             }
         }
+        true
     }
+}
+
+fn collect_reasoning_details<'a>(details: OneOrMany<ReasoningDetail<'a>>) -> Option<Cow<'a, str>> {
+    let mut texts = details
+        .into_iter()
+        .filter_map(|d| d.text)
+        .filter(|text| !text.is_empty());
+    let first = texts.next()?;
+    Some(match texts.next() {
+        None => first,
+        Some(second) => {
+            let mut joined = String::with_capacity(first.len() + second.len());
+            joined.push_str(&first);
+            joined.push_str(&second);
+            for next in texts {
+                joined.push_str(&next);
+            }
+            Cow::Owned(joined)
+        },
+    })
 }
 
 // ─── SSE 行处理 ─────────────────────────────────────────────────────────
@@ -619,36 +691,40 @@ pub(crate) fn process_sse_line(
     accumulator: &mut StandardAccumulator,
     api_mode: OpenAiApiMode,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-) {
+) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return;
+        return true;
     }
     let Some(after_prefix) = trimmed.strip_prefix("data:") else {
-        return;
+        return true;
     };
     let data = after_prefix.trim_start();
     if data == "[DONE]" {
-        emit_done_once(accumulator, tx);
-        return;
+        return emit_done_once(accumulator, tx);
+    }
+    if tx.is_closed() {
+        return false;
     }
 
-    process_sse_data(data, accumulator, api_mode, tx);
+    process_sse_data(data, accumulator, api_mode, tx)
 }
 
 pub(crate) fn emit_done_once(
     accumulator: &mut StandardAccumulator,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-) {
+) -> bool {
     if accumulator.done.sent() {
-        return;
+        return !tx.is_closed();
     }
-    accumulator.emit_pending_tool_completions(tx);
+    if !accumulator.emit_pending_tool_completions(tx) {
+        return false;
+    }
     let finish_reason = accumulator
         .finish_reason
         .take()
         .unwrap_or_else(|| "stop".to_string());
-    accumulator.done.emit(tx, finish_reason);
+    accumulator.done.emit(tx, finish_reason)
 }
 
 fn process_sse_data(
@@ -656,15 +732,15 @@ fn process_sse_data(
     accumulator: &mut StandardAccumulator,
     api_mode: OpenAiApiMode,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-) {
-    if try_ingest_sse_data(data, accumulator, api_mode, tx) {
-        return;
+) -> bool {
+    if let Some(keep_reading) = try_ingest_sse_data(data, accumulator, api_mode, tx) {
+        return keep_reading;
     }
 
     if let Cow::Owned(cleaned) = clean_json_fragment(data)
-        && try_ingest_sse_data(&cleaned, accumulator, api_mode, tx)
+        && let Some(keep_reading) = try_ingest_sse_data(&cleaned, accumulator, api_mode, tx)
     {
-        return;
+        return keep_reading;
     }
 
     let api_mode_name = match api_mode {
@@ -677,6 +753,7 @@ fn process_sse_data(
         data.len(),
         astrcode_core::types::utf8_prefix(data, 80)
     );
+    true
 }
 
 fn try_ingest_sse_data(
@@ -684,18 +761,18 @@ fn try_ingest_sse_data(
     accumulator: &mut StandardAccumulator,
     api_mode: OpenAiApiMode,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-) -> bool {
+) -> Option<bool> {
     match api_mode {
         OpenAiApiMode::ChatCompletions => {
             let Ok(TolerantObject(chunk)) =
                 serde_json::from_str::<TolerantObject<ChatCompletionChunk<'_>>>(data)
             else {
-                return false;
+                return None;
             };
             let Some(chunk) = chunk else {
-                return true;
+                return Some(true);
             };
-            if !emit_stream_error(
+            if let Some(keep_reading) = emit_stream_error(
                 chunk.kind.as_deref(),
                 chunk.error,
                 chunk.response.as_ref().and_then(|r| r.error),
@@ -704,20 +781,20 @@ fn try_ingest_sse_data(
                 accumulator,
                 tx,
             ) {
-                accumulator.ingest_chat_completion(chunk, tx);
+                return Some(keep_reading);
             }
-            true
+            Some(accumulator.ingest_chat_completion(chunk, tx))
         },
         OpenAiApiMode::Responses => {
             let Ok(TolerantObject(event)) =
                 serde_json::from_str::<TolerantObject<ResponsesStreamEvent<'_>>>(data)
             else {
-                return false;
+                return None;
             };
             let Some(event) = event else {
-                return true;
+                return Some(true);
             };
-            if !emit_stream_error(
+            if let Some(keep_reading) = emit_stream_error(
                 event.kind.as_deref(),
                 event.error,
                 event.response.as_ref().and_then(|r| r.error),
@@ -726,9 +803,9 @@ fn try_ingest_sse_data(
                 accumulator,
                 tx,
             ) {
-                accumulator.ingest_responses(event, tx);
+                return Some(keep_reading);
             }
-            true
+            Some(accumulator.ingest_responses(event, tx))
         },
     }
 }
@@ -743,12 +820,12 @@ fn emit_stream_error(
     raw_data: &str,
     accumulator: &mut StandardAccumulator,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-) -> bool {
+) -> Option<bool> {
     let is_error = is_present_raw(error)
         || is_present_raw(response_error)
         || matches!(kind, Some("error" | "response.failed"));
     if !is_error {
-        return false;
+        return None;
     }
 
     let resolved = extract_raw_error_message(error)
@@ -758,8 +835,7 @@ fn emit_stream_error(
         .unwrap_or_else(|| raw_data.to_owned());
 
     accumulator.done.suppress();
-    send_event(tx, LlmEvent::Error { message: resolved });
-    true
+    Some(send_event(tx, LlmEvent::Error { message: resolved }))
 }
 
 fn raw_argument_fragment(raw: &RawValue) -> Option<String> {
@@ -882,20 +958,20 @@ mod accumulator_tests {
         acc: &mut StandardAccumulator,
         value: &serde_json::Value,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         let raw = serde_json::to_string(value).unwrap();
         let chunk: ChatCompletionChunk<'_> = serde_json::from_str(&raw).unwrap();
-        acc.ingest_chat_completion(chunk, tx);
+        acc.ingest_chat_completion(chunk, tx)
     }
 
     fn ingest_responses_json(
         acc: &mut StandardAccumulator,
         value: &serde_json::Value,
         tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
+    ) -> bool {
         let raw = serde_json::to_string(value).unwrap();
         let event: ResponsesStreamEvent<'_> = serde_json::from_str(&raw).unwrap();
-        acc.ingest_responses(event, tx);
+        acc.ingest_responses(event, tx)
     }
 
     fn drain_events(rx: &mut mpsc::UnboundedReceiver<LlmEvent>) -> Vec<LlmEvent> {
@@ -1677,5 +1753,159 @@ mod accumulator_tests {
             [LlmEvent::Error { message }] if message == "rate limit"
         ));
         assert!(acc.done_sent());
+    }
+
+    #[test]
+    fn chat_stream_does_not_double_emit_when_scalar_reasoning_and_reasoning_details_coexist() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+
+        ingest_chat_json(
+            &mut acc,
+            &serde_json::json!({
+                "choices": [{"delta": {
+                    "reasoning": "step 1",
+                    "reasoning_details": [{"text": "step 1"}]
+                }}]
+            }),
+            &tx,
+        );
+        ingest_chat_json(
+            &mut acc,
+            &serde_json::json!({
+                "choices": [{"delta": {
+                    "reasoning": " step 2",
+                    "reasoning_details": [{"text": " step 2"}]
+                }}]
+            }),
+            &tx,
+        );
+        // 尾帧仅带 reasoning_details 汇总时不应再次重复发射思考文本。
+        ingest_chat_json(
+            &mut acc,
+            &serde_json::json!({
+                "choices": [{"delta": {
+                    "reasoning": null,
+                    "reasoning_details": [{"text": "step 1 step 2"}]
+                }}]
+            }),
+            &tx,
+        );
+
+        let thinking: String = drain_events(&mut rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                LlmEvent::ThinkingDelta { delta } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "step 1 step 2");
+    }
+
+    #[test]
+    fn responses_missing_name_defers_start_and_done_guards_unstarted_and_duplicate_calls() {
+        // 1. output_item.added 缺 name 时不启动空名工具；done 同样缺 name 时不发射孤儿事件
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.output_item.added",
+                "item": { "type": "function_call", "id": "i_unstarted", "call_id": "c_unstarted" }
+            }),
+            &tx,
+        );
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "i_unstarted",
+                "arguments": "{\"path\":\"a.rs\"}"
+            }),
+            &tx,
+        );
+        assert!(drain_events(&mut rx).is_empty());
+        assert!(!acc.has_started_tool_call());
+
+        // 2. output_item.added 缺 name 但缓冲参数，后续 done 补齐 name 时正常启动且不重复发完成事件
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.output_item.added",
+                "item": { "type": "function_call", "id": "i_late", "call_id": "c_late", "name": "" }
+            }),
+            &tx,
+        );
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "i_late",
+                "delta": "{\"path\":\"b.rs\"}"
+            }),
+            &tx,
+        );
+        assert!(drain_events(&mut rx).is_empty());
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "i_late",
+                "name": "read",
+                "arguments": "{\"path\":\"b.rs\"}"
+            }),
+            &tx,
+        );
+        // 重复的 done 不应再次发射 ToolCallDelta 或 ToolCallArgumentsCompleted
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "i_late",
+                "name": "read",
+                "arguments": "{\"path\":\"b.rs\"}"
+            }),
+            &tx,
+        );
+        let events = drain_events(&mut rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    LlmEvent::ToolCallStart { call_id, name, .. },
+                    LlmEvent::ToolCallDelta { call_id: d_id, delta },
+                    LlmEvent::ToolCallArgumentsCompleted { call_id: c_id },
+                ] if call_id == "c_late"
+                    && name == "read"
+                    && d_id == "c_late"
+                    && delta == "{\"path\":\"b.rs\"}"
+                    && c_id == "c_late"
+            ),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn process_sse_line_stops_when_receiver_is_closed() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let mut acc = StandardAccumulator::default();
+
+        assert!(!process_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#,
+            &mut acc,
+            OpenAiApiMode::ChatCompletions,
+            &tx,
+        ));
+        assert!(!ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({
+                "type": "response.output_text.delta",
+                "delta": "world"
+            }),
+            &tx,
+        ));
     }
 }

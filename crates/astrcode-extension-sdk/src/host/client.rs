@@ -583,4 +583,33 @@ mod tests {
             [HostOperation::SessionRootCreate]
         );
     }
+
+    #[tokio::test]
+    async fn list_models_works_without_model_capability_when_backend_is_available() {
+        let invoker = Arc::new(RecordingInvoker {
+            operations: Mutex::new(Vec::new()),
+        });
+        let host = internal::extension_host(
+            invoker.clone(),
+            internal::HostScope::new([], [HostOperation::LlmListModels], false, false),
+        );
+        expect_access_error(host.models(), WireErrorCode::PermissionDenied);
+        expect_backend_error(host.list_models()).await;
+        assert_eq!(
+            *invoker.operations.lock().unwrap(),
+            [HostOperation::LlmListModels]
+        );
+
+        invoker.operations.lock().unwrap().clear();
+        let unavailable_host = internal::extension_host(
+            invoker.clone(),
+            internal::HostScope::new([], [], false, false),
+        );
+        expect_error_code(
+            unavailable_host.list_models(),
+            WireErrorCode::BackendUnavailable,
+        )
+        .await;
+        assert!(invoker.operations.lock().unwrap().is_empty());
+    }
 }

@@ -28,7 +28,10 @@ use tokio_util::sync::PollSender;
 use super::HttpState;
 use crate::{
     bootstrap::ServerApp,
-    http::{auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard, error_response},
+    http::{
+        ConversationTimelineReader, auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard,
+        error_response,
+    },
 };
 
 const ERROR_SERVER_SHUTTING_DOWN: &str = "server_shutting_down";
@@ -73,14 +76,16 @@ pub(in crate::http) async fn upgrade_acp_websocket(
     };
 
     let server_app = Arc::clone(&state.app);
+    let timeline = Arc::clone(&state.conversation_timeline);
     ws.max_message_size(MAX_ACP_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_ACP_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve_acp_websocket(socket, server_app, lease))
+        .on_upgrade(move |socket| serve_acp_websocket(socket, server_app, timeline, lease))
 }
 
 async fn serve_acp_websocket(
     socket: WebSocket,
     server_app: Arc<ServerApp>,
+    timeline: Arc<dyn ConversationTimelineReader>,
     _lease: DaemonLeaseGuard,
 ) {
     let (mut ws_tx, ws_rx) = socket.split();
@@ -91,7 +96,9 @@ async fn serve_acp_websocket(
         let out_sink = PollSender::new(out_tx)
             .sink_map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WebSocket writer closed"));
         let transport = Lines::new(out_sink, WsLineStream(ws_rx));
-        if let Err(error) = crate::acp::serve_acp_connection(server_app, transport).await {
+        if let Err(error) =
+            crate::acp::serve_acp_connection(server_app, Some(timeline), transport).await
+        {
             tracing::debug!(%error, "ACP WebSocket connection ended");
         }
     };

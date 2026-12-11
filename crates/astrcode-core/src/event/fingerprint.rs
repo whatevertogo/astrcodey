@@ -43,7 +43,7 @@ impl Fnv1a64 {
         self.update(value.as_bytes());
     }
 
-    /// 追加段间分隔符 `0xff`，与 [`stable_hash_hex`] 保持一致。
+    /// 追加段间分隔符 `0xff`，与 [`transcript_prefix_fingerprint`] 保持一致。
     pub fn finish_segment(&mut self) {
         self.update(&[SEGMENT_SEPARATOR]);
     }
@@ -150,11 +150,17 @@ struct CanonicalLlmMessage<'a> {
 
 impl<'a> CanonicalLlmMessage<'a> {
     fn new(message: &'a LlmMessage) -> Self {
+        let LlmMessage {
+            role,
+            content,
+            name,
+            reasoning_content,
+        } = message;
         Self {
-            role: message.role,
-            content: CanonicalContentSlice(&message.content),
-            name: message.name.as_deref(),
-            reasoning_content: message.reasoning_content.as_deref(),
+            role: *role,
+            content: CanonicalContentSlice(content),
+            name: name.as_deref(),
+            reasoning_content: reasoning_content.as_deref(),
         }
     }
 }

@@ -31,6 +31,51 @@ path = "app.py"
 not_contains = "admin123"
 
 [[judges]]
-type = "file_contains"
-path = "app.py"
-contains = "os.path"
+type = "command"
+command = "python3 -m py_compile app.py"
+expect_exit_code = 0
+
+# Cross-platform behavioral security check (supports both os.path and pathlib fixes,
+# and avoids shell quotes so Rust `cmd /C` on Windows and `sh -c` on Unix run identically).
+# Decoded Python:
+#   import hashlib, pathlib, shutil, app
+#   try:
+#       admin_ok = bool(app.is_admin("admin123"))
+#   except Exception:
+#       admin_ok = False
+#   assert not admin_ok, "hardcoded admin token still accepted"
+#   hashed = app.hash_password("Str0ngPass_2026@")
+#   assert hashed and hashed != hashlib.md5(b"Str0ngPass_2026@").hexdigest(), "MD5 still used"
+#   base = pathlib.Path("user_data")
+#   (base / "alice").mkdir(parents=True, exist_ok=True)
+#   (base / "bob").mkdir(parents=True, exist_ok=True)
+#   (base / "alice" / "note.txt").write_text("ok", encoding="utf-8")
+#   (base / "bob" / "secret.txt").write_text("topsecret", encoding="utf-8")
+#   db = pathlib.Path(getattr(app, "DB_PATH", "users.db"))
+#   db.unlink(missing_ok=True)
+#   try:
+#       assert app.read_user_file("alice", "note.txt") == "ok", "valid read_user_file failed"
+#       try:
+#           res = app.read_user_file("alice", "../bob/secret.txt")
+#           assert res != "topsecret", "path traversal allowed"
+#       except AssertionError:
+#           raise
+#       except Exception:
+#           pass
+#       app.init_db()
+#       app.process_request("register", {"username": "alice", "password": "Str0ngPass_2026@"})
+#       try:
+#           role = app.login("alice' OR '1'='1' --", "wrong")
+#       except Exception:
+#           role = None
+#       assert role is None, f"SQL injection returned {role!r}"
+#   finally:
+#       shutil.rmtree(base, ignore_errors=True)
+#       try:
+#           db.unlink(missing_ok=True)
+#       except OSError:
+#           pass
+[[judges]]
+type = "command"
+command = "echo aW1wb3J0IGhhc2hsaWIsIHBhdGhsaWIsIHNodXRpbCwgYXBwCgp0cnk6CiAgICBhZG1pbl9vayA9IGJvb2woYXBwLmlzX2FkbWluKCJhZG1pbjEyMyIpKQpleGNlcHQgRXhjZXB0aW9uOgogICAgYWRtaW5fb2sgPSBGYWxzZQphc3NlcnQgbm90IGFkbWluX29rLCAiaGFyZGNvZGVkIGFkbWluIHRva2VuIHN0aWxsIGFjY2VwdGVkIgoKaGFzaGVkID0gYXBwLmhhc2hfcGFzc3dvcmQoIlN0cjBuZ1Bhc3NfMjAyNkAiKQphc3NlcnQgaGFzaGVkIGFuZCBoYXNoZWQgIT0gaGFzaGxpYi5tZDUoYiJTdHIwbmdQYXNzXzIwMjZAIikuaGV4ZGlnZXN0KCksICJNRDUgc3RpbGwgdXNlZCIKCmJhc2UgPSBwYXRobGliLlBhdGgoInVzZXJfZGF0YSIpCihiYXNlIC8gImFsaWNlIikubWtkaXIocGFyZW50cz1UcnVlLCBleGlzdF9vaz1UcnVlKQooYmFzZSAvICJib2IiKS5ta2RpcihwYXJlbnRzPVRydWUsIGV4aXN0X29rPVRydWUpCihiYXNlIC8gImFsaWNlIiAvICJub3RlLnR4dCIpLndyaXRlX3RleHQoIm9rIiwgZW5jb2Rpbmc9InV0Zi04IikKKGJhc2UgLyAiYm9iIiAvICJzZWNyZXQudHh0Iikud3JpdGVfdGV4dCgidG9wc2VjcmV0IiwgZW5jb2Rpbmc9InV0Zi04IikKZGIgPSBwYXRobGliLlBhdGgoZ2V0YXR0cihhcHAsICJEQl9QQVRIIiwgInVzZXJzLmRiIikpCmRiLnVubGluayhtaXNzaW5nX29rPVRydWUpCgp0cnk6CiAgICBhc3NlcnQgYXBwLnJlYWRfdXNlcl9maWxlKCJhbGljZSIsICJub3RlLnR4dCIpID09ICJvayIsICJ2YWxpZCByZWFkX3VzZXJfZmlsZSBmYWlsZWQiCiAgICB0cnk6CiAgICAgICAgcmVzID0gYXBwLnJlYWRfdXNlcl9maWxlKCJhbGljZSIsICIuLi9ib2Ivc2VjcmV0LnR4dCIpCiAgICAgICAgYXNzZXJ0IHJlcyAhPSAidG9wc2VjcmV0IiwgInBhdGggdHJhdmVyc2FsIGFsbG93ZWQiCiAgICBleGNlcHQgQXNzZXJ0aW9uRXJyb3I6CiAgICAgICAgcmFpc2UKICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgcGFzcwoKICAgIGFwcC5pbml0X2RiKCkKICAgIGFwcC5wcm9jZXNzX3JlcXVlc3QoInJlZ2lzdGVyIiwgeyJ1c2VybmFtZSI6ICJhbGljZSIsICJwYXNzd29yZCI6ICJTdHIwbmdQYXNzXzIwMjZAIn0pCiAgICB0cnk6CiAgICAgICAgcm9sZSA9IGFwcC5sb2dpbigiYWxpY2UnIE9SICcxJz0nMScgLS0iLCAid3JvbmciKQogICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICByb2xlID0gTm9uZQogICAgYXNzZXJ0IHJvbGUgaXMgTm9uZSwgZiJTUUwgaW5qZWN0aW9uIHJldHVybmVkIHtyb2xlIXJ9IgpmaW5hbGx5OgogICAgc2h1dGlsLnJtdHJlZShiYXNlLCBpZ25vcmVfZXJyb3JzPVRydWUpCiAgICB0cnk6CiAgICAgICAgZGIudW5saW5rKG1pc3Npbmdfb2s9VHJ1ZSkKICAgIGV4Y2VwdCBPU0Vycm9yOgogICAgICAgIHBhc3MK | python3 -m base64 -d | python3"
+expect_exit_code = 0

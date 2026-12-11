@@ -53,31 +53,44 @@ pub(super) struct CommandSurfaceCache {
 
 impl CommandSurfaceCache {
     fn get(&self, generation: u64, working_dir: &str) -> Option<Arc<ResolvedCommandSurface>> {
-        let entries = self.entries.lock();
-        let entry = entries.get(&(generation, working_dir.to_owned()))?;
-        if entry.refreshed_at.elapsed() >= COMMAND_SURFACE_CACHE_TTL {
+        let mut entries = self.entries.lock();
+        let key = (generation, working_dir.to_owned());
+        let expired = entries
+            .get(&key)
+            .is_some_and(|entry| entry.refreshed_at.elapsed() >= COMMAND_SURFACE_CACHE_TTL);
+        if expired {
+            entries.remove(&key);
             return None;
         }
-        Some(Arc::clone(&entry.surface))
+        entries.get(&key).map(|entry| Arc::clone(&entry.surface))
     }
 
     fn insert(&self, generation: u64, working_dir: &str, surface: Arc<ResolvedCommandSurface>) {
+        let now = Instant::now();
+        let key = (generation, working_dir.to_owned());
         let mut entries = self.entries.lock();
-        // Entries from older generations can never be hit again; drop them wholesale.
-        entries.retain(|(entry_generation, _), _| *entry_generation == generation);
-        if entries.len() >= COMMAND_SURFACE_CACHE_MAX_WORKING_DIRS
-            && let Some(oldest_key) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.refreshed_at)
-                .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest_key);
+        // Entries from older generations or past TTL can never be hit again; drop them first.
+        entries.retain(|(entry_generation, _), entry| {
+            *entry_generation == generation
+                && now.saturating_duration_since(entry.refreshed_at) < COMMAND_SURFACE_CACHE_TTL
+        });
+        if !entries.contains_key(&key) {
+            while entries.len() >= COMMAND_SURFACE_CACHE_MAX_WORKING_DIRS {
+                let Some(oldest_key) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.refreshed_at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                entries.remove(&oldest_key);
+            }
         }
         entries.insert(
-            (generation, working_dir.to_owned()),
+            key,
             CommandSurfaceCacheEntry {
                 surface,
-                refreshed_at: Instant::now(),
+                refreshed_at: now,
             },
         );
     }
@@ -329,4 +342,34 @@ fn compare_command_registration(
         .cmp(&left.1.priority)
         .then_with(|| left.0.cmp(&right.0))
         .then_with(|| left.1.name.cmp(&right.1.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_surface() -> Arc<ResolvedCommandSurface> {
+        Arc::new(ResolvedCommandSurface {
+            commands: Vec::new(),
+            ui: super::super::ExtensionUiContributions {
+                keybindings: Vec::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn cache_update_of_existing_key_does_not_evict_sibling() {
+        let cache = CommandSurfaceCache::default();
+        for idx in 0..COMMAND_SURFACE_CACHE_MAX_WORKING_DIRS {
+            cache.insert(1, &format!("/workspace/{idx}"), empty_surface());
+        }
+        // Re-inserting an existing key at full capacity must not evict any other entry.
+        cache.insert(1, "/workspace/0", empty_surface());
+        for idx in 0..COMMAND_SURFACE_CACHE_MAX_WORKING_DIRS {
+            assert!(
+                cache.get(1, &format!("/workspace/{idx}")).is_some(),
+                "existing key refresh must not evict /workspace/{idx}"
+            );
+        }
+    }
 }

@@ -22,6 +22,16 @@ use tracing::Instrument;
 use super::{HostedExtension, supervisor::ExtensionSupervisor};
 use crate::host_router::{ExtensionGenerationGate, ExtensionInstanceId, HostRouter};
 
+pub(super) struct DetachedRetirementRequest {
+    pub(super) hosted: HostedExtension,
+    pub(super) reason: StopReason,
+    pub(super) operation_timeout: std::time::Duration,
+    pub(super) operation_guard: OwnedMutexGuard<()>,
+    pub(super) cleanup_host_resources: Arc<HostRouter>,
+    pub(super) dependent_gates: Vec<Arc<AsyncMutex<()>>>,
+    pub(super) drain_supervisor: bool,
+}
+
 /// Tracks published indexes that can still dispatch into one extension instance.
 pub(super) struct ExtensionPublicationLease {
     published_indexes: AtomicUsize,
@@ -285,6 +295,13 @@ impl Drop for RetirementCompletion {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RetirementDrainMode {
+    BoundedPublication,
+    FullPublicationThenDrainSupervisor,
+    BoundedPublicationThenDrainSupervisor,
+}
+
 impl RetirementSupervisor {
     pub(super) fn new() -> Self {
         Self {
@@ -382,7 +399,7 @@ impl RetirementSupervisor {
             operation_timeout,
             operation_guard,
             None,
-            false,
+            RetirementDrainMode::BoundedPublication,
         );
     }
 
@@ -396,7 +413,40 @@ impl RetirementSupervisor {
         dependent_gates: Vec<Arc<AsyncMutex<()>>>,
     ) {
         let work = RetirementWork::from_hosted(hosted, cleanup_host_resources, dependent_gates);
-        self.spawn_retirement(work, reason, operation_timeout, operation_guard, None, true);
+        self.spawn_retirement(
+            work,
+            reason,
+            operation_timeout,
+            operation_guard,
+            None,
+            RetirementDrainMode::FullPublicationThenDrainSupervisor,
+        );
+    }
+
+    pub(super) fn retire_detached_after(&self, request: DetachedRetirementRequest) {
+        let DetachedRetirementRequest {
+            hosted,
+            reason,
+            operation_timeout,
+            operation_guard,
+            cleanup_host_resources,
+            dependent_gates,
+            drain_supervisor,
+        } = request;
+        let work = RetirementWork::from_hosted(hosted, cleanup_host_resources, dependent_gates);
+        let drain_mode = if drain_supervisor {
+            RetirementDrainMode::BoundedPublicationThenDrainSupervisor
+        } else {
+            RetirementDrainMode::BoundedPublication
+        };
+        self.spawn_retirement(
+            work,
+            reason,
+            operation_timeout,
+            operation_guard,
+            None,
+            drain_mode,
+        );
     }
 
     fn spawn_ticketed_retirement(
@@ -414,7 +464,7 @@ impl RetirementSupervisor {
             operation_timeout,
             operation_guard,
             Some(outcome_tx),
-            false,
+            RetirementDrainMode::BoundedPublication,
         );
         RetirementTicket {
             retirement_id,
@@ -431,7 +481,7 @@ impl RetirementSupervisor {
         operation_timeout: std::time::Duration,
         operation_guard: OwnedMutexGuard<()>,
         outcome: Option<oneshot::Sender<RetirementTicketOutcome>>,
-        drain_publication_first: bool,
+        drain_mode: RetirementDrainMode,
     ) -> u64 {
         let mut tasks = self.tasks.lock();
         self.collect_ready(&mut tasks);
@@ -459,23 +509,36 @@ impl RetirementSupervisor {
             let result = AssertUnwindSafe(async move {
                 let mut errors = Vec::new();
                 if let Some(publication_lease) = work.publication_lease {
-                    if drain_publication_first {
-                        publication_lease.wait_until_fully_unpublished().await;
-                    } else if let Err(published_indexes) = publication_lease
-                        .wait_until_unpublished(operation_timeout)
-                        .await
-                    {
-                        errors.push(format!(
-                            "timed out waiting for {published_indexes} published extension \
-                             index(es)"
-                        ));
+                    match drain_mode {
+                        RetirementDrainMode::FullPublicationThenDrainSupervisor => {
+                            publication_lease.wait_until_fully_unpublished().await;
+                        },
+                        RetirementDrainMode::BoundedPublication
+                        | RetirementDrainMode::BoundedPublicationThenDrainSupervisor => {
+                            if let Err(published_indexes) = publication_lease
+                                .wait_until_unpublished(operation_timeout)
+                                .await
+                            {
+                                errors.push(format!(
+                                    "timed out waiting for {published_indexes} published \
+                                     extension index(es)"
+                                ));
+                            }
+                        },
                     }
                 }
                 work.generation_gate.deactivate();
                 cancel_extension_tasks(&work.tasks);
-                if drain_publication_first
+                let should_drain_supervisor = matches!(
+                    drain_mode,
+                    RetirementDrainMode::FullPublicationThenDrainSupervisor
+                        | RetirementDrainMode::BoundedPublicationThenDrainSupervisor
+                );
+                if should_drain_supervisor
                     && let Some(supervisor) = supervisor_control
-                    && let Err(error) = supervisor.begin_draining().await
+                    && let Err(error) = supervisor
+                        .begin_draining_within(operation_timeout.saturating_mul(2))
+                        .await
                 {
                     errors.push(error.to_string());
                 }
@@ -514,7 +577,7 @@ impl RetirementSupervisor {
                 )),
             };
             if let Some(supervisor) = supervisor {
-                supervisor.finish(supervisor_failure).await;
+                supervisor.finish(supervisor_failure);
             }
             match result {
                 Ok(Ok(())) => {
@@ -538,29 +601,46 @@ impl RetirementSupervisor {
         retirement_id
     }
 
-    pub(super) async fn drain(&self) -> Vec<String> {
-        loop {
-            let completed = self.completed.notified();
-            if self.pending.load(Ordering::Acquire) == 0 {
-                break;
+    pub(super) async fn drain(&self, timeout: std::time::Duration) -> Vec<String> {
+        let mut errors = Vec::new();
+        let wait_all = async {
+            loop {
+                let completed = self.completed.notified();
+                if self.pending.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                completed.await;
             }
-            completed.await;
-        }
+        };
+        let timed_out = tokio::time::timeout(timeout, wait_all).await.is_err();
 
-        // All retirement side effects and error recording have completed. Moving the
-        // now-ready handles is cancellation-safe: dropping them cannot skip stop().
+        // All completed retirement side effects and error recording have finished; if the drain
+        // budget expired, abort remaining wedged retirement tasks so shutdown stays bounded.
         let mut tasks = {
             let mut supervised = self.tasks.lock();
             self.collect_ready(&mut supervised);
             std::mem::take(&mut *supervised)
         };
+        if timed_out {
+            let remaining = self.pending.load(Ordering::Acquire);
+            if remaining > 0 {
+                errors.push(format!(
+                    "timed out after {}ms waiting for {remaining} extension retirement task(s) to \
+                     drain",
+                    timeout.as_millis()
+                ));
+                tasks.abort_all();
+            }
+        }
         while let Some(result) = tasks.join_next().await {
             self.record_join_result(result);
         }
-        std::mem::take(&mut *self.completed_errors.lock())
-            .into_iter()
-            .map(|recorded| recorded.error.to_string())
-            .collect()
+        errors.extend(
+            std::mem::take(&mut *self.completed_errors.lock())
+                .into_iter()
+                .map(|recorded| recorded.error.to_string()),
+        );
+        errors
     }
 
     fn collect_ready(&self, tasks: &mut JoinSet<()>) {

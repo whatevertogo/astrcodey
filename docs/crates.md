@@ -503,22 +503,21 @@ Feature：
 
 - `config`：扩展 id、工具名、搜索/抓取配置。
 - `web_search`：搜索请求、结果类型、查询执行、搜索结果渲染。
-- `fetch_url`：URL 抓取、正文提取、可选小模型处理、结果渲染。
-- `url_guard`：阻止 localhost、私网、非 HTTP(S)、二进制等不安全或不适合的 URL。
-- `http`：HTTP client 封装。
+- `fetch_url`：通过宿主 `NetworkClient` 抓取 URL、正文提取与二进制内容类型拒绝、可选宿主 `ModelClient` 摘要处理、结果渲染。
+- `url_guard`：URL 形态与 scheme 校验（长度限制、仅允许 HTTP(S)、禁止内嵌凭据、HTTP 升级 HTTPS 与同源/`www.` 重定向判定）；localhost / 私网等 SSRF 目标拦截由宿主 `NetworkClient` 统一强制执行。
 - `cache`：fetch URL 缓存，支持 TTL、条数和字节上限。
 - `preapproved`：预批准域名或来源策略。
-- `lib.rs`：扩展入口、共享配置、小模型注入和工具注册。
+- `lib.rs`：扩展入口、共享配置、宿主 `NetworkClient` / `ModelClient` 注入、工具与内置网络搜索 Workbench 视图注册。
 
 关键行为：
 
 - `web-search` 并行执行，参数支持 `query`、`maxResults`、`allowedDomains`、`blockedDomains`。
 - `fetch-url` 并行执行，参数为 `url` 和 `prompt`。
-- `fetch-url` 明确拒绝 authenticated/private/local/binary URL；缓存命中保留首次请求的最终 URL，并按实际最终来源重新应用预批准规则。
-- 抓取结果可用 small LLM 依据 prompt 做提取/总结。
+- `fetch-url` 由 `url_guard` 校验 URL 形态、HTTP(S) scheme 与重定向边界，由宿主 `NetworkClient` 强制拦截 localhost/私网等 SSRF 地址，并在抓取阶段拒绝二进制内容类型；缓存命中保留首次请求的最终 URL，并按实际最终来源重新应用预批准规则。
+- 抓取结果可通过宿主 `ModelClient`（`Model` 能力）依据 prompt 做提取/总结。
 - 工具结果 metadata 只携带 URL、数量、缓存状态等展示/诊断信息。
 
-能力声明：`NetworkClient`、`SmallModel`。
+能力声明：`NetworkClient`、`Model`。
 
 依赖边界：只依赖 `astrcode-extension-sdk`。
 

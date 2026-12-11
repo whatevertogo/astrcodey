@@ -49,6 +49,7 @@
     consolidationFallback: true,
     profileProfileName: '',
     profileModelId: '',
+    profileFallback: true,
     embeddingMode: 'auto',
     embeddingApiBaseUrl: '',
     embeddingApiKey: '',
@@ -137,9 +138,12 @@
         cm.fallbackToSessionModel !== undefined ? Boolean(cm.fallbackToSessionModel) : true,
       profileProfileName: pm.profileName || '',
       profileModelId: pm.modelId || '',
+      profileFallback:
+        pm.fallbackToSessionModel !== undefined ? Boolean(pm.fallbackToSessionModel) : true,
       embeddingMode: em.mode || DEFAULTS.embeddingMode,
       embeddingApiBaseUrl: em.apiBaseUrl || '',
       embeddingApiKey: '',
+      clearEmbeddingApiKey: false,
       embeddingApiKeyConfigured: Boolean(em.apiKeyConfigured),
       embeddingApiKeyPreview: em.apiKeyPreview || '',
       embeddingApiKeyEnv: em.apiKeyEnv || '',
@@ -189,11 +193,265 @@
     embedTestResult: null,
     embeddingStatus: null,
     downloadPollTimer: null,
+    downloadPollInFlight: false,
+    tabRequestSeq: 0,
     localModelBusy: false,
   };
 
   function setFeedback(kind, message) {
     state.feedback = message ? { kind: kind, message: message } : null;
+  }
+
+  async function runAction(fn, errorPrefix) {
+    try {
+      await fn();
+    } catch (err) {
+      setFeedback('error', (errorPrefix ? errorPrefix + '：' : '') + ui.formatError(err));
+      render();
+    }
+  }
+
+  function isUserEditingInput() {
+    var active = document.activeElement;
+    if (!active || !active.tagName) return false;
+    var tag = active.tagName.toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  }
+
+  function patchFeedbackDom() {
+    var slot = document.getElementById('memory-feedback-slot');
+    if (!slot) return;
+    slot.textContent = '';
+    if (state.feedback) {
+      var alertEl = ui.alert(state.feedback);
+      if (alertEl) slot.appendChild(alertEl);
+    }
+  }
+
+  function renderHeaderEmbedBadges() {
+    var emb = state.embeddingStatus || (state.overview && state.overview.embedding);
+    var cov = state.overview && state.overview.vectorCoverage;
+    return el(
+      'span',
+      { id: 'memory-header-embed-badges', className: 'astr-row astr-wrap', style: { gap: '6px' } },
+      emb
+        ? ui.badge(
+            'Embedding: ' + emb.activeKind + (emb.dims ? ' (' + emb.dims + 'd)' : ''),
+            emb.activeKind === 'none' ? 'neutral' : 'success'
+          )
+        : null,
+      emb && isDownloadRunning(emb.download)
+        ? ui.badge(
+            downloadStatusLabel(emb.download.status) +
+              (emb.download.percent != null ? ' ' + emb.download.percent + '%' : ''),
+            'accent',
+            true,
+            true
+          )
+        : null,
+      cov && emb && emb.activeKind !== 'none'
+        ? ui.badge('向量覆盖: ' + cov.indexed + '/' + cov.total)
+        : null
+    );
+  }
+
+  function renderLocalPotionStatusBadge(embStatus) {
+    var dl = (embStatus && embStatus.download) || { status: 'idle', percent: null };
+    var running = isDownloadRunning(dl);
+    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
+    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
+    var bothReady = weightsReady && tokReady;
+    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
+    var hasLocalFiles = weightsReady || tokReady || totalBytes > 0;
+    var badge = running
+      ? ui.badge(
+          downloadStatusLabel(dl.status) + (dl.percent != null ? ' ' + dl.percent + '%' : ''),
+          'accent',
+          true,
+          true
+        )
+      : bothReady
+        ? ui.badge('已就绪 · ' + formatBytes(totalBytes), 'success', true)
+        : hasLocalFiles
+          ? ui.badge('缓存不完整 · ' + formatBytes(totalBytes), 'warning', true)
+          : ui.badge('未下载', 'neutral');
+    return el('span', { id: 'memory-local-potion-status-badge' }, badge);
+  }
+
+  function renderLocalPotionKv(embStatus) {
+    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
+    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
+    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
+    return el(
+      'div',
+      { id: 'memory-local-potion-kv', className: 'astr-kv-list' },
+      el(
+        'div',
+        { className: 'astr-kv-row' },
+        el('span', { className: 'astr-kv-key', text: '权重缓存 (potion-i8.cache)' }),
+        el('span', {
+          className: 'astr-kv-val astr-mono',
+          text: embStatus
+            ? weightsReady
+              ? '已就绪 · ' + formatBytes(embStatus.localWeightsBytes)
+              : '未下载'
+            : '扩展未启用',
+        })
+      ),
+      el(
+        'div',
+        { className: 'astr-kv-row' },
+        el('span', { className: 'astr-kv-key', text: '分词缓存 (potion-tok.cache)' }),
+        el('span', {
+          className: 'astr-kv-val astr-mono',
+          text: embStatus
+            ? tokReady
+              ? '已就绪 · ' + formatBytes(embStatus.localTokenizerBytes)
+              : '未下载'
+            : '扩展未启用',
+        })
+      ),
+      el(
+        'div',
+        { className: 'astr-kv-row' },
+        el('span', { className: 'astr-kv-key', text: '本地缓存总占用' }),
+        el('span', {
+          className: 'astr-kv-val astr-mono',
+          text: embStatus ? formatBytes(totalBytes) : '—',
+        })
+      ),
+      el(
+        'div',
+        { className: 'astr-kv-row' },
+        el('span', { className: 'astr-kv-key', text: '本地模型目录' }),
+        el('span', {
+          className: 'astr-kv-val astr-mono',
+          title: (embStatus && embStatus.localDir) || '',
+          text:
+            (embStatus && embStatus.localDir) ||
+            state.form.embeddingLocalModelDir ||
+            '默认扩展数据目录/models/potion-multilingual-128m',
+        })
+      )
+    );
+  }
+
+  function renderLocalPotionProgressBox(embStatus) {
+    var dl = (embStatus && embStatus.download) || {
+      status: 'idle',
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: null,
+      message: '',
+    };
+    var running = isDownloadRunning(dl);
+    var pct = dl.percent != null ? Math.max(0, Math.min(100, Number(dl.percent))) : null;
+    var showProgress =
+      running || dl.status === 'completed' || dl.status === 'failed' || dl.status === 'cancelled';
+    return el(
+      'div',
+      { id: 'memory-local-potion-progress' },
+      showProgress
+        ? el(
+            'div',
+            {
+              className: 'astr-card-soft',
+              style: { display: 'flex', flexDirection: 'column', gap: '8px' },
+            },
+            el(
+              'div',
+              { className: 'astr-between astr-wrap' },
+              el(
+                'div',
+                { className: 'astr-row', style: { gap: '8px' } },
+                ui.badge(
+                  downloadStatusLabel(dl.status),
+                  dl.status === 'completed'
+                    ? 'success'
+                    : dl.status === 'failed'
+                      ? 'danger'
+                      : dl.status === 'cancelled'
+                        ? 'warning'
+                        : 'accent',
+                  running,
+                  running
+                ),
+                el('span', { className: 'astr-muted', text: dl.message || '' })
+              ),
+              pct != null ? el('span', { className: 'astr-mono', text: pct + '%' }) : null
+            ),
+            running || dl.status === 'completed'
+              ? el(
+                  'div',
+                  {
+                    style: {
+                      width: '100%',
+                      height: '8px',
+                      borderRadius: '999px',
+                      background: 'var(--surface-muted)',
+                      overflow: 'hidden',
+                    },
+                  },
+                  el('div', {
+                    style: {
+                      width: (pct != null ? pct : 15) + '%',
+                      height: '100%',
+                      borderRadius: '999px',
+                      background:
+                        dl.status === 'completed' ? 'var(--success)' : 'var(--accent)',
+                      transition: 'width 240ms ease',
+                    },
+                  })
+                )
+              : null
+          )
+        : null
+    );
+  }
+
+  function replaceElementInPlace(id, nextNode) {
+    var existing = document.getElementById(id);
+    if (existing && existing.parentNode) {
+      existing.parentNode.replaceChild(nextNode, existing);
+    }
+  }
+
+  function patchDownloadProgressDom() {
+    var embStatus = state.embeddingStatus || (state.overview && state.overview.embedding);
+    replaceElementInPlace('memory-header-embed-badges', renderHeaderEmbedBadges());
+    replaceElementInPlace(
+      'memory-local-potion-status-badge',
+      renderLocalPotionStatusBadge(embStatus)
+    );
+    replaceElementInPlace('memory-local-potion-kv', renderLocalPotionKv(embStatus));
+    replaceElementInPlace(
+      'memory-local-potion-progress',
+      renderLocalPotionProgressBox(embStatus)
+    );
+
+    var enabled = Boolean(state.config && state.config.enabled);
+    var dl = (embStatus && embStatus.download) || { status: 'idle' };
+    var running = isDownloadRunning(dl);
+    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
+    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
+    var bothReady = weightsReady && tokReady;
+    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
+    var hasLocalFiles = weightsReady || tokReady || totalBytes > 0;
+
+    var dlBtn = document.getElementById('memory-local-potion-download-btn');
+    if (dlBtn) {
+      dlBtn.disabled = !enabled || running || state.localModelBusy || state.busy;
+      dlBtn.textContent = running
+        ? '后台下载构建中...'
+        : bothReady
+          ? '重新下载本地模型'
+          : '下载并构建本地缓存';
+    }
+    var delBtn = document.getElementById('memory-local-potion-delete-btn');
+    if (delBtn) {
+      delBtn.disabled = !enabled || state.localModelBusy || state.busy || (!hasLocalFiles && !running);
+      delBtn.textContent = running ? '取消下载并清理' : '删除本地模型';
+    }
   }
 
   function formatBytes(bytes) {
@@ -261,10 +519,12 @@
   function startDownloadPolling() {
     if (state.downloadPollTimer) return;
     state.downloadPollTimer = setInterval(async function () {
+      if (state.downloadPollInFlight) return;
       if (!state.config || !state.config.enabled) {
         stopDownloadPolling();
         return;
       }
+      state.downloadPollInFlight = true;
       try {
         var res = await safeApi('GET', '/embedding/status');
         var st = res && res.status;
@@ -288,11 +548,23 @@
               setFeedback('warning', st.download.message || '本地模型下载已取消');
             }
           }
+          patchFeedbackDom();
+          patchDownloadProgressDom();
           await refreshRuntimeData();
+          if (isUserEditingInput()) {
+            patchFeedbackDom();
+            patchDownloadProgressDom();
+          } else {
+            render();
+          }
+        } else {
+          // Patch only the progress/badge subtree so polling never destroys form focus or input.
+          patchDownloadProgressDom();
         }
-        render();
       } catch (_err) {
         stopDownloadPolling();
+      } finally {
+        state.downloadPollInFlight = false;
       }
     }, 1500);
   }
@@ -366,17 +638,20 @@
     }
   }
 
-  async function loadTabData(tab) {
+  async function loadTabData(tab, reqSeq) {
     if (!state.config || !state.config.enabled) return;
     var ns = encodeURIComponent(state.activeNamespace);
     try {
       if (tab === 'overview') {
-        state.overview = await safeApi('GET', '/overview');
+        var ov = await safeApi('GET', '/overview');
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
+        state.overview = ov;
         if (state.overview && state.overview.embedding) {
           syncEmbeddingStatus(state.overview.embedding);
         }
       } else if (tab === 'settings') {
         var embRes = await safeApi('GET', '/embedding/status');
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         if (embRes && embRes.status) {
           syncEmbeddingStatus(embRes.status);
         }
@@ -384,6 +659,9 @@
         var q = '/records?namespace=' + ns + '&limit=200';
         if (state.recordFilterStatus) {
           q += '&status=' + encodeURIComponent(state.recordFilterStatus);
+          if (state.recordFilterStatus === 'rejected' || state.recordFilterStatus === 'deleted') {
+            q += '&includeInvalid=true';
+          }
         }
         if (state.recordFilterKind) {
           q += '&kind=' + encodeURIComponent(state.recordFilterKind);
@@ -392,6 +670,7 @@
           safeApi('GET', q),
           safeApi('GET', '/trash?namespace=' + ns),
         ]);
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         state.records = (recRes[0] && recRes[0].records) || [];
         state.trashBatches = (recRes[1] && recRes[1].batches) || [];
       } else if (tab === 'persona') {
@@ -400,6 +679,7 @@
           safeApi('GET', '/profile?namespace=' + ns),
           safeApi('GET', '/memos?namespace=' + ns),
         ]);
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         var soulObj = pRes[0] && pRes[0].soul;
         state.soulText = soulObj ? soulObj.content : '';
         state.soulRevision = soulObj ? soulObj.revision : 0;
@@ -408,16 +688,20 @@
         state.memos = (pRes[2] && pRes[2].memos) || [];
       }
     } catch (err) {
+      if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
       setFeedback('error', '读取数据失败：' + ui.formatError(err));
     }
   }
 
   async function switchTab(tabId) {
+    var seq = ++state.tabRequestSeq;
     state.tab = tabId;
     setFeedback(null, null);
     render();
-    await loadTabData(tabId);
-    render();
+    await loadTabData(tabId, seq);
+    if (state.tabRequestSeq === seq && state.tab === tabId) {
+      render();
+    }
   }
 
   async function handleSaveConfig() {
@@ -453,7 +737,7 @@
         profileModel: {
           profileName: f.profileProfileName,
           modelId: f.profileModelId,
-          fallbackToSessionModel: Boolean(f.consolidationFallback),
+          fallbackToSessionModel: Boolean(f.profileFallback),
         },
         embedding: {
           mode: f.embeddingMode,
@@ -465,7 +749,9 @@
           localDownloadBaseUrl: f.embeddingLocalDownloadBaseUrl,
         },
       };
-      if (f.embeddingApiKey && f.embeddingApiKey.trim()) {
+      if (f.clearEmbeddingApiKey) {
+        patch.embedding.clearApiKey = true;
+      } else if (f.embeddingApiKey && f.embeddingApiKey.trim()) {
         patch.embedding.apiKey = f.embeddingApiKey.trim();
       }
     } catch (err) {
@@ -499,8 +785,6 @@
 
   function renderHeader() {
     var enabled = Boolean(state.config && state.config.enabled);
-    var emb = state.embeddingStatus || (state.overview && state.overview.embedding);
-    var cov = state.overview && state.overview.vectorCoverage;
 
     var nsOptions = (
       state.namespaces.length > 0
@@ -515,10 +799,12 @@
     var nsSelect = makeSelect(
       nsOptions,
       state.activeNamespace,
-      async function (ev) {
-        state.activeNamespace = ev.target.value;
-        await loadTabData(state.tab);
-        render();
+      function (ev) {
+        void runAction(async function () {
+          state.activeNamespace = ev.target.value;
+          await loadTabData(state.tab);
+          render();
+        }, '切换作用域失败');
       },
       {
         disabled: !enabled || state.namespaces.length === 0,
@@ -540,24 +826,7 @@
             { className: 'astr-row astr-wrap' },
             el('h1', { className: 'astr-title', text: '持久化记忆控制台' }),
             ui.badge(enabled ? '运行中' : '已停用', enabled ? 'success' : 'warning', true),
-            emb
-              ? ui.badge(
-                  'Embedding: ' + emb.activeKind + (emb.dims ? ' (' + emb.dims + 'd)' : ''),
-                  emb.activeKind === 'none' ? 'neutral' : 'success'
-                )
-              : null,
-            emb && isDownloadRunning(emb.download)
-              ? ui.badge(
-                  downloadStatusLabel(emb.download.status) +
-                    (emb.download.percent != null ? ' ' + emb.download.percent + '%' : ''),
-                  'accent',
-                  true,
-                  true
-                )
-              : null,
-            cov && emb && emb.activeKind !== 'none'
-              ? ui.badge('向量覆盖: ' + cov.indexed + '/' + cov.total)
-              : null
+            renderHeaderEmbedBadges()
           ),
           el('p', {
             className: 'astr-subtitle',
@@ -911,10 +1180,12 @@
                     : st === 'archived'
                       ? '已归档'
                       : '回收站',
-          onClick: async function () {
-            state.recordFilterStatus = st;
-            await loadTabData('records');
-            render();
+          onClick: function () {
+            void runAction(async function () {
+              state.recordFilterStatus = st;
+              await loadTabData('records');
+              render();
+            }, '加载记录失败');
           },
         });
       })
@@ -928,28 +1199,34 @@
             type: 'button',
             className: 'astr-btn astr-btn-sm astr-btn-primary',
             text: '确认升格',
-            onClick: async function () {
-              await safeApi('POST', '/records/status', {
-                namespace: r.namespace,
-                id: r.id,
-                status: 'usable',
-              });
-              await loadTabData('records');
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                await safeApi('POST', '/records/status', {
+                  namespace: r.namespace,
+                  id: r.id,
+                  status: 'usable',
+                });
+                setFeedback('success', '已确认并升格为可用记忆');
+                await loadTabData('records');
+                render();
+              }, '确认升格失败');
             },
           }),
           el('button', {
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '驳回防复活',
-            onClick: async function () {
-              await safeApi('POST', '/records/status', {
-                namespace: r.namespace,
-                id: r.id,
-                status: 'rejected',
-              });
-              await loadTabData('records');
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                await safeApi('POST', '/records/status', {
+                  namespace: r.namespace,
+                  id: r.id,
+                  status: 'rejected',
+                });
+                setFeedback('success', '已驳回该条软偏好并写入防复活标记');
+                await loadTabData('records');
+                render();
+              }, '驳回记录失败');
             },
           })
         );
@@ -959,14 +1236,17 @@
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '暂停',
-            onClick: async function () {
-              await safeApi('POST', '/records/status', {
-                namespace: r.namespace,
-                id: r.id,
-                status: 'paused',
-              });
-              await loadTabData('records');
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                await safeApi('POST', '/records/status', {
+                  namespace: r.namespace,
+                  id: r.id,
+                  status: 'paused',
+                });
+                setFeedback('success', '已暂停该条记忆');
+                await loadTabData('records');
+                render();
+              }, '暂停记录失败');
             },
           })
         );
@@ -976,14 +1256,17 @@
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '恢复启用',
-            onClick: async function () {
-              await safeApi('POST', '/records/status', {
-                namespace: r.namespace,
-                id: r.id,
-                status: 'usable',
-              });
-              await loadTabData('records');
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                await safeApi('POST', '/records/status', {
+                  namespace: r.namespace,
+                  id: r.id,
+                  status: 'usable',
+                });
+                setFeedback('success', '已恢复启用该条记忆');
+                await loadTabData('records');
+                render();
+              }, '恢复启用失败');
             },
           })
         );
@@ -1008,17 +1291,19 @@
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '软删除',
-            onClick: async function () {
-              var res = await safeApi('DELETE', '/records', {
-                namespace: r.namespace,
-                ids: [r.id],
-              });
-              setFeedback(
-                'success',
-                '已移入回收站（批次 ' + ((res && res.batchId) || '') + '，可随时撤销）'
-              );
-              await loadTabData('records');
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                var res = await safeApi('DELETE', '/records', {
+                  namespace: r.namespace,
+                  ids: [r.id],
+                });
+                setFeedback(
+                  'success',
+                  '已移入回收站（批次 ' + ((res && res.batchId) || '') + '，可随时撤销）'
+                );
+                await loadTabData('records');
+                render();
+              }, '删除记忆失败');
             },
           })
         );
@@ -1081,14 +1366,16 @@
                   type: 'button',
                   className: 'astr-btn astr-btn-sm',
                   text: '撤销删除',
-                  onClick: async function () {
-                    await safeApi('POST', '/records/restore', {
-                      namespace: b.namespace,
-                      batchId: b.batchId,
-                    });
-                    setFeedback('success', '已恢复删除批次 ' + b.batchId);
-                    await loadTabData('records');
-                    render();
+                  onClick: function () {
+                    void runAction(async function () {
+                      await safeApi('POST', '/records/restore', {
+                        namespace: b.namespace,
+                        batchId: b.batchId,
+                      });
+                      setFeedback('success', '已恢复删除批次 ' + b.batchId);
+                      await loadTabData('records');
+                      render();
+                    }, '撤销删除失败');
                   },
                 })
               );
@@ -1235,14 +1522,16 @@
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '回滚到此版',
-            onClick: async function () {
-              await safeApi('POST', '/profile/rollback', {
-                namespace: state.activeNamespace,
-                targetVersion: s.version,
-              });
-              setFeedback('success', '已回滚画像至 v' + s.version);
-              await loadTabData('persona');
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                await safeApi('POST', '/profile/rollback', {
+                  namespace: state.activeNamespace,
+                  targetVersion: s.version,
+                });
+                setFeedback('success', '已回滚画像至 v' + s.version);
+                await loadTabData('persona');
+                render();
+              }, '回滚画像失败');
             },
           })
         );
@@ -1281,18 +1570,21 @@
           type: 'button',
           className: 'astr-btn astr-btn-primary astr-btn-sm',
           text: '添加备忘',
-          onClick: async function () {
+          onClick: function () {
             if (!state.newMemoTitle.trim()) return;
-            await safeApi('POST', '/memos', {
-              namespace: state.activeNamespace,
-              title: state.newMemoTitle.trim(),
-              dueAt: state.newMemoDue.trim() || null,
-              priority: Number(state.newMemoPriority) || 6,
-            });
-            state.newMemoTitle = '';
-            state.newMemoDue = '';
-            await loadTabData('persona');
-            render();
+            void runAction(async function () {
+              await safeApi('POST', '/memos', {
+                namespace: state.activeNamespace,
+                title: state.newMemoTitle.trim(),
+                dueAt: state.newMemoDue.trim() || null,
+                priority: Number(state.newMemoPriority) || 6,
+              });
+              state.newMemoTitle = '';
+              state.newMemoDue = '';
+              setFeedback('success', '已添加备忘');
+              await loadTabData('persona');
+              render();
+            }, '添加备忘失败');
           },
         })
       ),
@@ -1317,14 +1609,17 @@
                   type: 'button',
                   className: 'astr-btn astr-btn-sm',
                   text: '标为完成',
-                  onClick: async function () {
-                    await safeApi('PATCH', '/memos', {
-                      namespace: m.namespace,
-                      id: m.id,
-                      status: 'done',
-                    });
-                    await loadTabData('persona');
-                    render();
+                  onClick: function () {
+                    void runAction(async function () {
+                      await safeApi('PATCH', '/memos', {
+                        namespace: m.namespace,
+                        id: m.id,
+                        status: 'done',
+                      });
+                      setFeedback('success', '已标记备忘为完成');
+                      await loadTabData('persona');
+                      render();
+                    }, '更新备忘状态失败');
                   },
                 })
               : null
@@ -1501,7 +1796,14 @@
           placeholder: '或手填 modelId',
           value: state.form[modelField],
           onInput: function (e) {
-            state.form[modelField] = e.target.value;
+            var nextModel = e.target.value;
+            state.form[modelField] = nextModel;
+            var matchesProfile = state.models.some(function (m) {
+              return m.profileName === state.form[profileField] && m.modelId === nextModel;
+            });
+            if (!matchesProfile) {
+              state.form[profileField] = '';
+            }
           },
         })
       )
@@ -1570,81 +1872,6 @@
     var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
     var hasLocalFiles = weightsReady || tokReady || totalBytes > 0;
 
-    var statusBadge = running
-      ? ui.badge(
-          downloadStatusLabel(dl.status) + (dl.percent != null ? ' ' + dl.percent + '%' : ''),
-          'accent',
-          true,
-          true
-        )
-      : bothReady
-        ? ui.badge('已就绪 · ' + formatBytes(totalBytes), 'success', true)
-        : hasLocalFiles
-          ? ui.badge('缓存不完整 · ' + formatBytes(totalBytes), 'warning', true)
-          : ui.badge('未下载', 'neutral');
-
-    var pct = dl.percent != null ? Math.max(0, Math.min(100, Number(dl.percent))) : null;
-    var showProgress =
-      running || dl.status === 'completed' || dl.status === 'failed' || dl.status === 'cancelled';
-
-    var progressBox = showProgress
-      ? el(
-          'div',
-          {
-            className: 'astr-card-soft',
-            style: { display: 'flex', flexDirection: 'column', gap: '8px' },
-          },
-          el(
-            'div',
-            { className: 'astr-between astr-wrap' },
-            el(
-              'div',
-              { className: 'astr-row', style: { gap: '8px' } },
-              ui.badge(
-                downloadStatusLabel(dl.status),
-                dl.status === 'completed'
-                  ? 'success'
-                  : dl.status === 'failed'
-                    ? 'danger'
-                    : dl.status === 'cancelled'
-                      ? 'warning'
-                      : 'accent',
-                running,
-                running
-              ),
-              el('span', { className: 'astr-muted', text: dl.message || '' })
-            ),
-            pct != null
-              ? el('span', { className: 'astr-mono', text: pct + '%' })
-              : null
-          ),
-          running || dl.status === 'completed'
-            ? el(
-                'div',
-                {
-                  style: {
-                    width: '100%',
-                    height: '8px',
-                    borderRadius: '999px',
-                    background: 'var(--surface-muted)',
-                    overflow: 'hidden',
-                  },
-                },
-                el('div', {
-                  style: {
-                    width: (pct != null ? pct : 15) + '%',
-                    height: '100%',
-                    borderRadius: '999px',
-                    background:
-                      dl.status === 'completed' ? 'var(--success)' : 'var(--accent)',
-                    transition: 'width 240ms ease',
-                  },
-                })
-              )
-            : null
-        )
-      : null;
-
     return el(
       'div',
       {
@@ -1664,7 +1891,7 @@
               className: 'astr-panel-title',
               text: '本地静态模型：potion-multilingual-128M (int8 + CSR Radix Trie)',
             }),
-            statusBadge
+            renderLocalPotionStatusBadge(embStatus)
           ),
           el('div', {
             className: 'astr-panel-hint',
@@ -1675,6 +1902,7 @@
           'div',
           { className: 'astr-row astr-wrap', style: { gap: '8px' } },
           el('button', {
+            id: 'memory-local-potion-download-btn',
             type: 'button',
             className: 'astr-btn astr-btn-primary astr-btn-sm',
             disabled: !enabled || running || state.localModelBusy || state.busy,
@@ -1709,6 +1937,7 @@
             },
           }),
           el('button', {
+            id: 'memory-local-potion-delete-btn',
             type: 'button',
             className: 'astr-btn astr-btn-danger astr-btn-sm',
             disabled: !enabled || state.localModelBusy || state.busy || (!hasLocalFiles && !running),
@@ -1765,55 +1994,7 @@
             : null
         )
       ),
-      el(
-        'div',
-        { className: 'astr-kv-list' },
-        el(
-          'div',
-          { className: 'astr-kv-row' },
-          el('span', { className: 'astr-kv-key', text: '权重缓存 (potion-i8.cache)' }),
-          el('span', {
-            className: 'astr-kv-val astr-mono',
-            text: embStatus
-              ? weightsReady
-                ? '已就绪 · ' + formatBytes(embStatus.localWeightsBytes)
-                : '未下载'
-              : '扩展未启用',
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-kv-row' },
-          el('span', { className: 'astr-kv-key', text: '分词缓存 (potion-tok.cache)' }),
-          el('span', {
-            className: 'astr-kv-val astr-mono',
-            text: embStatus
-              ? tokReady
-                ? '已就绪 · ' + formatBytes(embStatus.localTokenizerBytes)
-                : '未下载'
-              : '扩展未启用',
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-kv-row' },
-          el('span', { className: 'astr-kv-key', text: '本地缓存总占用' }),
-          el('span', {
-            className: 'astr-kv-val astr-mono',
-            text: embStatus ? formatBytes(totalBytes) : '—',
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-kv-row' },
-          el('span', { className: 'astr-kv-key', text: '本地模型目录' }),
-          el('span', {
-            className: 'astr-kv-val astr-mono',
-            title: (embStatus && embStatus.localDir) || '',
-            text: (embStatus && embStatus.localDir) || state.form.embeddingLocalModelDir || '默认扩展数据目录/models/potion-multilingual-128m',
-          })
-        )
-      ),
+      renderLocalPotionKv(embStatus),
       el(
         'div',
         { className: 'astr-row astr-wrap', style: { gap: '8px' } },
@@ -1841,7 +2022,7 @@
           });
         })
       ),
-      progressBox,
+      renderLocalPotionProgressBox(embStatus),
       !enabled
         ? el('div', {
             className: 'astr-muted',
@@ -1882,9 +2063,14 @@
           'profileModelId'
         ),
         renderSwitch(
-          '辅助模型失败时回退到会话默认模型',
-          '开启后当辅助模型临时不可用时自动降级，避免漏抽记忆',
+          '巩固模型失败时回退到会话默认模型',
+          '开启后当巩固辅助模型临时不可用时自动降级，避免漏抽记忆',
           'consolidationFallback'
+        ),
+        renderSwitch(
+          '画像模型失败时回退到会话默认模型',
+          '开启后当深度画像模型临时不可用时自动降级，避免重建失败',
+          'profileFallback'
         )
       ),
       el(
@@ -1951,14 +2137,32 @@
             type: 'password',
             className: 'astr-input',
             style: { flex: '1', minWidth: '200px' },
-            placeholder: state.form.embeddingApiKeyConfigured
-              ? '已配置 Key (' + (state.form.embeddingApiKeyPreview || 'env') + ')，留空保持不变'
-              : 'API Key（或右侧填环境变量名）',
+            placeholder: state.form.clearEmbeddingApiKey
+              ? '将在保存设置后清除已存 Key'
+              : state.form.embeddingApiKeyConfigured
+                ? '已配置 Key (' + (state.form.embeddingApiKeyPreview || 'env') + ')，留空保持不变'
+                : 'API Key（或右侧填环境变量名）',
             value: state.form.embeddingApiKey,
             onInput: function (e) {
               state.form.embeddingApiKey = e.target.value;
+              if (e.target.value.trim()) {
+                state.form.clearEmbeddingApiKey = false;
+              }
             },
           }),
+          state.form.embeddingApiKeyConfigured && !state.form.clearEmbeddingApiKey
+            ? el('button', {
+                type: 'button',
+                className: 'astr-btn astr-btn-sm',
+                text: '清除已存 Key',
+                onClick: function () {
+                  state.form.clearEmbeddingApiKey = true;
+                  state.form.embeddingApiKey = '';
+                  setFeedback('warning', '已标记清除 API Key，点击「保存设置」后生效');
+                  render();
+                },
+              })
+            : null,
           el('input', {
             className: 'astr-input astr-input-wide',
             placeholder: 'API Key 环境变量名 (如 SILICONFLOW_API_KEY)',
@@ -2063,23 +2267,27 @@
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '导出当前作用域 Markdown',
-            onClick: async function () {
-              var r = await safeApi(
-                'GET',
-                '/export?format=markdown&namespace=' + encodeURIComponent(state.activeNamespace)
-              );
-              state.exportContent = (r && r.content) || '';
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                var r = await safeApi(
+                  'GET',
+                  '/export?format=markdown&namespace=' + encodeURIComponent(state.activeNamespace)
+                );
+                state.exportContent = (r && r.content) || '';
+                render();
+              }, '导出 Markdown 失败');
             },
           }),
           el('button', {
             type: 'button',
             className: 'astr-btn astr-btn-sm',
             text: '导出全库 JSONL',
-            onClick: async function () {
-              var r = await safeApi('GET', '/export?format=jsonl&namespace=all');
-              state.exportContent = (r && r.content) || '';
-              render();
+            onClick: function () {
+              void runAction(async function () {
+                var r = await safeApi('GET', '/export?format=jsonl&namespace=all');
+                state.exportContent = (r && r.content) || '';
+                render();
+              }, '导出 JSONL 失败');
             },
           }),
           state.exportContent
@@ -2149,10 +2357,12 @@
     }
 
     root.appendChild(renderHeader());
+    var feedbackSlot = el('div', { id: 'memory-feedback-slot' });
     if (state.feedback) {
       var alertEl = ui.alert(state.feedback);
-      if (alertEl) root.appendChild(alertEl);
+      if (alertEl) feedbackSlot.appendChild(alertEl);
     }
+    root.appendChild(feedbackSlot);
 
     var body =
       state.tab === 'overview'

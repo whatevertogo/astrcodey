@@ -29,6 +29,7 @@ pub enum HostResource {
     Event,
     ExtensionHttp,
     ExtensionService,
+    Storage,
 }
 
 /// 单次工具调用声明的资源访问。

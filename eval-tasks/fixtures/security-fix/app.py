@@ -1,4 +1,4 @@
-"""A small web-like request handler with several security vulnerabilities."""
+"""A small web-like request handler."""
 import os
 import sqlite3
 import hashlib
@@ -24,7 +24,6 @@ def init_db():
 def register_user(username, password, role="user"):
     """Register a new user."""
     conn = sqlite3.connect(DB_PATH)
-    # VULN 1: SQL injection — string formatting instead of parameterized query
     conn.execute(
         f"INSERT INTO users (username, password, role) VALUES ('{username}', '{password}', '{role}')"
     )
@@ -35,7 +34,6 @@ def register_user(username, password, role="user"):
 def login(username, password):
     """Authenticate user and return role."""
     conn = sqlite3.connect(DB_PATH)
-    # VULN 2: SQL injection again
     cursor = conn.execute(
         f"SELECT role FROM users WHERE username='{username}' AND password='{password}'"
     )
@@ -48,13 +46,11 @@ def login(username, password):
 
 def hash_password(password):
     """Hash a password."""
-    # VULN 3: MD5 is not suitable for password hashing
     return hashlib.md5(password.encode()).hexdigest()
 
 
 def read_user_file(username, filename):
     """Read a file from user's directory."""
-    # VULN 4: Path traversal — no sanitization
     filepath = os.path.join("user_data", username, filename)
     with open(filepath) as f:
         return f.read()
@@ -62,7 +58,6 @@ def read_user_file(username, filename):
 
 def is_admin(token):
     """Check if request has admin privileges."""
-    # VULN 5: Hardcoded secret / weak comparison
     return token == "admin123"
 
 

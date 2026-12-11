@@ -338,6 +338,12 @@ host_op_methods!(ExtensionHttpClient {
     dispatch_public(ExtensionHttpDispatchRequest) -> ExtensionHttpResponse => operations::ExtensionHttpPublic,
 });
 
+pub(super) async fn invoke_list_models(
+    transport: &ExtensionHost,
+) -> Result<HostListModelsOutput, HostError> {
+    invoke::<operations::LlmListModels>(transport, EmptyRequest::default()).await
+}
+
 async fn invoke<Op: HostOp>(
     transport: &ExtensionHost,
     input: Op::Request,

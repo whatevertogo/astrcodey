@@ -1898,3 +1898,314 @@ fn session_index_rejects_invalid_latest_cursor_instead_of_coercing_to_zero() {
         "42"
     );
 }
+
+#[tokio::test]
+async fn malicious_sqlite_path_hints_are_rejected_and_fall_back_to_disk_scan() {
+    let outer = tempdir().unwrap();
+    let projects_base = outer.path().join("projects");
+    let root_id = SessionId::new("hint-root");
+    let child_id = SessionId::new("hint-child");
+    let outside_dir = outer.path().join("outside-sibling").join(root_id.as_str());
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_sentinel = outside_dir.join("keep.txt");
+    std::fs::write(&outside_sentinel, b"do not delete").unwrap();
+    let invalid_structure_dir = projects_base.join("decoy").join(root_id.as_str());
+    std::fs::create_dir_all(&invalid_structure_dir).unwrap();
+
+    let repo = FileSystemSessionRepository::with_projects_base(projects_base.clone());
+    repo.create_session(started_event_with(
+        &root_id,
+        "/workspace",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.create_session(started_event_with(
+        &child_id,
+        "/workspace",
+        "model-a",
+        Some(&root_id),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+    let real_root_dir = repo.find_session_dir(&root_id).await.unwrap();
+    repo.recycle_session(&child_id).await.unwrap();
+    let real_recycled_dir = repo.find_recycled_session_dir(&child_id).await.unwrap();
+    let index_path = repo.index.db_path().to_path_buf();
+    drop(repo);
+
+    let traversal_hint = real_root_dir
+        .parent()
+        .unwrap()
+        .join("..")
+        .join("sessions")
+        .join(root_id.as_str());
+
+    let reopened = FileSystemSessionRepository::with_projects_base(projects_base.clone());
+    for malicious_hint in [
+        projects_base.clone(),
+        outside_dir.clone(),
+        invalid_structure_dir,
+        traversal_hint,
+        real_recycled_dir.clone(),
+    ] {
+        reopened.index.close_connection();
+        {
+            let conn = rusqlite::Connection::open(&index_path).unwrap();
+            conn.execute(
+                "UPDATE sessions SET session_dir = ?1 WHERE session_id = ?2",
+                rusqlite::params![malicious_hint.to_string_lossy().as_ref(), root_id.as_str()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reopened.find_session_dir(&root_id).await.as_deref(),
+            Some(real_root_dir.as_path()),
+            "malicious hint {} must fall back to real session dir",
+            malicious_hint.display()
+        );
+    }
+
+    // Tamper recycled child hint to point at projects_base; lookup and restore must ignore it.
+    reopened.index.close_connection();
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET session_dir = ?1 WHERE session_id = ?2",
+            rusqlite::params![projects_base.to_string_lossy().as_ref(), child_id.as_str()],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        reopened
+            .find_recycled_session_dir(&child_id)
+            .await
+            .as_deref(),
+        Some(real_recycled_dir.as_path())
+    );
+    reopened.restore_session(&child_id).await.unwrap();
+    assert!(reopened.find_session_dir(&child_id).await.is_some());
+
+    // Tamper root hint to outside_dir before delete_session; delete must NEVER touch outside_dir.
+    reopened.index.close_connection();
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET session_dir = ?1 WHERE session_id = ?2",
+            rusqlite::params![outside_dir.to_string_lossy().as_ref(), root_id.as_str()],
+        )
+        .unwrap();
+    }
+    reopened.delete_session(&root_id).await.unwrap();
+    assert!(!real_root_dir.exists());
+    assert!(
+        outside_sentinel.exists(),
+        "sibling directory outside projects_base must never be deleted"
+    );
+}
+
+#[tokio::test]
+async fn projects_base_under_subagents_ancestor_does_not_misclassify_root_sessions() {
+    let outer = tempdir().unwrap();
+    let projects_base = outer.path().join("subagents").join("projects");
+    let repo = FileSystemSessionRepository::with_projects_base(projects_base.clone());
+    let root_id = SessionId::new("nested-root");
+    let child_id = SessionId::new("nested-child");
+
+    repo.create_session(started_event_with(
+        &root_id,
+        "/workspace",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.create_session(started_event_with(
+        &child_id,
+        "/workspace",
+        "model-a",
+        Some(&root_id),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+    // Create event-consumers metadata dir to ensure dir_scan skips it cleanly.
+    repo.checkpoint_event_consumer(&root_id, "ext:consumer", 0, 0)
+        .await
+        .unwrap();
+
+    assert_eq!(repo.list_sessions().await.unwrap(), vec![root_id.clone()]);
+    let root_catalog = repo
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(root_catalog.total_count, 1);
+    assert_eq!(root_catalog.summaries[0].session_id, root_id);
+    drop(repo);
+
+    let reopened = FileSystemSessionRepository::with_projects_base(projects_base);
+    let cold_root = reopened
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(cold_root.total_count, 1);
+    assert_eq!(cold_root.summaries[0].session_id, root_id);
+
+    // Repeat on steady-state SQLite fast path.
+    let fast_root = reopened
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(fast_root.total_count, 1);
+    assert_eq!(fast_root.summaries[0].session_id, root_id);
+
+    let all_catalog = reopened
+        .query_session_catalog(&SessionQuery {
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(all_catalog.total_count, 2);
+}
+
+#[tokio::test]
+async fn settled_error_phase_session_is_evictable() {
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let repo = FileSystemSessionRepository::with_projects_base_and_eviction(
+        dir.path().into(),
+        1,
+        Duration::from_secs(300),
+    );
+    let s_err = SessionId::new("evict-error");
+    let s_next = SessionId::new("evict-next");
+
+    repo.create_session(started_event(&s_err)).await.unwrap();
+    repo.append_events_and_sync(vec![DurableEvent::session(
+        s_err.clone(),
+        DurableEventPayload::ErrorOccurred {
+            code: 500,
+            message: "terminal failure".into(),
+            recoverable: false,
+        },
+    )])
+    .await
+    .unwrap();
+    repo.sync_durable_events(&s_err).await.unwrap();
+    let model = repo.session_read_model(&s_err).await.unwrap();
+    assert_eq!(model.execution.phase, Phase::Error);
+    assert!(!model.needs_startup_repair());
+
+    repo.create_session(started_event(&s_next)).await.unwrap();
+    assert!(
+        !repo.sessions.read().contains_key(&s_err),
+        "settled Phase::Error session should be evicted when over capacity"
+    );
+    assert!(repo.sessions.read().contains_key(&s_next));
+}
+
+#[tokio::test]
+async fn corrupt_sqlite_index_row_triggers_self_healing_rebuild() {
+    let dir = tempdir().unwrap();
+    let s1 = SessionId::new("heal-row-1");
+    let s2 = SessionId::new("heal-row-2");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event(&s1)).await.unwrap();
+    repo.create_session(started_event(&s2)).await.unwrap();
+    let index_path = repo.index.db_path().to_path_buf();
+    drop(repo);
+
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let initial = reopened
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(initial.total_count, 2);
+
+    for corrupt_sql in [
+        "UPDATE sessions SET phase = 'bogus_phase' WHERE session_id = 'heal-row-1'",
+        "UPDATE sessions SET latest_cursor = -7 WHERE session_id = 'heal-row-1'",
+        "UPDATE sessions SET model_override_profile = 'p1', model_override_id = NULL WHERE \
+         session_id = 'heal-row-1'",
+    ] {
+        reopened.index.close_connection();
+        {
+            let conn = rusqlite::Connection::open(&index_path).unwrap();
+            conn.execute(corrupt_sql, []).unwrap();
+        }
+        let healed = reopened
+            .query_session_catalog(&SessionQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            healed.summaries.len(),
+            2,
+            "corruption ({corrupt_sql}) must trigger rebuild rather than dropping rows"
+        );
+        assert_eq!(healed.total_count, 2);
+    }
+}
+
+#[tokio::test]
+async fn recycle_session_invalidates_catalog_sync_when_index_move_affects_zero_rows() {
+    let dir = tempdir().unwrap();
+    let root_id = SessionId::new("recycle-sync-root");
+    let child_id = SessionId::new("recycle-sync-child");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event_with(
+        &root_id,
+        "/workspace",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.create_session(started_event_with(
+        &child_id,
+        "/workspace",
+        "model-a",
+        Some(&root_id),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+    let index_path = repo.index.db_path().to_path_buf();
+    drop(repo);
+
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let query = SessionQuery {
+        include_subagents: true,
+        ..SessionQuery::default()
+    };
+    let initial = reopened.query_session_catalog(&query).await.unwrap();
+    assert_eq!(initial.total_count, 2);
+    assert_eq!(reopened.catalog_reconcile_run_count(), 1);
+
+    // Delete child's row from SQLite so recycle_session's move_subtree returns 0 rows.
+    reopened.index.close_connection();
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            rusqlite::params![child_id.as_str()],
+        )
+        .unwrap();
+    }
+
+    reopened.recycle_session(&child_id).await.unwrap();
+    let after = reopened.query_session_catalog(&query).await.unwrap();
+    assert_eq!(after.total_count, 1);
+    assert_eq!(after.summaries[0].session_id, root_id);
+    assert_eq!(
+        reopened.catalog_reconcile_run_count(),
+        2,
+        "zero-row recycle must invalidate catalog_sync and trigger reconcile"
+    );
+}

@@ -15,7 +15,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use parking_lot::Mutex as ParkingMutex;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
 };
 use tokio_tungstenite::{
     accept_hdr_async, connect_async,
@@ -34,10 +34,19 @@ use crate::{
     EXTENSION_ID,
     config::QqChannelConfig,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
-    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret, sleep_or_cancel},
+    status::{
+        ChannelHealthStateDto, ChannelStatusTracker, sanitize_url_and_secrets,
+        sanitize_url_for_display, sleep_or_cancel,
+    },
 };
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+const MAX_REVERSE_WS_CONNECTIONS: usize = 64;
+const WS_CONNECT_TIMEOUT_SECS: u64 = 15;
+const WS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+const WS_WRITE_TIMEOUT_SECS: u64 = 15;
+const WS_CLOSE_TIMEOUT_SECS: u64 = 2;
+const WS_PING_INTERVAL_SECS: u64 = 30;
 
 struct ActiveConnection {
     self_id: Option<String>,
@@ -52,6 +61,7 @@ struct PendingAction {
 #[derive(Default)]
 pub(crate) struct OneBotConnectionHub {
     next_conn_id: AtomicU64,
+    // Lock acquisition order: `connections` before `pending_actions` (never inverted).
     connections: ParkingMutex<HashMap<u64, ActiveConnection>>,
     pending_actions: ParkingMutex<HashMap<String, PendingAction>>,
 }
@@ -185,13 +195,21 @@ fn select_connection(
     connections: &HashMap<u64, ActiveConnection>,
     self_id: Option<&str>,
 ) -> Option<(u64, mpsc::Sender<Message>)> {
-    if let Some(target_self_id) = self_id
-        && let Some((&conn_id, conn)) = connections
+    if let Some(target_self_id) = self_id.filter(|id| !id.is_empty()) {
+        if let Some((&conn_id, conn)) = connections
             .iter()
             .filter(|(_, conn)| conn.self_id.as_deref() == Some(target_self_id))
             .max_by_key(|&(&conn_id, _)| conn_id)
-    {
-        return Some((conn_id, conn.tx.clone()));
+        {
+            return Some((conn_id, conn.tx.clone()));
+        }
+        // Only fall back to an unidentified connection (e.g. a freshly opened ForwardWS before
+        // its first meta/message frame); never route one bot's reply through another bot.
+        return connections
+            .iter()
+            .filter(|(_, conn)| conn.self_id.is_none())
+            .max_by_key(|&(&conn_id, _)| conn_id)
+            .map(|(&conn_id, conn)| (conn_id, conn.tx.clone()));
     }
     connections
         .iter()
@@ -206,14 +224,11 @@ pub(crate) struct HandshakeMeta {
 }
 
 pub(crate) fn tokens_equal(expected: &str, actual: &str) -> bool {
-    let left = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
-    let right = ring::digest::digest(&ring::digest::SHA256, actual.as_bytes());
-    let diff = left
-        .as_ref()
-        .iter()
-        .zip(right.as_ref().iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-    std::hint::black_box(diff) == 0
+    // HMAC-SHA256 verification compares fixed-size MACs in constant time without
+    // leaking length differences or calling ring's deprecated constant_time helper.
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"astrcode-qq-reverse-ws-token");
+    let expected_tag = ring::hmac::sign(&key, expected.as_bytes());
+    ring::hmac::verify(&key, actual.as_bytes(), expected_tag.as_ref()).is_ok()
 }
 
 fn normalize_ws_path(path: &str) -> &str {
@@ -340,8 +355,10 @@ pub(crate) async fn run_reverse_ws_with_listener(
     access_token: Option<String>,
     shutdown: CancellationToken,
 ) {
+    let conn_permits = Arc::new(Semaphore::new(MAX_REVERSE_WS_CONNECTIONS));
     loop {
         let (stream, peer_addr) = tokio::select! {
+            biased;
             () = shutdown.cancelled() => break,
             accepted = listener.accept() => match accepted {
                 Ok(pair) => pair,
@@ -356,10 +373,22 @@ pub(crate) async fn run_reverse_ws_with_listener(
             },
         };
 
+        let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                %peer_addr,
+                max_connections = MAX_REVERSE_WS_CONNECTIONS,
+                "rejected qq reverse websocket connection: concurrency cap reached"
+            );
+            drop(stream);
+            continue;
+        };
+
         let conn_ctx = ctx.clone();
         let expected_token = access_token.clone();
         let conn_shutdown = shutdown.clone();
         ctx.tasks.spawn("qq-onebot-reverse-conn", async move {
+            let _permit = permit;
             handle_reverse_connection(stream, peer_addr, conn_ctx, expected_token, conn_shutdown)
                 .await;
         });
@@ -377,24 +406,42 @@ async fn handle_reverse_connection(
     let mut meta_slot = None;
     // tungstenite's `Callback` trait mandates unboxed `ErrorResponse` (136 bytes).
     #[allow(clippy::result_large_err)]
-    let ws_stream = match accept_hdr_async(stream, |req: &Request, res: Response| {
-        match validate_reverse_ws_request(req, &expected_path, expected_token.as_deref()) {
-            Ok(meta) => {
-                meta_slot = Some(meta);
-                Ok(res)
+    let handshake =
+        accept_hdr_async(
+            stream,
+            |req: &Request, res: Response| match validate_reverse_ws_request(
+                req,
+                &expected_path,
+                expected_token.as_deref(),
+            ) {
+                Ok(meta) => {
+                    meta_slot = Some(meta);
+                    Ok(res)
+                },
+                Err((status, reason)) => Err(handshake_error_response(status, reason)),
             },
-            Err((status, reason)) => Err(handshake_error_response(status, reason)),
-        }
-    })
-    .await
-    {
-        Ok(ws_stream) => ws_stream,
-        Err(error) => {
+        );
+    let ws_stream = match tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return,
+        res = tokio::time::timeout(Duration::from_secs(WS_HANDSHAKE_TIMEOUT_SECS), handshake) => res,
+    } {
+        Ok(Ok(ws_stream)) => ws_stream,
+        Ok(Err(error)) => {
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 %peer_addr,
                 error = %error,
                 "qq reverse websocket handshake rejected or failed"
+            );
+            return;
+        },
+        Err(_) => {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                %peer_addr,
+                timeout_secs = WS_HANDSHAKE_TIMEOUT_SECS,
+                "qq reverse websocket handshake timed out"
             );
             return;
         },
@@ -442,7 +489,12 @@ pub(crate) async fn run_forward_ws(
             },
             Ok(()) => {},
             Err(error) => {
-                let safe_error = sanitize_secret(&error, access_token.as_deref().unwrap_or(""));
+                let safe_ws_url = sanitize_url_for_display(&ws_url);
+                let safe_error = sanitize_url_and_secrets(
+                    &error,
+                    &ws_url,
+                    &[access_token.as_deref().unwrap_or("")],
+                );
                 ctx.status.set_state_and_error(
                     crate::origin::ChannelPlatform::Qq,
                     ChannelHealthStateDto::Reconnecting,
@@ -450,7 +502,7 @@ pub(crate) async fn run_forward_ws(
                 );
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
-                    ws_url = %ws_url,
+                    ws_url = %safe_ws_url,
                     error = %safe_error,
                     "qq forward websocket connection error"
                 );
@@ -480,12 +532,30 @@ pub(crate) async fn run_forward_ws_once(
     access_token: Option<&str>,
     shutdown: &CancellationToken,
 ) -> Result<(), String> {
+    let safe_ws_url = sanitize_url_for_display(ws_url);
     let builder = build_forward_ws_request(ws_url, access_token)
-        .map_err(|error| format!("invalid websocket uri `{ws_url}`: {error}"))?;
+        .map_err(|error| format!("invalid websocket uri `{safe_ws_url}`: {error}"))?;
 
     let (ws_stream, _) = tokio::select! {
+        biased;
         () = shutdown.cancelled() => return Ok(()),
-        result = connect_async(builder) => result.map_err(|error| error.to_string())?,
+        result = tokio::time::timeout(Duration::from_secs(WS_CONNECT_TIMEOUT_SECS), connect_async(builder)) => {
+            match result {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    return Err(sanitize_url_and_secrets(
+                        &error.to_string(),
+                        ws_url,
+                        &[access_token.unwrap_or("")],
+                    ));
+                },
+                Err(_) => {
+                    return Err(format!(
+                        "forward websocket connect timed out after {WS_CONNECT_TIMEOUT_SECS}s"
+                    ));
+                },
+            }
+        },
     };
 
     ctx.status.set_state_and_error(
@@ -495,13 +565,33 @@ pub(crate) async fn run_forward_ws_once(
     );
     tracing::info!(
         extension_id = EXTENSION_ID,
-        ws_url = %ws_url,
+        ws_url = %safe_ws_url,
         "qq onebot forward websocket connected"
     );
     let (conn_id, rx) = ctx.hub.allocate_connection(None);
     drive_ws_stream(conn_id, ws_stream, Some(rx), ctx, shutdown).await;
     ctx.hub.unregister_connection(conn_id);
     Ok(())
+}
+
+async fn send_ws_message<S>(ws_sink: &mut S, msg: Message, shutdown: &CancellationToken) -> bool
+where
+    S: Sink<Message, Error = WsError> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        res = tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws_sink.send(msg)) => {
+            matches!(res, Ok(Ok(())))
+        },
+    }
+}
+
+async fn close_ws_sink<S>(ws_sink: &mut S)
+where
+    S: Sink<Message, Error = WsError> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_secs(WS_CLOSE_TIMEOUT_SECS), ws_sink.close()).await;
 }
 
 async fn drive_ws_stream<S>(
@@ -514,15 +604,38 @@ async fn drive_ws_stream<S>(
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin + Send,
 {
     let (mut ws_sink, mut ws_incoming) = ws_stream.split();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+    let mut awaiting_activity = false;
+
     loop {
         tokio::select! {
+            biased;
             () = shutdown.cancelled() => {
-                let _ = ws_sink.close().await;
+                close_ws_sink(&mut ws_sink).await;
                 break;
+            },
+            _ = ping_interval.tick() => {
+                if awaiting_activity {
+                    tracing::warn!(
+                        extension_id = EXTENSION_ID,
+                        conn_id,
+                        "qq onebot websocket keepalive timed out; closing stale connection"
+                    );
+                    close_ws_sink(&mut ws_sink).await;
+                    break;
+                }
+                if !send_ws_message(&mut ws_sink, Message::Ping(Default::default()), shutdown).await {
+                    close_ws_sink(&mut ws_sink).await;
+                    break;
+                }
+                awaiting_activity = true;
             },
             outgoing = recv_optional(&mut rx) => match outgoing {
                 Some(msg) => {
-                    if ws_sink.send(msg).await.is_err() {
+                    if !send_ws_message(&mut ws_sink, msg, shutdown).await {
+                        close_ws_sink(&mut ws_sink).await;
                         break;
                     }
                 },
@@ -530,12 +643,18 @@ async fn drive_ws_stream<S>(
             },
             incoming = ws_incoming.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
+                    awaiting_activity = false;
                     handle_text_frame(conn_id, text.as_str(), ctx);
                 },
                 Some(Ok(Message::Ping(payload))) => {
-                    if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                    awaiting_activity = false;
+                    if !send_ws_message(&mut ws_sink, Message::Pong(payload), shutdown).await {
+                        close_ws_sink(&mut ws_sink).await;
                         break;
                     }
+                },
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                    awaiting_activity = false;
                 },
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Ok(_)) => {},
@@ -593,5 +712,50 @@ fn handle_text_frame(conn_id: u64, raw_text: &str, ctx: &QqDispatchContext) {
                 "ignored malformed onebot frame"
             );
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tokio::sync::mpsc;
+
+    use super::{ActiveConnection, select_connection, tokens_equal};
+
+    #[test]
+    fn select_connection_never_falls_back_to_another_bot() {
+        let (tx_b, _rx_b) = mpsc::channel(1);
+        let mut connections = HashMap::new();
+        connections.insert(
+            2,
+            ActiveConnection {
+                self_id: Some("bot-b".to_owned()),
+                tx: tx_b,
+            },
+        );
+
+        // Requesting disconnected bot-a must NOT route to bot-b.
+        assert!(select_connection(&connections, Some("bot-a")).is_none());
+        // Requesting bot-b succeeds.
+        assert_eq!(select_connection(&connections, Some("bot-b")).unwrap().0, 2);
+
+        // An unidentified connection (e.g. fresh ForwardWS) can serve as fallback.
+        let (tx_unid, _rx_unid) = mpsc::channel(1);
+        connections.insert(
+            3,
+            ActiveConnection {
+                self_id: None,
+                tx: tx_unid,
+            },
+        );
+        assert_eq!(select_connection(&connections, Some("bot-a")).unwrap().0, 3);
+    }
+
+    #[test]
+    fn tokens_equal_compares_in_constant_time() {
+        assert!(tokens_equal("secret-123", "secret-123"));
+        assert!(!tokens_equal("secret-123", "secret-124"));
+        assert!(!tokens_equal("short", "longer-secret"));
     }
 }

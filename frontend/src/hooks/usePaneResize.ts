@@ -48,6 +48,7 @@ export function usePaneResize({
   const [isResizing, setIsResizing] = useState(false)
   const startXRef = useRef(0)
   const startWidthRef = useRef(0)
+  const currentWidthRef = useRef(width)
 
   const persistWidth = useCallback(
     (nextWidth: number) => {
@@ -70,22 +71,22 @@ export function usePaneResize({
         maxWidth,
         Math.max(minWidth, startWidthRef.current + delta)
       )
+      currentWidthRef.current = nextWidth
       setWidth(nextWidth)
     }
 
-    const handlePointerUp = () => {
+    const finishResize = () => {
       setIsResizing(false)
-      setWidth((current) => {
-        persistWidth(current)
-        return current
-      })
+      persistWidth(currentWidthRef.current)
     }
 
     window.addEventListener('pointermove', handlePointerMove)
-    window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointerup', finishResize)
+    window.addEventListener('pointercancel', finishResize)
     return () => {
       window.removeEventListener('pointermove', handlePointerMove)
-      window.removeEventListener('pointerup', handlePointerUp)
+      window.removeEventListener('pointerup', finishResize)
+      window.removeEventListener('pointercancel', finishResize)
     }
   }, [isResizing, maxWidth, minWidth, persistWidth, side])
 
@@ -94,6 +95,7 @@ export function usePaneResize({
       e.preventDefault()
       startXRef.current = e.clientX
       startWidthRef.current = width
+      currentWidthRef.current = width
       setIsResizing(true)
     },
     [width]

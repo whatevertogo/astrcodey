@@ -8,13 +8,17 @@ def run_calculator(input_content):
     """Run calculator.py with given input and return stdout."""
     with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as f:
         f.write(input_content)
-        f.flush()
+        temp_path = f.name
+
+    try:
         result = subprocess.run(
-            [sys.executable, 'calculator.py', f.name],
+            [sys.executable, 'calculator.py', temp_path],
             capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))
         )
-    os.unlink(f.name)
-    return result.stdout, result.returncode
+        return result.stdout, result.returncode
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 def test_basic_operations():
     stdout, code = run_calculator("10,5,add\n10,5,sub\n10,5,mul\n10,2,div\n")

@@ -10,7 +10,8 @@ import { MAX_TIMELINE_BLOCKS } from './conversationHistory'
 
 const SSE_RECONNECT_BASE_MS = 1000
 const SSE_RECONNECT_MAX_MS = 30_000
-const STREAM_FLUSH_FALLBACK_MS = 16
+const STREAM_FLUSH_FOREGROUND_FALLBACK_MS = 64
+const STREAM_FLUSH_BACKGROUND_FALLBACK_MS = 16
 
 const browserScheduler: SessionStreamScheduler = {
   schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
@@ -49,12 +50,18 @@ export function startSessionStream(
     }
   }
 
-  const flushPending = () => {
+  const flushPending = (options?: { suppressRehydrate?: boolean }) => {
     clearFlushSchedule()
     if (frameBuffer.isEmpty()) return
 
     const frame = frameBuffer.drain()
-    applyDeltasToState(frame.deltas, get, set, frame.cursor ?? undefined)
+    const deltas = options?.suppressRehydrate
+      ? frame.deltas.filter((delta) => delta.kind !== 'rehydrateRequired')
+      : frame.deltas
+    if (deltas.length > 0 || frame.cursor !== null) {
+      applyDeltasToState(deltas, get, set, frame.cursor ?? undefined)
+    }
+    if (options?.suppressRehydrate) return
     const state = get()
     if (
       !rebasingTimeline &&
@@ -70,10 +77,14 @@ export function startSessionStream(
 
   const scheduleFlush = () => {
     if (rafId === null) {
-      rafId = requestAnimationFrame(flushPending)
+      rafId = requestAnimationFrame(() => flushPending())
     }
     if (timeoutId === null) {
-      timeoutId = window.setTimeout(flushPending, STREAM_FLUSH_FALLBACK_MS)
+      const fallbackMs =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden'
+          ? STREAM_FLUSH_BACKGROUND_FALLBACK_MS
+          : STREAM_FLUSH_FOREGROUND_FALLBACK_MS
+      timeoutId = window.setTimeout(() => flushPending(), fallbackMs)
     }
   }
 
@@ -97,7 +108,7 @@ export function startSessionStream(
         }
       },
       rehydrate: async () => {
-        flushPending()
+        flushPending({ suppressRehydrate: true })
         if (get().activeSessionId !== sessionId) return null
         return get().refreshConversationSnapshot()
       },

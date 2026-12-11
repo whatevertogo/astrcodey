@@ -39,7 +39,6 @@ function makeBaseState() {
     blocks,
     control: null,
     cursor: '1',
-    phase: 'streaming',
     compactSubmitting: false,
     agentSessions: [],
     transientHint: null,

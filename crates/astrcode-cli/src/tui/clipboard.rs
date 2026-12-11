@@ -5,6 +5,10 @@ use astrcode_core::message_attachment::{MAX_ATTACHMENT_CONTENT_BYTES, MessageAtt
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageBuffer, Rgba};
 
+/// Upper bound on raw RGBA clipboard bytes before PNG compression (64 MP × 4 B = 256 MiB)
+/// so a malformed clipboard cannot OOM the process while Retina/4K/5K screenshots compress freely.
+const MAX_CLIPBOARD_RAW_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
 /// Reads an image from the system clipboard and encodes it as a PNG prompt attachment.
 pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
     let mut clipboard = Clipboard::new().ok()?;
@@ -12,10 +16,10 @@ pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
     if data.bytes.is_empty() {
         return None;
     }
-    if data.bytes.len() > MAX_ATTACHMENT_CONTENT_BYTES {
+    if data.bytes.len() > MAX_CLIPBOARD_RAW_RGBA_BYTES {
         tracing::warn!(
             bytes = data.bytes.len(),
-            "clipboard image exceeds attachment size limit"
+            "clipboard raw RGBA image exceeds pre-encode memory guard"
         );
         return None;
     }
@@ -29,6 +33,11 @@ pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .ok()?;
     if png.len() > MAX_ATTACHMENT_CONTENT_BYTES {
+        tracing::warn!(
+            bytes = png.len(),
+            max_bytes = MAX_ATTACHMENT_CONTENT_BYTES,
+            "encoded clipboard PNG exceeds attachment size limit"
+        );
         return None;
     }
     Some(MessageAttachment::image_png(

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import path from 'node:path'
 
 import {
   applyCoalescedDeltas,
@@ -552,13 +551,9 @@ assert.deepEqual(coalesceDeltas(replacementBuffer.drain().deltas), [
   },
 ])
 
-const reducerFixturePath = path.resolve(
-  process.cwd(),
-  '..',
-  'crates',
-  'astrcode-protocol',
-  'fixtures',
-  'conversation-reducer.json'
+const reducerFixturePath = new URL(
+  '../../crates/astrcode-protocol/fixtures/conversation-reducer.json',
+  import.meta.url
 )
 const reducerFixture = JSON.parse(fs.readFileSync(reducerFixturePath, 'utf8'))
 const reducerInitialState = {
@@ -604,8 +599,6 @@ assert.deepEqual(
   },
   'the frontend reducer must converge to the shared wire fixture state'
 )
-
-console.log('delta coalescing tests passed')
 
 // Runtime call identities separate repeated provider IDs; late preview frames cannot undo settlement.
 const priorTool = {
@@ -826,3 +819,5 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
   assert.equal(patch.settledToolCount, 3)
   assert.equal(patch.settledMutationCount, 2)
 }
+
+console.log('delta coalescing tests passed')

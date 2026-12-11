@@ -183,6 +183,21 @@ class WorkspaceImpactGraphTests(unittest.TestCase):
         self.assertFalse(plan.run_python_sdk)
         self.assertFalse(plan.run_audit)
 
+    def test_astrcode_skills_skip_heavy_jobs(self) -> None:
+        plan = compute_impact(
+            self.root,
+            [
+                ".astrcode/Skills/publish-version/Skill.md",
+            ],
+        )
+        self.assertFalse(plan.full_workspace)
+        self.assertFalse(plan.run_rust)
+        self.assertFalse(plan.run_rust_fmt)
+        self.assertFalse(plan.run_frontend)
+        self.assertFalse(plan.run_python_sdk)
+        self.assertFalse(plan.run_audit)
+        self.assertEqual(plan.affected_crates, [])
+
     def test_frontend_only_skips_rust_and_python(self) -> None:
         plan = compute_impact(self.root, ["frontend/src/store/index.ts"])
         self.assertTrue(plan.run_frontend)

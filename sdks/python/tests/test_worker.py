@@ -11,16 +11,23 @@ from harness import FakeHostBase
 from memory import MemoryTransport
 from test_handshake import ALL_FEATURES
 from s5r import (
+    CustomEventDeclaration,
+    CustomEventDelivery,
+    CustomEventSubscription,
+    DependencyKind,
+    ExtensionCapability,
     HandlerResult,
     HostClient,
     HostOperation,
     ExtensionHttpRoute,
     ProtocolError,
     ResourceAccess,
+    ServiceKey,
     SlashCommand,
     S5rError,
     ToolDefinition,
     ToolPlan,
+    TransportFeature,
     WireErrorCode,
     Worker,
     parse_tool_arguments,
@@ -49,6 +56,7 @@ from s5r.worker import (
     _STREAM_FORWARD_BUFFER_CAPACITY,
     _WRITE_QUEUE_CAPACITY,
     _Driver,
+    _OutboundPermits,
     _StreamPending,
 )
 
@@ -238,9 +246,29 @@ class ToolRoundTripTest(unittest.IsolatedAsyncioTestCase):
         async def pre_tool_use(event, ctx):
             return HandlerResult.ok()
 
+        @worker.tool(ToolDefinition(name="echo", description="", parameters={}))
+        async def echo(arguments, ctx):
+            return tool_text("ok")
+
         host = FakeHost(worker)
         await host.handshake()
-        await host.invoke_handler("r-1", f"{EXT_ID}:hook:pre_tool_use", {"input": {}})
+        for hook_input in ({}, {"session_id": "", "working_dir": "/workspace"}):
+            await host.invoke_handler(
+                "r-1", f"{EXT_ID}:hook:pre_tool_use", {"input": hook_input}
+            )
+            result = await host.recv()
+            self.assertFalse(result.is_success)
+            self.assertEqual(result.error.code, WireErrorCode.CONTEXT_UNAVAILABLE)
+
+        await host.invoke_handler(
+            "r-2",
+            f"{EXT_ID}:tool:echo",
+            {
+                "phase": "execute",
+                "arguments": {},
+                "scope": {"session_id": "", "working_dir": "/workspace"},
+            },
+        )
         result = await host.recv()
         self.assertFalse(result.is_success)
         self.assertEqual(result.error.code, WireErrorCode.CONTEXT_UNAVAILABLE)
@@ -420,22 +448,125 @@ class HostApiTest(unittest.IsolatedAsyncioTestCase):
 class CancelTest(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_stops_handler_and_worker_stays_responsive(self) -> None:
         worker = Worker(EXT_ID, "0.1.0")
+        started = asyncio.Event()
 
         @worker.tool(ToolDefinition(name="slow", description="", parameters={}))
         async def slow(arguments, ctx):
+            started.set()
             await ctx.cancel_token.wait_cancelled()
             raise S5rError.of(WireErrorCode.CANCELLED, "slow tool cancelled")
 
         host = FakeHost(worker)
         await host.handshake()
         await host.invoke_handler("r-1", f"{EXT_ID}:tool:slow", tool_event({}))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(started.wait(), timeout=5)
         await host.send({"type": "cancel", "id": "r-1", "reason": "caller_dropped"})
         await host.invoke("r-2", CAP_RUNTIME_PING, None)
         result = await host.recv()
         # The cancelled invocation produces no result; the next frame is the ping.
         self.assertEqual(result.id, "r-2")
         self.assertEqual(result.output, {"ok": True})
+        await host.shutdown()
+
+    async def test_handler_suppressing_cancelled_error_emits_no_spurious_success(
+        self,
+    ) -> None:
+        worker = Worker(EXT_ID, "0.1.0")
+        started = asyncio.Event()
+
+        @worker.tool(ToolDefinition(name="swallow", description="", parameters={}))
+        async def swallow(arguments, ctx):
+            started.set()
+            try:
+                await ctx.cancel_token.wait_cancelled()
+            except asyncio.CancelledError:
+                return tool_text("spurious")
+            return tool_text("spurious")
+
+        host = FakeHost(worker)
+        await host.handshake()
+        await host.invoke_handler("r-1", f"{EXT_ID}:tool:swallow", tool_event({}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await host.send({"type": "cancel", "id": "r-1", "reason": "caller_dropped"})
+        await host.invoke("r-2", CAP_RUNTIME_PING, None)
+        result = await host.recv()
+        self.assertEqual(result.id, "r-2")
+        self.assertEqual(result.output, {"ok": True})
+        await host.shutdown()
+
+    async def test_inbound_stream_cancel_stops_active_producer_and_stays_responsive(
+        self,
+    ) -> None:
+        producer_closed = asyncio.Event()
+        yielded_first = asyncio.Event()
+
+        class StreamingWorker(Worker):
+            async def _dispatch(self, message, token, driver):
+                if message.operation == "test.slow_stream":
+                    async def producer():
+                        try:
+                            yield {"type": "started"}
+                            yielded_first.set()
+                            await asyncio.Future()
+                        finally:
+                            producer_closed.set()
+
+                    return "stream", producer()
+                return await super()._dispatch(message, token, driver)
+
+        worker = StreamingWorker(EXT_ID, "0.1.0")
+        host = FakeHost(worker)
+        await host.handshake()
+        await host.invoke("s-1", "test.slow_stream", None, stream=True)
+        first = await host.recv()
+        self.assertEqual(first.id, "s-1")
+        self.assertEqual(first.event, {"type": "started"})
+        await asyncio.wait_for(yielded_first.wait(), timeout=5)
+
+        await host.send({"type": "cancel", "id": "s-1", "reason": "caller_dropped"})
+        await asyncio.wait_for(producer_closed.wait(), timeout=5)
+
+        await host.invoke("p-1", CAP_RUNTIME_PING, None)
+        ping = await host.recv()
+        self.assertEqual(ping.id, "p-1")
+        self.assertEqual(ping.output, {"ok": True})
+        await host.shutdown()
+
+    async def test_inbound_stream_producer_exception_sends_terminal_failed(
+        self,
+    ) -> None:
+        class FailingStreamWorker(Worker):
+            async def _dispatch(self, message, token, driver):
+                if message.operation == "test.s5r_fail":
+                    async def s5r_fail():
+                        yield {"type": "started"}
+                        raise S5rError.of(WireErrorCode.RATE_LIMITED, "slow down")
+
+                    return "stream", s5r_fail()
+                if message.operation == "test.runtime_fail":
+                    async def runtime_fail():
+                        yield {"type": "started"}
+                        raise RuntimeError("producer exploded")
+
+                    return "stream", runtime_fail()
+                return await super()._dispatch(message, token, driver)
+
+        worker = FailingStreamWorker(EXT_ID, "0.1.0")
+        host = FakeHost(worker)
+        await host.handshake()
+
+        await host.invoke("s-1", "test.s5r_fail", None, stream=True)
+        self.assertEqual((await host.recv()).event, {"type": "started"})
+        failed_1 = await host.recv()
+        self.assertEqual(failed_1.event["type"], "failed")
+        self.assertEqual(failed_1.event["error"]["code"], WireErrorCode.RATE_LIMITED)
+
+        await host.invoke("s-2", "test.runtime_fail", None, stream=True)
+        self.assertEqual((await host.recv()).event, {"type": "started"})
+        failed_2 = await host.recv()
+        self.assertEqual(failed_2.event["type"], "failed")
+        self.assertEqual(failed_2.event["error"]["code"], WireErrorCode.INTERNAL_ERROR)
+        self.assertIn("producer exploded", failed_2.event["error"]["message"])
         await host.shutdown()
 
 
@@ -490,7 +621,9 @@ class ConformanceOpsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.error.code, "future_conformance_error")
 
         await host.invoke("r-6", CONFORMANCE_WAIT_FOR_CANCEL, None)
-        await asyncio.sleep(0.05)
+        # FIFO ping ensures the driver has registered r-6 before we cancel it.
+        await host.invoke("r-6-sync", CAP_RUNTIME_PING, None)
+        self.assertEqual((await host.recv()).id, "r-6-sync")
         await host.send({"type": "cancel", "id": "r-6", "reason": "caller_dropped"})
         await host.invoke("r-7", CAP_RUNTIME_PING, None)
         self.assertEqual((await host.recv()).id, "r-7")
@@ -1195,6 +1328,115 @@ class OutboundAdmissionAndTombstoneTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn(request_id, driver._tombstones)
 
+    async def test_outbound_permits_cancelled_woken_waiter_wakes_next_waiter(
+        self,
+    ) -> None:
+        permits = _OutboundPermits(1)
+        release_first = permits.try_acquire()
+        waiter_a = asyncio.create_task(permits.acquire())
+        waiter_b = asyncio.create_task(permits.acquire())
+        await asyncio.sleep(0)
+        self.assertEqual(len(permits._waiters), 2)
+
+        # Release wakes waiter_a; cancel waiter_a before it runs so waiter_b must wake.
+        release_first()
+        waiter_a.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter_a
+
+        release_b = await asyncio.wait_for(waiter_b, timeout=1)
+        self.assertEqual(permits._available, 0)
+        release_b()
+        self.assertEqual(permits._available, 1)
+
+    async def test_uniterated_stream_aclose_and_async_with_release_resources(
+        self,
+    ) -> None:
+        driver = make_driver(features={FEATURE_MODEL_STREAM_V1})
+        stream = driver.invoke_stream("astrcode.llm.chat", {})
+        request_id = next(iter(driver._pending))
+        pending = driver._pending[request_id]
+        self.assertEqual(driver._outbound_permits._available, _MAX_IN_FLIGHT_REQUESTS - 1)
+
+        # Closing before iterating must still release permit, stop forwarder, and cancel.
+        await stream.aclose()
+        self.assertNotIn(request_id, driver._pending)
+        self.assertEqual(driver._outbound_permits._available, _MAX_IN_FLIGHT_REQUESTS)
+        self.assertIn(request_id, driver._tombstones)
+        self.assertTrue(pending.forward_task is not None and pending.forward_task.done())
+        # Drain invoke frame, check cancel frame follows.
+        _ = driver._write_queue.get_nowait()
+        self.assertEqual(
+            driver._write_queue.get_nowait(),
+            {"type": "cancel", "id": request_id, "reason": "stream_dropped"},
+        )
+
+        # Context manager exit cleans up identically.
+        async with driver.invoke_stream("astrcode.llm.chat", {}) as ctx_stream:
+            ctx_id = next(iter(driver._pending))
+            self.assertEqual(
+                driver._outbound_permits._available, _MAX_IN_FLIGHT_REQUESTS - 1
+            )
+            self.assertIs(aiter(ctx_stream), ctx_stream)
+        self.assertNotIn(ctx_id, driver._pending)
+        self.assertEqual(driver._outbound_permits._available, _MAX_IN_FLIGHT_REQUESTS)
+
+    async def test_early_close_and_shutdown_after_terminal_do_not_stall_or_send_cancel(
+        self,
+    ) -> None:
+        driver = make_driver(features={FEATURE_MODEL_STREAM_V1})
+        stream = driver.invoke_stream("astrcode.llm.chat", {})
+        request_id = next(iter(driver._pending))
+        pending = driver._pending[request_id]
+        # Drain initial invoke frame.
+        _ = driver._write_queue.get_nowait()
+
+        # Fill consumer queue so forward_task blocks on queue.put, then deliver terminal.
+        driver._route_stream(StreamMsg(id=request_id, event={"type": "started"}))
+        for index in range(_STREAM_BUFFER_CAPACITY + 5):
+            driver._route_stream(
+                StreamMsg(
+                    id=request_id,
+                    event={"type": "content_delta", "content": str(index)},
+                )
+            )
+        driver._route_stream(
+            StreamMsg(id=request_id, event={"type": "completed", "output": {}})
+        )
+        # Terminal popped pending, yet forward_task is still blocked on full consumer queue.
+        self.assertNotIn(request_id, driver._pending)
+        await asyncio.sleep(0)
+        self.assertFalse(pending.forward_task.done())
+
+        await asyncio.wait_for(stream.aclose(), timeout=1)
+        self.assertTrue(pending.forward_task.done())
+        self.assertTrue(driver._write_queue.empty())
+        self.assertNotIn(request_id, driver._tombstones)
+
+        # Same scenario during _shutdown: active forward_task must be cancelled cleanly.
+        stream2 = driver.invoke_stream("astrcode.llm.chat", {})
+        request_id_2 = next(iter(driver._pending))
+        pending2 = driver._pending[request_id_2]
+        _ = driver._write_queue.get_nowait()
+        driver._route_stream(StreamMsg(id=request_id_2, event={"type": "started"}))
+        for index in range(_STREAM_BUFFER_CAPACITY + 5):
+            driver._route_stream(
+                StreamMsg(
+                    id=request_id_2,
+                    event={"type": "content_delta", "content": str(index)},
+                )
+            )
+        driver._route_stream(
+            StreamMsg(id=request_id_2, event={"type": "completed", "output": {}})
+        )
+        await asyncio.sleep(0)
+        self.assertFalse(pending2.forward_task.done())
+        writer = asyncio.create_task(asyncio.sleep(0))
+        await writer
+        await asyncio.wait_for(driver._shutdown(writer), timeout=1)
+        self.assertTrue(pending2.forward_task.done())
+        await stream2.aclose()
+
 
 class CommandRegistrationAndAckClientsTest(unittest.IsolatedAsyncioTestCase):
     def test_command_registration_normalizes_and_validates(self) -> None:
@@ -1445,13 +1687,57 @@ class HookPriorityTest(unittest.TestCase):
         worker.on_continue_after_stop(-1, handler, priority=1)
         worker.hook("turn_end", "non_blocking", priority=3)(handler)
         worker.on_post_compact(handler)
+        worker.on_prompt_build(handler, priority=0)
 
         hooks = worker._manifest_json()["hooks"]
-        self.assertEqual([hook.get("priority") for hook in hooks], [5, 7, 1, 3, None])
+        self.assertEqual(
+            [hook.get("priority") for hook in hooks], [5, 7, 1, 3, None, None]
+        )
         self.assertNotIn("priority", hooks[4])
+        self.assertNotIn("priority", hooks[5])
         self.assertEqual(hooks[2]["options"], {"max_per_turn": -1})
 
-    def test_negative_priority_rejected(self) -> None:
+    def test_parameterized_on_hook_decorators(self) -> None:
+        worker = Worker(EXT_ID, "0.1.0")
+
+        @worker.on_pre_tool_use(priority=5, tools=["read"])
+        async def pre_tool(event, ctx):
+            return HandlerResult.ok()
+
+        @worker.on_provider_request_error(max_retries=2, priority=3)
+        async def on_err(event, ctx):
+            return HandlerResult.ok()
+
+        @worker.on_continue_after_stop(4, priority=2)
+        async def on_cont(event, ctx):
+            return HandlerResult.ok()
+
+        @worker.on_pre_compact(priority=1)
+        async def on_compact(event, ctx):
+            return HandlerResult.ok()
+
+        @worker.on_before_provider_request(priority=6)
+        async def on_before(event, ctx):
+            return HandlerResult.ok()
+
+        @worker.on_custom_event(
+            CustomEventSubscription(id="sub-1", consumer_version=1, event_type="demo")
+        )
+        async def on_evt(event, ctx):
+            return HandlerResult.ok()
+
+        hooks = {h["on"]: h for h in worker._manifest_json()["hooks"]}
+        self.assertEqual(hooks["pre_tool_use"]["priority"], 5)
+        self.assertEqual(hooks["pre_tool_use"]["tools"], ["read"])
+        self.assertEqual(hooks["provider_request_error"]["priority"], 3)
+        self.assertEqual(hooks["provider_request_error"]["options"], {"max_retries": 2})
+        self.assertEqual(hooks["continue_after_stop"]["priority"], 2)
+        self.assertEqual(hooks["continue_after_stop"]["options"], {"max_per_turn": 4})
+        self.assertEqual(hooks["pre_compact"]["priority"], 1)
+        self.assertEqual(hooks["before_provider_request"]["priority"], 6)
+        self.assertIn("sub-1", worker._custom_events)
+
+    def test_negative_and_bool_priorities_and_timeouts_rejected(self) -> None:
         worker = Worker(EXT_ID, "0.1.0")
 
         async def handler(event, ctx):
@@ -1459,11 +1745,129 @@ class HookPriorityTest(unittest.TestCase):
 
         for register in (
             lambda: worker.on_pre_tool_use(handler, priority=-1),
+            lambda: worker.on_pre_tool_use(handler, priority=True),  # type: ignore[arg-type]
+            lambda: worker.on_pre_tool_use(priority=False),  # type: ignore[arg-type]
             lambda: worker.hook("turn_end", "non_blocking", handler, priority=-2),
+            lambda: worker.hook("turn_end", "non_blocking", handler, priority=True),  # type: ignore[arg-type]
+            lambda: worker.command(
+                SlashCommand(name="cmd", description="", priority=True),  # type: ignore[arg-type]
+                lambda ctx: HandlerResult.ok(),  # type: ignore[arg-type]
+            ),
         ):
             with self.assertRaises(S5rError) as caught:
                 register()
             self.assertEqual(caught.exception.code, WireErrorCode.INVALID_HOOK_REGISTRATION)
+
+        for bad_timeout in (0, -5, True, False):
+            with self.assertRaises(S5rError) as caught:
+                worker.tool(
+                    ToolDefinition(
+                        name="bad",
+                        description="",
+                        parameters={},
+                        timeout_ms=bad_timeout,  # type: ignore[arg-type]
+                    ),
+                    handler,
+                )
+            self.assertEqual(caught.exception.code, WireErrorCode.INVALID_INPUT)
+
+    def test_reserved_capability_rejected_and_dataclasses_not_mutated(self) -> None:
+        worker = Worker(EXT_ID, "0.1.0")
+        with self.assertRaises(S5rError) as caught:
+            worker.capability(ExtensionCapability.WORKSPACE_SENSITIVE_PATHS)
+        self.assertEqual(caught.exception.code, WireErrorCode.PERMISSION_DENIED)
+
+        async def noop(*_args):
+            return HandlerResult.ok()
+
+        tool_def = ToolDefinition(name="  echo  ", description="", parameters={})
+        worker.tool(tool_def, noop)
+        self.assertEqual(tool_def.name, "  echo  ")
+        self.assertEqual(worker._tool_manifest[0]["name"], "echo")
+
+        cmd = SlashCommand(name=" /My_Cmd ", description="d")
+        worker.command(cmd, noop)
+        self.assertEqual(cmd.name, " /My_Cmd ")
+        self.assertEqual(worker._command_manifest[0]["name"], "my_cmd")
+
+        decl = CustomEventDeclaration(
+            event_type="  ev.done  ",
+            schema_version=1,
+            delivery=CustomEventDelivery.SESSION_LIVE,
+            max_payload_bytes=512,
+        )
+        worker.custom_event(decl)
+        self.assertEqual(decl.event_type, "  ev.done  ")
+        self.assertEqual(worker._custom_event_manifest[0]["event_type"], "ev.done")
+
+        source = {"kind": "extension", "extension_id": "  prod  "}
+        sub = CustomEventSubscription(
+            id="  sub-1  ",
+            consumer_version=1,
+            event_type="  ev.done  ",
+            source=source,
+        )
+        worker.on_custom_event(sub, noop)
+        self.assertEqual(sub.id, "  sub-1  ")
+        self.assertEqual(sub.event_type, "  ev.done  ")
+        self.assertEqual(source["extension_id"], "  prod  ")
+        self.assertEqual(worker._custom_event_subscription_manifest[0]["id"], "sub-1")
+        self.assertEqual(
+            worker._custom_event_subscription_manifest[0]["source"]["extension_id"],
+            "prod",
+        )
+
+    def test_registrations_after_serve_starts_are_rejected(self) -> None:
+        async def run() -> None:
+            worker = Worker(EXT_ID, "0.1.0")
+            host = FakeHost(worker)
+            await host.handshake()
+
+            async def noop(*_args):
+                return HandlerResult.ok()
+
+            for register in (
+                lambda: worker.on_activate(noop),
+                lambda: worker.on_shutdown(noop),
+                lambda: worker.capability(ExtensionCapability.MODEL),
+                lambda: worker.require_transport(TransportFeature.AUTHENTICATED_HTTP),
+                lambda: worker.tool(
+                    ToolDefinition(name="late", description="", parameters={}), noop
+                ),
+                lambda: worker.hook("turn_end", "advisory", noop),
+                lambda: worker.on_pre_tool_use(noop),
+                lambda: worker.on_pre_tool_use(priority=1),
+                lambda: worker.on_provider_request_error(noop),
+                lambda: worker.on_continue_after_stop(1, noop),
+                lambda: worker.command(SlashCommand(name="late", description=""), noop),
+                lambda: worker.custom_event(
+                    CustomEventDeclaration(
+                        event_type="late",
+                        schema_version=1,
+                        delivery=CustomEventDelivery.SESSION_LIVE,
+                        max_payload_bytes=64,
+                    )
+                ),
+                lambda: worker.on_custom_event(
+                    CustomEventSubscription(id="s", consumer_version=1, event_type="e"),
+                    noop,
+                ),
+                lambda: worker.service(ServiceKey.parse("a@1"), noop),
+                lambda: worker.dependency(
+                    ServiceKey.parse("b@1"), DependencyKind.OPTIONAL
+                ),
+                lambda: worker.allow_service(ServiceKey.parse("b@1")),
+                lambda: worker.http_route(
+                    ExtensionHttpRoute.public("GET", "/late"), noop
+                ),
+            ):
+                with self.assertRaises(S5rError) as caught:
+                    register()
+                self.assertEqual(caught.exception.code, WireErrorCode.INVALID_INPUT)
+
+            await host.shutdown()
+
+        asyncio.run(run())
 
     def test_tools_target_reaches_the_emitted_manifest(self) -> None:
         worker = Worker(EXT_ID, "0.1.0")

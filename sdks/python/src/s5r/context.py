@@ -174,7 +174,7 @@ class _CallFacts:
 
     def require(self, handler_kind: str, field_name: str) -> str:
         value = getattr(self, field_name)
-        if value is None:
+        if not value:
             raise S5rError(
                 ErrorPayload(
                     WireErrorCode.CONTEXT_UNAVAILABLE,

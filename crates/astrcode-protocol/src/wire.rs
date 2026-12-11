@@ -7,7 +7,7 @@
 use astrcode_core::{
     config::{ProviderAuthScheme, ProviderWireFormat},
     event::{Phase, ToolOutputStream},
-    llm::{LlmRole, PromptCacheRetention},
+    llm::PromptCacheRetention,
     permission::{ApprovalDecision, ApprovalMode},
     tool::ToolOrigin,
 };
@@ -82,23 +82,6 @@ impl_wire_values!(ExtensionStageStatusDto {
     Succeeded,
     Failed,
     Skipped,
-});
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageRoleDto {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
-
-impl_domain_to_wire_conversion!(LlmRole => MessageRoleDto {
-    System,
-    User,
-    Assistant,
-    Tool,
 });
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -390,10 +373,6 @@ mod tests {
         assert_wire_values(
             ExtensionStageStatusDto::ALL,
             &["unknown", "running", "succeeded", "failed", "skipped"],
-        );
-        assert_wire_values(
-            MessageRoleDto::ALL,
-            &["system", "user", "assistant", "tool"],
         );
         assert_wire_values(
             ExtensionHttpMethodDto::ALL,

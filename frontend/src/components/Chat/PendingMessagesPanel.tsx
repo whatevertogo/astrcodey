@@ -68,24 +68,27 @@ export default function PendingMessagesPanel({
               <p className="min-w-0 flex-1 truncate text-[14px] leading-snug text-text-primary">
                 {message.text}
               </p>
-              <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
+              <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                 <IconButton
                   icon="edit"
                   label="编辑"
                   size={14}
-                  className="rounded-md"
+                  className="rounded-md focus-visible:opacity-100"
                   onClick={() => onEdit(message)}
                 />
                 <IconButton
                   icon="retry"
                   label="重发"
                   size={14}
-                  className="rounded-md"
+                  className="rounded-md focus-visible:opacity-100"
                   onClick={() => void resendPendingMessage(message.id)}
                 />
                 <button
                   type="button"
-                  className={cn(ghostIconButton, 'rounded-md p-1')}
+                  className={cn(
+                    ghostIconButton,
+                    'rounded-md p-1 focus-visible:opacity-100'
+                  )}
                   aria-label="Inject 到当前 turn"
                   title={
                     canInject
@@ -101,7 +104,7 @@ export default function PendingMessagesPanel({
                   icon="trash"
                   label="删除"
                   size={14}
-                  className="rounded-md"
+                  className="rounded-md focus-visible:opacity-100"
                   onClick={() => removePendingMessage(message.id)}
                 />
               </div>

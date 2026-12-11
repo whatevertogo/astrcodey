@@ -36,17 +36,16 @@ impl SseStreamHandler for OpenAiSseHandler {
         if line.trim().starts_with("data:") {
             *has_data_line = true;
         }
-        process_sse_line(line, &mut self.accumulator, self.api_mode, tx);
-        !tx.is_closed()
+        process_sse_line(line, &mut self.accumulator, self.api_mode, tx)
     }
 
-    fn has_started_tool_call(&self) -> bool {
-        self.accumulator.has_started_tool_call()
+    fn is_replay_safe(&self) -> bool {
+        !self.accumulator.has_started_tool_call() && !self.accumulator.done_sent()
     }
 
     fn finish(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) {
         if !self.accumulator.done_sent() {
-            emit_done_once(&mut self.accumulator, tx);
+            let _ = emit_done_once(&mut self.accumulator, tx);
         }
     }
 }
@@ -103,5 +102,51 @@ mod tests {
                 .any(|e| matches!(e, LlmEvent::ContentDelta { delta } if delta == "hi"))
         );
         assert!(events.iter().any(|e| matches!(e, LlmEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn stream_does_not_replay_after_done_event_was_emitted() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, requests) = crate::common::spawn_test_server(|_| {
+            // 发出 [DONE] 后模拟提前断连（声明超大 Content-Length）。
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10000\r\n\r\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n"
+                .to_vec()
+        })
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let retry = crate::retry::RetryPolicy {
+            base_delay_ms: 1,
+            max_delay_ms: 10,
+            ..crate::retry::RetryPolicy::default()
+        };
+
+        let result = stream_sse_request(
+            client,
+            addr,
+            Vec::new(),
+            retry,
+            bytes::Bytes::from_static(b"{}"),
+            tx,
+            || OpenAiSseHandler::new(OpenAiApiMode::ChatCompletions),
+        )
+        .await;
+        assert!(matches!(result, Err(LlmError::Transport { .. })));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "已发出 Done 后连接断开绝不应重放整轮请求"
+        );
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::ContentDelta { delta },
+                LlmEvent::Done { finish_reason },
+            ] if delta == "ok" && finish_reason == "stop"
+        ));
     }
 }

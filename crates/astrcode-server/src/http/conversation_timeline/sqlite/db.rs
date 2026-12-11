@@ -21,7 +21,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::value::RawValue;
 
 use super::super::{
-    PageBudget, TimelineBlockJson, TimelineEntry, TimelinePosition, block_id,
+    ConfirmedSessionHead, PageBudget, TimelineBlockJson, TimelineEntry, TimelinePosition, block_id,
     durable_block_from_payload, externalized_attachments_hydrated_bytes,
     fork_user_attachments_by_id, persisted_transcript_blocks, tool_call_status,
 };
@@ -32,7 +32,7 @@ use crate::http::projection::{
 // testing 特性下 HTTP 路由使用内存 SQLite；文件模式由生产构建与单元测试使用。
 #[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
 pub(super) const FILE_NAME: &str = ".astrcode-conversation-timeline.sqlite3";
-const TIMELINE_SCHEMA_VERSION: i32 = 2;
+const TIMELINE_SCHEMA_VERSION: i32 = 3;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const EVENT_ITEM_INDEX: i64 = -1;
 const MAX_IDLE_READERS: usize = 8;
@@ -40,8 +40,8 @@ const MAX_IDLE_READERS: usize = 8;
 macro_rules! timeline_items_sql {
     ($rest:literal) => {
         concat!(
-            "SELECT event_seq, item_index, encoded_bytes, block_json, raw_attachments_json FROM \
-             timeline_items ",
+            "SELECT event_seq, item_index, encoded_bytes, block_json, raw_attachments_json, \
+             is_user FROM timeline_items ",
             $rest
         )
     };
@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS timeline_items (
     event_seq            INTEGER NOT NULL,
     item_index           INTEGER NOT NULL,
     block_id             TEXT NOT NULL,
+    is_user              INTEGER NOT NULL,
     encoded_bytes        INTEGER NOT NULL,
     block_json           TEXT NOT NULL,
     raw_attachments_json TEXT,
@@ -105,12 +106,6 @@ pub(super) struct SqliteTimelineDb {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ConfirmedSessionHead {
-    pub(super) confirmed_seq: u64,
-    pub(super) session_created_ns: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectedSessionState {
     pub(super) projected_seq: u64,
     pub(super) session_created_ns: String,
@@ -129,6 +124,12 @@ impl ProjectedSessionState {
             && self.session_created_ns == head.session_created_ns
             && self.projected_seq < head.confirmed_seq
     }
+
+    pub(super) fn is_ahead_of(&self, head: &ConfirmedSessionHead) -> bool {
+        self.event_format_version == EVENT_FORMAT_VERSION
+            && self.session_created_ns == head.session_created_ns
+            && self.projected_seq > head.confirmed_seq
+    }
 }
 
 enum SqlOpError {
@@ -145,6 +146,7 @@ pub(super) enum QueryPageResult<T = TimelineEntry> {
         align_to_turn_start: bool,
     },
     NeedsResync,
+    AheadOfHead,
     InvalidCursor,
 }
 
@@ -493,10 +495,14 @@ impl SqliteTimelineDb {
 
         self.with_reader(op_name, |conn| {
             let state = read_session_state(conn, session_id.as_str())?;
-            if !state
-                .as_ref()
-                .is_some_and(|existing| existing.matches_head(head))
-            {
+            if let Some(existing) = state.as_ref() {
+                if existing.is_ahead_of(head) {
+                    return Ok(QueryPageResult::AheadOfHead);
+                }
+                if !existing.matches_head(head) {
+                    return Ok(QueryPageResult::NeedsResync);
+                }
+            } else {
                 return Ok(QueryPageResult::NeedsResync);
             }
 
@@ -540,7 +546,9 @@ impl SqliteTimelineDb {
                     )
                 },
                 Some(TimelinePosition::Event(before_seq)) => {
-                    let seq_i64 = i64::try_from(before_seq).unwrap_or(i64::MAX);
+                    let Ok(seq_i64) = i64::try_from(before_seq) else {
+                        return Ok(QueryPageResult::InvalidCursor);
+                    };
                     run_query(
                         conn,
                         timeline_items_sql!(
@@ -783,6 +791,7 @@ fn upsert_timeline_item(
     raw_attachments: Option<&[MessageAttachment]>,
 ) -> Result<(), SqlOpError> {
     let id = block_id(block);
+    let is_user = i64::from(matches!(block, ConversationBlockDto::User { .. }));
     let block_json = serde_json::to_string(block).map_err(SqlOpError::Encode)?;
     let encoded_bytes = block_json
         .len()
@@ -804,14 +813,14 @@ fn upsert_timeline_item(
     let mut insert_stmt = tx
         .prepare_cached(
             "INSERT INTO timeline_items (
-                 session_id, event_seq, item_index, block_id,
+                 session_id, event_seq, item_index, block_id, is_user,
                  encoded_bytes, block_json, raw_attachments_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .map_err(SqlOpError::Sqlite)?;
     insert_stmt
         .execute(params![
-            session_id, event_seq, item_index, id, bytes_i64, block_json, raw_json,
+            session_id, event_seq, item_index, id, is_user, bytes_i64, block_json, raw_json,
         ])
         .map_err(SqlOpError::Sqlite)?;
     Ok(())
@@ -902,9 +911,11 @@ fn collect_bounded_rows(
             .map(serde_json::from_str::<Vec<MessageAttachment>>)
             .transpose()
             .map_err(SqlOpError::Encode)?;
+        let is_user = row.get::<_, i64>(5).map_err(SqlOpError::Sqlite)? != 0;
         Ok(TimelineEntry {
             position,
             block,
+            is_user,
             encoded_bytes,
             raw_attachments,
         })
@@ -916,6 +927,7 @@ fn collect_bounded_raw_rows(
     budget: PageBudget,
 ) -> Result<(Vec<TimelineEntry<TimelineBlockJson>>, bool), SqlOpError> {
     collect_bounded_rows_with(rows, budget, |row, position, encoded_bytes| {
+        let is_user = row.get::<_, i64>(5).map_err(SqlOpError::Sqlite)? != 0;
         let (block, raw_attachments) = match row_opt_str(row, 4)? {
             None => {
                 let block_json: String = row.get(3).map_err(SqlOpError::Sqlite)?;
@@ -933,6 +945,7 @@ fn collect_bounded_raw_rows(
         Ok(TimelineEntry {
             position,
             block,
+            is_user,
             encoded_bytes,
             raw_attachments,
         })
@@ -967,7 +980,9 @@ fn open_or_recreate(target: &DbTarget) -> rusqlite::Result<Connection> {
                     })
                     .optional()?;
                 let _: Option<i64> = conn
-                    .query_row("SELECT 1 FROM timeline_items LIMIT 1", [], |row| row.get(0))
+                    .query_row("SELECT is_user FROM timeline_items LIMIT 1", [], |row| {
+                        row.get(0)
+                    })
                     .optional()?;
                 Ok(())
             },

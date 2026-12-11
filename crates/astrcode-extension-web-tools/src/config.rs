@@ -108,6 +108,16 @@ pub(crate) fn load_config(config: &ExtensionConfig) -> Result<WebToolsConfig, Ex
         Some(config.search.default_max_results),
         Some(config.search.request_timeout_secs),
     )?;
+    if config.fetch.request_timeout_secs == 0 {
+        return Err(invalid_fetch_config(
+            "requestTimeoutSecs must be greater than zero",
+        ));
+    }
+    if config.fetch.max_content_bytes == 0 {
+        return Err(invalid_fetch_config(
+            "maxContentBytes must be greater than zero",
+        ));
+    }
     if config.fetch.max_output_chars == 0 {
         return Err(invalid_fetch_config(
             "maxOutputChars must be greater than zero",
@@ -116,6 +126,21 @@ pub(crate) fn load_config(config: &ExtensionConfig) -> Result<WebToolsConfig, Ex
     if config.fetch.summarizer_max_output_tokens == 0 {
         return Err(invalid_fetch_config(
             "summarizerMaxOutputTokens must be greater than zero",
+        ));
+    }
+    if config.fetch.cache_ttl_secs == 0 {
+        return Err(invalid_fetch_config(
+            "cacheTtlSecs must be greater than zero",
+        ));
+    }
+    if config.fetch.cache_max_entries == 0 {
+        return Err(invalid_fetch_config(
+            "cacheMaxEntries must be greater than zero",
+        ));
+    }
+    if config.fetch.cache_max_bytes == 0 {
+        return Err(invalid_fetch_config(
+            "cacheMaxBytes must be greater than zero",
         ));
     }
     Ok(config)
@@ -189,16 +214,26 @@ struct UpdateWebSearchConfigPatch {
     request_timeout_secs: Option<u64>,
 }
 
-pub(crate) fn config_view(raw: &Value, _enabled: bool) -> Value {
-    let search = raw
-        .get("search")
-        .and_then(|value| SearchConfig::deserialize(value).ok())
-        .unwrap_or_default();
+pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
+    let (search, config_error) = match raw.get("search") {
+        None | Some(Value::Null) => (SearchConfig::default(), None),
+        Some(value) => match SearchConfig::deserialize(value) {
+            Ok(config) => (config, None),
+            Err(error) => (
+                SearchConfig::default(),
+                Some(format!("invalid web search config: {error}")),
+            ),
+        },
+    };
 
     let mut map = match serde_json::to_value(&search) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
     };
+    map.insert("enabled".to_owned(), Value::Bool(enabled));
+    if let Some(error) = config_error {
+        map.insert("configError".to_owned(), Value::String(error));
+    }
     redact_secret_in_object(
         &mut map,
         "deepseekApiKey",
@@ -287,8 +322,13 @@ mod tests {
     #[test]
     fn fetch_output_limits_must_be_positive() {
         for value in [
+            serde_json::json!({ "fetch": { "requestTimeoutSecs": 0 } }),
+            serde_json::json!({ "fetch": { "maxContentBytes": 0 } }),
             serde_json::json!({ "fetch": { "maxOutputChars": 0 } }),
             serde_json::json!({ "fetch": { "summarizerMaxOutputTokens": 0 } }),
+            serde_json::json!({ "fetch": { "cacheTtlSecs": 0 } }),
+            serde_json::json!({ "fetch": { "cacheMaxEntries": 0 } }),
+            serde_json::json!({ "fetch": { "cacheMaxBytes": 0 } }),
         ] {
             let config =
                 astrcode_extension_sdk::extension::internal::extension_config(EXTENSION_ID, value);
@@ -337,7 +377,21 @@ mod tests {
         assert_eq!(raw["search"]["deepseekApiKey"], "sk-test");
 
         let view = config_view(&raw, true);
+        assert_eq!(view["enabled"], true);
+        assert!(view.get("configError").is_none());
         assert_eq!(view["provider"], "deepseek");
+
+        let corrupt_view = config_view(
+            &serde_json::json!({ "search": { "defaultMaxResults": "bad" } }),
+            false,
+        );
+        assert_eq!(corrupt_view["enabled"], false);
+        assert!(
+            corrupt_view
+                .get("configError")
+                .and_then(Value::as_str)
+                .is_some_and(|msg| msg.contains("invalid web search config"))
+        );
         assert_eq!(view["hasDeepseekApiKey"], true);
         assert_eq!(view["deepseekApiKeyEnv"], "CUSTOM_DS_KEY");
         assert_eq!(view["defaultMaxResults"], 8);

@@ -131,6 +131,10 @@ impl DaemonCoordinator {
         *self.bound_addr.write() = Some(client_connect_addr(addr));
     }
 
+    pub(crate) fn bound_addr(&self) -> Option<SocketAddr> {
+        *self.bound_addr.read()
+    }
+
     pub fn endpoint(&self, local_addr: SocketAddr) -> DaemonEndpoint {
         let connect_addr = client_connect_addr(local_addr);
         DaemonEndpoint {
@@ -334,14 +338,30 @@ pub(super) async fn run_idle_watcher(
             continue;
         }
 
-        if let Some(paths) = paths.as_ref()
-            && let Err(error) = paths.remove_endpoint_if_matching(daemon.instance_id())
-        {
-            tracing::warn!(
-                %error,
-                path = %paths.endpoint_path().display(),
-                "failed to remove daemon endpoint.json during idle drain"
-            );
+        if let Some(paths) = paths.clone() {
+            let instance_id = daemon.instance_id().to_owned();
+            let endpoint_path = paths.endpoint_path().to_path_buf();
+            match tokio::task::spawn_blocking(move || {
+                paths.remove_endpoint_if_matching(&instance_id)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {},
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        path = %endpoint_path.display(),
+                        "failed to remove daemon endpoint.json during idle drain"
+                    );
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %endpoint_path.display(),
+                        "endpoint cleanup task failed during idle drain"
+                    );
+                },
+            }
         }
 
         tracing::info!(
@@ -355,24 +375,53 @@ pub(super) async fn run_idle_watcher(
     }
 }
 
-/// Rejects HTTP requests carrying a non-loopback `Host` header when bound to loopback, blocking
-/// DNS rebinding attacks while preserving omitted-Host unit tests.
+/// Rejects HTTP requests missing a loopback `Host` / `:authority` or carrying a malformed /
+/// non-loopback host when bound to loopback, blocking DNS rebinding attacks.
 pub(super) async fn enforce_loopback_host(request: Request, next: Next) -> Response {
-    if let Some(raw_host) = request.headers().get(header::HOST) {
-        let Ok(host_str) = raw_host.to_str() else {
+    let host_headers = request.headers().get_all(header::HOST);
+    let mut host_iter = host_headers.iter();
+    match (host_iter.next(), host_iter.next()) {
+        (Some(_), Some(_)) => {
             return error_response(
                 StatusCode::FORBIDDEN,
                 "invalid_host",
-                "Host header is not valid ASCII",
+                "Duplicate Host headers are not allowed",
             );
-        };
-        if !is_loopback_host_header(host_str) {
-            return error_response(
-                StatusCode::FORBIDDEN,
-                "host_not_allowed",
-                "Non-loopback Host header is not allowed on loopback daemon",
-            );
-        }
+        },
+        (Some(raw_host), None) => {
+            let Ok(host_str) = raw_host.to_str() else {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "invalid_host",
+                    "Host header is not valid ASCII",
+                );
+            };
+            if !is_loopback_host_header(host_str) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "host_not_allowed",
+                    "Non-loopback Host header is not allowed on loopback daemon",
+                );
+            }
+        },
+        (None, _) => match request.uri().authority() {
+            Some(authority) => {
+                if !is_loopback_host_header(authority.as_str()) {
+                    return error_response(
+                        StatusCode::FORBIDDEN,
+                        "host_not_allowed",
+                        "Non-loopback Host authority is not allowed on loopback daemon",
+                    );
+                }
+            },
+            None => {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "missing_host",
+                    "Host header is required on loopback daemon",
+                );
+            },
+        },
     }
     next.run(request).await
 }
@@ -398,14 +447,23 @@ pub(super) fn is_loopback_host_header(raw_host: &str) -> bool {
             return false;
         };
         let after = &rest[end + 1..];
-        if !after.is_empty()
-            && (!after.starts_with(':') || !after[1..].bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return false;
+            }
         }
         &rest[..end]
     } else if let Some((host, port)) = trimmed.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
             return false;
         }
         host
@@ -444,6 +502,11 @@ mod tests {
             "127.0.0.2:3847",
             "0.0.0.0:3847",
             "[::1]extra",
+            "[::1]:",
+            "[::1]:99999",
+            "[::1]:notaport",
+            "127.0.0.1:",
+            "127.0.0.1:99999",
             "127.0.0.1:notaport",
         ] {
             assert!(

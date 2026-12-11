@@ -30,13 +30,16 @@ pub(in crate::http) async fn list_directories(
     Query(params): Query<ListDirectoriesParams>,
 ) -> Response {
     let show_hidden = params.show_hidden.unwrap_or(false);
-    let requested = params
+    let requested = match params
         .path
         .as_deref()
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
         .map(resolve_input_path)
-        .unwrap_or_else(default_browse_dir);
+    {
+        Some(path) => path,
+        None => default_browse_dir().await,
+    };
 
     let canonical =
         match resolve_existing_directory(&requested, "invalid_directory", "directory").await {
@@ -61,7 +64,27 @@ pub(in crate::http) async fn list_directories(
     };
 
     let mut entries = Vec::new();
-    while let Ok(Some(entry)) = read_dir.next_entry().await {
+    let mut consecutive_errors = 0u8;
+    loop {
+        let entry = match read_dir.next_entry().await {
+            Ok(Some(entry)) => {
+                consecutive_errors = 0;
+                entry
+            },
+            Ok(None) => break,
+            Err(error) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                tracing::debug!(
+                    path = %current_path,
+                    %error,
+                    "skipping unreadable directory entry"
+                );
+                if consecutive_errors >= 16 {
+                    break;
+                }
+                continue;
+            },
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -125,13 +148,6 @@ pub(in crate::http) async fn create_directory(
     };
 
     let target = canonical_parent.join(name);
-    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        return conflict_response(
-            "directory_already_exists",
-            format!("directory `{name}` already exists"),
-        );
-    }
-
     if let Err(error) = tokio::fs::create_dir(&target).await {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             return conflict_response(
@@ -183,11 +199,15 @@ async fn resolve_existing_directory(
     })
 }
 
-fn default_browse_dir() -> PathBuf {
-    std::env::current_dir()
-        .ok()
-        .filter(|path| path.is_dir())
-        .unwrap_or_else(user_home_dir)
+async fn default_browse_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir()
+        && tokio::fs::metadata(&cwd)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+    {
+        return cwd;
+    }
+    user_home_dir()
 }
 
 fn resolve_input_path(raw: &str) -> PathBuf {
@@ -227,50 +247,58 @@ fn validate_directory_name(raw: &str) -> Result<&str, &'static str> {
 }
 
 async fn collect_directory_roots() -> Vec<DirectoryRootDto> {
+    match tokio::task::spawn_blocking(collect_directory_roots_blocking).await {
+        Ok(roots) => roots,
+        Err(error) => {
+            tracing::warn!(%error, "directory root enumeration task failed");
+            Vec::new()
+        },
+    }
+}
+
+fn collect_directory_roots_blocking() -> Vec<DirectoryRootDto> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
     if let Ok(cwd) = std::env::current_dir() {
-        push_root_if_dir(&mut roots, &mut seen, "当前目录", &cwd).await;
+        push_root_if_dir_blocking(&mut roots, &mut seen, "当前目录", &cwd);
     }
 
     let home = user_home_dir();
-    push_root_if_dir(&mut roots, &mut seen, "主目录", &home).await;
-    push_root_if_dir(&mut roots, &mut seen, "桌面", &home.join("Desktop")).await;
-    push_root_if_dir(&mut roots, &mut seen, "文档", &home.join("Documents")).await;
+    push_root_if_dir_blocking(&mut roots, &mut seen, "主目录", &home);
+    push_root_if_dir_blocking(&mut roots, &mut seen, "桌面", &home.join("Desktop"));
+    push_root_if_dir_blocking(&mut roots, &mut seen, "文档", &home.join("Documents"));
 
     #[cfg(windows)]
     {
         for letter in 'A'..='Z' {
             let drive = format!("{letter}:\\");
             let label = format!("{letter}:");
-            push_root_if_dir(&mut roots, &mut seen, &label, Path::new(&drive)).await;
+            push_root_if_dir_blocking(&mut roots, &mut seen, &label, Path::new(&drive));
         }
     }
 
     #[cfg(not(windows))]
     {
-        push_root_if_dir(&mut roots, &mut seen, "/", Path::new("/")).await;
+        push_root_if_dir_blocking(&mut roots, &mut seen, "/", Path::new("/"));
     }
 
     roots
 }
 
-async fn push_root_if_dir(
+fn push_root_if_dir_blocking(
     roots: &mut Vec<DirectoryRootDto>,
     seen: &mut HashSet<PathBuf>,
     label: &str,
     path: &Path,
 ) {
-    let Ok(meta) = tokio::fs::metadata(path).await else {
+    let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
     if !meta.is_dir() {
         return;
     }
-    let canonical = tokio::fs::canonicalize(path)
-        .await
-        .unwrap_or_else(|_| path.to_path_buf());
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(canonical.clone()) {
         return;
     }

@@ -340,14 +340,14 @@ fn scan_events_from_reader<R: BufRead>(
             saw_incomplete_tail = true;
             break;
         }
+        line_number += 1;
         byte_offset = byte_offset.saturating_add(bytes_read as u64);
         committed_end = byte_offset;
         let line_str = std::str::from_utf8(&line)
-            .map_err(|error| corrupt_log(path, line_number + 1, error.to_string()))?;
+            .map_err(|error| corrupt_log(path, line_number, error.to_string()))?;
         if line_str.trim().is_empty() {
             continue;
         }
-        line_number += 1;
         let event = parse_event_line(path, line_number, line_str)?;
         validator.observe(&event, line_number, path)?;
         offsets.record(event.seq, record_start);
@@ -1097,23 +1097,23 @@ impl Drop for WriterState {
         let Some(file) = self.writer.take() else {
             return;
         };
-        let path = std::mem::take(&mut self.path);
-        let flush = move || {
-            if let Err(error) = file.sync_all() {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "failed to flush event log on drop"
-                );
-            } else {
-                #[cfg(windows)]
-                let _ = freeze_change_time_after_sync(&file);
-            }
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(flush);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tracing::warn!(
+                path = %self.path.display(),
+                "dropping dirty event log writer inside async runtime without explicit sync/close"
+            );
+            drop(file);
+            return;
+        }
+        if let Err(error) = file.sync_all() {
+            tracing::warn!(
+                path = %self.path.display(),
+                %error,
+                "failed to flush event log on drop"
+            );
         } else {
-            flush();
+            #[cfg(windows)]
+            let _ = freeze_change_time_after_sync(&file);
         }
     }
 }
@@ -1336,10 +1336,13 @@ impl WriterState {
                 "injected fsync failure",
             )));
         }
-        let path = self.path.clone();
-        self.ensure_open()?.sync_all().map_err(|e| {
-            StorageError::Io(std::io::Error::new(e.kind(), enhance_sync_error(&path, e)))
-        })?;
+        let sync_result = self.ensure_open()?.sync_all();
+        if let Err(e) = sync_result {
+            return Err(StorageError::Io(std::io::Error::new(
+                e.kind(),
+                enhance_sync_error(&self.path, e),
+            )));
+        }
         let stamp = if reclaim_handle {
             #[cfg(windows)]
             {
@@ -1494,7 +1497,11 @@ fn create_at_path(
             enhance_sync_error(&path, e),
         )));
     }
-    astrcode_core::hostpaths::sync_directory(path.parent())?;
+    if let Err(e) = astrcode_core::hostpaths::sync_directory(path.parent()) {
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        return Err(StorageError::Io(e));
+    }
     let committed_len = encoded.len() as u64;
     #[cfg(windows)]
     let change_time_frozen = freeze_change_time_after_sync(&writer);
@@ -1933,6 +1940,12 @@ impl EventLog {
         if let Err(error) = spawn_blocking_storage("event log close", move || {
             if let Some(mut writer) = guard.take() {
                 let result = writer.flush_and_sync(true);
+                writer.dirty = false;
+                writer.writer = None;
+                #[cfg(windows)]
+                {
+                    writer.change_time_frozen = false;
+                }
                 drop(writer);
                 result?;
             }

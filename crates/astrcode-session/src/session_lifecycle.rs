@@ -44,6 +44,9 @@ impl Session {
     }
 
     async fn create_persisted(params: SessionCreateParams) -> Result<Self, SessionError> {
+        params
+            .runtime
+            .configure_compact_circuit_breaker(&params.runtime_services.read_effective().context);
         let session = Self {
             runtime: Arc::clone(&params.runtime),
             runtime_services: Arc::clone(&params.runtime_services),
@@ -92,6 +95,7 @@ impl Session {
         runtime_services: Arc<SessionRuntimeServices>,
     ) -> Result<Self, SessionError> {
         runtime.store().open_session(runtime.session_id()).await?;
+        runtime.configure_compact_circuit_breaker(&runtime_services.read_effective().context);
         Ok(Self {
             runtime,
             runtime_services,
@@ -281,13 +285,15 @@ impl Session {
     /// 子会话 runtime 在 shared resource store 中的唯一实例。
     fn child_runtime(&self, child_sid: &SessionId) -> Arc<SessionRuntimeState> {
         let child_store = self.runtime.store().clone();
+        let effective = self.runtime_services.read_effective();
         self.runtime_services
             .session_resources()
             .resources_for(child_sid, || {
-                Arc::new(SessionRuntimeState::new_with_event_sink(
+                Arc::new(SessionRuntimeState::new_with_context_settings(
                     child_sid.clone(),
                     child_store,
                     self.runtime.event_sink_arc(),
+                    &effective.context,
                 ))
             })
     }
@@ -539,11 +545,14 @@ impl Session {
             .store()
             .delete_session(child_runtime.session_id())
             .await;
-        if delete_result.is_ok() {
-            self.runtime_services
-                .session_resources()
-                .cleanup(child_runtime.session_id());
-        }
+        // 无论持久化删除是否成功（例如 create_session 尚未落盘导致 NotFound），
+        // 未提交的子会话 runtime 都不会再被使用，必须释放资源表条目与事件墓碑。
+        self.runtime_services
+            .session_resources()
+            .cleanup(child_runtime.session_id());
+        child_runtime
+            .event_sink()
+            .evict_inactive(child_runtime.session_id());
 
         let mut errors = Vec::new();
         if let Err(error) = release_result {

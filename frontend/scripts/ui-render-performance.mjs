@@ -62,7 +62,12 @@ function makeToolCallBlock(turn, slot) {
       argumentsJson: toolArgs,
       text: `pub fn step_${turn}_${slot}() -> usize { ${turn + slot} }`,
       status: 'complete',
-      metadata: { path: toolArgs.path, lines: 80 },
+      metadata: {
+        path: toolArgs.path,
+        startLine: 1,
+        shownLines: 80,
+        totalLines: 240,
+      },
     }
   }
   if (kindIndex === 2) {
@@ -98,7 +103,7 @@ function makeToolCallBlock(turn, slot) {
     argumentsJson: toolArgs,
     text: `crates/astrcode-session/src/turn_runner.rs:${100 + slot}: match`,
     status: 'complete',
-    metadata: { matches: 3 },
+    metadata: { pattern: toolArgs.pattern, returned: 3 },
   }
 }
 
@@ -227,7 +232,6 @@ const reactStats = measure(RUNS, 1, () => {
         prompt: 'Allow benchmark shell command?',
         effectiveArguments: { command: 'cargo test' },
       },
-      onResolve: () => {},
     })
   ).length
   // Deterministic attribution check: every built-in tool row must resolve a real renderer.

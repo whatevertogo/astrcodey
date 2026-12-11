@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 use super::super::{
     HttpState, bad_request_response,
     conversation_timeline::{
-        ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES, MAX_PAGE_ITEMS, PageBudget,
-        TimelineBlockJson, TimelineCursor,
+        ConfirmedSessionHead, ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES,
+        MAX_PAGE_ITEMS, PageBudget, TimelineBlockJson, TimelineCursor,
     },
     handler_error_response, internal_error_response, not_found_response,
     projection::{
@@ -152,7 +152,7 @@ pub(in crate::http) async fn create_session(
         },
         Err(error) => {
             tracing::error!(error = %error, "create_session failed");
-            internal_error_response("create_failed", error)
+            handler_error_response(error, "create_failed")
         },
     }
 }
@@ -328,12 +328,16 @@ pub(in crate::http) async fn conversation_items(
     let snapshot_cursor = ConversationCursorDto {
         value: snapshot.cursor(),
     };
+    let pinned_head = ConfirmedSessionHead {
+        confirmed_seq: snapshot.stats.last_seq,
+        session_created_ns: snapshot.stats.created_at.as_nanosecond().to_string(),
+    };
 
     if let Some(before) = before {
         drop(snapshot);
         let page = match state
             .conversation_timeline
-            .page_before_raw(&session_id, Some(&before), budget)
+            .page_before_raw_at_head(&session_id, Some(&pinned_head), Some(&before), budget)
             .await
         {
             Ok(page) => page,
@@ -358,7 +362,7 @@ pub(in crate::http) async fn conversation_items(
 
     let mut page = match state
         .conversation_timeline
-        .page_before(&session_id, None, budget)
+        .page_before_at_head(&session_id, Some(&pinned_head), None, budget)
         .await
     {
         Ok(page) => page,
@@ -748,14 +752,41 @@ pub(in crate::http) async fn delete_project(
     State(state): State<HttpState>,
     Query(params): Query<DeleteProjectParams>,
 ) -> Response {
+    let project_session_ids: Vec<SessionId> = state
+        .app
+        .runtime()
+        .session_manager()
+        .query_catalog(&SessionQuery {
+            working_dir: Some(params.working_dir.clone()),
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .map(|catalog| {
+            catalog
+                .summaries
+                .into_iter()
+                .map(|summary| summary.session_id)
+                .collect()
+        })
+        .unwrap_or_default();
+
     match state
         .app
         .session_commands()
         .delete_project(&params.working_dir)
         .await
     {
-        Ok(deleted_count) => Json(DeleteProjectResponseDto { deleted_count }).into_response(),
-        Err(error) => internal_error_response("delete_failed", error),
+        Ok(deleted_count) => {
+            for session_id in &project_session_ids {
+                state
+                    .conversation_timeline
+                    .invalidate_session(session_id)
+                    .await;
+            }
+            Json(DeleteProjectResponseDto { deleted_count }).into_response()
+        },
+        Err(error) => handler_error_response(error, "delete_failed"),
     }
 }
 

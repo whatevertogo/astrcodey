@@ -214,6 +214,7 @@ export type PendingOperation =
 
 export type SettingsFeedback =
   | { kind: 'success'; message: string }
+  | { kind: 'warning'; message: string }
   | { kind: 'error'; message: string }
 
 export const THEME_OPTIONS: {

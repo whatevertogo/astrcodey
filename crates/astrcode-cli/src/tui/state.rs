@@ -1,7 +1,7 @@
 //! Core TUI application state, modal definitions, hit-testing geometry, and git/context helpers.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     time::{Duration, Instant},
 };
@@ -13,6 +13,7 @@ use crate::tui::{
     composer::Composer,
     theme::{ComposerVisualMode, ThemeKind},
     transcript::{NoticeTone, ThinkingVisibility, ToolDensity, TranscriptStore},
+    view::TranscriptRenderCache,
 };
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -96,8 +97,6 @@ pub(crate) struct FoldHitRegion {
 /// Recorded geometry from the latest rendered frame.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct FrameHitRegions {
-    pub(crate) transcript_area: Rect,
-    pub(crate) composer_area: Rect,
     pub(crate) jump_to_latest_pill: Option<Rect>,
     pub(crate) fold_targets: Vec<FoldHitRegion>,
     pub(crate) attachment_chips: Vec<(Rect, usize)>,
@@ -121,6 +120,7 @@ pub(crate) struct AppState {
 
     // Structured transcript & pager scroll state.
     pub(crate) transcript: TranscriptStore,
+    pub(crate) render_cache: TranscriptRenderCache,
     /// Number of visual lines scrolled upward from the bottom (`0` = pinned to latest).
     pub(crate) scroll_offset_from_bottom: usize,
     pub(crate) total_rendered_lines: usize,
@@ -140,6 +140,7 @@ pub(crate) struct AppState {
 
     // Modals & transient feedback.
     pub(crate) modal: Option<ActiveModal>,
+    pub(crate) pending_approvals: VecDeque<ApprovalModal>,
     pub(crate) toast: Option<ToastMessage>,
 
     // Runtime extension surface & session/subagent registries.
@@ -159,8 +160,7 @@ impl AppState {
             .unwrap_or_else(|_| ".".to_string());
         let git_branch = detect_git_branch(Path::new(&working_dir));
 
-        let mut composer = Composer::default();
-        composer.ensure_workspace_files(&working_dir);
+        let composer = Composer::default();
 
         Self {
             active_session_id: None,
@@ -175,6 +175,7 @@ impl AppState {
             context_used_tokens: 0,
             context_window_tokens: 0,
             transcript: TranscriptStore::default(),
+            render_cache: TranscriptRenderCache::default(),
             scroll_offset_from_bottom: 0,
             total_rendered_lines: 0,
             viewport_height: 0,
@@ -187,6 +188,7 @@ impl AppState {
             thinking_visibility: ThinkingVisibility::Collapsed,
             mouse_capture: true,
             modal: None,
+            pending_approvals: VecDeque::new(),
             toast: None,
             extension_commands: Vec::new(),
             extension_command_names: HashSet::new(),
@@ -201,8 +203,55 @@ impl AppState {
     pub(crate) fn set_working_dir(&mut self, dir: String) {
         if self.working_dir != dir {
             self.git_branch = detect_git_branch(Path::new(&dir));
-            self.composer.ensure_workspace_files(&dir);
+            self.composer.invalidate_workspace_files();
             self.working_dir = dir;
+        }
+    }
+
+    /// Shows `approval` immediately when no modal is open; otherwise queues it in FIFO order so
+    /// concurrent tool approvals or open utility modals never overwrite each other.
+    pub(crate) fn enqueue_approval(&mut self, approval: ApprovalModal) {
+        let already_active = matches!(
+            &self.modal,
+            Some(ActiveModal::Approval(current)) if current.call_id == approval.call_id
+        );
+        let already_queued = self
+            .pending_approvals
+            .iter()
+            .any(|queued| queued.call_id == approval.call_id);
+        if already_active || already_queued {
+            return;
+        }
+        if self.modal.is_none() {
+            self.modal = Some(ActiveModal::Approval(approval));
+        } else {
+            self.pending_approvals.push_back(approval);
+        }
+    }
+
+    /// Removes `call_id` from the active modal or approval queue and promotes the next pending
+    /// approval if the active approval modal was cleared.
+    pub(crate) fn resolve_approval_modal(&mut self, call_id: &str) {
+        self.pending_approvals
+            .retain(|queued| queued.call_id != call_id);
+        if matches!(
+            &self.modal,
+            Some(ActiveModal::Approval(modal)) if modal.call_id == call_id
+        ) {
+            self.modal = self
+                .pending_approvals
+                .pop_front()
+                .map(ActiveModal::Approval);
+        }
+    }
+
+    /// Promotes the next queued approval modal when no other modal is currently open.
+    pub(crate) fn promote_pending_approval(&mut self) {
+        if self.modal.is_none()
+            && let Some(next) = self.pending_approvals.pop_front()
+        {
+            self.status_text = format!("Approval required · {}", next.tool_name);
+            self.modal = Some(ActiveModal::Approval(next));
         }
     }
 
@@ -377,8 +426,8 @@ pub(crate) fn detect_git_branch(start_dir: &Path) -> Option<String> {
             if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
                 return Some(branch.to_string());
             }
-            if trimmed.len() >= 7 {
-                return Some(trimmed[..7].to_string());
+            if let Some(short) = trimmed.get(..7) {
+                return Some(short.to_string());
             }
         }
         current = dir.parent();

@@ -1392,3 +1392,109 @@ fn duplicate_tool_call_request_in_unanswered_tail_is_rejected_on_prepare_reduce_
         Some(ProjectionError::ToolCallAlreadyPending(4))
     );
 }
+
+#[test]
+fn prepare_batch_enforces_turn_end_and_tail_window_invariants_matching_replay() {
+    use astrcode_core::event::{ToolCallOutcome, TurnCompletionReason, TurnEndReason};
+
+    let session_id = SessionId::new("batch-tail-parity");
+    let turn_id = TurnId::from("turn-1");
+    let initial = started(0, &session_id);
+    let model = replay(session_id.clone(), std::slice::from_ref(&initial)).unwrap();
+
+    let request = |call_id: &str| {
+        DurableEvent::turn(
+            session_id.clone(),
+            turn_id.clone(),
+            DurableEventPayload::ToolCallRequested {
+                provider_call_id: call_id.into(),
+                call_id: ToolCallId::new(call_id),
+                tool_name: "read".into(),
+                arguments: "{}".into(),
+            },
+        )
+    };
+    let settle = |call_id: &str| {
+        DurableEvent::turn(
+            session_id.clone(),
+            turn_id.clone(),
+            DurableEventPayload::ToolCallSettled {
+                call_id: ToolCallId::new(call_id),
+                outcome: ToolCallOutcome::Completed,
+                result: ToolResult::success("ok"),
+            },
+        )
+    };
+    let turn_ended = DurableEvent::turn(
+        session_id.clone(),
+        turn_id.clone(),
+        DurableEventPayload::TurnEnded {
+            reason: TurnEndReason::Completed {
+                finish_reason: TurnCompletionReason::Stop,
+            },
+        },
+    );
+    let user_hi = DurableEvent::session(
+        session_id.clone(),
+        DurableEventPayload::UserMessage {
+            message_id: new_message_id(),
+            text: "hi".into(),
+            attachments: vec![],
+            accepted_seq: None,
+        },
+    );
+
+    // TurnEnded clears execution.pending_tool_calls and UserMessage closes the tail window,
+    // so settling c1 afterwards must be rejected by both prepare() and replay().
+    let invalid_batch = vec![
+        request("c1"),
+        turn_ended.clone(),
+        user_hi.clone(),
+        settle("c1"),
+    ];
+    assert_eq!(
+        PreparedProjectionBatch::prepare(&model, invalid_batch.clone()).err(),
+        Some(ProjectionError::UnmatchedToolCallSettlement(4))
+    );
+    let mut invalid_stream = vec![initial.clone()];
+    invalid_stream.extend(
+        invalid_batch
+            .into_iter()
+            .enumerate()
+            .map(|(idx, ev)| StoredEvent::new((idx + 1) as u64, ev)),
+    );
+    assert_eq!(
+        replay(session_id.clone(), &invalid_stream).err(),
+        Some(ProjectionError::UnmatchedToolCallSettlement(4))
+    );
+
+    // Once TurnEnded + UserMessage close the previous turn/tail, reusing call_id "c1"
+    // in a subsequent request + settlement must be accepted by both prepare() and replay().
+    let valid_reuse_batch = vec![
+        request("c1"),
+        turn_ended,
+        user_hi,
+        request("c1"),
+        settle("c1"),
+    ];
+    let prepared = PreparedProjectionBatch::prepare(&model, valid_reuse_batch.clone()).unwrap();
+    let mut from_batch = model.clone();
+    prepared.apply_to_model(&mut from_batch);
+
+    let mut valid_stream = vec![initial];
+    valid_stream.extend(
+        valid_reuse_batch
+            .into_iter()
+            .enumerate()
+            .map(|(idx, ev)| StoredEvent::new((idx + 1) as u64, ev)),
+    );
+    let from_replay = replay(session_id, &valid_stream).unwrap();
+    assert_eq!(from_batch, from_replay);
+    assert!(from_batch.execution.pending_tool_calls.is_empty());
+    assert!(
+        from_batch
+            .model_context
+            .tail_unanswered_tool_calls()
+            .is_empty()
+    );
+}

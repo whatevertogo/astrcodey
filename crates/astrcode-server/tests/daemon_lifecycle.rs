@@ -332,30 +332,56 @@ async fn loopback_host_middleware_rejects_dns_rebinding_hosts() {
     let daemon = Arc::new(DaemonCoordinator::new(DaemonLifecycleMode::Pinned));
     let router = router_with_daemon(app, daemon, true);
 
-    let rejected = router
+    for rejected_host in ["evil.example:3847", "[::1]:", "[::1]:99999", "127.0.0.1:"] {
+        let rejected = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/daemon/status")
+                    .header(header::HOST, rejected_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected.status(),
+            StatusCode::FORBIDDEN,
+            "expected forbidden for Host `{rejected_host}`"
+        );
+    }
+
+    let missing_host = router
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
                 .uri("/api/daemon/status")
-                .header(header::HOST, "evil.example:3847")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert_eq!(missing_host.status(), StatusCode::FORBIDDEN);
 
-    let allowed = router
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/daemon/status")
-                .header(header::HOST, "127.0.0.1:3847")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
+    for allowed_host in ["127.0.0.1:3847", "[::1]", "[::1]:3847", "localhost:3847"] {
+        let allowed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/daemon/status")
+                    .header(header::HOST, allowed_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed.status(),
+            StatusCode::OK,
+            "expected allowed for Host `{allowed_host}`"
+        );
+    }
 }

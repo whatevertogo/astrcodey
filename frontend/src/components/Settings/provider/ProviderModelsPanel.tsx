@@ -11,6 +11,7 @@ import { Badge, Button, Icon } from '../../ui'
 import { formatCompactTokens, modelLimitSourceTag } from '../settingsSupport'
 
 interface ProviderModelsPanelProps {
+  providerKey?: string
   savedProfileName?: string
   models: readonly ProfileModelInputDto[]
   savedModelsById: ReadonlyMap<string, ModelDto>
@@ -31,6 +32,7 @@ interface ProviderModelsPanelProps {
 }
 
 export function ProviderModelsPanel({
+  providerKey,
   savedProfileName,
   models,
   savedModelsById,
@@ -52,6 +54,15 @@ export function ProviderModelsPanel({
   const [search, setSearch] = useState('')
   const [showManualAdd, setShowManualAdd] = useState(false)
   const [manualModelId, setManualModelId] = useState('')
+  const resetKey = providerKey ?? savedProfileName ?? ''
+  const [prevResetKey, setPrevResetKey] = useState(resetKey)
+
+  if (prevResetKey !== resetKey) {
+    setPrevResetKey(resetKey)
+    setSearch('')
+    setShowManualAdd(false)
+    setManualModelId('')
+  }
 
   const configuredIds = useMemo(
     () => new Set(models.map((item) => item.id)),

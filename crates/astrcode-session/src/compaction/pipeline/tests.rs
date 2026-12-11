@@ -393,47 +393,14 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
     );
 }
 
-#[tokio::test]
-async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_on_ptl_fallback() {
-    use astrcode_context::compaction::CompactLlmRequest;
+#[test]
+fn build_compact_llm_request_forwards_tools_and_native_deferred_then_drops_on_ptl_fallback() {
     use astrcode_core::{
-        llm::{
-            LlmCachePolicy, LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest,
-            LlmRole, ModelLimits,
-        },
+        llm::{LlmCachePolicy, LlmContent, LlmMessage, LlmRole},
         tool::{ToolDefinition, ToolOrigin},
     };
-    use parking_lot::Mutex;
-    use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
 
-    use super::request_compact_summary;
-
-    struct CapturingCompactLlm(Mutex<Vec<LlmRequest>>);
-
-    #[async_trait::async_trait]
-    impl LlmProvider for CapturingCompactLlm {
-        async fn generate_request(
-            &self,
-            request: LlmRequest,
-        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            self.0.lock().push(request);
-            let (tx, rx) = mpsc::unbounded_channel();
-            let _ = tx.send(LlmEvent::ContentDelta { delta: "ok".into() });
-            let _ = tx.send(LlmEvent::Done {
-                finish_reason: "stop".into(),
-            });
-            Ok(rx)
-        }
-
-        fn supports_native_deferred_tools(&self) -> bool {
-            true
-        }
-
-        fn model_limits(&self) -> ModelLimits {
-            ModelLimits::testing(8192)
-        }
-    }
+    use super::build_compact_llm_request;
 
     let tool = |name: &str| ToolDefinition {
         name: name.into(),
@@ -442,12 +409,11 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
         strict: false,
         origin: ToolOrigin::Bundled,
     };
-    let llm = Arc::new(CapturingCompactLlm(Mutex::new(Vec::new())));
-    let visible = vec![tool("read"), tool("mcp__a")];
-    let deferred_catalog = vec![tool("mcp__a"), tool("mcp__b")];
-    let messages = vec![
-        LlmMessage::user("hi"),
-        LlmMessage {
+    let visible: Arc<[ToolDefinition]> = vec![tool("read"), tool("mcp__a")].into();
+    let deferred_catalog: Arc<[ToolDefinition]> = vec![tool("mcp__a"), tool("mcp__b")].into();
+    let messages: Vec<Arc<LlmMessage>> = vec![
+        Arc::new(LlmMessage::user("hi")),
+        Arc::new(LlmMessage {
             role: LlmRole::Tool,
             content: vec![
                 LlmContent::ToolResult {
@@ -461,55 +427,43 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
             ],
             name: None,
             reasoning_content: None,
-        },
-        LlmMessage::user("compact prompt"),
+        }),
+        Arc::new(LlmMessage::user("compact prompt")),
     ];
 
-    let visible: Arc<[ToolDefinition]> = visible.into();
-    let deferred_catalog: Arc<[ToolDefinition]> = deferred_catalog.into();
-    request_compact_summary(
-        None,
-        llm.clone(),
-        CompactLlmRequest {
-            messages: messages.clone(),
-            durable_prefix_len: Some(2),
-        },
+    let normal = build_compact_llm_request(
+        messages.clone(),
+        Some(2),
+        true,
         Arc::clone(&visible),
         Arc::clone(&deferred_catalog),
         512,
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    request_compact_summary(
-        None,
-        llm.clone(),
-        CompactLlmRequest {
-            messages,
-            durable_prefix_len: None,
-        },
-        visible,
-        deferred_catalog,
+    );
+    let non_native = build_compact_llm_request(
+        messages.clone(),
+        Some(2),
+        false,
+        Arc::clone(&visible),
+        Arc::clone(&deferred_catalog),
         512,
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    );
+    let ptl_fallback =
+        build_compact_llm_request(messages, None, true, visible, deferred_catalog, 512);
 
-    let captured = llm.0.lock();
-    assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0].tools.len(), 1);
-    assert_eq!(captured[0].tools[0].name, "read");
-    assert_eq!(captured[0].deferred_tools.len(), 2);
+    assert_eq!(normal.tools.len(), 1);
+    assert_eq!(normal.tools[0].name, "read");
+    assert_eq!(normal.deferred_tools.len(), 2);
     assert_eq!(
-        captured[0].cache_policy,
+        normal.cache_policy,
         LlmCachePolicy::ConversationPrefix {
             durable_prefix_len: 2,
         }
     );
-    assert!(captured[1].tools.is_empty());
-    assert!(captured[1].deferred_tools.is_empty());
-    assert_eq!(captured[1].cache_policy, LlmCachePolicy::FullConversation);
+    assert_eq!(non_native.tools.len(), 2);
+    assert!(non_native.deferred_tools.is_empty());
+    assert!(ptl_fallback.tools.is_empty());
+    assert!(ptl_fallback.deferred_tools.is_empty());
+    assert_eq!(ptl_fallback.cache_policy, LlmCachePolicy::FullConversation);
 }
 
 #[tokio::test]

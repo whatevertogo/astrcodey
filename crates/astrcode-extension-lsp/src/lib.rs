@@ -34,6 +34,7 @@ use crate::{
 const EXTENSION_ID: &str = "astrcode-lsp";
 const TOOL_NAME: &str = "lsp";
 const MAX_RETURNED_ITEMS: usize = 100;
+const MAX_DOCUMENT_SYMBOL_DEPTH: usize = 32;
 
 /// Returns the bundled LSP extension instance.
 pub fn extension() -> Arc<dyn Extension> {
@@ -54,6 +55,7 @@ struct LspConfig {
 #[derive(Default)]
 struct LspExtension {
     overrides: Arc<RwLock<BTreeMap<String, ServerSpec>>>,
+    pool: Arc<LspServerPool>,
 }
 
 impl LspExtension {
@@ -89,13 +91,12 @@ impl Extension for LspExtension {
     }
 
     fn register(&self, registrar: &mut Registrar) {
-        let pool = Arc::new(LspServerPool::default());
         registrar.tool(
             ExtensionToolDefinition::from_definition(tool_definition())
                 .with_execution_policy(ToolExecutionPolicy::PARALLEL)
                 .with_prompt(tool_prompt()),
             Arc::new(LspToolHandler {
-                pool: Arc::clone(&pool),
+                pool: Arc::clone(&self.pool),
                 overrides: Arc::clone(&self.overrides),
             }),
         );
@@ -103,7 +104,9 @@ impl Extension for LspExtension {
             LifecycleEvent::SessionShutdown,
             HookMode::Advisory,
             0,
-            Arc::new(LspCleanupHandler { pool }),
+            Arc::new(LspCleanupHandler {
+                pool: Arc::clone(&self.pool),
+            }),
         );
     }
 
@@ -113,11 +116,15 @@ impl Extension for LspExtension {
 
     async fn start(&self, context: ExtensionStartContext) -> Result<(), ExtensionError> {
         let parsed = Self::parse_config(context.config())?;
-        let mut guard = self
-            .overrides
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = parsed.servers;
+        {
+            let mut guard = self
+                .overrides
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = parsed.servers;
+        }
+        // Invalidate cached LSP server entries so reloaded server specs take effect immediately.
+        self.pool.invalidate_all();
         Ok(())
     }
 }
@@ -178,7 +185,12 @@ impl ToolHandler for LspToolHandler {
         let args: LspArgs = context.arguments()?;
         validate_args(&args)?;
         let mut accesses = vec![ResourceAccess::Host(HostResource::Process)];
-        if let Some(path) = args.path.as_deref() {
+        if let Some(path) = args
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
             accesses.push(ResourceAccess::read_file(resolve_path(
                 context.working_dir(),
                 Path::new(path),
@@ -277,12 +289,17 @@ impl ToolHandler for LspToolHandler {
             },
             LspOperation::WorkspaceSymbol => {
                 let query = args.query.as_deref().unwrap_or("").trim();
+                let target_path = args
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty());
                 let value = self
                     .pool
                     .request(
                         &context,
                         &server,
-                        args.path.as_deref(),
+                        target_path,
                         "workspace/symbol",
                         json!({ "query": query }),
                     )
@@ -338,7 +355,12 @@ fn validate_args(args: &LspArgs) -> Result<(), ExtensionError> {
                     Some("pass a symbol name fragment to search across the workspace".into()),
                 ));
             }
-            if args.path.is_none() && args.language.is_none() {
+            let has_path = args.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+            let has_language = args
+                .language
+                .as_deref()
+                .is_some_and(|lang| !lang.trim().is_empty());
+            if !has_path && !has_language {
                 return Err(ExtensionError::invalid_input(
                     "workspaceSymbol requires either `language` (e.g. 'rust', 'typescript') or a \
                      representative `path` to select the language server",
@@ -492,6 +514,9 @@ fn format_document_symbols(path: &str, value: &Value) -> String {
 }
 
 fn collect_document_symbols(items: &[Value], depth: usize, out: &mut Vec<String>) {
+    if depth >= MAX_DOCUMENT_SYMBOL_DEPTH {
+        return;
+    }
     let indent = "  ".repeat(depth);
     for item in items {
         let name = item
@@ -780,5 +805,34 @@ mod tests {
         })];
         let diag_out = format_diagnostics("src/lib.rs", &diags);
         assert!(diag_out.contains("error src/lib.rs:3:8 [rustc]: mismatched types"));
+    }
+
+    #[test]
+    fn document_symbols_recursion_is_capped_and_workspace_symbol_rejects_blank_path() {
+        let mut node = json!({
+            "name": "leaf",
+            "kind": 12,
+            "selectionRange": { "start": { "line": 0, "character": 0 } }
+        });
+        for depth in (0..MAX_DOCUMENT_SYMBOL_DEPTH + 10).rev() {
+            node = json!({
+                "name": format!("level_{depth}"),
+                "kind": 2,
+                "selectionRange": { "start": { "line": depth, "character": 0 } },
+                "children": [node]
+            });
+        }
+        let mut lines = Vec::new();
+        collect_document_symbols(&[node], 0, &mut lines);
+        assert_eq!(lines.len(), MAX_DOCUMENT_SYMBOL_DEPTH);
+        assert!(lines.last().unwrap().contains("level_31"));
+
+        let blank_ws_args: LspArgs = serde_json::from_value(json!({
+            "operation": "workspaceSymbol",
+            "query": "Server",
+            "path": "   "
+        }))
+        .unwrap();
+        assert!(validate_args(&blank_ws_args).is_err());
     }
 }

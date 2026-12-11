@@ -195,7 +195,9 @@ def decode_message(payload: bytes) -> Message:
     if msg_type == "initialize":
         return _decode_initialize(value)
     if msg_type == "activate":
-        return ActivateMsg(id=_required_str(value, "id", "activate"), config=value.get("config"))
+        if "config" not in value:
+            raise ProtocolError("activate message requires field 'config'")
+        return ActivateMsg(id=_required_str(value, "id", "activate"), config=value["config"])
     if msg_type == "result":
         return _decode_result(value)
     if msg_type == "invoke":
@@ -228,8 +230,46 @@ def validate_stream_event(event: Any) -> None:
         raise ProtocolError(
             f"{event_type} stream event is missing fields: {sorted(missing)}"
         )
-    if event_type == "failed":
+    if event_type == "retrying":
+        _require_uint(event, "attempt", event_type, max_value=0xFFFF_FFFF)
+        _require_uint(event, "delay_ms", event_type, max_value=0xFFFF_FFFF_FFFF_FFFF)
+    elif event_type == "recovered":
+        _require_uint(event, "attempt", event_type, max_value=0xFFFF_FFFF)
+    elif event_type in ("content_delta", "thinking_delta"):
+        _require_event_str(event, "content", event_type)
+    elif event_type == "tool_call_start":
+        _require_event_str(event, "tool_call_id", event_type)
+        _require_event_str(event, "name", event_type)
+        _require_event_str(event, "arguments", event_type)
+    elif event_type == "tool_call_delta":
+        _require_event_str(event, "tool_call_id", event_type)
+        _require_event_str(event, "delta", event_type)
+    elif event_type == "tool_call_completed":
+        _require_event_str(event, "tool_call_id", event_type)
+    elif event_type == "usage":
+        _require_uint(event, "input_tokens", event_type, max_value=0xFFFF_FFFF_FFFF_FFFF)
+        _require_uint(event, "output_tokens", event_type, max_value=0xFFFF_FFFF_FFFF_FFFF)
+    elif event_type == "failed":
         ErrorPayload.from_json(event["error"])
+
+
+def _require_event_str(event: Mapping[str, Any], key: str, event_type: str) -> None:
+    if not isinstance(event[key], str):
+        raise ProtocolError(f"{event_type} stream event requires string field {key!r}")
+
+
+def _require_uint(
+    event: Mapping[str, Any], key: str, event_type: str, *, max_value: int
+) -> None:
+    field_value = event[key]
+    if (
+        isinstance(field_value, bool)
+        or not isinstance(field_value, int)
+        or not 0 <= field_value <= max_value
+    ):
+        raise ProtocolError(
+            f"{event_type} stream event requires unsigned integer field {key!r}"
+        )
 
 
 def valid_feature_name(value: str) -> bool:

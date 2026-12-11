@@ -13,9 +13,11 @@ use astrcode_core::{
 };
 
 use crate::{
-    child_session::{ChildCleanup, ChildSessionCoordinator, map_session_storage_error},
+    child_session::{
+        ChildCleanup, ChildSessionCoordinator, map_session_storage_error, map_turn_schedule_error,
+    },
     session_manager::{SessionManager, SessionManagerError},
-    turn_scheduler::{InputDelivery, TurnScheduleError, TurnScheduler},
+    turn_scheduler::{InputDelivery, TurnScheduler},
 };
 
 pub struct ServerSessionOperations {
@@ -52,12 +54,7 @@ impl ServerSessionOperations {
                 delivery,
             )
             .await
-            .map_err(|error| match error {
-                TurnScheduleError::NoActiveTurn => {
-                    SessionApiError::NoActiveTurn(target_sid.to_string())
-                },
-                error => SessionApiError::internal(error),
-            })?;
+            .map_err(map_turn_schedule_error)?;
 
         self.session_manager.sync_durable_events(&target_sid).await;
         Ok(delivery_outcome(outcome))
@@ -101,7 +98,7 @@ impl ServerSessionOperations {
         let admission = self
             .scheduler
             .admit_owned()
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
         let fut = task(
             Arc::clone(&self.scheduler),
             Arc::clone(&self.session_manager),
@@ -127,7 +124,7 @@ impl ServerSessionOperations {
                 .scheduler
                 .start_tracked_with_completion(session_id.clone(), input)
                 .await
-                .map_err(SessionApiError::internal)?;
+                .map_err(map_turn_schedule_error)?;
             return Ok(SubmitTurnResult::Backgrounded {
                 task_id: turn_id.into_string(),
                 session_id: session_id.into_string(),
@@ -138,11 +135,11 @@ impl ServerSessionOperations {
             .scheduler
             .start_tracked_with_output(session_id, input)
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
         let content = output
             .await
             .map_err(SessionApiError::internal)?
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
         Ok(SubmitTurnResult::Completed { content })
     }
 
@@ -245,7 +242,7 @@ impl SessionOperations for ServerSessionOperations {
             .scheduler
             .begin_session_operation(&parent_sid)
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
         let child = self.child_sessions.spawn_child(operation, request).await?;
 
         Ok(SessionHandle {
@@ -294,7 +291,7 @@ impl SessionOperations for ServerSessionOperations {
         self.scheduler
             .abort(&target_sid)
             .await
-            .map_err(SessionApiError::internal)
+            .map_err(map_turn_schedule_error)
     }
 
     async fn execution_view(
@@ -306,7 +303,7 @@ impl SessionOperations for ServerSessionOperations {
             .scheduler
             .execution_view(&target_sid)
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
         Ok(SessionExecutionView {
             phase: view.phase,
             active_turn_id: view.active_turn_id.map(TurnId::into_string),
@@ -412,7 +409,7 @@ impl SessionOperations for ServerSessionOperations {
             .scheduler
             .execution_view(&target_sid)
             .await
-            .map_err(crate::child_session::map_turn_schedule_error)?;
+            .map_err(map_turn_schedule_error)?;
 
         Ok(SessionStatus {
             alive: true,
@@ -441,7 +438,7 @@ impl SessionOperations for ServerSessionOperations {
                     .scheduler
                     .execution_view(&target_sid)
                     .await
-                    .map_err(crate::child_session::map_turn_schedule_error)?;
+                    .map_err(map_turn_schedule_error)?;
                 Ok(SessionState {
                     lifecycle: SessionLifecycleState::Active,
                     phase: view.phase,
@@ -466,7 +463,7 @@ impl SessionOperations for ServerSessionOperations {
         self.scheduler
             .recycle_session(&target_sid)
             .await
-            .map_err(SessionApiError::internal)
+            .map_err(map_turn_schedule_error)
     }
 
     async fn delete_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError> {
@@ -475,7 +472,7 @@ impl SessionOperations for ServerSessionOperations {
         self.scheduler
             .delete_session(&target_sid)
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_turn_schedule_error)?;
 
         Ok(())
     }
@@ -489,7 +486,7 @@ impl SessionOperations for ServerSessionOperations {
                 let _operation = scheduler
                     .begin_session_operation(&target_sid)
                     .await
-                    .map_err(SessionApiError::internal)?;
+                    .map_err(map_turn_schedule_error)?;
                 let transition = session_manager.begin_session_transition(&target_sid).await;
 
                 child_sessions
@@ -522,7 +519,7 @@ impl SessionOperations for ServerSessionOperations {
                 let _parent_operation = scheduler
                     .begin_session_operation(&caller_sid)
                     .await
-                    .map_err(SessionApiError::internal)?;
+                    .map_err(map_turn_schedule_error)?;
                 session_manager
                     .read_model(&caller_sid)
                     .await
@@ -535,7 +532,7 @@ impl SessionOperations for ServerSessionOperations {
                 let _target_operation = scheduler
                     .begin_session_operation(&target_sid)
                     .await
-                    .map_err(SessionApiError::internal)?;
+                    .map_err(map_turn_schedule_error)?;
 
                 let (target_model, was_recycled) = Self::read_verified_active_or_recycled(
                     &session_manager,

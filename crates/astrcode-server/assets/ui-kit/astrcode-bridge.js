@@ -5,6 +5,42 @@
   var seq = 0;
   var currentTheme = { resolvedTheme: 'light', tokens: {} };
   var themeListeners = new Set();
+  var LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+  var TAURI_ORIGINS = {
+    'tauri://localhost': true,
+    'http://tauri.localhost': true,
+    'https://tauri.localhost': true,
+  };
+
+  function resolveInitialExpectedOrigin() {
+    if (document.referrer) {
+      try {
+        var refOrigin = new URL(document.referrer).origin;
+        if (refOrigin && refOrigin !== 'null') {
+          return refOrigin;
+        }
+      } catch (_err) {}
+    }
+    return null;
+  }
+
+  var expectedOrigin = resolveInitialExpectedOrigin();
+
+  function isAllowedHostOrigin(origin) {
+    if (typeof origin !== 'string' || !origin || origin === 'null') {
+      return false;
+    }
+    if (expectedOrigin) {
+      return origin === expectedOrigin;
+    }
+    if (TAURI_ORIGINS[origin] || LOOPBACK_ORIGIN_RE.test(origin)) {
+      return true;
+    }
+    if (window.location && window.location.origin && window.location.origin !== 'null') {
+      return origin === window.location.origin;
+    }
+    return false;
+  }
 
   function applyTheme(themePayload) {
     if (!themePayload) return;
@@ -30,6 +66,15 @@
   }
 
   window.addEventListener('message', function (event) {
+    if (!window.parent || window.parent === window || event.source !== window.parent) {
+      return;
+    }
+    if (!isAllowedHostOrigin(event.origin)) {
+      return;
+    }
+    if (!expectedOrigin) {
+      expectedOrigin = event.origin;
+    }
     var data = event.data;
     if (!data || data.__astrcodeBridge !== 1) return;
     if (data.type === 'theme') {
@@ -48,8 +93,21 @@
     }
   });
 
+  function postToParent(message) {
+    if (!window.parent || window.parent === window) {
+      return false;
+    }
+    var targetOrigin = expectedOrigin || '*';
+    window.parent.postMessage(message, targetOrigin);
+    return true;
+  }
+
   function callHost(action, payload) {
     return new Promise(function (resolve, reject) {
+      if (!window.parent || window.parent === window) {
+        reject(new Error('AstrCode host bridge requires an embedded parent window'));
+        return;
+      }
       var id = 'req-' + String(++seq);
       var timer = window.setTimeout(function () {
         if (pending.has(id)) {
@@ -67,10 +125,13 @@
           reject(err);
         },
       });
-      window.parent.postMessage(
-        { __astrcodeBridge: 1, type: 'request', id: id, action: action, payload: payload || {} },
-        '*'
-      );
+      postToParent({
+        __astrcodeBridge: 1,
+        type: 'request',
+        id: id,
+        action: action,
+        payload: payload || {},
+      });
     });
   }
 
@@ -255,5 +316,5 @@
     },
   };
 
-  window.parent.postMessage({ __astrcodeBridge: 1, type: 'ready' }, '*');
+  postToParent({ __astrcodeBridge: 1, type: 'ready' });
 })();

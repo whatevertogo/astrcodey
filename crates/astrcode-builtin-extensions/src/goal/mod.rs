@@ -338,16 +338,23 @@ impl ContinueAfterStopHandler for GoalContinueAfterStopHandler {
     }
 }
 
+struct GoalTransition {
+    previous_status: GoalStatus,
+    goal: GoalState,
+    usage: GoalUsage,
+}
+
 async fn change_goal(
     store: &GoalStore,
     host: &ExtensionHost,
     session_id: &SessionId,
     action: GoalAction,
-) -> Result<(GoalState, GoalUsage), String> {
+) -> Result<GoalTransition, String> {
     let current = store
         .load()
         .await?
         .ok_or_else(|| "no goal exists for this session".to_string())?;
+    let previous_status = current.status;
     let snapshot = total_token_usage(host, session_id).await;
     // A user must be able to stop work even if the usage backend is down.
     let snapshot = match action {
@@ -358,7 +365,11 @@ async fn change_goal(
         .apply(&current, action, snapshot.as_ref().map(|s| s.total_tokens))
         .await?;
     let usage = goal_usage(&goal, snapshot.as_ref());
-    Ok((goal, usage))
+    Ok(GoalTransition {
+        previous_status,
+        goal,
+        usage,
+    })
 }
 
 async fn create_goal(
@@ -411,32 +422,34 @@ impl CommandHandler for GoalSlashCommandHandler {
                     _ => GoalUpdateStatus::Blocked,
                 };
                 match change_goal(&store, ctx.host(), session_id, GoalAction::Mark(status)).await {
-                    Ok((goal, usage)) => Ok(ExtensionCommandResult::display(
-                        goal_status_updated_text(&goal, &usage),
+                    Ok(transition) => Ok(ExtensionCommandResult::display(
+                        goal_status_updated_text(&transition.goal, &transition.usage),
                         false,
                     )),
                     Err(error) => Ok(ExtensionCommandResult::display(error, true)),
                 }
             },
-            "resume" => {
-                let was_blocked = store
-                    .load()
-                    .await
-                    .map_err(ExtensionError::Internal)?
-                    .is_some_and(|goal| goal.status == GoalStatus::Blocked);
-                match change_goal(&store, ctx.host(), session_id, GoalAction::Resume).await {
-                    Ok((goal, usage)) => Ok(ExtensionCommandResult::start_turn(
-                        resume_turn_instructions(&goal, &usage, was_blocked),
-                    )),
-                    Err(error) => Ok(ExtensionCommandResult::display(error, true)),
-                }
+            "resume" => match change_goal(&store, ctx.host(), session_id, GoalAction::Resume).await
+            {
+                Ok(transition) => Ok(ExtensionCommandResult::start_turn(
+                    resume_turn_instructions(
+                        &transition.goal,
+                        &transition.usage,
+                        transition.previous_status == GoalStatus::Blocked,
+                    ),
+                )),
+                Err(error) => Ok(ExtensionCommandResult::display(error, true)),
             },
             "budget" => Ok(ExtensionCommandResult::display(
                 BUDGET_COMMAND_USAGE.to_string(),
                 true,
             )),
-            budget_arg if budget_arg.starts_with("budget ") => {
-                let raw = budget_arg.trim_start_matches("budget ").trim();
+            budget_arg
+                if budget_arg
+                    .strip_prefix("budget")
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace)) =>
+            {
+                let raw = budget_arg.strip_prefix("budget").map_or("", str::trim);
                 match raw.parse::<u64>() {
                     Ok(new_budget) => match change_goal(
                         &store,
@@ -446,8 +459,12 @@ impl CommandHandler for GoalSlashCommandHandler {
                     )
                     .await
                     {
-                        Ok((goal, usage)) => Ok(ExtensionCommandResult::start_turn(
-                            budget_adjusted_turn_instructions(&goal, new_budget, &usage),
+                        Ok(transition) => Ok(ExtensionCommandResult::start_turn(
+                            budget_adjusted_turn_instructions(
+                                &transition.goal,
+                                new_budget,
+                                &transition.usage,
+                            ),
                         )),
                         Err(error) => Ok(ExtensionCommandResult::display(error, true)),
                     },
@@ -529,19 +546,46 @@ struct GoalUsage {
     elapsed_seconds: u64,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct GoalSummary {
+    goal_id: String,
+    objective: String,
+    status: GoalStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_budget: Option<u64>,
+    created_at: jiff::Timestamp,
+    updated_at: jiff::Timestamp,
+    elapsed_seconds: u64,
+}
+
+impl From<&GoalState> for GoalSummary {
+    fn from(goal: &GoalState) -> Self {
+        Self {
+            goal_id: goal.goal_id.clone(),
+            objective: goal.objective.clone(),
+            status: goal.status,
+            token_budget: goal.token_budget,
+            created_at: goal.created_at,
+            updated_at: goal.updated_at,
+            elapsed_seconds: goal.elapsed_seconds(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct GoalReport {
-    goal: Option<GoalState>,
+    goal: Option<GoalSummary>,
     usage: Option<GoalUsage>,
     automation: GoalAutomation,
 }
 
 impl GoalReport {
-    fn for_goal(goal: GoalState, usage: GoalUsage) -> Self {
+    fn for_goal(goal: &GoalState, usage: GoalUsage) -> Self {
         Self {
-            automation: automation_for_goal(Some(&goal)),
-            goal: Some(goal),
+            automation: automation_for_goal(Some(goal)),
+            goal: Some(GoalSummary::from(goal)),
             usage: Some(usage),
         }
     }
@@ -585,7 +629,7 @@ async fn handle_create_goal(
                  consecutive turns) is satisfied, or paused only at the user's explicit request.",
                 goal.objective
             );
-            let report = GoalReport::for_goal(goal, usage);
+            let report = GoalReport::for_goal(&goal, usage);
             ToolResult::text(
                 content,
                 false,
@@ -607,9 +651,9 @@ async fn handle_update_goal(
     args: UpdateGoalArgs,
 ) -> ToolResult {
     match change_goal(store, host, session_id, GoalAction::Mark(args.status)).await {
-        Ok((goal, usage)) => {
-            let content = goal_status_updated_text(&goal, &usage);
-            let report = GoalReport::for_goal(goal, usage);
+        Ok(transition) => {
+            let content = goal_status_updated_text(&transition.goal, &transition.usage);
+            let report = GoalReport::for_goal(&transition.goal, transition.usage);
             ToolResult::text(
                 content,
                 false,
@@ -632,7 +676,7 @@ async fn build_goal_report(
     match store.load().await? {
         Some(goal) => {
             let usage = usage_for_goal(host, session_id, &goal).await;
-            Ok(GoalReport::for_goal(goal, usage))
+            Ok(GoalReport::for_goal(&goal, usage))
         },
         None => Ok(GoalReport::default()),
     }
@@ -652,7 +696,7 @@ fn goal_report_text(report: &GoalReport) -> String {
     let mut lines = vec![
         format!("Goal: {}", goal.objective),
         format!("Status: {}", goal.status.label()),
-        format!("Elapsed: {}s", goal.elapsed_seconds()),
+        format!("Elapsed: {}s", goal.elapsed_seconds),
     ];
 
     if let Some(usage) = &report.usage {

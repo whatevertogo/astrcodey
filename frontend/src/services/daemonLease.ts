@@ -39,7 +39,8 @@ export function startWebDaemonLease(baseUrl: string): ActiveDaemonLease {
       ? `web-${crypto.randomUUID()}`
       : `web-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
 
-  let stopped = false
+  let disposed = false
+  let suspended = false
   let attempt = 0
   let socket: WebSocket | null = null
   let reconnectTimer: number | null = null
@@ -64,7 +65,7 @@ export function startWebDaemonLease(baseUrl: string): ActiveDaemonLease {
   }
 
   function scheduleReconnect(): void {
-    if (stopped) return
+    if (disposed || suspended) return
     if (reconnectTimer !== null) {
       window.clearTimeout(reconnectTimer)
     }
@@ -77,7 +78,7 @@ export function startWebDaemonLease(baseUrl: string): ActiveDaemonLease {
   }
 
   function connect(): void {
-    if (stopped) return
+    if (disposed || suspended) return
     const url = buildLeaseWebSocketUrl(baseUrl, clientId)
     if (!url) return
 
@@ -106,17 +107,29 @@ export function startWebDaemonLease(baseUrl: string): ActiveDaemonLease {
   }
 
   function handlePageHide(): void {
-    stopped = true
+    suspended = true
     cleanup()
   }
 
+  function handlePageShow(event: PageTransitionEvent): void {
+    if (disposed || !event.persisted) return
+    suspended = false
+    if (!socket) {
+      attempt = 0
+      connect()
+    }
+  }
+
   window.addEventListener('pagehide', handlePageHide)
+  window.addEventListener('pageshow', handlePageShow)
   connect()
 
   return {
     stop() {
-      stopped = true
+      disposed = true
+      suspended = true
       window.removeEventListener('pagehide', handlePageHide)
+      window.removeEventListener('pageshow', handlePageShow)
       cleanup()
     },
   }

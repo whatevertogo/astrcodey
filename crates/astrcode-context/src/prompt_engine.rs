@@ -475,6 +475,7 @@ mod tests {
         assert!(prompt.contains("[User Rules]\n  test rules"));
         assert!(prompt.contains("[Project Rules]\n  project rules content"));
         assert!(prompt.contains("[Tool Summary]"));
+        assert!(prompt.contains("Built-in Tools"));
         assert!(prompt.contains("- `read`"));
         assert!(prompt.contains("External MCP Tools"));
         assert!(prompt.contains("- `mcp__demo__search`\n"));
@@ -485,6 +486,12 @@ mod tests {
         assert_eq!(prompt.matches("- `agent`").count(), 1);
         assert!(prompt.contains("Extension Tools"));
         assert!(prompt.contains("- `extension_lookup`"));
+        let builtin_pos = prompt.find("Built-in Tools").unwrap();
+        let ext_pos = prompt.find("Extension Tools").unwrap();
+        let read_pos = prompt.find("- `read`").unwrap();
+        let ext_lookup_pos = prompt.find("- `extension_lookup`").unwrap();
+        assert!(builtin_pos < read_pos && read_pos < ext_pos);
+        assert!(ext_pos < ext_lookup_pos);
         assert!(prompt.contains("[SystemPromptInstruction]\n  extra hint"));
         assert!(prompt.contains("[Skills]\n  skill a"));
         assert!(prompt.contains("[Agents]\n  agent x"));
@@ -584,9 +591,15 @@ mod tests {
 
         let prompt = build_system_prompt(&input);
 
+        assert!(prompt.contains("Built-in Tools"));
         assert!(prompt.contains("Extension Tools"));
         assert!(prompt.contains("- `extension_lookup`"));
         assert!(!prompt.contains("External MCP Tools"));
+        let builtin_pos = prompt.find("Built-in Tools").unwrap();
+        let ext_pos = prompt.find("Extension Tools").unwrap();
+        assert!(builtin_pos < prompt.find("- `read`").unwrap());
+        assert!(prompt.find("- `read`").unwrap() < ext_pos);
+        assert!(ext_pos < prompt.find("- `extension_lookup`").unwrap());
     }
 
     #[test]

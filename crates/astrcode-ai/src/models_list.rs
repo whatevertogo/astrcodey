@@ -16,13 +16,14 @@ use astrcode_core::{
 
 use crate::{
     common::{
-        base_headers, build_client, classify_error, ends_with_version_segment, ensure_header,
-        parse_retry_after_ms, read_http_error_body, transport_error,
+        MAX_JSON_RESPONSE_BYTES, base_headers, build_client, classify_error,
+        ends_with_version_segment, ensure_header, parse_retry_after_ms, read_bounded_response_body,
+        read_http_error_body, transport_error,
     },
     wire::anthropic::body::ANTHROPIC_API_VERSION,
 };
 
-const MAX_MODELS_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MODELS_LIST_BYTES: usize = MAX_JSON_RESPONSE_BYTES;
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// 从上游 `/models` 端点解析出的单个模型元信息。
@@ -87,7 +88,7 @@ pub async fn fetch_remote_models(
         req = req.header(key.as_str(), value.as_str());
     }
 
-    let mut response = req
+    let response = req
         .send()
         .await
         .map_err(|error| transport_error("fetch models", &endpoint, error))?;
@@ -100,37 +101,20 @@ pub async fn fetch_remote_models(
         return Err(classify_error(status.as_u16(), retry_after_ms, truncated));
     }
 
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_MODELS_LIST_BYTES as u64)
-    {
-        return Err(LlmError::stream_parse(format!(
-            "models response exceeds {MAX_MODELS_LIST_BYTES} bytes"
-        )));
-    }
-    let initial_cap = response
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map(|len| len.min(MAX_MODELS_LIST_BYTES))
-        .unwrap_or(0);
-    let mut body = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| transport_error("read models response", &endpoint, error))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_MODELS_LIST_BYTES {
-            return Err(LlmError::stream_parse(format!(
-                "models response exceeds {MAX_MODELS_LIST_BYTES} bytes"
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body =
+        read_bounded_response_body(response, &endpoint, MAX_MODELS_LIST_BYTES, "models").await?;
 
     let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
         LlmError::stream_parse(format!("invalid models JSON response: {error}"))
     })?;
     Ok(parse_models_payload(&parsed))
+}
+
+fn normalize_model_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    // Gemini /models 接口常返回 `models/gemini-...`
+    let normalized = trimmed.strip_prefix("models/").unwrap_or(trimmed).trim();
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
@@ -147,15 +131,16 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
     let mut deduped = BTreeMap::<&str, RemoteModelInfo>::new();
     for item in items {
         if let Some(id_only) = item.as_str() {
-            let trimmed = id_only.trim();
-            if !trimmed.is_empty() {
-                deduped.entry(trimmed).or_insert_with(|| RemoteModelInfo {
-                    id: trimmed.to_string(),
-                    display_name: None,
-                    owned_by: None,
-                    context_limit: None,
-                    max_tokens: None,
-                });
+            if let Some(normalized_id) = normalize_model_id(id_only) {
+                deduped
+                    .entry(normalized_id)
+                    .or_insert_with(|| RemoteModelInfo {
+                        id: normalized_id.to_string(),
+                        display_name: None,
+                        owned_by: None,
+                        context_limit: None,
+                        max_tokens: None,
+                    });
             }
             continue;
         }
@@ -163,20 +148,14 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let raw_id = obj
+        let Some(normalized_id) = obj
             .get("id")
             .or_else(|| obj.get("name"))
             .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        let Some(id) = raw_id else {
+            .and_then(normalize_model_id)
+        else {
             continue;
         };
-        // Gemini /models 接口常返回 `models/gemini-...`
-        let normalized_id = id.strip_prefix("models/").unwrap_or(id).trim();
-        if normalized_id.is_empty() {
-            continue;
-        }
 
         let Entry::Vacant(slot) = deduped.entry(normalized_id) else {
             continue;
@@ -462,6 +441,32 @@ mod tests {
                     owned_by: None,
                     context_limit: Some(256_000),
                     max_tokens: Some(32_768),
+                },
+            ]
+        );
+
+        let string_items = serde_json::json!([
+            "models/gemini-2.5-pro",
+            "gemini-2.5-pro",
+            "models/",
+            " models/gemini-2.5-flash "
+        ]);
+        assert_eq!(
+            parse_models_payload(&string_items),
+            vec![
+                RemoteModelInfo {
+                    id: "gemini-2.5-flash".to_string(),
+                    display_name: None,
+                    owned_by: None,
+                    context_limit: None,
+                    max_tokens: None,
+                },
+                RemoteModelInfo {
+                    id: "gemini-2.5-pro".to_string(),
+                    display_name: None,
+                    owned_by: None,
+                    context_limit: None,
+                    max_tokens: None,
                 },
             ]
         );

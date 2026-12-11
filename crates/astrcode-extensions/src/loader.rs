@@ -14,7 +14,9 @@ use astrcode_core::{
     transport::{TransportFeature, TransportProfile},
 };
 use astrcode_extension_sdk::{
-    extension::{Extension, ExtensionPackageManifest},
+    extension::{
+        Extension, ExtensionPackageManifest, StopReason, internal::extension_stop_context,
+    },
     manifest::validate_extension_id,
 };
 use astrcode_s5r_runtime::wire::protocol::S5R_VERSION;
@@ -238,10 +240,7 @@ pub async fn prepare_extension_generation(
             continue;
         }
         let started = Instant::now();
-        let extension = match load()
-            .await
-            .and_then(|extension| ensure_candidate_identity(&extension_id, extension))
-        {
+        let loaded = match load().await {
             Ok(extension) => extension,
             Err(error) => {
                 runner.record_extension_load_failure(
@@ -253,7 +252,21 @@ pub async fn prepare_extension_generation(
                 continue;
             },
         };
+        let extension = match ensure_candidate_identity(&extension_id, loaded) {
+            Ok(extension) => extension,
+            Err((extension, error)) => {
+                shutdown_rejected_candidate(&extension).await;
+                runner.record_extension_load_failure(
+                    &extension_id,
+                    error.clone(),
+                    Some(started.elapsed()),
+                );
+                errors.push(error);
+                continue;
+            },
+        };
         if let Err(error) = admit_candidate(&extension, &ctx.transport_profile) {
+            shutdown_rejected_candidate(&extension).await;
             runner.record_extension_load_failure(
                 &extension_id,
                 error.to_string(),
@@ -271,6 +284,7 @@ pub async fn prepare_extension_generation(
         });
     }
     if !errors.is_empty() {
+        shutdown_unprepared_entries(&entries).await;
         return Err(errors);
     }
 
@@ -278,6 +292,30 @@ pub async fn prepare_extension_generation(
         .prepare_source_generation(source_transaction, entries, ctx.working_dir.as_deref())
         .await
         .map_err(|error| vec![error.to_string()])
+}
+
+const REJECTED_CANDIDATE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn shutdown_rejected_candidate(extension: &Arc<dyn Extension>) {
+    let extension_id = extension.manifest().id().to_owned();
+    let stop = extension.stop(extension_stop_context(StopReason::Shutdown));
+    match tokio::time::timeout(REJECTED_CANDIDATE_SHUTDOWN_TIMEOUT, stop).await {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) => {
+            tracing::warn!(%extension_id, %error, "rejected extension candidate stop failed");
+        },
+        Err(_) => {
+            tracing::warn!(%extension_id, "rejected extension candidate stop timed out");
+        },
+    }
+}
+
+async fn shutdown_unprepared_entries(entries: &[SourceGenerationEntry]) {
+    for entry in entries.iter().rev() {
+        if let SourceGenerationEntry::Start { extension, .. } = entry {
+            shutdown_rejected_candidate(extension).await;
+        }
+    }
 }
 
 fn admit_candidate(
@@ -372,7 +410,7 @@ async fn discover_all(
     let mut result = DiscoverExtensionsResult::default();
 
     let global_dir = astrcode_dir().join("extensions");
-    if global_dir.exists() {
+    if tokio::fs::try_exists(&global_dir).await.unwrap_or(false) {
         let global = discover_from_dir(&global_dir, host_router.clone()).await;
         result.candidates.extend(global.candidates);
         result.failures.extend(global.failures);
@@ -382,7 +420,9 @@ async fn discover_all(
         let project_dir = PathBuf::from(wd).join(".astrcode").join("extensions");
         // 从 $HOME 启动时项目扩展目录与全局目录是同一目录,重复扫描会触发
         // duplicate extension source key
-        if project_dir.exists() && !is_same_dir(&project_dir, &global_dir) {
+        if tokio::fs::try_exists(&project_dir).await.unwrap_or(false)
+            && !is_same_dir(&project_dir, &global_dir).await
+        {
             let project = discover_from_dir(&project_dir, host_router).await;
             result.candidates.splice(0..0, project.candidates);
             result.failures.extend(project.failures);
@@ -392,8 +432,11 @@ async fn discover_all(
     result
 }
 
-fn is_same_dir(left: &Path, right: &Path) -> bool {
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+async fn is_same_dir(left: &Path, right: &Path) -> bool {
+    match (
+        tokio::fs::canonicalize(left).await,
+        tokio::fs::canonicalize(right).await,
+    ) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
@@ -544,14 +587,30 @@ async fn disk_source_key(ext_dir: &Path) -> Option<String> {
 fn ensure_candidate_identity(
     expected_id: &str,
     extension: Arc<dyn Extension>,
-) -> Result<Arc<dyn Extension>, String> {
+) -> Result<Arc<dyn Extension>, (Arc<dyn Extension>, String)> {
     let actual_id = extension.manifest().id().to_owned();
     if actual_id != expected_id {
-        return Err(format!(
-            "extension loader returned manifest id {actual_id:?}, expected {expected_id:?}"
+        return Err((
+            extension,
+            format!(
+                "extension loader returned manifest id {actual_id:?}, expected {expected_id:?}"
+            ),
         ));
     }
     Ok(extension)
+}
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn hash_disk_source(
@@ -580,10 +639,14 @@ fn hash_disk_source(
     artifacts.dedup();
 
     for artifact in artifacts {
-        let bytes = std::fs::read(&artifact)
+        let mut file = std::fs::File::open(&artifact)
+            .map_err(|error| format!("read command artifact {}: {error}", artifact.display()))?;
+        let mut artifact_hasher = Sha256::new();
+        let copied = std::io::copy(&mut file, &mut Sha256Writer(&mut artifact_hasher))
             .map_err(|error| format!("read command artifact {}: {error}", artifact.display()))?;
         hash_fingerprint_component(&mut hasher, artifact.to_string_lossy().as_bytes());
-        hash_fingerprint_component(&mut hasher, &bytes);
+        hasher.update(copied.to_le_bytes());
+        hash_fingerprint_component(&mut hasher, &artifact_hasher.finalize());
     }
 
     Ok(format!(
@@ -626,8 +689,8 @@ mod tests {
         assert_eq!(names, vec!["alpha", "zeta"]);
     }
 
-    #[test]
-    fn is_same_dir_compares_canonical_paths() {
+    #[tokio::test]
+    async fn is_same_dir_compares_canonical_paths() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("ext");
         fs::create_dir_all(&dir).unwrap();
@@ -635,9 +698,9 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let via_dotdot = root.path().join("other").join("..").join("ext");
 
-        assert!(is_same_dir(&dir, &via_dotdot));
-        assert!(!is_same_dir(&dir, &other));
-        assert!(!is_same_dir(&dir, &root.path().join("missing")));
+        assert!(is_same_dir(&dir, &via_dotdot).await);
+        assert!(!is_same_dir(&dir, &other).await);
+        assert!(!is_same_dir(&dir, &root.path().join("missing")).await);
     }
 
     #[test]

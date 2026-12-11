@@ -36,6 +36,9 @@ const SKILL_TOOL_NAME: &str = "Skill";
 const SKILL_FILE_NAME: &str = "SKILL.md";
 const MAX_INDEX_CHARS: usize = 8_000;
 const MAX_DESCRIPTION_CHARS: usize = 250;
+const MAX_SKILLS_PER_ROOT: usize = 256;
+const MAX_ASSET_DEPTH: usize = 8;
+const MAX_ASSET_FILES: usize = 256;
 const SKILL_NAME_TAG: &str = "skill-name";
 const SKILL_ARGS_TAG: &str = "skill-args";
 
@@ -85,9 +88,18 @@ impl SkillShared {
         }
     }
 
-    fn get_or_discover(&self, working_dir: &str) -> Vec<SkillDefinition> {
-        self.cache
-            .get_or_discover(working_dir, || discover_skills(working_dir))
+    async fn get_or_discover(
+        self: &Arc<Self>,
+        working_dir: String,
+    ) -> Result<Vec<SkillDefinition>, ExtensionError> {
+        let shared = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            shared
+                .cache
+                .get_or_discover(&working_dir, || discover_skills(&working_dir))
+        })
+        .await
+        .map_err(|error| ExtensionError::Internal(format!("skill discovery task failed: {error}")))
     }
 }
 
@@ -98,8 +110,15 @@ struct SkillToolHandler {
 #[async_trait::async_trait]
 impl ToolHandler for SkillToolHandler {
     async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        let home = hostpaths::user_home_dir();
-        let roots = skill_roots(ctx.working_dir(), Some(&home));
+        let working_dir = ctx.working_dir().to_path_buf();
+        let roots = tokio::task::spawn_blocking(move || {
+            let home = hostpaths::user_home_dir();
+            skill_roots(&working_dir, Some(&home))
+        })
+        .await
+        .map_err(|error| {
+            ExtensionError::Internal(format!("skill root discovery failed: {error}"))
+        })?;
         Ok(ToolPlan::new(
             roots
                 .into_iter()
@@ -117,14 +136,10 @@ impl ToolHandler for SkillToolHandler {
         }
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let session_id = ctx.session_id();
+        let args: SkillToolArgs = ctx.arguments()?;
+        let skills = self.shared.get_or_discover(working_dir).await?;
 
-        Ok(handle_skill_tool(
-            ctx.arguments()?,
-            &working_dir,
-            session_id.as_str(),
-            &self.shared,
-        )
-        .into())
+        Ok(handle_skill_tool(args, session_id.as_str(), &skills).into())
     }
 }
 
@@ -140,8 +155,8 @@ impl PromptBuildHandler for SkillPromptBuildHandler {
             return Ok(PromptContributions::default());
         }
 
-        let working_dir = ctx.working_dir().to_string_lossy();
-        let skills = self.shared.get_or_discover(&working_dir);
+        let working_dir = ctx.working_dir().to_string_lossy().into_owned();
+        let skills = self.shared.get_or_discover(working_dir).await?;
         Ok(PromptContributions {
             skills: vec![format_skills_for_model(&skills)],
             ..Default::default()
@@ -159,10 +174,11 @@ impl CommandDiscoveryHandler for SkillCommandDiscovery {
         &self,
         ctx: CommandDiscoveryContext,
     ) -> Result<CommandDiscovery, ExtensionError> {
-        let working_dir = ctx.working_dir().to_string_lossy();
+        let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let commands = self
             .shared
-            .get_or_discover(&working_dir)
+            .get_or_discover(working_dir)
+            .await?
             .into_iter()
             .map(|skill| {
                 let description =
@@ -198,9 +214,9 @@ struct SkillCommandHandler {
 #[async_trait::async_trait]
 impl CommandHandler for SkillCommandHandler {
     async fn execute(&self, ctx: CommandContext) -> Result<ExtensionCommandResult, ExtensionError> {
-        let working_dir = ctx.working_dir().to_string_lossy();
+        let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let session_id = ctx.session_id();
-        let skills = self.shared.get_or_discover(&working_dir);
+        let skills = self.shared.get_or_discover(working_dir).await?;
         let Some(skill) = skills
             .iter()
             .find(|skill| skill.matches_requested_name(&self.skill_id))
@@ -328,11 +344,9 @@ fn skill_tool_definition() -> ToolDefinition {
 
 fn handle_skill_tool(
     args: SkillToolArgs,
-    working_dir: &str,
     session_id: &str,
-    shared: &SkillShared,
+    skills: &[SkillDefinition],
 ) -> ToolResult {
-    let skills = shared.get_or_discover(working_dir);
     let Some(skill) = skills
         .iter()
         .find(|skill| skill.matches_requested_name(&args.skill))
@@ -391,6 +405,10 @@ fn skill_roots(working_dir: &Path, home_dir: Option<&Path>) -> Vec<SkillRoot> {
         .collect()
 }
 
+fn is_skipped_dir_name(name: &std::ffi::OsStr) -> bool {
+    matches!(name.to_str(), Some(".git" | "node_modules"))
+}
+
 fn load_skills_from_root(root: &SkillRoot) -> Vec<SkillDefinition> {
     let entries = match fs::read_dir(&root.dir) {
         Ok(entries) => entries,
@@ -400,10 +418,24 @@ fn load_skills_from_root(root: &SkillRoot) -> Vec<SkillDefinition> {
     let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
     entries.sort_by_key(|entry| entry.file_name());
 
-    entries
-        .into_iter()
-        .filter_map(|entry| load_skill_dir(entry.path(), root.source))
-        .collect()
+    let mut skills = Vec::new();
+    for entry in entries {
+        if skills.len() >= MAX_SKILLS_PER_ROOT {
+            tracing::warn!(
+                root = %root.dir.display(),
+                limit = MAX_SKILLS_PER_ROOT,
+                "reached skill discovery cap for root; skipping remaining directories"
+            );
+            break;
+        }
+        if is_skipped_dir_name(&entry.file_name()) {
+            continue;
+        }
+        if let Some(skill) = load_skill_dir(entry.path(), root.source) {
+            skills.push(skill);
+        }
+    }
+    skills
 }
 
 fn load_skill_dir(skill_dir: PathBuf, source: SkillSource) -> Option<SkillDefinition> {
@@ -418,11 +450,38 @@ fn load_skill_dir(skill_dir: PathBuf, source: SkillSource) -> Option<SkillDefini
 
     let id = skill_dir.file_name()?.to_string_lossy().to_string();
     if !is_valid_skill_id(&id) {
+        tracing::warn!(
+            path = %skill_path.display(),
+            skill_id = %id,
+            "skipping SKILL.md with invalid skill directory name"
+        );
         return None;
     }
 
-    let content = fs::read_to_string(skill_path).ok()?;
-    parse_skill_md(&content, &id, skill_dir, source)
+    let content = match fs::read_to_string(&skill_path) {
+        Ok(content) => content,
+        Err(error) => {
+            tracing::warn!(
+                path = %skill_path.display(),
+                skill_id = %id,
+                error = %error,
+                "failed to read SKILL.md"
+            );
+            return None;
+        },
+    };
+    match parse_skill_md(&content, &id, skill_dir, source) {
+        Ok(skill) => Some(skill),
+        Err(error) => {
+            tracing::warn!(
+                path = %skill_path.display(),
+                skill_id = %id,
+                error = %error,
+                "skipping malformed SKILL.md"
+            );
+            None
+        },
+    }
 }
 
 fn parse_skill_md(
@@ -430,19 +489,22 @@ fn parse_skill_md(
     id: &str,
     skill_root: PathBuf,
     source: SkillSource,
-) -> Option<SkillDefinition> {
+) -> Result<SkillDefinition, String> {
     let normalized = frontmatter::normalize_markdown(content);
-    let (frontmatter, body) = frontmatter::split_frontmatter(&normalized)?;
-    let raw = yaml::from_str::<RawSkillFrontmatter>(frontmatter).ok()?;
+    let (frontmatter, body) = frontmatter::split_frontmatter(&normalized)
+        .ok_or_else(|| "missing YAML frontmatter".to_owned())?;
+    let raw = yaml::from_str::<RawSkillFrontmatter>(frontmatter)
+        .map_err(|error| format!("invalid YAML frontmatter: {error}"))?;
     let guide = body.trim().to_string();
     if guide.is_empty() {
-        return None;
+        return Err("empty skill guide body".to_owned());
     }
 
     let description = non_empty_trimmed(raw.description.as_deref())
-        .or_else(|| extract_description_from_markdown(&guide))?;
+        .or_else(|| extract_description_from_markdown(&guide))
+        .ok_or_else(|| "missing skill description".to_owned())?;
 
-    Some(SkillDefinition {
+    Ok(SkillDefinition {
         id: id.to_string(),
         display_name: non_empty_trimmed(raw.name.as_deref()).filter(|name| name != id),
         description,
@@ -466,25 +528,44 @@ fn extract_description_from_markdown(markdown: &str) -> Option<String> {
 
 fn collect_asset_files(skill_dir: &Path) -> Vec<String> {
     let mut files = Vec::new();
-    collect_asset_files_recursive(skill_dir, skill_dir, &mut files);
+    collect_asset_files_recursive(skill_dir, skill_dir, 0, &mut files);
     files.retain(|path| path != SKILL_FILE_NAME);
     files.sort();
     files
 }
 
-fn collect_asset_files_recursive(root: &Path, base_dir: &Path, files: &mut Vec<String>) {
+fn collect_asset_files_recursive(
+    root: &Path,
+    base_dir: &Path,
+    depth: usize,
+    files: &mut Vec<String>,
+) {
+    if depth > MAX_ASSET_DEPTH || files.len() >= MAX_ASSET_FILES {
+        return;
+    }
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(_) => return,
     };
 
-    for entry in entries.filter_map(Result::ok) {
+    let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        if files.len() >= MAX_ASSET_FILES {
+            break;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_dir() {
-            collect_asset_files_recursive(&path, base_dir, files);
+            if is_skipped_dir_name(&entry.file_name()) {
+                continue;
+            }
+            if depth < MAX_ASSET_DEPTH {
+                collect_asset_files_recursive(&path, base_dir, depth + 1, files);
+            }
             continue;
         }
         if !file_type.is_file() {
@@ -826,5 +907,40 @@ mod tests {
         };
         assert!(instructions.contains("<skill-name>commit</skill-name>"));
         assert!(instructions.contains("<skill-args>staged files</skill-args>"));
+    }
+
+    #[test]
+    fn collect_asset_files_skips_git_and_node_modules_and_enforces_depth_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = write_skill(
+            temp.path(),
+            "bounded-skill",
+            &sample_md("Bounded skill.", "Follow the rules."),
+        );
+        fs::create_dir_all(skill_dir.join(".git")).unwrap();
+        fs::write(skill_dir.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        fs::create_dir_all(skill_dir.join("node_modules/pkg")).unwrap();
+        fs::write(
+            skill_dir.join("node_modules/pkg/index.js"),
+            "module.exports = {}",
+        )
+        .unwrap();
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        fs::write(skill_dir.join("scripts/run.sh"), "echo hi").unwrap();
+
+        // Create a file beyond MAX_ASSET_DEPTH.
+        let mut deep = skill_dir.clone();
+        for i in 0..=(MAX_ASSET_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("too-deep.txt"), "deep").unwrap();
+
+        let skill = load_skill_dir(skill_dir, SkillSource::ProjectAstrcode).unwrap();
+        assert_eq!(skill.asset_files, vec!["scripts/run.sh"]);
+
+        // Malformed SKILL.md returns Err from parse_skill_md and None from load_skill_dir.
+        let bad_dir = write_skill(temp.path(), "broken-skill", "no frontmatter here");
+        assert!(load_skill_dir(bad_dir, SkillSource::ProjectAstrcode).is_none());
     }
 }

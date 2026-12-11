@@ -460,7 +460,17 @@ struct UpdateMemoryConfigPatch {
 }
 
 pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
-    let settings = MemoryConfig::deserialize(raw).unwrap_or_default();
+    let settings = if raw.is_null() {
+        MemoryConfig::default()
+    } else {
+        match MemoryConfig::deserialize(raw) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                tracing::warn!(%error, "memory config_view failed to deserialize stored config; using defaults");
+                MemoryConfig::default()
+            },
+        }
+    };
     let mut map = match serde_json::to_value(&settings) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),

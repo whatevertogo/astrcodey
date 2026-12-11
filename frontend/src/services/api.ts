@@ -55,14 +55,21 @@ import type {
 
 let baseUrl = ''
 
-let _tauriFetch: typeof window.fetch | null = null
+let _tauriFetchPromise: Promise<typeof window.fetch> | null = null
 
-async function resolveFetch(): Promise<typeof window.fetch> {
-  if (isTauriEnvironment() && !_tauriFetch) {
-    const { fetch } = await import('@tauri-apps/plugin-http')
-    _tauriFetch = fetch as unknown as typeof window.fetch
+function resolveFetch(): Promise<typeof window.fetch> {
+  if (!isTauriEnvironment()) {
+    return Promise.resolve(window.fetch)
   }
-  return _tauriFetch ?? window.fetch
+  if (!_tauriFetchPromise) {
+    _tauriFetchPromise = import('@tauri-apps/plugin-http')
+      .then(({ fetch }) => fetch as unknown as typeof window.fetch)
+      .catch((error) => {
+        _tauriFetchPromise = null
+        throw error
+      })
+  }
+  return _tauriFetchPromise
 }
 
 export function setServerPort(port: number): void {
@@ -126,15 +133,22 @@ function parseRequestError(response: Response, body: string): Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const fetchFn = await resolveFetch()
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const hasBody = init?.body !== undefined && init?.body !== null
+  const shouldSetJsonContentType =
+    hasBody || (method !== 'GET' && method !== 'DELETE' && method !== 'HEAD')
+  const headers: Record<string, string> = {}
+  if (shouldSetJsonContentType) {
+    headers['Content-Type'] = 'application/json'
   }
+  const mergedHeaders = init?.headers
+    ? { ...headers, ...(init.headers as Record<string, string>) }
+    : Object.keys(headers).length > 0
+      ? headers
+      : undefined
   const response = await fetchFn(`${baseUrl}${path}`, {
     ...init,
-    headers: {
-      ...headers,
-      ...init?.headers,
-    },
+    ...(mergedHeaders ? { headers: mergedHeaders } : {}),
   })
   if (!response.ok) {
     const body = await response.text().catch(() => '')
@@ -492,6 +506,65 @@ export function resolveApiUrl(path: string): string {
   return `${baseUrl}${normalized}`
 }
 
+const SAFE_PATH_ORIGIN = 'http://astrcode.local'
+
+function hasPathTraversal(rawPathSegment: string): boolean {
+  let current = rawPathSegment
+  for (let i = 0; i < 2; i += 1) {
+    if (
+      current.includes('..') ||
+      current.includes('\\') ||
+      current.includes('\0') ||
+      /%(?:2e|2f|5c|00)/i.test(current)
+    ) {
+      return true
+    }
+    try {
+      const decoded = decodeURIComponent(current)
+      if (decoded === current) break
+      current = decoded
+    } catch {
+      return true
+    }
+  }
+  return (
+    current.includes('..') || current.includes('\\') || current.includes('\0')
+  )
+}
+
+function isValidExtensionPath(cleanPath: string): boolean {
+  if (!cleanPath.startsWith('/') || cleanPath.startsWith('//')) {
+    return false
+  }
+  const pathOnly = cleanPath.split(/[?#]/, 1)[0]
+  if (!pathOnly || hasPathTraversal(pathOnly)) {
+    return false
+  }
+  try {
+    const parsed = new URL(cleanPath, SAFE_PATH_ORIGIN)
+    return (
+      parsed.origin === SAFE_PATH_ORIGIN && !hasPathTraversal(parsed.pathname)
+    )
+  } catch {
+    return false
+  }
+}
+
+export function appendExtensionSessionId(
+  rawPath: string,
+  sessionId?: string | null
+): string {
+  const cleanPath = rawPath.trim()
+  if (!sessionId || !isValidExtensionPath(cleanPath)) {
+    return cleanPath
+  }
+  const parsed = new URL(cleanPath, SAFE_PATH_ORIGIN)
+  if (!parsed.searchParams.has('sessionId')) {
+    parsed.searchParams.set('sessionId', sessionId)
+  }
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`
+}
+
 export async function requestExtensionHttp<T = unknown>(
   extensionId: string,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -500,11 +573,7 @@ export async function requestExtensionHttp<T = unknown>(
   options?: { signal?: AbortSignal }
 ): Promise<T> {
   const cleanPath = path.trim()
-  if (
-    !cleanPath.startsWith('/') ||
-    cleanPath.includes('..') ||
-    cleanPath.includes('\\')
-  ) {
+  if (!isValidExtensionPath(cleanPath)) {
     throw new Error(`Invalid extension HTTP path: ${path}`)
   }
   const init: RequestInit = { method, signal: options?.signal }
@@ -538,14 +607,14 @@ export async function getExtensionWorkbenchRenderSpec(
   path: string,
   sessionId?: string | null
 ): Promise<RenderSpec> {
-  const normalized = path.startsWith('/') ? path : `/${path}`
-  const hasQuery = normalized.includes('?')
-  const suffix =
-    sessionId && !normalized.includes('sessionId=')
-      ? `${hasQuery ? '&' : '?'}sessionId=${encodeURIComponent(sessionId)}`
-      : ''
+  const cleanPath = path.trim()
+  const normalized = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`
+  if (!isValidExtensionPath(normalized)) {
+    throw new Error(`Invalid extension workbench path: ${path}`)
+  }
+  const resolvedPath = appendExtensionSessionId(normalized, sessionId)
   return request<RenderSpec>(
-    `/api/extensions/${encodeURIComponent(extensionId)}${normalized}${suffix}`
+    `/api/extensions/${encodeURIComponent(extensionId)}${resolvedPath}`
   )
 }
 
@@ -578,10 +647,12 @@ export async function getWorkspaceTree(
 
 export async function readWorkspaceFile(
   sessionId: string,
-  path: string
+  path: string,
+  signal?: AbortSignal
 ): Promise<WorkspaceFileResponseDto> {
   return request<WorkspaceFileResponseDto>(
-    `${sessionPath(sessionId, '/workspace/file')}${querySuffix({ path })}`
+    `${sessionPath(sessionId, '/workspace/file')}${querySuffix({ path })}`,
+    signal ? { signal } : undefined
   )
 }
 

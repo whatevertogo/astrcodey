@@ -93,8 +93,26 @@ impl TurnScheduler {
     ) -> Result<DeliveryOutcome, TurnScheduleError> {
         let session_id = operation.session_id().clone();
         if self.registry.active_is_finished(&session_id) {
-            let queue_len = self.accept_pending_input(&session_id, input).await?;
-            return Ok(DeliveryOutcome::Queued { queue_len });
+            let turn_id = self
+                .registry
+                .active_turn_id(&session_id)
+                .ok_or(TurnScheduleError::NoActiveTurn)?;
+            let finalization = self.registry.active_finalization(&session_id);
+            match self
+                .settle_finished_execution_locked(&session_id, &turn_id, finalization.as_ref())
+                .await
+            {
+                Ok(true) => {},
+                Ok(false) | Err(_) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        %turn_id,
+                        "finished turn settle deferred to completion watcher; queueing input"
+                    );
+                    let queue_len = self.accept_pending_input(&session_id, input).await?;
+                    return Ok(DeliveryOutcome::Queued { queue_len });
+                },
+            }
         }
         if let Some((turn_id, session)) = self.registry.active_execution(&session_id) {
             self.inject_internal(&turn_id, &session, input).await?;

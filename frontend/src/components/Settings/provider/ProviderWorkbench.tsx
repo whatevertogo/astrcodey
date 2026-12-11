@@ -35,7 +35,7 @@ interface ProviderWorkbenchProps {
   onRunOperation: RunSettingsOperation
   onSetFeedback: (feedback: SettingsFeedback | null) => void
   onRefreshConfig: () => Promise<void>
-  onReload: () => Promise<void>
+  onReload: () => Promise<boolean>
   onBumpModelRefreshKey: () => void
 }
 
@@ -274,6 +274,10 @@ export function ProviderWorkbench({
           onBumpModelRefreshKey()
 
           const nextKey = profileKey(res.profileName)
+          const previousName = draftToSave.originalName
+          const configuredModelIds = new Set(
+            draftToSave.models.map((model) => model.id)
+          )
           if (draftToSave.key === DRAFT_KEY) {
             setNewDraft(null)
           } else {
@@ -284,9 +288,40 @@ export function ProviderWorkbench({
               return next
             })
           }
+          if (previousName && previousName !== res.profileName) {
+            setRemoteModelsByProfile((prev) => {
+              if (!(previousName in prev)) return prev
+              const next = { ...prev }
+              next[res.profileName] = next[previousName]
+              delete next[previousName]
+              return next
+            })
+          }
+          if (previousName) {
+            setTestResults((prev) => {
+              const oldPrefix = `${previousName}:`
+              const next: Record<string, ModelTestResult> = {}
+              let changed = false
+              for (const [key, value] of Object.entries(prev)) {
+                if (key.startsWith(oldPrefix)) {
+                  const modelId = key.slice(oldPrefix.length)
+                  if (configuredModelIds.has(modelId)) {
+                    const nextResultKey = `${res.profileName}:${modelId}`
+                    next[nextResultKey] = value
+                    if (nextResultKey !== key) changed = true
+                  } else {
+                    changed = true
+                  }
+                } else {
+                  next[key] = value
+                }
+              }
+              return changed ? next : prev
+            })
+          }
           setSelectedKey(nextKey)
           onSetFeedback({
-            kind: res.warning ? 'error' : 'success',
+            kind: res.warning ? 'warning' : 'success',
             message: res.warning ?? `已保存提供商 ${res.profileName}`,
           })
           return res.profileName
@@ -376,17 +411,21 @@ export function ProviderWorkbench({
           modelId,
         },
         async () => {
-          await api.updateActiveSelection(
+          const res = await api.updateActiveSelection(
             selectedSavedProfile.name,
             modelId,
             configView.approvalMode
           )
           await onRefreshConfig()
           onBumpModelRefreshKey()
-          onSetFeedback({
-            kind: 'success',
-            message: `已将 ${selectedSavedProfile.name} / ${modelId} 设为全局默认模型`,
-          })
+          onSetFeedback(
+            res.warning
+              ? { kind: 'warning', message: res.warning }
+              : {
+                  kind: 'success',
+                  message: `已将 ${selectedSavedProfile.name} / ${modelId} 设为全局默认模型`,
+                }
+          )
         }
       )
     },
@@ -432,14 +471,18 @@ export function ProviderWorkbench({
           modelId: request.modelId,
         },
         async () => {
-          await api.updateModelOptions(request)
+          const res = await api.updateModelOptions(request)
           await onRefreshConfig()
           onBumpModelRefreshKey()
           setEditingModel(null)
-          onSetFeedback({
-            kind: 'success',
-            message: `已更新模型 ${request.modelId} 参数`,
-          })
+          onSetFeedback(
+            res.warning
+              ? { kind: 'warning', message: res.warning }
+              : {
+                  kind: 'success',
+                  message: `已更新模型 ${request.modelId} 参数`,
+                }
+          )
         },
         { rethrow: true }
       )
@@ -466,9 +509,28 @@ export function ProviderWorkbench({
           delete next[profileKey(targetName)]
           return next
         })
+        setRemoteModelsByProfile((prev) => {
+          if (!(targetName in prev)) return prev
+          const next = { ...prev }
+          delete next[targetName]
+          return next
+        })
+        setTestResults((prev) => {
+          const prefix = `${targetName}:`
+          const next: Record<string, ModelTestResult> = {}
+          let changed = false
+          for (const [key, value] of Object.entries(prev)) {
+            if (key.startsWith(prefix)) {
+              changed = true
+            } else {
+              next[key] = value
+            }
+          }
+          return changed ? next : prev
+        })
         setDeleteTarget(null)
         onSetFeedback({
-          kind: 'success',
+          kind: res.warning ? 'warning' : 'success',
           message: res.warning ?? `已移除提供商 ${res.removedProfileName}`,
         })
       }
@@ -516,9 +578,21 @@ export function ProviderWorkbench({
     [onSetFeedback, profiles]
   )
 
+  const handleReloadFromDisk = useCallback(async () => {
+    const reloaded = await onReload()
+    if (!reloaded) return
+    setDirtyDrafts({})
+    setRemoteModelsByProfile({})
+    setTestResults({})
+    setEditingModel(null)
+  }, [onReload])
+
   const defaultModelKey = configView
     ? `${configView.activeProfile}:${configView.activeModel}`
     : ''
+  const defaultModelTestResult = defaultModelKey
+    ? testResults[defaultModelKey]
+    : undefined
 
   return (
     <div className="space-y-4">
@@ -570,6 +644,21 @@ export function ProviderWorkbench({
               </Button>
             )}
           </div>
+          {defaultModelTestResult && (
+            <div
+              className={cn(
+                'mt-1.5 truncate rounded-md px-2 py-1 text-[12px]',
+                defaultModelTestResult.success
+                  ? 'bg-success-soft font-mono text-success'
+                  : 'bg-danger-soft text-danger'
+              )}
+              title={defaultModelTestResult.message}
+            >
+              {defaultModelTestResult.success
+                ? defaultModelTestResult.message
+                : `测试失败：${defaultModelTestResult.message}`}
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end">
@@ -577,7 +666,7 @@ export function ProviderWorkbench({
             variant="secondary"
             className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap px-3 text-[12px]"
             disabled={busy}
-            onClick={() => void onReload()}
+            onClick={() => void handleReloadFromDisk()}
           >
             <Icon
               name="refresh"

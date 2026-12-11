@@ -46,10 +46,10 @@ pub mod config {
     }
 
     /// Format a non-sensitive preview of an inline secret (e.g., `sk-***789`, or `******` for
-    /// short values).
+    /// values shorter than 12 characters so at least half the secret stays masked).
     pub fn redact_secret_preview(secret: &str) -> String {
         let chars: Vec<char> = secret.trim().chars().collect();
-        if chars.len() <= 6 {
+        if chars.len() < 12 {
             return "******".to_owned();
         }
         let head: String = chars[..3].iter().collect();
@@ -273,6 +273,9 @@ pub mod config {
             assert_eq!(view_section["apiKeyEnv"], "MY_ENV");
             assert_eq!(view_section["hasApiKey"], true);
             assert_eq!(redact_secret_preview("sk-secret-789"), "sk-***789");
+            assert_eq!(redact_secret_preview("123456789012"), "123***012");
+            assert_eq!(redact_secret_preview("12345678901"), "******");
+            assert_eq!(redact_secret_preview("1234567"), "******");
             assert_eq!(redact_secret_preview("short"), "******");
 
             mutate_object_section(&mut root, "section", |sec| {
@@ -419,3 +422,27 @@ pub mod wire;
 pub use wire::WireErrorCode;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+
+#[derive(Default)]
+struct CountingWriter {
+    bytes: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_json_len<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> Result<usize, serde_json::Error> {
+    let mut writer = CountingWriter::default();
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.bytes)
+}

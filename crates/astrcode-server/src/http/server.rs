@@ -14,7 +14,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::{
     HttpState,
-    auth::collect_allowed_origins,
+    auth::{collect_allowed_origins, enforce_allowed_http_origin},
     conversation_timeline::{
         ConversationTimelineReader, EventLogConversationTimeline,
         sqlite::SqliteConversationTimeline,
@@ -269,6 +269,10 @@ pub fn router_with_daemon(
     let router = Router::new()
         .merge(management_api)
         .merge(public_extension_http)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_allowed_http_origin,
+        ))
         .layer(cors)
         .with_state(state);
     if enforce_loopback_host_header {
@@ -381,14 +385,28 @@ pub async fn run_http_server(
     daemon.force_begin_drain();
     server_app.shutdown().await;
 
-    if let Some(paths) = advertised_paths.as_ref()
-        && let Err(error) = paths.remove_endpoint_if_matching(daemon.instance_id())
-    {
-        tracing::warn!(
-            path = %paths.endpoint_path().display(),
-            %error,
-            "failed to remove daemon endpoint.json during shutdown"
-        );
+    if let Some(paths) = advertised_paths.clone() {
+        let instance_id = daemon.instance_id().to_owned();
+        let endpoint_path = paths.endpoint_path().to_path_buf();
+        match tokio::task::spawn_blocking(move || paths.remove_endpoint_if_matching(&instance_id))
+            .await
+        {
+            Ok(Ok(_)) => {},
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    path = %endpoint_path.display(),
+                    %error,
+                    "failed to remove daemon endpoint.json during shutdown"
+                );
+            },
+            Err(error) => {
+                tracing::warn!(
+                    path = %endpoint_path.display(),
+                    %error,
+                    "endpoint cleanup task failed during shutdown"
+                );
+            },
+        }
     }
 
     // Lock release ordering invariant: release `daemon.lock` before releasing any idle-drain

@@ -13,7 +13,13 @@ type = "empty"
 type = "file_exists"
 path = "hello.txt"
 
+# Cross-platform exact byte check (no quotes/shell metachars so Rust `cmd /C` on Windows
+# and `sh -c` on Unix both execute identically without stripping trailing newlines).
+# Decoded Python:
+#   from pathlib import Path
+#   data = Path('hello.txt').read_bytes()
+#   assert data == b'Hello, World!', repr(data)
 [[judges]]
 type = "command"
-command = "test \"$(cat hello.txt)\" = 'Hello, World!'"
+command = "echo ZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmRhdGEgPSBQYXRoKCdoZWxsby50eHQnKS5yZWFkX2J5dGVzKCkKYXNzZXJ0IGRhdGEgPT0gYidIZWxsbywgV29ybGQhJywgcmVwcihkYXRhKQo= | python3 -m base64 -d | python3"
 expect_exit_code = 0

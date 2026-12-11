@@ -17,10 +17,18 @@ fn project_config_path(workspace: &str) -> PathBuf {
     PathBuf::from(workspace).join(".astrcode").join("mcp.json")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum McpTransport {
-    Stdio,
-    Http,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum McpServerTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: Option<PathBuf>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,13 +41,7 @@ pub(crate) struct McpConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct McpServerConfig {
     pub(crate) name: String,
-    pub(crate) transport: McpTransport,
-    pub(crate) command: String,
-    pub(crate) args: Vec<String>,
-    pub(crate) env: BTreeMap<String, String>,
-    pub(crate) cwd: Option<PathBuf>,
-    pub(crate) url: Option<String>,
-    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) transport: McpServerTransport,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +64,27 @@ struct RawMcpServerConfig {
     url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+}
+
+pub(crate) async fn load_config_async(working_dir: &str) -> McpConfig {
+    let working_dir = working_dir.to_owned();
+    tokio::task::spawn_blocking(move || load_config(&working_dir))
+        .await
+        .unwrap_or_else(|error| McpConfig {
+            servers: Vec::new(),
+            diagnostics: vec![format!("load MCP config task failed: {error}")],
+            fingerprint: 0,
+        })
+}
+
+pub(crate) async fn load_global_only_async() -> McpConfig {
+    tokio::task::spawn_blocking(load_global_only)
+        .await
+        .unwrap_or_else(|error| McpConfig {
+            servers: Vec::new(),
+            diagnostics: vec![format!("load global MCP config task failed: {error}")],
+            fingerprint: 0,
+        })
 }
 
 pub(crate) fn load_config(working_dir: &str) -> McpConfig {
@@ -192,19 +215,8 @@ fn validate_server(
         return None;
     }
 
-    let transport = match raw.r#type.as_deref() {
-        None | Some("stdio") => McpTransport::Stdio,
-        Some("http") => McpTransport::Http,
-        Some(other) => {
-            diagnostics.push(format!(
-                "skip MCP server {name}: unknown type '{other}', expected 'stdio' or 'http'"
-            ));
-            return None;
-        },
-    };
-
-    match transport {
-        McpTransport::Stdio => {
+    match raw.r#type.as_deref() {
+        None | Some("stdio") => {
             let command = match raw.command.filter(|cmd| !cmd.trim().is_empty()) {
                 Some(cmd) => cmd,
                 None => {
@@ -214,19 +226,21 @@ fn validate_server(
                     return None;
                 },
             };
-            let cwd = resolve_cwd(raw.cwd, &name, base_dir, scope, working_dir, diagnostics);
+            let Ok(cwd) = resolve_cwd(raw.cwd, &name, base_dir, scope, working_dir, diagnostics)
+            else {
+                return None;
+            };
             Some(McpServerConfig {
                 name,
-                transport,
-                command,
-                args: raw.args,
-                env: raw.env,
-                cwd,
-                url: None,
-                headers: raw.headers,
+                transport: McpServerTransport::Stdio {
+                    command,
+                    args: raw.args,
+                    env: raw.env,
+                    cwd,
+                },
             })
         },
-        McpTransport::Http => {
+        Some("http") => {
             let url = match raw.url.filter(|u| !u.trim().is_empty()) {
                 Some(url) => url,
                 None => {
@@ -236,16 +250,37 @@ fn validate_server(
                     return None;
                 },
             };
+            match url::Url::parse(&url) {
+                Ok(parsed)
+                    if matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some() => {},
+                Ok(_) => {
+                    diagnostics.push(format!(
+                        "skip MCP server {name}: http transport url must use http or https with a \
+                         host"
+                    ));
+                    return None;
+                },
+                Err(error) => {
+                    diagnostics.push(format!(
+                        "skip MCP server {name}: invalid url '{url}': {error}"
+                    ));
+                    return None;
+                },
+            }
             Some(McpServerConfig {
                 name,
-                transport,
-                command: String::new(),
-                args: Vec::new(),
-                env: raw.env,
-                cwd: None,
-                url: Some(url),
-                headers: raw.headers,
+                transport: McpServerTransport::Http {
+                    url,
+                    headers: raw.headers,
+                },
             })
+        },
+        Some(other) => {
+            diagnostics.push(format!(
+                "skip MCP server {name}: unknown type '{other}', expected 'stdio' or 'http'"
+            ));
+            None
         },
     }
 }
@@ -257,9 +292,9 @@ fn resolve_cwd(
     scope: ConfigScope,
     working_dir: &str,
     diagnostics: &mut Vec<String>,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, ()> {
     match raw_cwd {
-        Some(cwd) if cwd.trim().is_empty() => None,
+        Some(cwd) if cwd.trim().is_empty() => Ok(None),
         Some(cwd) => {
             let resolved = hostpaths::resolve_path(base_dir, Path::new(&cwd));
             if matches!(scope, ConfigScope::Project)
@@ -270,11 +305,11 @@ fn resolve_cwd(
                     resolved.display(),
                     working_dir
                 ));
-                return None;
+                return Err(());
             }
-            Some(resolved)
+            Ok(Some(resolved))
         },
-        None => None,
+        None => Ok(None),
     }
 }
 
@@ -320,8 +355,13 @@ mod tests {
         let config = load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), true);
 
         assert_eq!(config.servers.len(), 1);
-        assert_eq!(config.servers[0].command, "project");
-        assert_eq!(config.servers[0].args, vec!["b"]);
+        match &config.servers[0].transport {
+            McpServerTransport::Stdio { command, args, .. } => {
+                assert_eq!(command, "project");
+                assert_eq!(args, &vec!["b".to_string()]);
+            },
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
     }
 
     #[test]
@@ -424,14 +464,44 @@ mod tests {
 
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].name, "web");
-        assert_eq!(config.servers[0].transport, McpTransport::Http);
-        assert_eq!(
-            config.servers[0].url,
-            Some("https://example.com/mcp".into())
+        match &config.servers[0].transport {
+            McpServerTransport::Http { url, headers } => {
+                assert_eq!(url, "https://example.com/mcp");
+                assert_eq!(
+                    headers.get("Authorization"),
+                    Some(&"Bearer xyz".to_string())
+                );
+            },
+            other => panic!("expected http transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_server_with_out_of_workspace_cwd_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let project = workspace.join("project.json");
+        fs::write(
+            &project,
+            r#"{"mcpServers":{"escape":{"command":"node","cwd":"../outside"},"safe":{"command":"node","cwd":"."}}}"#,
+        )
+        .unwrap();
+
+        let config = load_config_from_paths(
+            &dir.path().join("global.json"),
+            Some(&project),
+            &workspace.to_string_lossy(),
+            true,
         );
-        assert_eq!(
-            config.servers[0].headers.get("Authorization"),
-            Some(&"Bearer xyz".to_string())
+
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers[0].name, "safe");
+        assert!(
+            config
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("skip MCP server escape") && d.contains("outside workspace"))
         );
     }
 
@@ -486,10 +556,14 @@ mod tests {
 
         assert_eq!(config.servers.len(), 2);
         let local = config.servers.iter().find(|s| s.name == "local").unwrap();
-        assert_eq!(local.transport, McpTransport::Stdio);
-        assert_eq!(local.command, "node");
+        match &local.transport {
+            McpServerTransport::Stdio { command, .. } => assert_eq!(command, "node"),
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
         let remote = config.servers.iter().find(|s| s.name == "remote").unwrap();
-        assert_eq!(remote.transport, McpTransport::Http);
-        assert_eq!(remote.url, Some("https://example.com/mcp".into()));
+        match &remote.transport {
+            McpServerTransport::Http { url, .. } => assert_eq!(url, "https://example.com/mcp"),
+            other => panic!("expected http transport, got {other:?}"),
+        }
     }
 }

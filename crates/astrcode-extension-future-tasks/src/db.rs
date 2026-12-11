@@ -1,15 +1,16 @@
 //! Authoritative SQLite storage for Future Tasks and execution history.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use jiff::Timestamp;
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::schedule::{
-    CronSchedule, format_utc_second, parse_run_at, resolve_timezone, truncate_to_second,
+    CronSchedule, ScheduleError, format_utc_second, parse_run_at, resolve_timezone,
+    truncate_to_second,
 };
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,12 @@ pub(crate) enum DbError {
     InvalidInput(String),
     NotFound(String),
     Storage(String),
+}
+
+impl From<ScheduleError> for DbError {
+    fn from(err: ScheduleError) -> Self {
+        Self::InvalidInput(err.to_string())
+    }
 }
 
 impl std::fmt::Display for DbError {
@@ -34,6 +41,8 @@ pub(crate) const RUN_STATUS_CANCELLED: &str = "cancelled";
 
 const INTERRUPTED_RUN_ERROR: &str = "interrupted before completion";
 const NO_NEXT_FIRE_ERROR: &str = "schedule has no upcoming fire time; task disabled";
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RETAINED_RUNS: usize = 500;
 const TASK_SELECT_COLS: &str = "\
     id, name, run_once, cron_expr, run_at, timezone, working_dir, prompt,
     model_preference, enabled, created_at, updated_at, last_run_at,
@@ -154,9 +163,13 @@ impl FutureTaskDb {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("create future tasks db directory: {err}"))?;
         }
-        let conn = Connection::open(path).map_err(|err| format!("open future tasks db: {err}"))?;
+        let mut conn =
+            Connection::open(path).map_err(|err| format!("open future tasks db: {err}"))?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .map_err(|err| format!("set future tasks db busy_timeout: {err}"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS future_tasks (
                  id TEXT PRIMARY KEY,
@@ -197,7 +210,10 @@ impl FutureTaskDb {
         // Runs cannot outlive the process that owns them, so anything still marked `running`
         // here was interrupted by a crash or restart and must not stay pending forever.
         let now = format_utc_second(Timestamp::now());
-        conn.execute(
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin future tasks startup transaction: {err}"))?;
+        tx.execute(
             "UPDATE future_task_runs
              SET status = ?1, error = ?2, finished_at = ?3
              WHERE status = ?4",
@@ -209,13 +225,17 @@ impl FutureTaskDb {
             ],
         )
         .map_err(|err| format!("reclaim interrupted future task runs: {err}"))?;
-        conn.execute(
+        tx.execute(
             "UPDATE future_tasks
              SET last_status = ?1, last_error = ?2
              WHERE last_status = ?3",
             params![RUN_STATUS_FAILED, INTERRUPTED_RUN_ERROR, RUN_STATUS_RUNNING],
         )
         .map_err(|err| format!("reclaim interrupted future task states: {err}"))?;
+        prune_old_runs_tx(&tx, MAX_RETAINED_RUNS)
+            .map_err(|err| format!("prune old future task runs: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit future tasks startup transaction: {err}"))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -330,7 +350,20 @@ impl FutureTaskDb {
         now: Timestamp,
     ) -> Result<FutureTask, DbError> {
         let now = truncate_to_second(now);
-        let Some(existing) = self.get_task(id)? else {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+
+        let Some(existing) = tx
+            .query_row(
+                &format!("SELECT {TASK_SELECT_COLS} FROM future_tasks WHERE id = ?1"),
+                params![id],
+                row_to_task,
+            )
+            .optional()
+            .map_err(storage_err)?
+        else {
             return Err(DbError::NotFound(format!("future task `{id}` not found")));
         };
 
@@ -411,29 +444,33 @@ impl FutureTaskDb {
             next_run_at: resolved.next_run_at,
         };
 
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE future_tasks
-             SET name = ?2, run_once = ?3, cron_expr = ?4, run_at = ?5, timezone = ?6,
-                 working_dir = ?7, prompt = ?8, model_preference = ?9, enabled = ?10,
-                 updated_at = ?11, next_run_at = ?12
-             WHERE id = ?1",
-            params![
-                updated.id,
-                updated.name,
-                i32::from(updated.run_once),
-                updated.cron_expr,
-                updated.run_at,
-                updated.timezone,
-                updated.working_dir,
-                updated.prompt,
-                updated.model_preference,
-                i32::from(updated.enabled),
-                updated.updated_at,
-                updated.next_run_at,
-            ],
-        )
-        .map_err(storage_err)?;
+        let affected = tx
+            .execute(
+                "UPDATE future_tasks
+                 SET name = ?2, run_once = ?3, cron_expr = ?4, run_at = ?5, timezone = ?6,
+                     working_dir = ?7, prompt = ?8, model_preference = ?9, enabled = ?10,
+                     updated_at = ?11, next_run_at = ?12
+                 WHERE id = ?1",
+                params![
+                    updated.id,
+                    updated.name,
+                    i32::from(updated.run_once),
+                    updated.cron_expr,
+                    updated.run_at,
+                    updated.timezone,
+                    updated.working_dir,
+                    updated.prompt,
+                    updated.model_preference,
+                    i32::from(updated.enabled),
+                    updated.updated_at,
+                    updated.next_run_at,
+                ],
+            )
+            .map_err(storage_err)?;
+        if affected == 0 {
+            return Err(DbError::NotFound(format!("future task `{id}` not found")));
+        }
+        tx.commit().map_err(storage_err)?;
         Ok(updated)
     }
 
@@ -451,7 +488,9 @@ impl FutureTaskDb {
         let now = truncate_to_second(now);
         let now_str = format_utc_second(now);
         let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(storage_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
 
         let due = {
             let mut stmt = tx
@@ -535,8 +574,11 @@ impl FutureTaskDb {
             started_at: now.clone(),
             finished_at: None,
         };
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        tx.execute(
             "INSERT INTO future_task_runs (
                 id, task_id, task_name, session_id, trigger, status, error, started_at, finished_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -553,11 +595,12 @@ impl FutureTaskDb {
             ],
         )
         .map_err(storage_err)?;
-        conn.execute(
+        tx.execute(
             "UPDATE future_tasks SET last_run_at = ?2, last_status = ?3 WHERE id = ?1",
             params![task.id, now, RUN_STATUS_RUNNING],
         )
         .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
         Ok(run)
     }
 
@@ -579,10 +622,13 @@ impl FutureTaskDb {
         error: Option<&str>,
     ) -> Result<(), DbError> {
         let now = format_utc_second(Timestamp::now());
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
         // A run reclaimed at startup (see `open`) is already terminal; a late finisher must not
         // resurrect it as `completed`.
-        let updated = conn
+        let updated = tx
             .execute(
                 "UPDATE future_task_runs SET status = ?2, error = ?3, finished_at = ?4
                  WHERE id = ?1 AND status = ?5",
@@ -592,11 +638,13 @@ impl FutureTaskDb {
         if updated == 0 {
             return Ok(());
         }
-        conn.execute(
+        tx.execute(
             "UPDATE future_tasks SET last_status = ?2, last_error = ?3 WHERE id = ?1",
             params![task_id, status, error],
         )
         .map_err(storage_err)?;
+        prune_old_runs_tx(&tx, MAX_RETAINED_RUNS)?;
+        tx.commit().map_err(storage_err)?;
         Ok(())
     }
 
@@ -646,13 +694,13 @@ fn resolve_schedule(
     require_future_run_at: bool,
     now: Timestamp,
 ) -> Result<ResolvedSchedule, DbError> {
-    let tz = resolve_timezone(timezone).map_err(DbError::InvalidInput)?;
+    let tz = resolve_timezone(timezone)?;
 
     if run_once {
         let raw_run_at = run_at.ok_or_else(|| {
             DbError::InvalidInput("runAt is required when runOnce is true".into())
         })?;
-        let ts = parse_run_at(&raw_run_at, timezone).map_err(DbError::InvalidInput)?;
+        let ts = parse_run_at(&raw_run_at, timezone)?;
         if require_future_run_at && ts <= now {
             return Err(DbError::InvalidInput(
                 "runAt must be in the future for an enabled one-time task".into(),
@@ -669,7 +717,7 @@ fn resolve_schedule(
         let expr = cron_expr.ok_or_else(|| {
             DbError::InvalidInput("cronExpr is required when runOnce is false".into())
         })?;
-        let schedule = CronSchedule::parse(&expr).map_err(DbError::InvalidInput)?;
+        let schedule = CronSchedule::parse(&expr)?;
         let next_run_at = if enabled {
             Some(
                 schedule
@@ -722,6 +770,26 @@ fn next_recurring_fire(task: &FutureTask, now: Timestamp) -> Option<String> {
         );
     }
     next
+}
+
+fn prune_old_runs_tx(
+    tx: &rusqlite::Transaction<'_>,
+    max_retained: usize,
+) -> Result<usize, DbError> {
+    // Keep the newest `max_retained` runs and never prune rows that are still `running`.
+    let deleted = tx
+        .execute(
+            "DELETE FROM future_task_runs
+             WHERE status != ?1
+               AND id NOT IN (
+                   SELECT id FROM future_task_runs
+                   ORDER BY started_at DESC, rowid DESC
+                   LIMIT ?2
+               )",
+            params![RUN_STATUS_RUNNING, max_retained as i64],
+        )
+        .map_err(storage_err)?;
+    Ok(deleted)
 }
 
 fn require_non_empty(raw: &str, field: &str) -> Result<String, DbError> {
@@ -1019,5 +1087,145 @@ mod tests {
             .unwrap();
         let runs = db.list_runs(10).unwrap();
         assert_eq!(runs[0].status, RUN_STATUS_FAILED);
+    }
+
+    #[test]
+    fn update_task_is_atomic_and_returns_not_found_for_missing_or_deleted_task() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = FutureTaskDb::open(&temp.path().join("future_tasks.db")).unwrap();
+        let now: Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+
+        let err = db
+            .update_task(
+                "missing-task-id",
+                UpdateTaskInput {
+                    name: Some("New Name".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::NotFound(_)));
+
+        let task = db
+            .create_task(
+                CreateTaskInput {
+                    name: "One-time task".into(),
+                    run_once: true,
+                    cron_expr: None,
+                    run_at: Some("2026-12-10T08:30:00Z".into()),
+                    timezone: Some("UTC".into()),
+                    working_dir: "/repo".into(),
+                    prompt: "Run once".into(),
+                    model_preference: None,
+                    enabled: true,
+                },
+                now,
+            )
+            .unwrap();
+
+        // After claiming a one-time task, a metadata-only update must keep it disabled.
+        let due: Timestamp = "2026-12-10T08:30:00Z".parse().unwrap();
+        assert_eq!(db.claim_due_tasks(due).unwrap().len(), 1);
+        let renamed = db
+            .update_task(
+                &task.id,
+                UpdateTaskInput {
+                    name: Some("Renamed after fire".into()),
+                    ..Default::default()
+                },
+                due,
+            )
+            .unwrap();
+        assert!(!renamed.enabled);
+        assert!(renamed.next_run_at.is_none());
+
+        assert!(db.delete_task(&task.id).unwrap());
+        let after_del = db
+            .update_task(
+                &task.id,
+                UpdateTaskInput {
+                    name: Some("Ghost update".into()),
+                    ..Default::default()
+                },
+                due,
+            )
+            .unwrap_err();
+        assert!(matches!(after_del, DbError::NotFound(_)));
+    }
+
+    #[test]
+    fn future_task_runs_prunes_oldest_terminal_runs_while_keeping_running_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = FutureTaskDb::open(&temp.path().join("future_tasks.db")).unwrap();
+        let now: Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+
+        let task = db
+            .create_task(
+                CreateTaskInput {
+                    name: "Retention task".into(),
+                    run_once: false,
+                    cron_expr: Some("0 * * * *".into()),
+                    run_at: None,
+                    timezone: Some("UTC".into()),
+                    working_dir: "/repo".into(),
+                    prompt: "Check".into(),
+                    model_preference: None,
+                    enabled: true,
+                },
+                now,
+            )
+            .unwrap();
+
+        // Start one active running row that must never be pruned.
+        let running = db.record_run_started(&task, "manual").unwrap();
+
+        // Insert 5 terminal runs with explicit ordered timestamps, then prune with cap = 3.
+        for idx in 0..5 {
+            let run = db.record_run_started(&task, "schedule").unwrap();
+            db.finish_run(&run.id, &task.id, RUN_STATUS_COMPLETED, None)
+                .unwrap();
+            db.conn
+                .lock()
+                .execute(
+                    "UPDATE future_task_runs SET started_at = ?2 WHERE id = ?1",
+                    params![run.id, format!("2026-12-10T08:00:0{idx}Z")],
+                )
+                .unwrap();
+        }
+        // Make the active running row appear oldest so we verify status != 'running' protection.
+        db.conn
+            .lock()
+            .execute(
+                "UPDATE future_task_runs SET started_at = '2026-12-09T00:00:00Z' WHERE id = ?1",
+                params![running.id],
+            )
+            .unwrap();
+
+        let deleted = {
+            let mut conn = db.conn.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let deleted = prune_old_runs_tx(&tx, 3).unwrap();
+            tx.commit().unwrap();
+            deleted
+        };
+        assert_eq!(deleted, 2);
+
+        let remaining = db.list_runs(20).unwrap();
+        // 3 newest terminal runs + 1 preserved running row = 4.
+        assert_eq!(remaining.len(), 4);
+        assert!(
+            remaining.iter().any(|r| r.id == running.id),
+            "active running row must never be pruned"
+        );
+        assert!(
+            remaining
+                .iter()
+                .all(|r| r.started_at != "2026-12-10T08:00:00Z"
+                    && r.started_at != "2026-12-10T08:00:01Z"),
+            "oldest terminal runs should have been pruned"
+        );
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! astrcode-extension-memory — Multi-user, reusable Personal & Coding Agent memory infrastructure.
 //!
 //! - Single-file SQLite authoritative storage (`memory.db`) with in-memory multi-view indexes
@@ -120,8 +122,11 @@ impl Extension for MemoryExtension {
             ));
         }
         *self.config.write() = MemoryConfig::from_extension_config(ctx.config())?;
+        let data_root = data_dir.to_path_buf();
+        let host = ctx.host().clone();
         self.engine
-            .initialize(data_dir.to_path_buf(), Some(ctx.host().clone()))?;
+            .run_blocking(move |eng| eng.initialize(data_root, Some(host)))
+            .await?;
         self.workers.start(
             ctx.tasks(),
             Arc::clone(&self.engine),

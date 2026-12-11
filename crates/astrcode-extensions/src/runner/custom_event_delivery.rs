@@ -1,10 +1,10 @@
 //! Session-scoped custom-event delivery, replay, retry, and quiescence.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,7 +18,7 @@ use astrcode_extension_sdk::extension::{
     internal::{custom_event_context, custom_event_subscription_matches},
 };
 use astrcode_storage::{EventConsumerCheckpointOutcome, EventConsumerFailureOutcome, SessionStore};
-use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use super::{ExtensionRunner, ExtensionView, host_invoker::ExtensionCallContextInput};
 
@@ -86,18 +86,74 @@ pub(super) struct CustomEventLaneId {
     consumer_id: String,
 }
 
+enum DurableReconcileTarget {
+    Through(u64),
+    Full,
+}
+
+impl DurableReconcileTarget {
+    fn from_through_seq(through_seq: Option<u64>) -> Self {
+        match through_seq {
+            Some(seq) => Self::Through(seq),
+            None => Self::Full,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        match (&*self, other) {
+            (Self::Full, _) | (_, Self::Full) => *self = Self::Full,
+            (Self::Through(current), Self::Through(next)) => {
+                *self = Self::Through((*current).max(next));
+            },
+        }
+    }
+
+    fn into_through_seq(self) -> Option<u64> {
+        match self {
+            Self::Through(seq) => Some(seq),
+            Self::Full => None,
+        }
+    }
+}
+
+struct LaneQueue {
+    items: VecDeque<CustomEventLaneCommand>,
+    closed: bool,
+}
+
+struct LaneQueueState {
+    queue: parking_lot::Mutex<LaneQueue>,
+    notify: Notify,
+}
+
 pub(super) struct CustomEventLane {
-    sender: mpsc::UnboundedSender<CustomEventLaneCommand>,
-    full_reconciliation_queued: AtomicBool,
+    state: Arc<LaneQueueState>,
     consumer: Arc<CustomEventConsumer>,
     stopped: tokio_util::sync::CancellationToken,
 }
 
-struct CustomEventLaneStopGuard(tokio_util::sync::CancellationToken);
+impl CustomEventLane {
+    fn is_closed(&self) -> bool {
+        self.stopped.is_cancelled() || self.state.queue.lock().closed
+    }
+}
+
+impl Drop for CustomEventLane {
+    fn drop(&mut self) {
+        self.state.queue.lock().closed = true;
+        self.state.notify.notify_one();
+    }
+}
+
+struct CustomEventLaneStopGuard {
+    state: Arc<LaneQueueState>,
+    stopped: tokio_util::sync::CancellationToken,
+}
 
 impl Drop for CustomEventLaneStopGuard {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.state.queue.lock().closed = true;
+        self.stopped.cancel();
     }
 }
 
@@ -109,9 +165,9 @@ enum CustomEventLaneCommand {
         session: CustomEventSession,
     },
     ReconcileDurable {
-        _lane: Arc<CustomEventLane>,
+        lane: Arc<CustomEventLane>,
         session: CustomEventSession,
-        through_seq: Option<u64>,
+        target: DurableReconcileTarget,
     },
 }
 
@@ -127,7 +183,6 @@ struct CustomEventConsumer {
     session_id: astrcode_core::types::SessionId,
 }
 
-#[derive(Clone)]
 struct CustomEventInvocation {
     _lane: Arc<CustomEventLane>,
     consumer: Arc<CustomEventConsumer>,
@@ -142,6 +197,13 @@ enum CustomEventInvocationOutcome {
     Consumed,
     Paused,
     Retry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DurableItemOutcome {
+    Consumed,
+    Paused,
+    Aborted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,17 +289,33 @@ impl Drop for ActiveDelivery<'_> {
 
 async fn run_custom_event_lane(
     consumer: Arc<CustomEventConsumer>,
-    mut receiver: mpsc::UnboundedReceiver<CustomEventLaneCommand>,
+    state: Arc<LaneQueueState>,
     _stopped: CustomEventLaneStopGuard,
 ) {
     loop {
-        let command = tokio::select! {
-            biased;
-            () = consumer.cancellation.cancelled() => break,
-            command = receiver.recv() => match command {
-                Some(command) => command,
-                None => break,
-            },
+        let command = loop {
+            if consumer.cancellation.is_cancelled() {
+                return;
+            }
+            let notified = state.notify.notified();
+            let next = {
+                let mut queue = state.queue.lock();
+                if let Some(command) = queue.items.pop_front() {
+                    Some(command)
+                } else if queue.closed {
+                    return;
+                } else {
+                    None
+                }
+            };
+            if let Some(command) = next {
+                break command;
+            }
+            tokio::select! {
+                biased;
+                () = consumer.cancellation.cancelled() => return,
+                () = notified => {},
+            }
         };
         match command {
             CustomEventLaneCommand::Live {
@@ -245,24 +323,24 @@ async fn run_custom_event_lane(
                 _permit,
                 event,
                 session,
-                ..
             } => {
                 if let Some(invocation) = consumer.invocation(_lane, &event, &session).await {
-                    let _ = run_custom_event_invocation(&invocation).await;
+                    let _ = run_custom_event_invocation(invocation).await;
                 }
                 drop(_permit);
             },
             CustomEventLaneCommand::ReconcileDurable {
-                _lane,
+                lane,
                 session,
-                through_seq,
+                target,
             } => {
-                if through_seq.is_none() {
-                    _lane
-                        .full_reconciliation_queued
-                        .store(false, Ordering::Release);
-                }
-                reconcile_durable_custom_events(&consumer, &_lane, &session, through_seq).await;
+                reconcile_durable_custom_events(
+                    &consumer,
+                    &lane,
+                    &session,
+                    target.into_through_seq(),
+                )
+                .await;
             },
         }
     }
@@ -278,10 +356,14 @@ where
 {
     let mut retry_delay = CUSTOM_EVENT_RETRY_INITIAL_DELAY;
     loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
         if let Some(outcome) = attempt().await {
             return Some(outcome);
         }
         tokio::select! {
+            biased;
             () = cancellation.cancelled() => return None,
             () = tokio::time::sleep(retry_delay) => {},
         }
@@ -387,27 +469,34 @@ async fn reconcile_durable_custom_events_once(
         }
 
         let event = Arc::new(Event::from(stored));
-        let Some(invocation) = consumer.invocation(Arc::clone(lane), &event, session).await else {
-            return false;
-        };
         let item_outcome = retry_with_backoff(&consumer.cancellation, || async {
             let permit = tokio::select! {
-                result = Arc::clone(&consumer.permits).acquire_owned() => result.ok()?,
-                () = consumer.cancellation.cancelled() => return Some(None),
+                biased;
+                () = consumer.cancellation.cancelled() => return Some(DurableItemOutcome::Aborted),
+                result = Arc::clone(&consumer.permits).acquire_owned() => match result {
+                    Ok(permit) => permit,
+                    Err(_) => return Some(DurableItemOutcome::Aborted),
+                },
             };
-            let outcome = run_custom_event_invocation(&invocation).await;
+            // Each retry builds a fresh invocation and cancellation token because
+            // `run_recorded_hook` cancels the per-attempt token when an attempt ends.
+            let Some(invocation) = consumer.invocation(Arc::clone(lane), &event, session).await
+            else {
+                return Some(DurableItemOutcome::Aborted);
+            };
+            let outcome = run_custom_event_invocation(invocation).await;
             drop(permit);
             match outcome {
-                CustomEventInvocationOutcome::Consumed => Some(Some(true)),
-                CustomEventInvocationOutcome::Paused => Some(Some(false)),
+                CustomEventInvocationOutcome::Consumed => Some(DurableItemOutcome::Consumed),
+                CustomEventInvocationOutcome::Paused => Some(DurableItemOutcome::Paused),
                 CustomEventInvocationOutcome::Retry => None,
             }
         })
         .await;
         match item_outcome {
-            Some(Some(true)) => {},
-            Some(Some(false)) => return true,
-            Some(None) | None => return false,
+            Some(DurableItemOutcome::Consumed) => {},
+            Some(DurableItemOutcome::Paused) => return true,
+            Some(DurableItemOutcome::Aborted) | None => return false,
         }
     }
     if let Some(replay_head) = replay_head {
@@ -519,7 +608,7 @@ impl CustomEventConsumer {
     )
 )]
 async fn run_custom_event_invocation(
-    invocation: &CustomEventInvocation,
+    invocation: CustomEventInvocation,
 ) -> CustomEventInvocationOutcome {
     let consumer = &invocation.consumer;
     let _active_delivery = consumer.metrics.track_delivery();
@@ -552,8 +641,8 @@ async fn run_custom_event_invocation(
         .run_recorded_hook(
             &consumer.extension_id,
             "custom_event",
-            invocation.cancellation.clone(),
-            consumer.handler.handle(invocation.context.clone()),
+            invocation.cancellation,
+            consumer.handler.handle(invocation.context),
         )
         .await;
     let disposition = match result {
@@ -703,7 +792,7 @@ impl CustomEventBroker {
         if let Some(lane) = lanes
             .get(&lane_id)
             .and_then(Weak::upgrade)
-            .filter(|lane| !lane.sender.is_closed())
+            .filter(|lane| !lane.is_closed())
         {
             return Some(lane);
         }
@@ -716,11 +805,16 @@ impl CustomEventBroker {
             handler,
             session_id,
         )?);
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let state = Arc::new(LaneQueueState {
+            queue: parking_lot::Mutex::new(LaneQueue {
+                items: VecDeque::new(),
+                closed: false,
+            }),
+            notify: Notify::new(),
+        });
         let stopped = tokio_util::sync::CancellationToken::new();
         let lane = Arc::new(CustomEventLane {
-            sender,
-            full_reconciliation_queued: AtomicBool::new(false),
+            state: Arc::clone(&state),
             consumer: Arc::clone(&consumer),
             stopped: stopped.clone(),
         });
@@ -728,7 +822,11 @@ impl CustomEventBroker {
         view.spawn_extension_task(
             extension_id,
             "custom-event-lane",
-            run_custom_event_lane(consumer, receiver, CustomEventLaneStopGuard(stopped)),
+            run_custom_event_lane(
+                consumer,
+                Arc::clone(&state),
+                CustomEventLaneStopGuard { state, stopped },
+            ),
         );
         Some(lane)
     }
@@ -769,25 +867,54 @@ impl CustomEventBroker {
         session: CustomEventSession,
         through_seq: Option<u64>,
     ) -> bool {
-        if through_seq.is_none() && lane.full_reconciliation_queued.swap(true, Ordering::AcqRel) {
-            return true;
+        let target = DurableReconcileTarget::from_through_seq(through_seq);
+        let mut queue = lane.state.queue.lock();
+        if queue.closed || lane.stopped.is_cancelled() {
+            return false;
         }
-        if lane
-            .sender
-            .send(CustomEventLaneCommand::ReconcileDurable {
-                _lane: Arc::clone(lane),
-                session,
-                through_seq,
-            })
-            .is_ok()
+        // Only coalesce consecutive durable reconciliations; never merge across an
+        // intervening `Live` command so durable/live ordering barriers stay intact.
+        if let Some(CustomEventLaneCommand::ReconcileDurable {
+            session: existing_session,
+            target: existing_target,
+            ..
+        }) = queue.items.back_mut()
         {
+            *existing_session = session;
+            existing_target.merge(target);
             return true;
         }
-        if through_seq.is_none() {
-            lane.full_reconciliation_queued
-                .store(false, Ordering::Release);
+        queue
+            .items
+            .push_back(CustomEventLaneCommand::ReconcileDurable {
+                lane: Arc::clone(lane),
+                session,
+                target,
+            });
+        drop(queue);
+        lane.state.notify.notify_one();
+        true
+    }
+
+    fn enqueue_live(
+        lane: &Arc<CustomEventLane>,
+        permit: OwnedSemaphorePermit,
+        event: Arc<Event>,
+        session: CustomEventSession,
+    ) -> bool {
+        let mut queue = lane.state.queue.lock();
+        if queue.closed || lane.stopped.is_cancelled() {
+            return false;
         }
-        false
+        queue.items.push_back(CustomEventLaneCommand::Live {
+            _lane: Arc::clone(lane),
+            _permit: permit,
+            event,
+            session,
+        });
+        drop(queue);
+        lane.state.notify.notify_one();
+        true
     }
 
     pub(super) async fn quiesce_session(&self, session_id: &SessionId) {
@@ -904,15 +1031,7 @@ impl ExtensionRunner {
                 fully_admitted = false;
                 continue;
             };
-            if lane
-                .sender
-                .send(CustomEventLaneCommand::Live {
-                    _lane: Arc::clone(&lane),
-                    _permit: permit,
-                    event: Arc::clone(&event),
-                    session: session.clone(),
-                })
-                .is_err()
+            if !CustomEventBroker::enqueue_live(&lane, permit, Arc::clone(&event), session.clone())
             {
                 tracing::warn!(
                     event_id = %event.id,

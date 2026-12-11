@@ -1,5 +1,7 @@
 import http from 'node:http'
+import https from 'node:https'
 import net from 'node:net'
+import tls from 'node:tls'
 import react, { reactCompilerPreset } from '@vitejs/plugin-react'
 import babel from '@rolldown/plugin-babel'
 import tailwindcss from '@tailwindcss/vite'
@@ -7,6 +9,7 @@ import { defineConfig, type Plugin } from 'vite'
 import { resolveDaemonTarget } from './scripts/daemon-discovery.mjs'
 
 interface TargetEndpoint {
+  isHttps: boolean
   hostname: string
   port: number
   origin: string
@@ -15,12 +18,18 @@ interface TargetEndpoint {
 
 function resolveTargetEndpoint(): TargetEndpoint {
   const url = new URL(resolveDaemonTarget())
-  const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`Unsupported daemon target protocol: ${url.protocol}`)
+  }
+  const isHttps = url.protocol === 'https:'
+  const defaultPort = isHttps ? 443 : 80
+  const port = Number(url.port || defaultPort)
   return {
+    isHttps,
     hostname: url.hostname,
     port,
     origin: url.origin,
-    hostHeader: `${url.hostname}:${port}`,
+    hostHeader: port === defaultPort ? url.hostname : `${url.hostname}:${port}`,
   }
 }
 
@@ -36,7 +45,8 @@ function dynamicDaemonProxyPlugin(): Plugin {
         }
 
         const target = resolveTargetEndpoint()
-        const upstreamReq = http.request(
+        const requestFn = target.isHttps ? https.request : http.request
+        const upstreamReq = requestFn(
           {
             hostname: target.hostname,
             port: target.port,
@@ -45,6 +55,11 @@ function dynamicDaemonProxyPlugin(): Plugin {
             headers: { ...req.headers, host: target.hostHeader },
           },
           (upstreamRes) => {
+            upstreamRes.on('error', () => {
+              if (!res.writableEnded) {
+                res.destroy()
+              }
+            })
             res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
             res.flushHeaders()
             upstreamRes.pipe(res)
@@ -66,7 +81,16 @@ function dynamicDaemonProxyPlugin(): Plugin {
           }
         })
 
-        req.on('aborted', () => upstreamReq.destroy())
+        req.on('close', () => {
+          if (!req.complete) {
+            upstreamReq.destroy()
+          }
+        })
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            upstreamReq.destroy()
+          }
+        })
         req.pipe(upstreamReq)
       })
 
@@ -77,7 +101,7 @@ function dynamicDaemonProxyPlugin(): Plugin {
         }
 
         const target = resolveTargetEndpoint()
-        const upstreamSocket = net.connect(target.port, target.hostname, () => {
+        const onUpstreamConnect = () => {
           const lines = [`${req.method ?? 'GET'} ${url} HTTP/1.1`]
           for (let i = 0; i < req.rawHeaders.length; i += 2) {
             const name = req.rawHeaders[i]
@@ -97,7 +121,17 @@ function dynamicDaemonProxyPlugin(): Plugin {
           }
           upstreamSocket.pipe(clientSocket)
           clientSocket.pipe(upstreamSocket)
-        })
+        }
+        const upstreamSocket = target.isHttps
+          ? tls.connect(
+              {
+                host: target.hostname,
+                port: target.port,
+                servername: target.hostname,
+              },
+              onUpstreamConnect
+            )
+          : net.connect(target.port, target.hostname, onUpstreamConnect)
 
         const teardown = () => {
           upstreamSocket.destroy()

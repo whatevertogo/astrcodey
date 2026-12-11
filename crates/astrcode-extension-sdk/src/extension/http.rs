@@ -12,7 +12,6 @@ use super::registration_validation::{
     validate_extension_http_route,
 };
 use super::{ExtensionCall, ExtensionCallContext, ExtensionError};
-use crate::WireErrorCode;
 // ─── Extension HTTP ─────────────────────────────────────────────────────
 pub use crate::wire::extension_http::{
     DEFAULT_EXTENSION_HTTP_BODY_BYTES, ExtensionHttpAccess, ExtensionHttpDispatchRequest,
@@ -60,12 +59,17 @@ impl HttpContext {
     }
 
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, ExtensionError> {
-        serde_json::from_value(self.request.body.clone()).map_err(|error| {
-            ExtensionError::InvalidInput {
-                code: WireErrorCode::InvalidInput.as_str().into(),
-                message: error.to_string(),
-                hint: Some("check the JSON body against this route's request schema".into()),
-            }
+        serde_path_to_error::deserialize(&self.request.body).map_err(|error| {
+            let path = error.path().to_string();
+            let message = if path.is_empty() || path == "." {
+                error.into_inner().to_string()
+            } else {
+                format!("request body at `{path}`: {}", error.into_inner())
+            };
+            ExtensionError::invalid_input(
+                message,
+                "check the JSON body against this route's request schema".to_owned(),
+            )
         })
     }
 }
@@ -199,6 +203,49 @@ mod extension_http_tests {
         assert!(!extension_http_route_patterns_conflict(
             "/future-tasks/{id}",
             "/notes/{id}"
+        ));
+    }
+
+    #[test]
+    fn http_context_json_deserializes_by_reference_and_reports_field_paths() {
+        #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+        struct Body {
+            nested: Nested,
+        }
+
+        #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+        struct Nested {
+            count: u32,
+        }
+
+        let route = ExtensionHttpRoute::public(ExtensionHttpMethod::Post, "/jobs");
+        let valid_ctx = crate::testing::HttpContextBuilder::new(
+            "http-test",
+            route.clone(),
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Post, "/jobs")
+                .json_body(json!({ "nested": { "count": 7 } })),
+        )
+        .build();
+        assert_eq!(
+            valid_ctx.json::<Body>().unwrap(),
+            Body {
+                nested: Nested { count: 7 }
+            }
+        );
+
+        let invalid_ctx = crate::testing::HttpContextBuilder::new(
+            "http-test",
+            route,
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Post, "/jobs")
+                .json_body(json!({ "nested": { "count": "bad" } })),
+        )
+        .build();
+        let err = invalid_ctx.json::<Body>().unwrap_err();
+        assert!(matches!(
+            err,
+            ExtensionError::InvalidInput { ref code, ref message, .. }
+                if code == crate::WireErrorCode::InvalidInput.as_str()
+                    && message.contains("nested.count")
         ));
     }
 }

@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    consolidation,
-    engine::{MemoryEngine, db_err},
+    config::EXTENSION_ID,
+    consolidation::{self, ConsolidateChunkInput},
+    db::UpsertMemoInput,
+    engine::{MemoryEngine, RecallQueryInput, db_err},
     model::{
-        AccessOp, MemoStatus, MemoryDomain, MemoryKind, MemorySource, MemoryStatus,
+        AccessOp, MemoStatus, MemoryDomain, MemoryKind, MemorySource, MemoryStatus, NamespaceKind,
         OWNER_NAMESPACE, RawRef, RecallMode, TripleInput, TrustLevel, UpsertMemoryInput,
-        validate_namespace,
+        project_namespace, validate_namespace,
     },
     workers::MemoryWorkers,
 };
@@ -47,7 +49,7 @@ pub(crate) const SVC_CONSOLIDATE_RUN: &str = "memory.consolidate.run@1";
 fn map_ext_err(err: ExtensionError) -> HostError {
     match err {
         ExtensionError::Host(h) => h,
-        ExtensionError::InvalidInput { message, .. } => {
+        ExtensionError::InvalidInput { message, .. } | ExtensionError::NotFound(message) => {
             HostError::new(WireErrorCode::InvalidInput, message)
         },
         other => HostError::new(WireErrorCode::DispatchFailed, other.to_string()),
@@ -84,6 +86,7 @@ const fn default_legacy_limit() -> usize {
 #[async_trait::async_trait]
 impl ServiceHandler for MemoryListService {
     async fn invoke(&self, context: ServiceContext, input: Value) -> Result<Value, HostError> {
+        let caller = context.caller_extension_id().to_owned();
         let working_dir = context.working_dir().ok_or_else(|| {
             HostError::new(
                 WireErrorCode::ContextUnavailable,
@@ -102,10 +105,38 @@ impl ServiceHandler for MemoryListService {
         let args: LegacyListArgs = parse_input(input)?;
         let limit = args.limit.clamp(1, 50);
         let wd = working_dir.to_string_lossy().into_owned();
+        let proj_ns = project_namespace(&wd);
+
+        let mut authorized_scopes = Vec::new();
+        if self
+            .engine
+            .authorize_namespace(&caller, OWNER_NAMESPACE, AccessOp::Read)
+            .is_ok()
+        {
+            authorized_scopes.push(OWNER_NAMESPACE.to_owned());
+        }
+        if self
+            .engine
+            .authorize_namespace(&caller, &proj_ns, AccessOp::Read)
+            .is_ok()
+        {
+            authorized_scopes.push(proj_ns);
+        }
+        if authorized_scopes.is_empty() {
+            return Err(HostError::new(
+                WireErrorCode::PermissionDenied,
+                format!("extension '{caller}' cannot Read owner or project memory namespaces"),
+            ));
+        }
+
         let entries = self
             .engine
             .run_blocking(move |eng| {
-                eng.list_memories_for_legacy_display(&wd, args.query.as_deref(), limit)
+                eng.list_memories_for_legacy_display(
+                    &authorized_scopes,
+                    args.query.as_deref(),
+                    limit,
+                )
             })
             .await
             .map_err(map_ext_err)?;
@@ -174,6 +205,16 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
+        let kind = validate_namespace(&req.namespace)
+            .map_err(|m| HostError::new(WireErrorCode::InvalidInput, m))?;
+        if (kind == NamespaceKind::Group || kind.default_trust() == TrustLevel::Untrusted)
+            && req.trust_level == Some(TrustLevel::Trusted)
+        {
+            return Err(HostError::new(
+                WireErrorCode::PermissionDenied,
+                format!("cannot escalate '{}' to trusted trust level", req.namespace),
+            ));
+        }
         let caller_owned = caller.to_owned();
         let (info, created) = self
             .engine
@@ -215,18 +256,43 @@ impl MemoryInfraService {
         for extra in &req.overlay_scopes {
             self.authorize(caller, extra, AccessOp::Read)?;
         }
+
+        // Enforce host session ownership when inspecting an existing session so a plugin cannot
+        // hijack main UI sessions or another extension's sessions.
+        if caller != EXTENSION_ID
+            && let Some(host) = self.engine.host()
+            && let Ok(inspect) = host.session_inspect()
+            && let Ok(snap) = inspect.snapshot(&req.session_id).await
+            && snap.snapshot.source_extension.as_deref() != Some(caller)
+        {
+            return Err(HostError::new(
+                WireErrorCode::PermissionDenied,
+                format!(
+                    "extension '{caller}' cannot bind session '{}' owned by {:?}",
+                    req.session_id, snap.snapshot.source_extension
+                ),
+            ));
+        }
+
         let caller_owned = caller.to_owned();
         let binding = self
             .engine
-            .with_db(move |db| {
-                db.bind_session(
-                    &req.session_id,
-                    &req.namespace,
-                    &req.overlay_scopes,
-                    &req.chat_kind,
-                    &req.primary_subject,
-                    &caller_owned,
-                )
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let binding = db
+                    .bind_session(
+                        &req.session_id,
+                        &req.namespace,
+                        &req.overlay_scopes,
+                        &req.chat_kind,
+                        &req.primary_subject,
+                        &caller_owned,
+                    )
+                    .map_err(db_err)?;
+                // Drop any profile preloaded before binding so private `owner` data cannot leak
+                // into a newly bound group/external session.
+                eng.invalidate_session_profile(&req.session_id);
+                Ok(binding)
             })
             .await
             .map_err(map_ext_err)?;
@@ -313,6 +379,9 @@ impl MemoryInfraService {
             hard_delete: bool,
         }
         let req: Req = parse_input(input)?;
+        // Require both Read and Write so write-only callers (e.g. read-disabled `owner`) cannot
+        // probe contents via `matchPattern` / `deletedIds` / `count` or delete owner memories.
+        self.authorize(caller, &req.namespace, AccessOp::Read)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let (batch_id, deleted) = self
             .engine
@@ -342,6 +411,7 @@ impl MemoryInfraService {
             batch_id: String,
         }
         let req: Req = parse_input(input)?;
+        self.authorize(caller, &req.namespace, AccessOp::Read)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let restored = self
             .engine
@@ -364,6 +434,7 @@ impl MemoryInfraService {
             status: MemoryStatus,
         }
         let req: Req = parse_input(input)?;
+        self.authorize(caller, &req.namespace, AccessOp::Read)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let updated = self
             .engine
@@ -434,16 +505,16 @@ impl MemoryInfraService {
             .or_else(|| ctx.session_id().map(str::to_owned));
         let output = self
             .engine
-            .recall_async(
-                req.namespaces,
-                req.query,
-                req.mode,
+            .recall_async(RecallQueryInput {
+                namespaces: req.namespaces,
+                query: req.query,
+                mode: req.mode,
                 session_id,
                 limit,
                 max_chars,
                 min_score,
-                req.include_explain,
-            )
+                include_debug: req.include_explain,
+            })
             .await
             .map_err(map_ext_err)?;
         to_service_json(output)
@@ -463,10 +534,11 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Read)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let rec = db
-            .get_memory(&req.memory_id)
-            .map_err(db_err)
+        let memory_id = req.memory_id.clone();
+        let rec = self
+            .engine
+            .with_db(move |db| db.get_memory(&memory_id))
+            .await
             .map_err(map_ext_err)?
             .filter(|r| r.namespace == req.namespace)
             .ok_or_else(|| HostError::new(WireErrorCode::InvalidInput, "memory not found"))?;
@@ -553,6 +625,8 @@ impl MemoryInfraService {
             target_version: u64,
         }
         let req: Req = parse_input(input)?;
+        // Require Read + Write: rollback returns `renderedPrompt` and alters profile state.
+        self.authorize(caller, &req.namespace, AccessOp::Read)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let rolled = self
             .engine
@@ -588,17 +662,25 @@ impl MemoryInfraService {
             expected_revision: Option<u64>,
         }
         let req: Req = parse_input(input)?;
+        // Require Read + Write: prevents read-disabled extensions from probing `expectedRevision`
+        // or overwriting private Soul instructions.
+        self.authorize(caller, &req.namespace, AccessOp::Read)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let caller_owned = caller.to_owned();
         let soul = self
             .engine
-            .with_db(move |db| {
-                db.update_soul(
-                    &req.namespace,
-                    &req.content,
-                    &caller_owned,
-                    req.expected_revision,
-                )
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let soul = db
+                    .update_soul(
+                        &req.namespace,
+                        &req.content,
+                        &caller_owned,
+                        req.expected_revision,
+                    )
+                    .map_err(db_err)?;
+                eng.maybe_refresh_markdown_view(&db, &req.namespace);
+                Ok(soul)
             })
             .await
             .map_err(map_ext_err)?;
@@ -629,16 +711,21 @@ impl MemoryInfraService {
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let memo = self
             .engine
-            .with_db(move |db| {
-                db.upsert_memo(
-                    &req.namespace,
-                    req.id.as_deref(),
-                    &req.title,
-                    &req.detail,
-                    req.priority,
-                    req.due_at.as_deref(),
-                    req.raw_ref.as_ref(),
-                )
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let memo = db
+                    .upsert_memo(UpsertMemoInput {
+                        namespace: &req.namespace,
+                        id: req.id.as_deref(),
+                        title: &req.title,
+                        detail: &req.detail,
+                        priority: req.priority,
+                        due_at: req.due_at.as_deref(),
+                        raw_ref: req.raw_ref.as_ref(),
+                    })
+                    .map_err(db_err)?;
+                eng.maybe_refresh_markdown_view(&db, &req.namespace);
+                Ok(memo)
             })
             .await
             .map_err(map_ext_err)?;
@@ -680,7 +767,14 @@ impl MemoryInfraService {
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
         let memo = self
             .engine
-            .with_db(move |db| db.set_memo_status(&req.namespace, &req.id, req.status))
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let memo = db
+                    .set_memo_status(&req.namespace, &req.id, req.status)
+                    .map_err(db_err)?;
+                eng.maybe_refresh_markdown_view(&db, &req.namespace);
+                Ok(memo)
+            })
             .await
             .map_err(map_ext_err)?;
         to_service_json(memo)
@@ -701,8 +795,6 @@ impl MemoryInfraService {
             actor_id: Option<String>,
         }
         let req: Req = parse_input(input)?;
-        validate_namespace(&req.namespace)
-            .map_err(|m| HostError::new(WireErrorCode::InvalidInput, m))?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
 
         let host = self
@@ -716,18 +808,43 @@ impl MemoryInfraService {
             consolidation::consolidate_chunk(
                 &self.engine,
                 &model,
-                &req.namespace,
-                &[],
-                req.subject_id.as_deref().unwrap_or(OWNER_NAMESPACE),
-                req.actor_id.as_deref(),
-                &chunk,
-                None,
+                ConsolidateChunkInput {
+                    primary_namespace: &req.namespace,
+                    overlay_namespaces: &[],
+                    subject_id: req.subject_id.as_deref().unwrap_or(OWNER_NAMESPACE),
+                    actor_id: req.actor_id.as_deref(),
+                    transcript_chunk: &chunk,
+                    raw_ref: None,
+                },
                 &cfg,
             )
             .await
             .map_err(map_ext_err)?
         } else if let Some(sid) = req.session_id {
+            // Authorize read access to the source session's namespace(s) before reading its
+            // transcript so callers cannot exfiltrate private sessions into their own namespace.
+            let sid_lookup = sid.clone();
+            let binding = self
+                .engine
+                .with_db(move |db| db.get_session_binding(&sid_lookup))
+                .await
+                .map_err(map_ext_err)?;
             let inspect = host.session_inspect()?;
+            if let Some(binding) = binding {
+                self.authorize(caller, &binding.namespace, AccessOp::Read)?;
+                for extra in &binding.overlay_scopes {
+                    self.authorize(caller, extra, AccessOp::Read)?;
+                }
+            } else {
+                self.authorize(caller, OWNER_NAMESPACE, AccessOp::Read)?;
+                if caller != EXTENSION_ID
+                    && let Ok(snap) = inspect.snapshot(&sid).await
+                    && !snap.snapshot.working_dir.trim().is_empty()
+                {
+                    let proj_ns = project_namespace(&snap.snapshot.working_dir);
+                    self.authorize(caller, &proj_ns, AccessOp::Read)?;
+                }
+            }
             consolidation::consolidate_session(
                 &self.engine,
                 &inspect,
@@ -765,7 +882,16 @@ mod tests {
     #[tokio::test]
     async fn memory_service_uses_host_workspace_and_rejects_input_paths() {
         let root = tempfile::tempdir().unwrap();
-        let cfg = Arc::new(RwLock::new(MemoryConfig::default()));
+        let mut cfg_val = MemoryConfig::default();
+        cfg_val
+            .service_access_policy
+            .push(crate::config::ServiceNamespaceRule {
+                extension_id: "client".into(),
+                namespace_pattern: "project:*".into(),
+                allow_read: true,
+                allow_write: false,
+            });
+        let cfg = Arc::new(RwLock::new(cfg_val));
         let engine = Arc::new(MemoryEngine::new(cfg));
         engine.initialize(root.path().to_path_buf(), None).unwrap();
 
@@ -934,5 +1060,321 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_plugin_access_control_closes_all_five_security_holes() {
+        use astrcode_extension_sdk::{
+            extension::ExtensionCapability,
+            host::{
+                HostOperation,
+                internal::{HostInvoker, HostScope, extension_host},
+            },
+        };
+
+        struct AuthMockHost;
+
+        #[async_trait::async_trait]
+        impl HostInvoker for AuthMockHost {
+            async fn invoke(
+                &self,
+                operation: HostOperation,
+                input: Value,
+            ) -> Result<Value, HostError> {
+                match operation {
+                    HostOperation::SessionInspectSnapshot => {
+                        let sid = input["session_id"].as_str().unwrap_or("");
+                        let (source_ext, wd) = if sid == "chan-sess" {
+                            (Some("astrcode-channels"), "/workspace")
+                        } else {
+                            (None, "/owner-repo")
+                        };
+                        Ok(json!({
+                            "snapshot": {
+                                "session_id": sid,
+                                "cursor": "4",
+                                "working_dir": wd,
+                                "model_id": "test-model",
+                                "phase": "idle",
+                                "parent_session_id": null,
+                                "source_extension": source_ext,
+                                "message_count": 4,
+                                "pending_tool_call_ids": [],
+                                "agent_session_count": 0
+                            }
+                        }))
+                    },
+                    HostOperation::LlmListModels => Ok(json!({ "models": [] })),
+                    other => Err(HostError::new(
+                        WireErrorCode::DispatchFailed,
+                        format!("unexpected host op in auth test: {other:?}"),
+                    )),
+                }
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg_val = MemoryConfig::default();
+        cfg_val
+            .service_access_policy
+            .push(crate::config::ServiceNamespaceRule {
+                extension_id: "project-reader".into(),
+                namespace_pattern: "project:*".into(),
+                allow_read: true,
+                allow_write: false,
+            });
+        cfg_val
+            .service_access_policy
+            .push(crate::config::ServiceNamespaceRule {
+                extension_id: "other-group-plugin".into(),
+                namespace_pattern: "group:*".into(),
+                allow_read: true,
+                allow_write: true,
+            });
+        let cfg = Arc::new(RwLock::new(cfg_val));
+        let engine = Arc::new(MemoryEngine::new(cfg));
+        let scope = HostScope::new(
+            [
+                ExtensionCapability::Model,
+                ExtensionCapability::SessionInspect,
+            ],
+            [
+                HostOperation::LlmChat,
+                HostOperation::LlmListModels,
+                HostOperation::SessionInspectSnapshot,
+                HostOperation::SessionInspectReadModel,
+            ],
+            true,
+            true,
+        );
+        let host = extension_host(Arc::new(AuthMockHost), scope);
+        engine
+            .initialize(root.path().to_path_buf(), Some(host))
+            .unwrap();
+
+        // Seed owner private secret, soul, snapshot, and project entry.
+        let owner_secret = engine
+            .upsert_memory(UpsertMemoryInput {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                kind: MemoryKind::Semantic,
+                domain: MemoryDomain::Health,
+                subject_id: OWNER_NAMESPACE.to_owned(),
+                actor_id: None,
+                memory_key: Some("health.secret".to_owned()),
+                content: "OWNER_PRIVATE_ALLERGY".to_owned(),
+                importance: 10,
+                confidence: 1.0,
+                source: MemorySource::Manual,
+                soft_inferred: false,
+                occurred_at: None,
+                raw_ref: None,
+                replaces: None,
+                entities: Vec::new(),
+                triples: Vec::new(),
+            })
+            .unwrap();
+        let db = engine.db().unwrap();
+        db.update_soul(OWNER_NAMESPACE, "OWNER_SOUL_SECRET", EXTENSION_ID, None)
+            .unwrap();
+        let snap = db
+            .save_profile_snapshot(
+                OWNER_NAMESPACE,
+                "fp1",
+                "{}",
+                "OWNER_PROFILE_SECRET",
+                "initial",
+            )
+            .unwrap();
+        let proj_ns = project_namespace("/proj-a");
+        engine
+            .upsert_memory(UpsertMemoryInput {
+                namespace: proj_ns,
+                kind: MemoryKind::Semantic,
+                domain: MemoryDomain::ProjectCtx,
+                subject_id: OWNER_NAMESPACE.to_owned(),
+                actor_id: None,
+                memory_key: None,
+                content: "PROJECT_A_FACT".to_owned(),
+                importance: 6,
+                confidence: 1.0,
+                source: MemorySource::Manual,
+                soft_inferred: false,
+                occurred_at: None,
+                raw_ref: None,
+                replaces: None,
+                entities: Vec::new(),
+                triples: Vec::new(),
+            })
+            .unwrap();
+
+        let workers = Arc::new(MemoryWorkers::default());
+        let make_svc = |key: &'static str| MemoryInfraService {
+            key,
+            engine: Arc::clone(&engine),
+            workers: Arc::clone(&workers),
+        };
+        let tool = ToolContextBuilder::new("astrcode.memory", "memory_search").build();
+        let ctx_as = |caller: &str, wd: Option<&str>| {
+            service_context(
+                tool.call().clone(),
+                caller.to_owned(),
+                wd.map(Into::into),
+                None,
+            )
+        };
+
+        // 1. `memory.entries.list@1`: unauthorized caller denied; project-only caller never sees
+        //    `owner`.
+        let list_svc = MemoryListService {
+            engine: Arc::clone(&engine),
+        };
+        let rogue_list = list_svc
+            .invoke(ctx_as("rogue", Some("/proj-a")), json!({ "limit": 10 }))
+            .await
+            .unwrap_err();
+        assert_eq!(rogue_list.code, WireErrorCode::PermissionDenied.as_str());
+
+        let proj_list = list_svc
+            .invoke(
+                ctx_as("project-reader", Some("/proj-a")),
+                json!({ "limit": 10 }),
+            )
+            .await
+            .unwrap();
+        let proj_list_str = proj_list.to_string();
+        assert!(proj_list_str.contains("PROJECT_A_FACT"));
+        assert!(!proj_list_str.contains("OWNER_PRIVATE_ALLERGY"));
+
+        // 2. `memory.namespace.ensure@1`: forbid escalating `group:*` to `trusted`, reject `..`.
+        let ensure_svc = make_svc(SVC_NAMESPACE_ENSURE);
+        let escalate = ensure_svc
+            .invoke(
+                ctx_as("astrcode-channels", None),
+                json!({ "namespace": "group:qq_1", "trustLevel": "trusted" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(escalate.code, WireErrorCode::PermissionDenied.as_str());
+
+        let traversal = ensure_svc
+            .invoke(
+                ctx_as("astrcode-channels", None),
+                json!({ "namespace": "group:..:evil" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(traversal.code, WireErrorCode::InvalidInput.as_str());
+
+        // 3. `memory.session.bind@1`: enforce host session ownership, reject hijack, do not
+        //    auto-create read-only overlay_scopes, and invalidate preloaded profile_cache.
+        let bind_svc = make_svc(SVC_SESSION_BIND);
+        let hijack_unowned = bind_svc
+            .invoke(
+                ctx_as("other-group-plugin", None),
+                json!({
+                    "sessionId": "chan-sess",
+                    "namespace": "group:qq_hijack"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            hijack_unowned.code,
+            WireErrorCode::PermissionDenied.as_str()
+        );
+
+        engine
+            .preload_session_profile("chan-sess", Some("/proj-a"))
+            .unwrap();
+        bind_svc
+            .invoke(
+                ctx_as("astrcode-channels", None),
+                json!({
+                    "sessionId": "chan-sess",
+                    "namespace": "group:qq_1",
+                    "overlayScopes": ["group:readonly_overlay"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !db.list_namespaces()
+                .unwrap()
+                .iter()
+                .any(|n| n.namespace == "group:readonly_overlay"),
+            "overlay_scopes must not be auto-created by bind_session"
+        );
+        let compiled_after_bind = engine
+            .compile_frozen_session_profile("chan-sess", Some("/proj-a"))
+            .unwrap();
+        assert!(
+            !compiled_after_bind
+                .prompt_text
+                .contains("OWNER_PRIVATE_ALLERGY"),
+            "binding a session must invalidate preloaded owner profile_cache"
+        );
+
+        // 4. `astrcode-channels` (owner Write-only, Read-disabled) denied on blind-oracle ops.
+        let del_svc = make_svc(SVC_RECORD_DELETE);
+        let soul_svc = make_svc(SVC_SOUL_UPDATE);
+        let rollback_svc = make_svc(SVC_PROFILE_ROLLBACK);
+
+        let del_err = del_svc
+            .invoke(
+                ctx_as("astrcode-channels", None),
+                json!({ "namespace": "owner", "ids": [owner_secret.id] }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(del_err.code, WireErrorCode::PermissionDenied.as_str());
+
+        let soul_err = soul_svc
+            .invoke(
+                ctx_as("astrcode-channels", None),
+                json!({ "namespace": "owner", "content": "hijacked", "expectedRevision": 1 }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(soul_err.code, WireErrorCode::PermissionDenied.as_str());
+
+        let rb_err = rollback_svc
+            .invoke(
+                ctx_as("astrcode-channels", None),
+                json!({ "namespace": "owner", "targetVersion": snap.version }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rb_err.code, WireErrorCode::PermissionDenied.as_str());
+
+        // 5. `memory.consolidate.run@1`: unauthorized caller cannot exfiltrate unbound `owner`
+        //    session or another plugin's bound session into its own `custom:*` namespace.
+        let consolidate_svc = make_svc(SVC_CONSOLIDATE_RUN);
+        let exfil_owner = consolidate_svc
+            .invoke(
+                ctx_as("rogue", None),
+                json!({
+                    "namespace": "custom:rogue:dump",
+                    "sessionId": "owner-sess"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(exfil_owner.code, WireErrorCode::PermissionDenied.as_str());
+
+        let exfil_group = consolidate_svc
+            .invoke(
+                ctx_as("rogue", None),
+                json!({
+                    "namespace": "custom:rogue:dump",
+                    "sessionId": "chan-sess"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(exfil_group.code, WireErrorCode::PermissionDenied.as_str());
     }
 }

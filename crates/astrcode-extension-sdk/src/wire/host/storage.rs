@@ -53,6 +53,7 @@ pub struct HostStorageGetOutput {
 pub struct HostStorageSetRequest {
     #[serde(deserialize_with = "deserialize_storage_key")]
     pub key: String,
+    #[serde(deserialize_with = "deserialize_storage_value")]
     pub value: Value,
 }
 
@@ -94,7 +95,8 @@ impl ValidateHostRequest for HostStorageGetRequest {
 
 impl ValidateHostRequest for HostStorageSetRequest {
     fn validate(&self) -> Result<(), String> {
-        validate_storage_key(&self.key)
+        validate_storage_key(&self.key)?;
+        validate_storage_value(&self.value)
     }
 }
 
@@ -104,6 +106,17 @@ impl ValidateHostRequest for HostStorageDeleteRequest {
     }
 }
 
+fn validate_storage_value(value: &Value) -> Result<(), String> {
+    let bytes = crate::serialized_json_len(value)
+        .map_err(|error| format!("storage value could not be serialized: {error}"))?;
+    if bytes > HOST_STORAGE_VALUE_MAX_BYTES {
+        return Err(format!(
+            "storage value exceeds {HOST_STORAGE_VALUE_MAX_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 fn deserialize_storage_key<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -111,6 +124,16 @@ where
     let key = String::deserialize(deserializer)?;
     validate_storage_key(&key)
         .map(|()| key)
+        .map_err(serde::de::Error::custom)
+}
+
+fn deserialize_storage_value<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    validate_storage_value(&value)
+        .map(|()| value)
         .map_err(serde::de::Error::custom)
 }
 
@@ -163,6 +186,18 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<HostStorageSetRequest>(set_json).unwrap(),
             set_req
+        );
+        let oversized = HostStorageSetRequest {
+            key: "big".into(),
+            value: Value::String("x".repeat(HOST_STORAGE_VALUE_MAX_BYTES + 1)),
+        };
+        assert!(oversized.validate().is_err());
+        assert!(
+            serde_json::from_value::<HostStorageSetRequest>(json!({
+                "key": "big",
+                "value": "x".repeat(HOST_STORAGE_VALUE_MAX_BYTES + 1),
+            }))
+            .is_err()
         );
 
         let del_out = HostStorageDeleteOutput { deleted: true };

@@ -55,10 +55,11 @@ impl ToolHandler for ReadHandler {
         reject_max_bytes(context.raw_arguments())?;
         let args: ReadArgs = context.arguments()?;
         validate(&args)?;
-        Ok(ToolPlan::new([ResourceAccess::read_file(resolve_path(
-            context.working_dir(),
-            Path::new(&args.path),
-        ))]))
+        let path = resolve_path(context.working_dir(), Path::new(&args.path));
+        Ok(ToolPlan::new([
+            ResourceAccess::read_file(path.clone()),
+            ResourceAccess::search_file(path, true),
+        ]))
     }
 
     async fn execute(&self, context: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
@@ -96,23 +97,24 @@ async fn read_workspace(
         .await
     {
         Ok(output) => output,
-        Err(error) if error.code_enum() == Some(WireErrorCode::InvalidInput) => {
-            if let Ok(listed) = workspace
-                .list(HostWorkspaceListRequest {
-                    path: args.path.clone(),
-                    depth: DIRECTORY_LIST_DEPTH,
-                    limit: Some(DIRECTORY_LIST_LIMIT),
-                })
-                .await
-            {
-                return Ok(render_directory_listing(listed));
-            }
-            return Ok(
-                ToolResult::error(error.message).with_metadata(BTreeMap::from([(
-                    "path".into(),
-                    serde_json::json!(args.path),
-                )])),
-            );
+        Err(error) if error.code_enum() == Some(WireErrorCode::InvalidInput) => match workspace
+            .list(HostWorkspaceListRequest {
+                path: args.path.clone(),
+                depth: DIRECTORY_LIST_DEPTH,
+                limit: Some(DIRECTORY_LIST_LIMIT),
+            })
+            .await
+        {
+            Ok(listed) => return Ok(render_directory_listing(listed)),
+            Err(list_error) if list_error.code_enum() == Some(WireErrorCode::InvalidInput) => {
+                return Ok(
+                    ToolResult::error(error.message).with_metadata(BTreeMap::from([(
+                        "path".into(),
+                        serde_json::json!(args.path),
+                    )])),
+                );
+            },
+            Err(list_error) => return Err(list_error.into()),
         },
         Err(error) => return Err(error.into()),
     };
@@ -126,12 +128,14 @@ async fn read_workspace(
             has_more_lines,
         } => Ok(render_text(
             args,
-            content,
-            bytes,
-            total_lines,
-            line_offset,
-            returned_lines,
-            has_more_lines,
+            TextReadOutput {
+                content,
+                bytes,
+                total_lines,
+                line_offset,
+                returned_lines,
+                has_more_lines,
+            },
         )),
         HostWorkspaceReadOutput::Image {
             media_type,
@@ -160,16 +164,24 @@ async fn read_workspace(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_text(
-    args: &ReadArgs,
+struct TextReadOutput {
     content: String,
     bytes: usize,
     total_lines: usize,
     line_offset: usize,
     returned_lines: usize,
     has_more_lines: bool,
-) -> ToolResult {
+}
+
+fn render_text(args: &ReadArgs, text: TextReadOutput) -> ToolResult {
+    let TextReadOutput {
+        content,
+        bytes,
+        total_lines,
+        line_offset,
+        returned_lines,
+        has_more_lines,
+    } = text;
     let max_chars = args.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
     let char_offset = args.char_offset.unwrap_or(0);
     let (mut content, returned_chars, char_more) =
@@ -385,7 +397,7 @@ fn validate(args: &ReadArgs) -> Result<(), ExtensionError> {
     if args.start_line == Some(0) {
         return Err(invalid_input(
             "startLine must be at least 1",
-            "startLine is 1-based to match displayed line numbers; use offset for 0-based indexing",
+            "startLine is 1-based to match displayed line numbers (use 1 for the first line)",
         ));
     }
     if args.start_line.is_some() && args.offset.is_some() {
@@ -485,6 +497,10 @@ mod tests {
             limit: None,
         };
         assert!(validate(&both).is_err());
+
+        let schema_props = &definition().parameters["properties"];
+        assert_eq!(schema_props["startLine"]["minimum"], 1);
+        assert!(schema_props.get("offset").is_none());
     }
 
     #[test]

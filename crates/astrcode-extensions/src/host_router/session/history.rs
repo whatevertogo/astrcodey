@@ -6,6 +6,7 @@ use std::{
 
 use astrcode_core::{
     event::{DurableEventPayload, StoredEvent},
+    time::format_rfc3339,
     tool::{SessionAccessPair, SessionApiError, SessionOperations},
     types::SessionId,
 };
@@ -27,8 +28,10 @@ use astrcode_extension_sdk::{
 use astrcode_session_projection::session_lineage::{ParentChainWalkError, collect_parent_chain};
 use astrcode_storage::StorageError;
 
-use super::{SessionGroup, message_origin_dto, storage_read_error};
-use crate::host_router::{InvokeContext, backend_unavailable, session_inspect, wire_payload};
+use super::{SessionGroup, message_origin_dto, storage_call};
+use crate::host_router::{
+    HOST_INVOKE_TIMEOUT, InvokeContext, backend_unavailable, session_inspect, wire_payload,
+};
 
 const MAX_READ_EVENTS_LIMIT: usize = 500;
 
@@ -56,17 +59,27 @@ impl SessionGroup {
         let session_id = SessionId::new(&access.target_session_id);
         let mut events = match request.cursor.as_ref() {
             Some(cursor) => {
-                reader
-                    .replay_from_active_or_recycled_limited(&session_id, cursor, request.limit + 1)
-                    .await
+                storage_call(
+                    operation,
+                    reader.replay_from_active_or_recycled_limited(
+                        &session_id,
+                        cursor,
+                        request.limit + 1,
+                    ),
+                )
+                .await?
             },
             None => {
-                reader
-                    .replay_from_start_active_or_recycled_limited(&session_id, request.limit + 1)
-                    .await
+                storage_call(
+                    operation,
+                    reader.replay_from_start_active_or_recycled_limited(
+                        &session_id,
+                        request.limit + 1,
+                    ),
+                )
+                .await?
             },
-        }
-        .map_err(storage_read_error)?;
+        };
         let has_more = events.len() > request.limit;
         events.truncate(request.limit);
         let next_cursor = events
@@ -96,17 +109,24 @@ impl SessionGroup {
         authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
 
         let session_id = SessionId::new(&access.target_session_id);
-        let (lifecycle, model) = match reader.session_read_model(&session_id).await {
-            Ok(model) => (SessionLifecycleStateDto::Active, model),
-            Err(StorageError::NotFound(_)) => (
-                SessionLifecycleStateDto::Recycled,
-                reader
-                    .recycled_session_read_model(&session_id)
-                    .await
-                    .map_err(storage_read_error)?,
-            ),
-            Err(error) => return Err(wire_payload(error)),
-        };
+        let (lifecycle, model) =
+            match tokio::time::timeout(HOST_INVOKE_TIMEOUT, reader.session_read_model(&session_id))
+                .await
+            {
+                Ok(Ok(model)) => (SessionLifecycleStateDto::Active, model),
+                Ok(Err(StorageError::NotFound(_))) => (
+                    SessionLifecycleStateDto::Recycled,
+                    storage_call(operation, reader.recycled_session_read_model(&session_id))
+                        .await?,
+                ),
+                Ok(Err(error)) => return Err(wire_payload(error)),
+                Err(_) => {
+                    return Err(ErrorPayload::new(
+                        WireErrorCode::Timeout,
+                        format!("{} timed out", operation.wire_name()),
+                    ));
+                },
+            };
         Ok(SessionHistorySnapshotOutput {
             lifecycle,
             read_model: session_inspect::read_model_dto(&model),
@@ -120,10 +140,7 @@ impl SessionGroup {
     ) -> Result<HostSessionSummariesOutput, ErrorPayload> {
         let caller_session_id = required_history_context(operation, ctx)?.to_owned();
         let reader = self.session_reader()?;
-        let summaries = reader
-            .list_all_session_summaries()
-            .await
-            .map_err(storage_read_error)?;
+        let summaries = storage_call(operation, reader.list_all_session_summaries()).await?;
         let mut parents = HashMap::with_capacity(summaries.len());
         for summary in &summaries {
             if parents
@@ -170,10 +187,11 @@ impl SessionGroup {
         let reader = self.session_reader()?;
         authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
         let session_id = SessionId::new(&access.target_session_id);
-        reader
-            .session_read_model_active_or_recycled(&session_id)
-            .await
-            .map_err(storage_read_error)
+        storage_call(
+            operation,
+            reader.session_read_model_active_or_recycled(&session_id),
+        )
+        .await
     }
 
     pub(super) async fn history_transcript(
@@ -229,10 +247,11 @@ impl SessionGroup {
             .ok_or_else(|| backend_unavailable("session event reader not configured"))?;
         authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
         let session_id = SessionId::new(access.target_session_id);
-        let events = reader
-            .replay_events_active_or_recycled(&session_id)
-            .await
-            .map_err(storage_read_error)?;
+        let events = storage_call(
+            operation,
+            reader.replay_events_active_or_recycled(&session_id),
+        )
+        .await?;
         let mut total_tokens = 0u64;
         let mut saw_usage = false;
         let mut model_context_window = None;
@@ -361,18 +380,7 @@ fn extension_visible_message(message: &astrcode_core::llm::LlmMessage) -> bool {
 
 fn host_session_event(stored: StoredEvent) -> Result<HostSessionEvent, ErrorPayload> {
     let StoredEvent { seq, event, .. } = stored;
-    let timestamp = serde_json::to_value(event.timestamp).map_err(|error| {
-        ErrorPayload::new(
-            WireErrorCode::SerializationFailed,
-            format!("failed to serialize session event timestamp: {error}"),
-        )
-    })?;
-    let timestamp = timestamp.as_str().map(str::to_owned).ok_or_else(|| {
-        ErrorPayload::new(
-            WireErrorCode::SerializationFailed,
-            "session event timestamp did not serialize as a string",
-        )
-    })?;
+    let timestamp = format_rfc3339(event.timestamp);
     let payload = serde_json::to_value(event.payload).map_err(|error| {
         ErrorPayload::new(
             WireErrorCode::SerializationFailed,

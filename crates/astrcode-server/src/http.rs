@@ -23,6 +23,7 @@ mod routes;
 mod server;
 mod stream;
 
+pub(crate) use conversation_timeline::ConversationTimelineReader;
 pub use daemon::{
     DEFAULT_DAEMON_IDLE_GRACE, DEFAULT_DAEMON_STARTUP_GRACE, DaemonCoordinator,
     DaemonLifecycleMode, DaemonServerOptions,

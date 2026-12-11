@@ -56,9 +56,24 @@ interface ArgTrigger {
   argument: string
 }
 
-function resizeTextarea(textarea: HTMLTextAreaElement): void {
+// Must stay in sync with textarea `max-h-44` (hero) / `max-h-60` (docked).
+const HERO_TEXTAREA_MAX_HEIGHT_PX = 176
+const DOCKED_TEXTAREA_MAX_HEIGHT_PX = 240
+
+const IGNORED_CURSOR_ACTIVITY_KEYS = new Set([
+  'Escape',
+  'ArrowUp',
+  'ArrowDown',
+  'Enter',
+  'Tab',
+])
+
+function resizeTextarea(
+  textarea: HTMLTextAreaElement,
+  maxHeightPx: number
+): void {
   textarea.style.height = 'auto'
-  textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
+  textarea.style.height = `${Math.min(textarea.scrollHeight, maxHeightPx)}px`
 }
 
 function findLineTokenTrigger(
@@ -202,6 +217,9 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const isHero = presentation === 'hero'
+  const textareaMaxHeight = isHero
+    ? HERO_TEXTAREA_MAX_HEIGHT_PX
+    : DOCKED_TEXTAREA_MAX_HEIGHT_PX
   const isCompacting = phase === 'compacting'
   const isBusy = isExecutionPhase(phase)
   const canSubmit = !!activeSessionId && !isCompacting
@@ -212,6 +230,8 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       : '注入当前 turn'
     : '发送消息'
 
+  // 防止快速连按 Enter / 双击发送产生重复提交
+  const submittingRef = useRef(false)
   // Abort 防抖：防止快速多次点击
   const abortDebounceRef = useRef<number | null>(null)
   const abortInProgressRef = useRef(false)
@@ -282,6 +302,12 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   }, [activeSessionId])
 
   useEffect(() => {
+    const textarea = textareaRef.current
+    if (!textarea || !textarea.value) return
+    resizeTextarea(textarea, textareaMaxHeight)
+  }, [textareaMaxHeight])
+
+  useEffect(() => {
     return () => {
       revokeAttachmentPreviews(attachmentsRef.current)
       if (abortDebounceRef.current !== null) {
@@ -327,11 +353,11 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         if (!textarea) return
         textarea.focus()
         textarea.setSelectionRange(nextCursor, nextCursor)
-        resizeTextarea(textarea)
+        resizeTextarea(textarea, textareaMaxHeight)
         afterInsert?.(nextValue, nextCursor)
       })
     },
-    [value]
+    [textareaMaxHeight, value]
   )
 
   const handleMentionSelect = useCallback(
@@ -435,6 +461,14 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       const mention = findLineTokenTrigger(currentValue, cursorPos, '@')
       if (mention) {
         if (argTrigger) closeArgTrigger()
+        if (
+          mentionTrigger &&
+          mention.triggerStart === mentionTrigger.triggerStart &&
+          mention.triggerEnd === mentionTrigger.triggerEnd &&
+          mention.query === mentionTrigger.query
+        ) {
+          return
+        }
         setMentionTrigger(mention)
         return
       }
@@ -491,10 +525,10 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       setValue(nextValue)
       const textarea = textareaRef.current
       if (!textarea) return
-      resizeTextarea(textarea)
+      resizeTextarea(textarea, textareaMaxHeight)
       updateSlashTrigger(nextValue, textarea.selectionStart)
     },
-    [updateSlashTrigger]
+    [textareaMaxHeight, updateSlashTrigger]
   )
 
   const handleCursorActivity = useCallback(() => {
@@ -502,6 +536,14 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     if (!textarea) return
     updateSlashTrigger(value, textarea.selectionStart)
   }, [updateSlashTrigger, value])
+
+  const handleKeyUp = useCallback(
+    (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (IGNORED_CURSOR_ACTIVITY_KEYS.has(event.key)) return
+      handleCursorActivity()
+    },
+    [handleCursorActivity]
+  )
 
   const addAttachments = useCallback((incoming: PromptAttachment[]) => {
     if (incoming.length === 0) return
@@ -614,30 +656,43 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   )
 
   const submit = useCallback(async () => {
+    if (submittingRef.current) return
     const trimmed = value.trim()
+    const submitSessionId = activeSessionId
+    const submittedAttachments = attachments
     if (
-      (!trimmed && attachments.length === 0) ||
-      !activeSessionId ||
+      (!trimmed && submittedAttachments.length === 0) ||
+      !submitSessionId ||
       !canSubmit
     ) {
       return
     }
+    submittingRef.current = true
     closeSlashTrigger()
     closeArgTrigger()
     closeMentionTrigger()
-    const delivery = await submitPrompt(trimmed, attachments)
-    if (!delivery) return
-    const submittedIds = new Set(attachments.map((attachment) => attachment.id))
-    setAttachments((current) =>
-      current.filter((attachment) => !submittedIds.has(attachment.id))
-    )
-    if (delivery !== 'queued') {
-      revokeAttachmentPreviews(attachments)
-    }
-    setAttachmentNotice(null)
-    setValue((current) => (current.trim() === trimmed ? '' : current))
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
+    try {
+      const delivery = await submitPrompt(trimmed, submittedAttachments)
+      if (!delivery) return
+      if (delivery !== 'queued') {
+        revokeAttachmentPreviews(submittedAttachments)
+      }
+      if (useAppStore.getState().activeSessionId !== submitSessionId) {
+        return
+      }
+      const submittedIds = new Set(
+        submittedAttachments.map((attachment) => attachment.id)
+      )
+      setAttachments((current) =>
+        current.filter((attachment) => !submittedIds.has(attachment.id))
+      )
+      setAttachmentNotice(null)
+      setValue((current) => (current.trim() === trimmed ? '' : current))
+      if (textareaRef.current) {
+        textareaRef.current.style.height = 'auto'
+      }
+    } finally {
+      submittingRef.current = false
     }
   }, [
     value,
@@ -758,6 +813,9 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         ? '请求批准'
         : '权限模式'
   const retryStatus = control?.retryStatus
+  const isCompletionOpen = Boolean(
+    activeSessionId && (slashTriggerVisible || argTrigger || mentionTrigger)
+  )
 
   return (
     <div
@@ -797,7 +855,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
               const textarea = textareaRef.current
               if (!textarea) return
               textarea.focus()
-              resizeTextarea(textarea)
+              resizeTextarea(textarea, textareaMaxHeight)
             })
           }}
         />
@@ -849,10 +907,14 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                 }
                 value={value}
                 rows={1}
+                role="combobox"
+                aria-haspopup="listbox"
+                aria-autocomplete="list"
+                aria-expanded={isCompletionOpen}
                 onChange={handleInput}
                 onClick={handleCursorActivity}
                 onKeyDown={handleKeyDown}
-                onKeyUp={handleCursorActivity}
+                onKeyUp={handleKeyUp}
                 onCompositionStart={() => setIsComposing(true)}
                 onCompositionEnd={() => setIsComposing(false)}
                 onPaste={handlePaste}

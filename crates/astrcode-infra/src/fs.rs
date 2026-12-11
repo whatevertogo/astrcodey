@@ -21,7 +21,7 @@ pub fn write_file_atomic_bytes_with_mode(
     let parent_created = !parent.exists();
     std::fs::create_dir_all(parent)?;
     if parent_created {
-        sync_directory(parent.parent().filter(|p| !p.as_os_str().is_empty()))?;
+        sync_directory(parent.parent())?;
     }
     let (mut temporary, temporary_path) = create_atomic_write_file(parent, unix_mode)?;
     let write_result = temporary
@@ -42,7 +42,12 @@ pub fn write_file_atomic_bytes_with_mode(
 
 #[cfg(unix)]
 pub fn sync_directory(directory: Option<&Path>) -> io::Result<()> {
-    if let Some(directory) = directory.filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(directory) = directory {
+        let directory = if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        };
         File::open(directory)?.sync_all()?;
     }
     Ok(())
@@ -82,7 +87,8 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
 
-    for attempt in 0..MAX_ATTEMPTS {
+    let mut attempt = 0usize;
+    loop {
         // SAFETY: both paths are owned, NUL-terminated UTF-16 buffers that remain alive for the
         // call.
         let replaced = unsafe {
@@ -98,15 +104,13 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         let error = io::Error::last_os_error();
         let retryable = error.kind() == io::ErrorKind::PermissionDenied
             || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION);
-        if attempt + 1 < MAX_ATTEMPTS && retryable {
-            std::thread::sleep(std::time::Duration::from_millis(
-                (attempt as u64 + 1).min(10),
-            ));
+        attempt += 1;
+        if attempt < MAX_ATTEMPTS && retryable {
+            std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(10)));
             continue;
         }
         return Err(error);
     }
-    unreachable!("loop always returns on the final attempt")
 }
 
 static NEXT_ATOMIC_WRITE_ID: AtomicU64 = AtomicU64::new(0);
@@ -135,4 +139,68 @@ fn create_atomic_write_file(parent: &Path, unix_mode: Option<u32>) -> io::Result
         io::ErrorKind::AlreadyExists,
         "failed to allocate a unique atomic-write temporary file",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_creates_file_and_nested_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a").join("b").join("data.bin");
+
+        write_file_atomic_bytes_with_mode(&target, b"hello", Some(0o600)).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn atomic_write_overwrites_existing_file_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+
+        write_file_atomic_bytes_with_mode(&target, b"initial-content", None).unwrap();
+        write_file_atomic_bytes_with_mode(&target, b"new", None).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("state.json")]);
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_when_replace_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Attempting to atomically replace an existing directory fails on rename/MoveFileExW.
+        let target_dir = dir.path().join("existing-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+
+        let err = write_file_atomic_bytes_with_mode(&target_dir, b"payload", None).unwrap_err();
+        assert!(err.raw_os_error().is_some() || err.kind() != io::ErrorKind::Other);
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("existing-dir")]);
+    }
+
+    #[test]
+    fn sync_directory_accepts_none_and_empty_path() {
+        sync_directory(None).unwrap();
+        sync_directory(Some(Path::new(""))).unwrap();
+    }
 }

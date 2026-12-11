@@ -10,6 +10,7 @@ interface DropdownProps {
   className?: string
   align?: 'left' | 'right'
   label?: string
+  closeOnEscape?: boolean
 }
 
 export function Dropdown({
@@ -20,10 +21,11 @@ export function Dropdown({
   className,
   align = 'right',
   label,
+  closeOnEscape = true,
 }: DropdownProps) {
   const menuRef = useRef<HTMLDivElement>(null)
 
-  useDismissOnOutsideClick(menuRef, open, onClose, { closeOnEscape: false })
+  useDismissOnOutsideClick(menuRef, open, onClose, { closeOnEscape })
 
   return (
     <div ref={menuRef} className="relative shrink-0">

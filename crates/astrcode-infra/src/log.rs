@@ -45,6 +45,39 @@ const LOG_FILE_PREFIX: &str = "astrcode-";
 const LOG_FILE_EXTENSION: &str = "log";
 const LATEST_LOG_PATH_FILE: &str = "latest.logpath";
 const DEFAULT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const DEFAULT_FILE_FILTER: &str = concat!(
+    "info",
+    ",astrcode=debug",
+    ",astrcode_infra=debug",
+    ",astrcode_core=debug",
+    ",astrcode_ai=debug",
+    ",astrcode_storage=debug",
+    ",astrcode_session_projection=debug",
+    ",astrcode_context=debug",
+    ",astrcode_session=debug",
+    ",astrcode_extensions=debug",
+    ",astrcode_extension_sdk=debug",
+    ",astrcode_extension_worker=debug",
+    ",astrcode_s5r_runtime=debug",
+    ",astrcode_builtin_extensions=debug",
+    ",astrcode_extension_ask_user=debug",
+    ",astrcode_extension_future_tasks=debug",
+    ",astrcode_extension_coding=debug",
+    ",astrcode_extension_lsp=debug",
+    ",astrcode_extension_mcp=debug",
+    ",astrcode_extension_memory=debug",
+    ",astrcode_extension_mode=debug",
+    ",astrcode_extension_channels=debug",
+    ",astrcode_extension_web_tools=debug",
+    ",astrcode_bundled_extensions=debug",
+    ",astrcode_runtime=debug",
+    ",astrcode_protocol=debug",
+    ",astrcode_server=debug",
+    ",astrcode_http_server=debug",
+    ",astrcode_cli=debug",
+    ",astrcode_eval=debug",
+    ",astrcode_desktop=debug",
+);
 
 /// Default log directory: `~/.astrcode/logs/`.
 fn default_log_dir() -> PathBuf {
@@ -72,7 +105,7 @@ impl Default for LogOptions {
         Self {
             log_dir: default_log_dir(),
             stderr_filter: "info".into(),
-            file_filter: "info,astrcode=debug".into(),
+            file_filter: DEFAULT_FILE_FILTER.into(),
             file_enabled: true,
             stderr_enabled: true,
         }
@@ -124,9 +157,8 @@ pub fn init_with(opts: LogOptions) -> tracing_appender::non_blocking::WorkerGuar
 
         let file_filter = std::env::var("ASTRCODE_LOG_FILE").unwrap_or(opts.file_filter);
 
-        let log_path = next_log_path(&opts.log_dir);
-        let log_file = match open_log_file(&log_path) {
-            Ok(f) => f,
+        let (log_path, log_file) = match open_next_log_file(&opts.log_dir) {
+            Ok(pair) => pair,
             Err(e) => {
                 subscriber.init();
                 tracing::error!("failed to create log file: {e}");
@@ -155,19 +187,35 @@ pub fn init_with(opts: LogOptions) -> tracing_appender::non_blocking::WorkerGuar
     }
 }
 
-fn next_log_path(log_dir: &Path) -> PathBuf {
+fn open_next_log_file(log_dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let now = ZonedDateTime::now();
     let timestamp = now.strftime("%Y%m%d-%H%M%S");
     let stem = format!("{LOG_FILE_PREFIX}{timestamp}-{}", std::process::id());
-    let mut path = log_dir.join(format!("{stem}.{LOG_FILE_EXTENSION}"));
-    let mut suffix = 1;
+    open_next_log_file_with_stem(log_dir, &stem)
+}
 
-    while path.exists() {
-        path = log_dir.join(format!("{stem}-{suffix}.{LOG_FILE_EXTENSION}"));
-        suffix += 1;
+fn open_next_log_file_with_stem(
+    log_dir: &Path,
+    stem: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    const MAX_ATTEMPTS: u32 = 10_000;
+    for suffix in 0..MAX_ATTEMPTS {
+        let file_name = if suffix == 0 {
+            format!("{stem}.{LOG_FILE_EXTENSION}")
+        } else {
+            format!("{stem}-{suffix}.{LOG_FILE_EXTENSION}")
+        };
+        let path = log_dir.join(file_name);
+        match open_log_file(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
-
-    path
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("failed to allocate a unique log file for stem '{stem}'"),
+    ))
 }
 
 fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -185,7 +233,10 @@ fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 fn remember_latest_log(log_dir: &Path, log_path: &Path) {
     let pointer = log_dir.join(LATEST_LOG_PATH_FILE);
-    if let Err(error) = fs::write(&pointer, log_path.display().to_string()) {
+    let content = log_path.display().to_string();
+    if let Err(error) =
+        crate::fs::write_file_atomic_bytes_with_mode(&pointer, content.as_bytes(), Some(0o600))
+    {
         tracing::warn!(
             path = %pointer.display(),
             "failed to update latest log pointer: {error}"
@@ -276,21 +327,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_log_path_does_not_reuse_existing_file() {
+    fn open_next_log_file_does_not_reuse_existing_file() {
         let dir = tempfile::tempdir().unwrap();
+        let stem = "astrcode-20260504-120000-42";
 
-        let first = next_log_path(dir.path());
-        File::create(&first).unwrap();
-        let second = next_log_path(dir.path());
+        let (first, _file1) = open_next_log_file_with_stem(dir.path(), stem).unwrap();
+        let (second, _file2) = open_next_log_file_with_stem(dir.path(), stem).unwrap();
+        let (third, _file3) = open_next_log_file_with_stem(dir.path(), stem).unwrap();
 
-        assert_ne!(first, second);
-        assert!(
-            second
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with("-1.log")
-        );
+        assert_eq!(first, dir.path().join(format!("{stem}.log")));
+        assert_eq!(second, dir.path().join(format!("{stem}-1.log")));
+        assert_eq!(third, dir.path().join(format!("{stem}-2.log")));
+    }
+
+    #[test]
+    fn default_file_filter_enables_debug_for_workspace_crates() {
+        let opts = LogOptions::default();
+        assert!(EnvFilter::try_new(&opts.file_filter).is_ok());
+        for target in [
+            "astrcode=debug",
+            "astrcode_infra=debug",
+            "astrcode_core=debug",
+            "astrcode_ai=debug",
+            "astrcode_storage=debug",
+            "astrcode_session=debug",
+            "astrcode_extensions=debug",
+            "astrcode_runtime=debug",
+            "astrcode_server=debug",
+            "astrcode_cli=debug",
+        ] {
+            assert!(
+                opts.file_filter.contains(target),
+                "default file_filter missing {target}"
+            );
+        }
     }
 
     #[test]

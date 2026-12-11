@@ -120,13 +120,14 @@ async fn read_state(
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<HostSessionStateReadOutput, ErrorPayload> {
+    let extension_id = ctx.require_extension_id()?;
     validate_session_state_key(&request.key)
         .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
     let base = ctx
         .session_store_dir
         .as_ref()
         .ok_or_else(|| backend_unavailable("session_store_dir missing"))?;
-    let path = extension_data_dir(base, &ctx.extension_id).join(request.key);
+    let path = extension_data_dir(base, extension_id).join(request.key);
     let content = read_gated_bounded_bytes(
         &path,
         HOST_SESSION_STATE_VALUE_MAX_BYTES,
@@ -144,6 +145,7 @@ async fn write_state(
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<Acknowledgement, ErrorPayload> {
+    let extension_id = ctx.require_extension_id()?;
     validate_session_state_key(&request.key)
         .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
     if request.content.len() > HOST_SESSION_STATE_VALUE_MAX_BYTES {
@@ -158,7 +160,7 @@ async fn write_state(
         .session_store_dir
         .as_ref()
         .ok_or_else(|| backend_unavailable("session_store_dir missing"))?;
-    let path = extension_data_dir(base, &ctx.extension_id).join(request.key);
+    let path = extension_data_dir(base, extension_id).join(request.key);
     write_gated_atomic(
         &path,
         request.content,
@@ -174,12 +176,13 @@ async fn emit_event(
     request: HostEventEmitRequest,
     ctx: &InvokeContext,
 ) -> Result<HostEventEmitOutput, ErrorPayload> {
+    let extension_id = ctx.require_extension_id()?;
     let event_tx = ctx
         .event_tx
         .as_ref()
         .ok_or_else(|| backend_unavailable("event_tx not configured in context"))?;
     let receipt = emit_for_sink_confirmed(
-        &ctx.extension_id,
+        extension_id,
         &ctx.event_declarations,
         event_tx,
         &request.event_type,

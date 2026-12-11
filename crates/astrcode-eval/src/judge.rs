@@ -1,4 +1,4 @@
-//! Judge 判定系统 — trait 定义与内置 judges。
+//! Judge 判定系统 — 内置 judges 与判定结果。
 
 use std::{
     path::{Path, PathBuf},
@@ -22,12 +22,16 @@ pub struct JudgeContext<'a> {
 pub enum Verdict {
     Pass,
     Fail { reason: String },
-    Partial { score: f64, reason: String },
+    Skipped { reason: String },
 }
 
 impl Verdict {
     pub fn is_pass(&self) -> bool {
-        matches!(self, Self::Pass)
+        matches!(self, Self::Pass | Self::Skipped { .. })
+    }
+
+    pub fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
     }
 }
 
@@ -221,10 +225,9 @@ fn evaluate_metric_threshold(
 /// - "no_tool <name>"
 /// - "tool_count <name> <= N"
 fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
-    // 远端 server 或未读取到本机事件日志时 metrics 保持默认值，此时跳过判定以免误判。
+    // 远端 server 或未读取到本机事件日志时 metrics 保持默认值，此时显式标记为跳过以免误判失败。
     if metrics.total_turns == 0 && metrics.errors == 0 && metrics.tool_calls.is_empty() {
-        return Verdict::Partial {
-            score: 0.0,
+        return Verdict::Skipped {
             reason: format!(
                 "event_log judge skipped: metrics not populated (condition: {condition})"
             ),
@@ -432,6 +435,17 @@ mod tests {
         assert!(matches!(
             evaluate_event_log("errors ~= 1", &metrics),
             Verdict::Fail { reason } if reason.contains("unknown operator: ~=")
+        ));
+    }
+
+    #[test]
+    fn event_log_judge_returns_skipped_that_passes_when_metrics_are_unpopulated() {
+        let verdict = evaluate_event_log("errors == 0", &Metrics::default());
+        assert!(verdict.is_pass());
+        assert!(verdict.is_skipped());
+        assert!(matches!(
+            verdict,
+            Verdict::Skipped { ref reason } if reason.contains("metrics not populated")
         ));
     }
 

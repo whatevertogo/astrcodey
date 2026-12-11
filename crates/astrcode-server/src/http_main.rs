@@ -2,7 +2,7 @@
 
 #![windows_subsystem = "windows"]
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::transport::{TransportFeature, TransportProfile};
 use astrcode_server::http::{
@@ -100,13 +100,13 @@ fn parse_args() -> Result<HttpMainArgs, String> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let _guard = astrcode_infra::log::init();
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
             tracing::error!("{error}");
-            std::process::exit(2);
+            return ExitCode::from(2);
         },
     };
     tracing::info!(
@@ -126,7 +126,7 @@ async fn main() {
         Ok(runtime) => astrcode_server::bootstrap::ServerApp::new(Arc::new(runtime)),
         Err(error) => {
             tracing::error!("Bootstrap failed: {error}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         },
     };
 
@@ -150,12 +150,14 @@ async fn main() {
                     runtime_dir = %runtime_dir.display(),
                     "another AstrCode daemon already owns this runtime scope; exiting cleanly"
                 );
-                return;
+                return ExitCode::SUCCESS;
             },
             other => {
                 tracing::error!("HTTP server failed: {other}");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             },
         }
     }
+
+    ExitCode::SUCCESS
 }

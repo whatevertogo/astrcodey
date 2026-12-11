@@ -6,6 +6,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use astrcode_extension_sdk::{
@@ -15,9 +16,15 @@ use astrcode_extension_sdk::{
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::{config::MemoryConfig, consolidation, engine::MemoryEngine};
+use crate::{
+    config::MemoryConfig, consolidation, db::MemoryDb, embedding::EmbeddingBackend,
+    engine::MemoryEngine, memory_index::MultiNamespaceIndexCache,
+};
 
 const MAX_CONCURRENT_CONSOLIDATIONS: usize = 2;
+const MAX_BACKFILL_CONSECUTIVE_FAILURES: u32 = 5;
+const BACKFILL_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub(crate) enum ConsolidationJob {
@@ -160,7 +167,8 @@ impl MemoryWorkers {
         let generation_cancel = tasks.cancellation();
 
         tasks.spawn("memory-potion-download", async move {
-            let result = tokio::select! {
+            // Phase 1: async HTTP download (instantly cancellable).
+            let raw_files_res = tokio::select! {
                 biased;
                 () = generation_cancel.cancelled() => {
                     control.cancel();
@@ -169,7 +177,7 @@ impl MemoryWorkers {
                 () = control.cancelled() => {
                     Err(crate::embedding::EmbeddingError::Unavailable("download cancelled".into()))
                 }
-                res = crate::embedding::download_and_build_potion_assets_with_progress(
+                res = crate::embedding::download_potion_raw_files(
                     &base_url,
                     &target_dir,
                     &hub,
@@ -177,9 +185,62 @@ impl MemoryWorkers {
                 ) => res,
             };
 
+            // Phase 2: release active backend before Windows file rename, build caches in
+            // `spawn_blocking`, and always await the blocking builder to completion on cancel
+            // so `DELETE /embedding/local` never races with an active writer thread.
+            let result = match raw_files_res {
+                Ok((raw_tok, raw_sf)) => {
+                    hub.set_download_state(crate::embedding::LocalModelDownloadState {
+                        status: "building_caches".to_owned(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: Some(95),
+                        message: "正在流式 int8 量化权重并编译 CSR Radix Trie 分词缓存...".to_owned(),
+                    });
+                    hub.release_active_backend();
+                    let target_dir_build = target_dir.clone();
+                    let ctrl_build = Arc::clone(&control);
+                    let mut build_handle = tokio::task::spawn_blocking(move || {
+                        crate::embedding::build_potion_caches_sync(
+                            &raw_tok,
+                            &raw_sf,
+                            &target_dir_build,
+                            &ctrl_build,
+                        )
+                    });
+                    let join_res = tokio::select! {
+                        biased;
+                        res = &mut build_handle => res,
+                        () = generation_cancel.cancelled() => {
+                            control.cancel();
+                            build_handle.await
+                        }
+                        () = control.cancelled() => {
+                            build_handle.await
+                        }
+                    };
+                    match join_res {
+                        Ok(res) => res,
+                        Err(join_err) => {
+                            Err(crate::embedding::EmbeddingError::InvalidAsset(join_err.to_string()))
+                        },
+                    }
+                },
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(target_dir.join("tokenizer.part")).await;
+                    let _ = tokio::fs::remove_file(target_dir.join("model.part")).await;
+                    Err(err)
+                },
+            };
+
             match result {
                 Ok((weights, tok)) => {
-                    engine.reconfigure_embeddings();
+                    let _ = engine
+                        .run_blocking(|eng| {
+                            eng.reconfigure_embeddings();
+                            Ok(())
+                        })
+                        .await;
                     hub.set_download_state(crate::embedding::LocalModelDownloadState {
                         status: "completed".to_owned(),
                         downloaded_bytes: 0,
@@ -242,8 +303,13 @@ async fn run_consolidation_worker(
             job = queue.next() => job,
         };
 
-        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-            break;
+        let permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break,
+            res = Arc::clone(&sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
         };
         let cfg = config.read().clone();
         let eng = Arc::clone(&engine);
@@ -286,6 +352,190 @@ async fn run_consolidation_worker(
     }
 }
 
+struct BackfillFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for BackfillFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillPassOutcome {
+    Completed,
+    Cancelled,
+    HaltedAfterErrors { failures: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BackfillBackoff {
+    initial: Duration,
+    max: Duration,
+}
+
+fn compute_backfill_backoff(consecutive_failures: u32, backoff: BackfillBackoff) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(8);
+    let factor = 1_u32 << shift;
+    backoff.initial.saturating_mul(factor).min(backoff.max)
+}
+
+async fn run_vector_backfill_pass<F, Fut>(
+    db: &Arc<MemoryDb>,
+    index_cache: &Arc<MultiNamespaceIndexCache>,
+    backend: &dyn EmbeddingBackend,
+    mut is_cancelled: impl FnMut() -> bool,
+    wait_cancel: F,
+    backoff: BackfillBackoff,
+) -> BackfillPassOutcome
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let model_id = backend.model_id().to_owned();
+    let mut consecutive_failures: u32 = 0;
+
+    loop {
+        if is_cancelled() {
+            return BackfillPassOutcome::Cancelled;
+        }
+        let db_clone = Arc::clone(db);
+        let mid = model_id.clone();
+        let batch_res =
+            tokio::task::spawn_blocking(move || db_clone.records_missing_vectors(&mid, 24)).await;
+        let batch = match batch_res {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => {
+                consecutive_failures += 1;
+                tracing::warn!(
+                    %error,
+                    model_id = %model_id,
+                    consecutive_failures,
+                    "memory vector backfill failed to query pending records"
+                );
+                if consecutive_failures >= MAX_BACKFILL_CONSECUTIVE_FAILURES {
+                    return BackfillPassOutcome::HaltedAfterErrors {
+                        failures: consecutive_failures,
+                    };
+                }
+                let delay = compute_backfill_backoff(consecutive_failures, backoff);
+                tokio::select! {
+                    biased;
+                    () = wait_cancel() => return BackfillPassOutcome::Cancelled,
+                    () = tokio::time::sleep(delay) => continue,
+                }
+            },
+            Err(join_err) => {
+                tracing::warn!(%join_err, "memory vector backfill query task panicked/aborted");
+                return BackfillPassOutcome::HaltedAfterErrors {
+                    failures: consecutive_failures + 1,
+                };
+            },
+        };
+
+        if batch.is_empty() {
+            return BackfillPassOutcome::Completed;
+        }
+
+        let texts: Vec<String> = batch.iter().map(|(_, _, c)| c.clone()).collect();
+        let vectors = match backend.embed_passages(&texts).await {
+            Ok(v) if v.len() == batch.len() => v,
+            Ok(v) => {
+                consecutive_failures += 1;
+                tracing::warn!(
+                    expected = batch.len(),
+                    got = v.len(),
+                    model_id = %model_id,
+                    consecutive_failures,
+                    "memory vector backfill returned mismatched embedding count"
+                );
+                if consecutive_failures >= MAX_BACKFILL_CONSECUTIVE_FAILURES {
+                    return BackfillPassOutcome::HaltedAfterErrors {
+                        failures: consecutive_failures,
+                    };
+                }
+                let delay = compute_backfill_backoff(consecutive_failures, backoff);
+                tokio::select! {
+                    biased;
+                    () = wait_cancel() => return BackfillPassOutcome::Cancelled,
+                    () = tokio::time::sleep(delay) => continue,
+                }
+            },
+            Err(error) => {
+                consecutive_failures += 1;
+                tracing::warn!(
+                    %error,
+                    model_id = %model_id,
+                    consecutive_failures,
+                    "memory vector backfill embedding request failed"
+                );
+                if consecutive_failures >= MAX_BACKFILL_CONSECUTIVE_FAILURES {
+                    return BackfillPassOutcome::HaltedAfterErrors {
+                        failures: consecutive_failures,
+                    };
+                }
+                let delay = compute_backfill_backoff(consecutive_failures, backoff);
+                tokio::select! {
+                    biased;
+                    () = wait_cancel() => return BackfillPassOutcome::Cancelled,
+                    () = tokio::time::sleep(delay) => continue,
+                }
+            },
+        };
+
+        let db_write = Arc::clone(db);
+        let mid_write = model_id.clone();
+        let namespaces: std::collections::HashSet<String> =
+            batch.iter().map(|(_, ns, _)| ns.clone()).collect();
+        let pairs: Vec<(String, Vec<f32>)> = batch
+            .into_iter()
+            .zip(vectors)
+            .map(|((id, _, _), vec)| (id, vec))
+            .collect();
+        let write_res = tokio::task::spawn_blocking(move || -> crate::db::DbResult<()> {
+            for (id, vec) in pairs {
+                db_write.upsert_vector(&id, &mid_write, &vec)?;
+            }
+            Ok(())
+        })
+        .await;
+
+        match write_res {
+            Ok(Ok(())) => {
+                consecutive_failures = 0;
+                for ns in namespaces {
+                    index_cache.invalidate(&ns);
+                }
+            },
+            Ok(Err(error)) => {
+                consecutive_failures += 1;
+                tracing::warn!(
+                    %error,
+                    model_id = %model_id,
+                    consecutive_failures,
+                    "memory vector backfill DB write failed; backing off"
+                );
+                if consecutive_failures >= MAX_BACKFILL_CONSECUTIVE_FAILURES {
+                    return BackfillPassOutcome::HaltedAfterErrors {
+                        failures: consecutive_failures,
+                    };
+                }
+                let delay = compute_backfill_backoff(consecutive_failures, backoff);
+                tokio::select! {
+                    biased;
+                    () = wait_cancel() => return BackfillPassOutcome::Cancelled,
+                    () = tokio::time::sleep(delay) => continue,
+                }
+            },
+            Err(join_err) => {
+                tracing::warn!(%join_err, "memory vector backfill DB write task aborted");
+                return BackfillPassOutcome::HaltedAfterErrors {
+                    failures: consecutive_failures + 1,
+                };
+            },
+        }
+    }
+}
+
 async fn run_vector_backfill_worker(
     tasks: ExtensionTasks,
     notify: Arc<Notify>,
@@ -311,53 +561,149 @@ async fn run_vector_backfill_worker(
         let Ok(db) = engine.db() else {
             continue;
         };
-        let model_id = backend.model_id().to_owned();
         engine.backfill_flag().store(true, Ordering::Relaxed);
+        let _flag_guard = BackfillFlagGuard(Arc::clone(engine.backfill_flag()));
 
-        loop {
-            if cancellation.is_cancelled() {
-                break;
-            }
-            let db_clone = Arc::clone(&db);
-            let mid = model_id.clone();
-            let batch =
-                tokio::task::spawn_blocking(move || db_clone.records_missing_vectors(&mid, 24))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
-            if batch.is_empty() {
-                break;
-            }
-            let texts: Vec<String> = batch.iter().map(|(_, _, c)| c.clone()).collect();
-            let vectors = match backend.embed_passages(&texts).await {
-                Ok(v) if v.len() == batch.len() => v,
-                Ok(_) => break,
-                Err(error) => {
-                    tracing::warn!(%error, model_id = %model_id, "memory vector backfill batch failed");
-                    break;
-                },
-            };
-            let db_write = Arc::clone(&db);
-            let mid_write = model_id.clone();
-            let namespaces: std::collections::HashSet<String> =
-                batch.iter().map(|(_, ns, _)| ns.clone()).collect();
-            let pairs: Vec<(String, Vec<f32>)> = batch
-                .into_iter()
-                .zip(vectors)
-                .map(|((id, _, _), vec)| (id, vec))
-                .collect();
-            let _ = tokio::task::spawn_blocking(move || {
-                for (id, vec) in pairs {
-                    let _ = db_write.upsert_vector(&id, &mid_write, &vec);
-                }
-            })
-            .await;
-            for ns in namespaces {
-                engine.index_cache().invalidate(&ns);
-            }
+        let outcome = run_vector_backfill_pass(
+            &db,
+            engine.index_cache(),
+            backend.as_ref(),
+            || cancellation.is_cancelled(),
+            || cancellation.cancelled(),
+            BackfillBackoff {
+                initial: BACKFILL_INITIAL_BACKOFF,
+                max: BACKFILL_MAX_BACKOFF,
+            },
+        )
+        .await;
+        if let BackfillPassOutcome::HaltedAfterErrors { failures } = outcome {
+            tracing::warn!(
+                failures,
+                model_id = %backend.model_id(),
+                "memory vector backfill paused after repeated failures until next reindex/write"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        embedding::{BoxFuture, EmbeddingError},
+        model::{MemoryDomain, MemoryKind, MemorySource, OWNER_NAMESPACE, UpsertMemoryInput},
+    };
+
+    struct AlwaysFailingBackend {
+        calls: AtomicU32,
+    }
+
+    impl EmbeddingBackend for AlwaysFailingBackend {
+        fn model_id(&self) -> &str {
+            "failing-provider"
         }
 
-        engine.backfill_flag().store(false, Ordering::Relaxed);
+        fn kind(&self) -> &'static str {
+            "api"
+        }
+
+        fn dims(&self) -> usize {
+            4
+        }
+
+        fn embed_query<'a>(
+            &'a self,
+            _text: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<f32>, EmbeddingError>> {
+            Box::pin(async { Err(EmbeddingError::Http("HTTP 503".into())) })
+        }
+
+        fn embed_passages<'a>(
+            &'a self,
+            _texts: &'a [String],
+        ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(EmbeddingError::Http("HTTP 503".into())) })
+        }
+    }
+
+    #[test]
+    fn backfill_backoff_grows_exponentially_and_caps_at_max() {
+        let backoff = BackfillBackoff {
+            initial: BACKFILL_INITIAL_BACKOFF,
+            max: BACKFILL_MAX_BACKOFF,
+        };
+        assert_eq!(compute_backfill_backoff(1, backoff), Duration::from_secs(2));
+        assert_eq!(compute_backfill_backoff(2, backoff), Duration::from_secs(4));
+        assert_eq!(compute_backfill_backoff(3, backoff), Duration::from_secs(8));
+        assert_eq!(
+            compute_backfill_backoff(4, backoff),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            compute_backfill_backoff(8, backoff),
+            Duration::from_secs(256)
+        );
+        assert_eq!(
+            compute_backfill_backoff(20, backoff),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_pass_backs_off_and_halts_after_consecutive_provider_errors() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(MemoryDb::open(dir.path()).unwrap());
+        db.upsert_memory(UpsertMemoryInput {
+            namespace: OWNER_NAMESPACE.to_owned(),
+            kind: MemoryKind::Semantic,
+            domain: MemoryDomain::General,
+            subject_id: OWNER_NAMESPACE.to_owned(),
+            actor_id: None,
+            memory_key: None,
+            content: "pending embedding record".to_owned(),
+            importance: 6,
+            confidence: 1.0,
+            source: MemorySource::Manual,
+            soft_inferred: false,
+            occurred_at: None,
+            raw_ref: None,
+            replaces: None,
+            entities: Vec::new(),
+            triples: Vec::new(),
+        })
+        .unwrap();
+
+        let cache = Arc::new(MultiNamespaceIndexCache::default());
+        let backend = AlwaysFailingBackend {
+            calls: AtomicU32::new(0),
+        };
+        let outcome = run_vector_backfill_pass(
+            &db,
+            &cache,
+            &backend,
+            || false,
+            std::future::pending::<()>,
+            BackfillBackoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(4),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            BackfillPassOutcome::HaltedAfterErrors {
+                failures: MAX_BACKFILL_CONSECUTIVE_FAILURES,
+            }
+        );
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            MAX_BACKFILL_CONSECUTIVE_FAILURES
+        );
     }
 }

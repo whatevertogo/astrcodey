@@ -1,24 +1,56 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use astrcode_core::types::{SessionId, TurnId};
 use astrcode_session::{TurnError, TurnHandle, TurnShutdownHandle};
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::{ChildCleanup, ChildCompletion, ChildOutcome, ChildSessionCompletionConfig};
 use crate::task_utils::OwnedTaskAdmission;
 
 const AGENT_NOTIFICATION_OUTPUT_MAX_BYTES: usize = 16 * 1024;
+const MAX_COMPLETION_RETRY_ATTEMPTS: u32 = 16;
+const COMPLETION_RETRY_INITIAL_MS: u64 = 50;
+const COMPLETION_RETRY_MAX_EXPONENT: u32 = 8;
+
+pub(super) struct CompletionRetrySlot {
+    guard: Arc<ChildSessionCompletionGuard>,
+}
+
+impl Drop for CompletionRetrySlot {
+    fn drop(&mut self) {
+        self.guard.retry_scheduled.store(false, Ordering::Release);
+    }
+}
+
+pub(super) enum CompletionRetrySchedule {
+    Scheduled {
+        delay: Duration,
+        attempt: u32,
+        slot: CompletionRetrySlot,
+    },
+    AlreadyScheduled,
+    Exhausted {
+        attempts: u32,
+    },
+}
 
 /// 只等待 `TurnHandle` 并记录 outcome；不写父 session 事件。
 pub(super) struct ChildSessionCompletionGuard {
     config: ChildSessionCompletionConfig,
     completion_tx: watch::Sender<Option<ChildCompletion>>,
     completion_rx: watch::Receiver<Option<ChildCompletion>>,
-    shutdown_handle: Option<TurnShutdownHandle>,
+    shutdown_handle: TurnShutdownHandle,
     child_settled: AtomicBool,
     force_recycle: AtomicBool,
     retry_attempt: AtomicU32,
+    retry_scheduled: AtomicBool,
     terminal_tx: Mutex<Option<oneshot::Sender<Result<(), String>>>>,
 }
 
@@ -46,10 +78,11 @@ impl ChildSessionCompletionGuard {
             config,
             completion_tx,
             completion_rx,
-            shutdown_handle: Some(shutdown_handle),
+            shutdown_handle,
             child_settled: AtomicBool::new(false),
             force_recycle: AtomicBool::new(false),
             retry_attempt: AtomicU32::new(0),
+            retry_scheduled: AtomicBool::new(false),
             terminal_tx: Mutex::new(terminal_tx),
         }
     }
@@ -59,6 +92,7 @@ impl ChildSessionCompletionGuard {
         admission: OwnedTaskAdmission,
         handle: TurnHandle,
         completed_tx: mpsc::UnboundedSender<SessionId>,
+        state_changed: Arc<Notify>,
     ) {
         let completion_tx = self.completion_tx.clone();
         let shutdown_handle = self.shutdown_handle.clone();
@@ -84,11 +118,12 @@ impl ChildSessionCompletionGuard {
                 },
                 None => ChildCompletion {
                     outcome: ChildOutcome::Aborted,
-                    finalization: shutdown_handle.and_then(|handle| handle.finalization()),
+                    finalization: shutdown_handle.finalization(),
                 },
             };
             try_set_completion(&completion_tx, completion);
             let _ = completed_tx.send(parent_session_id);
+            state_changed.notify_waiters();
         });
     }
 
@@ -102,17 +137,11 @@ impl ChildSessionCompletionGuard {
         match receiver.wait_for(Option::is_some).await {
             Ok(completion) => completion.clone().unwrap_or(ChildCompletion {
                 outcome: ChildOutcome::Aborted,
-                finalization: self
-                    .shutdown_handle
-                    .as_ref()
-                    .and_then(TurnShutdownHandle::finalization),
+                finalization: self.shutdown_handle.finalization(),
             }),
             Err(_) => ChildCompletion {
                 outcome: ChildOutcome::Aborted,
-                finalization: self
-                    .shutdown_handle
-                    .as_ref()
-                    .and_then(TurnShutdownHandle::finalization),
+                finalization: self.shutdown_handle.finalization(),
             },
         }
     }
@@ -126,9 +155,7 @@ impl ChildSessionCompletionGuard {
     }
 
     pub(super) fn request_shutdown(&self) {
-        if let Some(handle) = &self.shutdown_handle {
-            handle.request_shutdown();
-        }
+        self.shutdown_handle.request_shutdown();
     }
 
     pub(super) fn child_is_settled(&self) -> bool {
@@ -143,9 +170,28 @@ impl ChildSessionCompletionGuard {
         self.force_recycle.store(true, Ordering::Release);
     }
 
-    pub(super) fn retry_delay_ms(&self) -> u64 {
-        let attempt = self.retry_attempt.fetch_add(1, Ordering::AcqRel).min(5);
-        50_u64 << attempt
+    pub(super) fn begin_completion_retry(self: &Arc<Self>) -> CompletionRetrySchedule {
+        if self
+            .retry_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return CompletionRetrySchedule::AlreadyScheduled;
+        }
+        let attempt = self.retry_attempt.fetch_add(1, Ordering::AcqRel);
+        if attempt >= MAX_COMPLETION_RETRY_ATTEMPTS {
+            self.retry_scheduled.store(false, Ordering::Release);
+            return CompletionRetrySchedule::Exhausted { attempts: attempt };
+        }
+        let delay_ms = COMPLETION_RETRY_INITIAL_MS
+            .saturating_mul(1_u64 << attempt.min(COMPLETION_RETRY_MAX_EXPONENT));
+        CompletionRetrySchedule::Scheduled {
+            delay: Duration::from_millis(delay_ms),
+            attempt: attempt + 1,
+            slot: CompletionRetrySlot {
+                guard: Arc::clone(self),
+            },
+        }
     }
 
     pub(super) fn finish_terminal(&self, result: Result<(), String>) {
@@ -160,17 +206,12 @@ impl ChildSessionCompletionGuard {
     }
 
     pub(super) fn force_timeout(&self) {
-        if let Some(handle) = &self.shutdown_handle {
-            handle.force_kill();
-        }
+        self.shutdown_handle.force_kill();
         try_set_completion(
             &self.completion_tx,
             ChildCompletion {
                 outcome: ChildOutcome::TimedOut,
-                finalization: self
-                    .shutdown_handle
-                    .as_ref()
-                    .and_then(TurnShutdownHandle::finalization),
+                finalization: self.shutdown_handle.finalization(),
             },
         );
     }
@@ -383,5 +424,76 @@ mod tests {
         assert!(output.len() <= AGENT_NOTIFICATION_OUTPUT_MAX_BYTES);
         assert!(!output.contains('\u{FFFD}'));
         assert!(text.ends_with(&output));
+    }
+
+    #[tokio::test]
+    async fn completion_retry_is_single_flight_backs_off_and_terminates_at_cap() {
+        let handle = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await })
+            .abort_handle();
+        let (completion_tx, completion_rx) = watch::channel(None);
+        let guard = Arc::new(ChildSessionCompletionGuard {
+            config: ChildSessionCompletionConfig {
+                child_session_id: SessionId::from("child-1"),
+                parent_session_id: SessionId::from("parent-1"),
+                turn_id: TurnId::from("turn-1"),
+                cleanup: ChildCleanup::Keep,
+                notify_on_complete: None,
+                tool_call_id: None,
+            },
+            completion_tx,
+            completion_rx,
+            shutdown_handle: TurnShutdownHandle::new(
+                tokio_util::sync::CancellationToken::new(),
+                handle,
+            ),
+            child_settled: AtomicBool::new(false),
+            force_recycle: AtomicBool::new(false),
+            retry_attempt: AtomicU32::new(0),
+            retry_scheduled: AtomicBool::new(false),
+            terminal_tx: Mutex::new(None),
+        });
+
+        let CompletionRetrySchedule::Scheduled {
+            delay: first_delay,
+            attempt: first_attempt,
+            slot: first_slot,
+        } = guard.begin_completion_retry()
+        else {
+            panic!("first retry must be scheduled");
+        };
+        assert_eq!(first_attempt, 1);
+        assert_eq!(
+            first_delay,
+            Duration::from_millis(COMPLETION_RETRY_INITIAL_MS)
+        );
+        assert!(matches!(
+            guard.begin_completion_retry(),
+            CompletionRetrySchedule::AlreadyScheduled
+        ));
+        drop(first_slot);
+
+        let mut last_delay = first_delay;
+        for expected_attempt in 2..=MAX_COMPLETION_RETRY_ATTEMPTS {
+            let CompletionRetrySchedule::Scheduled {
+                delay,
+                attempt,
+                slot,
+            } = guard.begin_completion_retry()
+            else {
+                panic!("attempt {expected_attempt} must be scheduled");
+            };
+            assert_eq!(attempt, expected_attempt);
+            assert!(delay >= last_delay);
+            last_delay = delay;
+            drop(slot);
+        }
+
+        assert!(matches!(
+            guard.begin_completion_retry(),
+            CompletionRetrySchedule::Exhausted {
+                attempts: MAX_COMPLETION_RETRY_ATTEMPTS
+            }
+        ));
+        guard.shutdown_handle.force_kill();
     }
 }

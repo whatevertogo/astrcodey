@@ -1,4 +1,4 @@
-import type { ConversationDelta } from '../../services/types'
+import type { ConversationBlock, ConversationDelta } from '../../services/types'
 
 const DEFAULT_MAX_DELTAS = 1_024
 const DEFAULT_MAX_TEXT_CHARS = 256 * 1_024
@@ -13,6 +13,24 @@ interface ConversationDeltaBufferOptions {
   maxTextChars?: number
 }
 
+function blockTextChars(block: ConversationBlock): number {
+  switch (block.kind) {
+    case 'user':
+      return block.text.length
+    case 'assistant':
+      return block.text.length + (block.reasoningContent?.length ?? 0)
+    case 'toolCall':
+      return block.text.length + block.arguments.length
+    case 'error':
+      return block.message.length
+    case 'recap':
+    case 'systemNote':
+      return block.text.length
+    case 'compactSummary':
+      return block.summary.length
+  }
+}
+
 function deltaTextChars(delta: ConversationDelta): number {
   switch (delta.kind) {
     case 'patchBlock':
@@ -23,6 +41,10 @@ function deltaTextChars(delta: ConversationDelta): number {
       return delta.delta.length
     case 'toolCallSettled':
       return delta.text.length
+    case 'appendBlock':
+    case 'appendTransientBlock':
+    case 'finalizeBlock':
+      return blockTextChars(delta.block)
     default:
       return 0
   }

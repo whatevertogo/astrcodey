@@ -5,7 +5,7 @@
 //! pool and initializes servers for the startup workspace with the extension.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -117,6 +117,14 @@ impl Extension for McpExtension {
             0,
             lifecycle_handler,
         );
+        reg.on_lifecycle(
+            LifecycleEvent::SessionShutdown,
+            HookMode::Advisory,
+            0,
+            Arc::new(McpSessionShutdownHandler {
+                shared: Arc::clone(&self.shared),
+            }),
+        );
         reg.tool_discovery(Arc::new(McpToolDiscovery {
             shared: self.shared.clone(),
         }));
@@ -131,7 +139,24 @@ struct McpWorkspaceLifecycleHandler {
 impl LifecycleHandler for McpWorkspaceLifecycleHandler {
     async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
         let working_dir = ctx.working_dir().to_string_lossy();
+        self.shared
+            .note_session_active(ctx.session_id().as_str(), &working_dir);
         self.shared.refresh_workspace(&working_dir).await;
+        Ok(HookResult::Allow)
+    }
+}
+
+struct McpSessionShutdownHandler {
+    shared: Arc<McpShared>,
+}
+
+#[async_trait::async_trait]
+impl LifecycleHandler for McpSessionShutdownHandler {
+    async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
+        let working_dir = ctx.working_dir().to_string_lossy();
+        self.shared
+            .evict_session(ctx.session_id().as_str(), &working_dir)
+            .await;
         Ok(HookResult::Allow)
     }
 }
@@ -145,6 +170,7 @@ impl LifecycleHandler for McpWorkspaceLifecycleHandler {
 /// discovery synchronously fills only a cache miss.
 struct McpShared {
     cache: Mutex<HashMap<String, Arc<McpCacheEntry>>>,
+    active_sessions: Mutex<HashMap<String, HashSet<String>>>,
     refresh_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pool: McpProcessPool,
 }
@@ -164,9 +190,52 @@ impl McpShared {
     fn new(pool: McpProcessPool) -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashMap::new()),
             refresh_locks: AsyncMutex::new(HashMap::new()),
             pool,
         }
+    }
+
+    fn note_session_active(&self, session_id: &str, working_dir: &str) {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(working_dir.to_owned())
+            .or_default()
+            .insert(session_id.to_owned());
+    }
+
+    async fn evict_session(&self, session_id: &str, working_dir: &str) {
+        let should_evict = {
+            let mut active = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(sessions) = active.get_mut(working_dir) {
+                sessions.remove(session_id);
+                if sessions.is_empty() {
+                    active.remove(working_dir);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if !should_evict {
+            return;
+        }
+        let remaining_servers = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.remove(working_dir);
+            cache
+                .values()
+                .flat_map(|entry| entry.servers.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        self.refresh_locks.lock().await.remove(working_dir);
+        self.pool.retain_servers(&remaining_servers).await;
     }
 
     fn get_entry(&self, working_dir: &str) -> Option<Arc<McpCacheEntry>> {
@@ -186,16 +255,21 @@ impl McpShared {
 
     async fn clear(&self) {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.refresh_locks.lock().await.clear();
     }
 
     async fn refresh_global(&self) {
-        self.refresh_if_stale("", config::load_global_only).await;
+        let config = config::load_global_only_async().await;
+        self.refresh_if_stale("", || config).await;
     }
 
     async fn refresh_workspace(&self, working_dir: &str) {
-        self.refresh_if_stale(working_dir, || config::load_config(working_dir))
-            .await;
+        let config = config::load_config_async(working_dir).await;
+        self.refresh_if_stale(working_dir, || config).await;
     }
 
     async fn refresh_if_stale<F>(&self, working_dir: &str, load_config: F)
@@ -317,7 +391,17 @@ struct McpToolHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for McpToolHandler {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+    async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+        if ctx.tool_name() == TOOL_SEARCH_TOOL_NAME {
+            let args: ToolSearchArgs = ctx.arguments()?;
+            if args.query.trim().is_empty() {
+                return Err(ExtensionError::invalid_input(
+                    "invalid tool_search_tool input: query must not be empty",
+                    Some("provide a search query or select:mcp__server__tool list".into()),
+                ));
+            }
+            return Ok(ToolPlan::default());
+        }
         // MCP tools can reach arbitrary resources declared by an external server. Until MCP
         // descriptors expose a trustworthy resource contract, approval must remain conservative.
         Ok(ToolPlan::opaque())
@@ -495,7 +579,7 @@ fn tool_search_tool_definition() -> ToolDefinition {
                     "type": "string",
                     "description": "Exact `select:name1,name2`, partial tool name, or keywords (`+term` required)."
                 },
-                "max_results": {
+                "maxResults": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": search::MAX_RESULTS_LIMIT,
@@ -505,7 +589,7 @@ fn tool_search_tool_definition() -> ToolDefinition {
             },
             "required": ["query"]
         }),
-        strict: false,
+        strict: true,
         origin: ToolOrigin::Bundled,
     }
 }
@@ -560,6 +644,37 @@ mod tests {
         assert!(shared.refresh_locks.lock().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn session_shutdown_evicts_workspace_cache_after_last_session() {
+        let shared = McpShared::new(McpProcessPool::new(Duration::from_secs(1)));
+        let working_dir = "/workspace";
+        shared.note_session_active("s1", working_dir);
+        shared.note_session_active("s2", working_dir);
+        shared.store(
+            working_dir,
+            McpCacheEntry {
+                config_fingerprint: 1,
+                discovery_failed: false,
+                servers: Vec::new(),
+                tool_lookup: HashMap::new(),
+                candidates: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+        );
+        shared
+            .refresh_locks
+            .lock()
+            .await
+            .insert(working_dir.into(), Arc::new(AsyncMutex::new(())));
+
+        shared.evict_session("s1", working_dir).await;
+        assert!(shared.get_entry(working_dir).is_some());
+
+        shared.evict_session("s2", working_dir).await;
+        assert!(shared.get_entry(working_dir).is_none());
+        assert!(shared.refresh_locks.lock().await.is_empty());
+    }
+
     #[test]
     fn converts_mcp_tool_to_bundled_tool_definition() {
         let def = tool_definition(
@@ -582,7 +697,26 @@ mod tests {
         let definition = tool_search_tool_definition();
         assert_eq!(definition.name, TOOL_SEARCH_TOOL_NAME);
         assert_eq!(definition.origin, ToolOrigin::Bundled);
+        assert!(definition.strict);
+        assert!(
+            definition.parameters["properties"]
+                .get("maxResults")
+                .is_some()
+        );
+        assert!(
+            definition.parameters["properties"]
+                .get("max_results")
+                .is_none()
+        );
         assert!(definition.description.contains("select:mcp__server__tool"));
+        assert!(
+            serde_json::from_value::<ToolSearchArgs>(json!({"query": "git", "maxResults": 3}))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<ToolSearchArgs>(json!({"query": "git", "unknownField": 1}))
+                .is_err()
+        );
 
         let metadata = tool_search_metadata();
         assert!(!metadata.should_render_detailed_guide());

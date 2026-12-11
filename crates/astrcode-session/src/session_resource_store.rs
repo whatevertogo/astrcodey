@@ -60,7 +60,11 @@ impl SessionResourceStore {
             );
             return false;
         }
-        entries.remove(session_id);
+        let removed = entries.remove(session_id);
+        drop(entries);
+        if let Some(runtime) = removed {
+            runtime.event_sink().evict_inactive(session_id);
+        }
         true
     }
 
@@ -69,6 +73,9 @@ impl SessionResourceStore {
     /// 仅用于确定该 runtime 不再被任何调用方使用的场景（例如子会话创建失败后的
     /// 补偿路径已确认没有其他句柄）；否则应使用 [`Self::cleanup_if_unshared`]。
     pub fn cleanup(&self, session_id: &SessionId) {
-        self.entries.lock().remove(session_id);
+        let removed = self.entries.lock().remove(session_id);
+        if let Some(runtime) = removed {
+            runtime.event_sink().evict_inactive(session_id);
+        }
     }
 }

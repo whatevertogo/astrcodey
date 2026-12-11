@@ -20,6 +20,7 @@ const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = 5173
 const DEFAULT_MAX_RETRIES = 120
 const DEFAULT_RETRY_MS = 500
+const DEFAULT_REQUEST_TIMEOUT_MS = 2000
 
 export function resolveDevServerHost(env = process.env) {
   return env.TAURI_DEV_HOST || DEFAULT_HOST
@@ -29,26 +30,52 @@ export function healthCheckOptions(host, port = DEFAULT_PORT) {
   return { hostname: host, port, path: '/' }
 }
 
+export function isReadyStatus(statusCode) {
+  return statusCode != null && statusCode >= 200 && statusCode < 400
+}
+
 function poll({ host, port, maxRetries, retryMs, child }, retries = 0) {
-  request(healthCheckOptions(host, port), (res) => {
-    res.resume()
-    console.log(`[dev-server] Vite ready on http://${host}:${port}`)
-  })
-    .on('error', (err) => {
-      if (retries >= maxRetries) {
-        console.error(
-          `[dev-server] Timed out after ${(maxRetries * retryMs) / 1000}s`
-        )
-        console.error(`[dev-server] Last error: ${err.code} — ${err.message}`)
-        child.kill()
-        process.exit(1)
-      }
-      setTimeout(
-        () => poll({ host, port, maxRetries, retryMs, child }, retries + 1),
-        retryMs
+  let settled = false
+  const retryOrFail = (reason) => {
+    if (settled) return
+    settled = true
+    if (retries >= maxRetries) {
+      console.error(
+        `[dev-server] Timed out after ${(maxRetries * retryMs) / 1000}s`
       )
-    })
-    .end()
+      console.error(`[dev-server] Last error: ${reason}`)
+      child.kill()
+      process.exit(1)
+    }
+    setTimeout(
+      () => poll({ host, port, maxRetries, retryMs, child }, retries + 1),
+      retryMs
+    )
+  }
+
+  const req = request(healthCheckOptions(host, port), (res) => {
+    res.resume()
+    if (isReadyStatus(res.statusCode)) {
+      if (!settled) {
+        settled = true
+        console.log(`[dev-server] Vite ready on http://${host}:${port}`)
+      }
+      return
+    }
+    retryOrFail(`HTTP ${res.statusCode ?? 'unknown'}`)
+  })
+
+  req.setTimeout(DEFAULT_REQUEST_TIMEOUT_MS, () => {
+    req.destroy(
+      new Error(`Request timed out after ${DEFAULT_REQUEST_TIMEOUT_MS}ms`)
+    )
+  })
+
+  req.on('error', (err) => {
+    retryOrFail(`${err.code ?? 'ERR'} — ${err.message}`)
+  })
+
+  req.end()
 }
 
 function run() {
@@ -76,6 +103,10 @@ function run() {
     1000
   )
 
+  vite.on('error', (err) => {
+    console.error(`[dev-server] Failed to start Vite: ${err.message}`)
+    process.exit(1)
+  })
   vite.on('exit', (code) => process.exit(code ?? 0))
   process.on('SIGINT', () => {
     vite.kill()

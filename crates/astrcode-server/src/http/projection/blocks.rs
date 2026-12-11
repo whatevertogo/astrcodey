@@ -15,7 +15,8 @@ use astrcode_core::{
     types::{EventId, ToolCallId},
 };
 use astrcode_protocol::http::{
-    ConversationBlockDto, ConversationBlockStatusDto, ConversationDeltaDto, ToolCallStatusDto,
+    ConversationBlockDto, ConversationBlockStatusDto, ConversationDeltaDto, PromptAttachmentDto,
+    ToolCallStatusDto,
 };
 use astrcode_session_projection::{TranscriptItem, TranscriptWalkOptions, walk_persisted_messages};
 
@@ -90,7 +91,10 @@ pub(in crate::http) fn durable_block_from_payload(
         } => Some(ConversationBlockDto::User {
             id: message_id.to_string(),
             text: text.clone(),
-            attachments: attachments.iter().cloned().map(Into::into).collect(),
+            attachments: attachments
+                .iter()
+                .map(PromptAttachmentDto::unhydrated_from)
+                .collect(),
         }),
         DurableEventPayload::AssistantMessage {
             message_id,
@@ -187,8 +191,8 @@ pub(in crate::http) fn persisted_transcript_blocks(
                 id: format!("snapshot-message-{index}"),
                 text: visible_ui_text(message),
                 attachments: attachments_from_user_message(message)
-                    .into_iter()
-                    .map(Into::into)
+                    .iter()
+                    .map(PromptAttachmentDto::unhydrated_from)
                     .collect(),
             }),
             TranscriptItem::AssistantMessage {
@@ -367,11 +371,9 @@ pub(in crate::http) async fn hydrate_attachments_to_dtos(
             Some(hydrated) => hydrated,
             None => attachment.inline_content().unwrap_or_default().to_owned(),
         };
-        dtos.push(astrcode_protocol::http::PromptAttachmentDto {
-            filename: attachment.filename.clone(),
-            content,
-            media_type: attachment.media_type.clone(),
-        });
+        dtos.push(PromptAttachmentDto::from_message_attachment_with_content(
+            attachment, content,
+        ));
     }
     dtos
 }

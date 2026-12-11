@@ -8,7 +8,6 @@ import {
   arrayValue,
   boolValue,
   byteChangeLabel,
-  changesLabel,
   countLines,
   formatBytes,
   numberValue,
@@ -69,7 +68,14 @@ export function FileToolDetails({ block }: { block: ToolCall }) {
                 : 'edited'
             }
           />
-          <MetaRow label="size" value={changesLabel(meta)} />
+          <MetaRow
+            label="changes"
+            value={
+              insertions != null || deletions != null
+                ? `+${insertions ?? 0} -${deletions ?? 0}`
+                : undefined
+            }
+          />
           <MetaRow
             label="ops"
             value={
@@ -85,13 +91,7 @@ export function FileToolDetails({ block }: { block: ToolCall }) {
           />
           <MetaRow
             label="lines"
-            value={
-              content
-                ? countLines(content)
-                : insertions != null || deletions != null
-                  ? `+${insertions ?? 0} / -${deletions ?? 0}`
-                  : undefined
-            }
+            value={content ? countLines(content) : undefined}
           />
           <MetaRow
             label="bytes"
@@ -241,9 +241,24 @@ export function ReadToolDetails({ block }: { block: ToolCall }) {
   const args = toolArgs(block)
   const meta = toolMeta(block)
   const path = pathFor(block)
-  const offset = numberValue(meta, 'offset') ?? numberValue(args, 'offset')
+  const metaStart = numberValue(meta, 'startLine')
+  const metaOffset = numberValue(meta, 'offset')
+  const argStart = numberValue(args, 'startLine')
+  const argOffset = numberValue(args, 'offset')
+  const offset = metaOffset ?? argOffset
+  const startLine =
+    metaStart ??
+    (metaOffset != null ? metaOffset + 1 : undefined) ??
+    argStart ??
+    (argOffset != null ? argOffset + 1 : undefined)
+  const validStartLine =
+    startLine != null && startLine >= 1 ? startLine : undefined
   const shownLines = numberValue(meta, 'shownLines')
   const totalLines = numberValue(meta, 'totalLines')
+  const lineEnd =
+    validStartLine != null && shownLines != null && shownLines > 0
+      ? validStartLine + shownLines - 1
+      : undefined
   const returnedChars = numberValue(meta, 'returnedChars')
   const charOffset =
     numberValue(meta, 'charOffset') ?? numberValue(args, 'charOffset')
@@ -259,7 +274,8 @@ export function ReadToolDetails({ block }: { block: ToolCall }) {
                 <FileChip
                   path={path}
                   label={path}
-                  lineStart={offset != null ? offset + 1 : undefined}
+                  lineStart={validStartLine}
+                  lineEnd={lineEnd}
                   compact
                 />
               ) : undefined
@@ -274,6 +290,10 @@ export function ReadToolDetails({ block }: { block: ToolCall }) {
             }
           />
           <MetaRow label="offset" value={offset} />
+          <MetaRow
+            label="start"
+            value={offset == null ? validStartLine : undefined}
+          />
           <MetaRow label="chars" value={returnedChars} />
           <MetaRow label="charOffset" value={charOffset} />
           <MetaRow label="next" value={paginationLabel(meta)} />
@@ -313,7 +333,7 @@ export function ToolResultDetails({ block }: { block: ToolCall }) {
 export function SearchToolDetails({ block }: { block: ToolCall }) {
   const args = toolArgs(block)
   const meta = toolMeta(block)
-  const isFind = block.name === 'find'
+  const isFind = block.name === 'find' || block.name === 'glob'
   const pattern = stringValue(meta, 'pattern') || stringValue(args, 'pattern')
   const scope = pathScopeLabel(args, meta)
   const outputMode = stringValue(meta, 'outputMode') || 'files_with_matches'

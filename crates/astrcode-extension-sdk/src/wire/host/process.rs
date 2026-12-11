@@ -28,7 +28,11 @@ pub struct HostProcessRequest {
         deserialize_with = "deserialize_process_stdin"
     )]
     pub stdin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_process_timeout_ms"
+    )]
     pub timeout_ms: Option<u64>,
 }
 
@@ -46,7 +50,12 @@ impl HostProcessRequest {
 
 impl ValidateHostRequest for HostProcessRequest {
     fn validate(&self) -> Result<(), String> {
-        validate_optional_bounded_utf8(self.stdin.as_deref(), HOST_PROCESS_MAX_STDIN_BYTES, "stdin")
+        validate_optional_bounded_utf8(
+            self.stdin.as_deref(),
+            HOST_PROCESS_MAX_STDIN_BYTES,
+            "stdin",
+        )?;
+        validate_optional_process_timeout_ms(self.timeout_ms)
     }
 }
 
@@ -95,7 +104,11 @@ pub struct HostProcessStartRequest {
     #[serde(default)]
     pub lifetime: HostProcessLifetime,
     /// Optional execution deadline. Omission keeps the process alive until exit or owner cleanup.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_process_timeout_ms"
+    )]
     pub timeout_ms: Option<u64>,
 }
 
@@ -108,6 +121,12 @@ impl HostProcessStartRequest {
             lifetime: HostProcessLifetime::Session,
             timeout_ms: None,
         }
+    }
+}
+
+impl ValidateHostRequest for HostProcessStartRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_optional_process_timeout_ms(self.timeout_ms)
     }
 }
 
@@ -127,8 +146,60 @@ pub struct HostProcessTargetRequest {
 #[serde(deny_unknown_fields)]
 pub struct HostProcessReadRequest {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_process_wait_ms"
+    )]
     pub wait_ms: Option<u64>,
+}
+
+impl ValidateHostRequest for HostProcessReadRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_optional_process_wait_ms(self.wait_ms)
+    }
+}
+
+fn validate_optional_process_timeout_ms(timeout_ms: Option<u64>) -> Result<(), String> {
+    if let Some(timeout_ms) = timeout_ms
+        && !(1..=HOST_PROCESS_MAX_TIMEOUT_MS).contains(&timeout_ms)
+    {
+        return Err(format!(
+            "timeout_ms must be between 1 and {HOST_PROCESS_MAX_TIMEOUT_MS}"
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_optional_process_timeout_ms<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    validate_optional_process_timeout_ms(value)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
+}
+
+fn validate_optional_process_wait_ms(wait_ms: Option<u64>) -> Result<(), String> {
+    if let Some(wait_ms) = wait_ms
+        && wait_ms > HOST_PROCESS_MAX_WAIT_MS
+    {
+        return Err(format!(
+            "wait_ms must not exceed {HOST_PROCESS_MAX_WAIT_MS}"
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_optional_process_wait_ms<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    validate_optional_process_wait_ms(value)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

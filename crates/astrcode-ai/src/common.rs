@@ -8,7 +8,6 @@
 use std::{
     borrow::Cow,
     fmt::Write as _,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -411,6 +410,21 @@ pub(crate) fn extract_raw_error_message(
         .map(Cow::into_owned)
 }
 
+/// 触发累积全文模式识别的最小首片字节数。
+///
+/// 避免单字符或极短首片（如 `"a"` 后接 `"ab"`）在标准增量流中被误判为累积快照并截去前缀。
+const MIN_CUMULATIVE_PREFIX_BYTES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextDeltaMode {
+    /// 尚未看到足以区分累积流与增量流的第二片。
+    Undetermined,
+    /// 已观察到严格递增的累积前缀，持续按前缀 diff 去重并忽略重复/回退快照。
+    Cumulative,
+    /// 已确认为纯增量流，之后跳过前缀检查直接透传。
+    Incremental,
+}
+
 /// 累积/增量文本去重器。
 ///
 /// 部分兼容 provider（如 glm Anthropic/OpenAI 网关）会在 SSE 中发送**累积全文**而非
@@ -420,8 +434,7 @@ pub(crate) fn extract_raw_error_message(
 #[derive(Debug)]
 pub(crate) struct TextDeltaAccumulator {
     accumulated: String,
-    /// 见过一个无法用累积前缀解释的真增量片段后置位，之后跳过前缀检查直接透传。
-    incremental_confirmed: bool,
+    mode: TextDeltaMode,
     /// 是否在确认纯增量后继续保留完整拼接文本（仅需读取 `into_accumulated` 的场景开启）。
     retain_accumulated: bool,
 }
@@ -430,7 +443,7 @@ impl Default for TextDeltaAccumulator {
     fn default() -> Self {
         Self {
             accumulated: String::new(),
-            incremental_confirmed: false,
+            mode: TextDeltaMode::Undetermined,
             retain_accumulated: true,
         }
     }
@@ -441,7 +454,7 @@ impl TextDeltaAccumulator {
     pub(crate) fn non_retaining() -> Self {
         Self {
             accumulated: String::new(),
-            incremental_confirmed: false,
+            mode: TextDeltaMode::Undetermined,
             retain_accumulated: false,
         }
     }
@@ -455,27 +468,42 @@ impl TextDeltaAccumulator {
         if fragment.is_empty() {
             return None;
         }
-        if self.incremental_confirmed {
-            if self.retain_accumulated {
-                self.accumulated.push_str(&fragment);
-            }
-            return Some(fragment.into_owned());
+        match self.mode {
+            TextDeltaMode::Incremental => {
+                if self.retain_accumulated {
+                    self.accumulated.push_str(&fragment);
+                }
+                return Some(fragment.into_owned());
+            },
+            TextDeltaMode::Undetermined => {
+                if self.accumulated.is_empty() {
+                    self.accumulated.push_str(&fragment);
+                    return Some(fragment.into_owned());
+                }
+                if self.accumulated.len() >= MIN_CUMULATIVE_PREFIX_BYTES
+                    && !self.accumulated.trim().is_empty()
+                    && let Some(suffix) = fragment.strip_prefix(self.accumulated.as_str())
+                    && !suffix.is_empty()
+                {
+                    self.mode = TextDeltaMode::Cumulative;
+                    self.accumulated.push_str(suffix);
+                    return Some(suffix.to_string());
+                }
+            },
+            TextDeltaMode::Cumulative => {
+                if let Some(suffix) = fragment.strip_prefix(self.accumulated.as_str()) {
+                    if suffix.is_empty() {
+                        return None;
+                    }
+                    self.accumulated.push_str(suffix);
+                    return Some(suffix.to_string());
+                }
+                if self.accumulated.starts_with(fragment.as_ref()) {
+                    return None;
+                }
+            },
         }
-        if self.accumulated.is_empty() {
-            self.accumulated.push_str(&fragment);
-            return Some(fragment.into_owned());
-        }
-        if let Some(suffix) = fragment.strip_prefix(self.accumulated.as_str()) {
-            if suffix.is_empty() {
-                return None;
-            }
-            self.accumulated.push_str(suffix);
-            return Some(suffix.to_string());
-        }
-        if self.accumulated.starts_with(fragment.as_ref()) {
-            return None;
-        }
-        self.incremental_confirmed = true;
+        self.mode = TextDeltaMode::Incremental;
         if self.retain_accumulated {
             self.accumulated.push_str(&fragment);
         } else {
@@ -573,7 +601,9 @@ fn retry_policy_from_config(config: &LlmClientConfig) -> RetryPolicy {
         max_retries: config.max_retries,
         base_delay_ms: config.retry_base_delay_ms,
         max_delay_ms: crate::retry::DEFAULT_MAX_DELAY_MS,
-        max_transport_retries: config.max_retries,
+        max_transport_retries: RetryPolicy::default()
+            .max_transport_retries
+            .min(config.max_retries),
     }
 }
 
@@ -600,6 +630,38 @@ impl ConnectionSnapshot {
 
 // ─── HTTP 重试 + SSE 流解析 ─────────────────────────────────────────────
 
+/// 单次流式消费失败后，是否仍可安全丢弃临时输出并重放整轮请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamReplaySafety {
+    /// 尚未产生不可重放的副作用或终止事件，传输中断后可通知下游重置并重试。
+    Replayable,
+    /// 已发射工具调用、`Done` 或流内错误事件，传输中断后不可重放整轮请求。
+    NotReplayable,
+}
+
+/// 单次成功 HTTP 响应体消费的失败结果。
+pub(crate) struct StreamAttemptError {
+    pub(crate) error: LlmError,
+    pub(crate) replay_safety: StreamReplaySafety,
+}
+
+impl StreamAttemptError {
+    #[cfg(test)]
+    pub(crate) fn replayable(error: LlmError) -> Self {
+        Self {
+            error,
+            replay_safety: StreamReplaySafety::Replayable,
+        }
+    }
+
+    pub(crate) fn not_replayable(error: LlmError) -> Self {
+        Self {
+            error,
+            replay_safety: StreamReplaySafety::NotReplayable,
+        }
+    }
+}
+
 /// 带重试的 HTTP POST 请求参数。
 pub(crate) struct HttpPostRequest {
     pub client: reqwest::Client,
@@ -612,48 +674,38 @@ pub(crate) struct HttpPostRequest {
 impl HttpPostRequest {
     /// 发起带重试的 POST 请求，成功时调用 `on_success` 处理响应流。
     ///
-    /// `stream_started` 由 `on_success` 在开始消费响应体（收到任何 SSE 行）时置位；
-    /// `stream_replay_safe` 在流中出现工具调用后由协议层清除。已输出但仍可重放的纯文本/
-    /// 思考流会在重试前通知下游清空临时状态；可能触发工具副作用后则不再重试。
-    ///
     /// 重试只发生在本共享传输层——协议代码（parser/transport）一次调用即一次
     /// provider 尝试，自身不重试。规则：
     /// - 传输层错误（DNS/TLS/连接重置）→ 按 `max_transport_retries` 重试
     /// - 可重试 HTTP 状态码（经 [`LlmError::is_retryable`] 判定）→ 按 `max_retries` 重试
-    /// - `on_success` 返回 `Transport` 错误，且流尚未消费或仍可安全重放 → 按传输层错误重试
+    /// - `on_success` 返回 `Transport` 错误且标记为 [`StreamReplaySafety::Replayable`] →
+    ///   按传输层错误重试
     /// - 其他错误 → 直接返回
     pub(crate) async fn run<F, Fut>(
         &self,
-        stream_started: &AtomicBool,
-        stream_replay_safe: &AtomicBool,
         events: &mpsc::UnboundedSender<LlmEvent>,
         on_success: F,
     ) -> Result<(), LlmError>
     where
         F: FnMut(reqwest::Response) -> Fut,
-        Fut: std::future::Future<Output = Result<(), LlmError>>,
+        Fut: std::future::Future<Output = Result<(), StreamAttemptError>>,
     {
-        self.request_with_retries(
-            Some(events),
-            Some((stream_started, stream_replay_safe)),
-            on_success,
-        )
-        .await
+        self.request_with_retries(Some(events), on_success).await
     }
 
-    /// 发起带重试的 JSON POST 请求，返回 JSON 响应体。
+    /// 发起带重试的 JSON POST 请求，返回 JSON 响应体（有大小上限防止异常大响应 OOM）。
     pub(crate) async fn json(&self) -> Result<serde_json::Value, LlmError> {
-        self.request_with_retries(None, None, |response| async move {
+        self.request_with_retries(None, |response| async move {
             let endpoint = response.url().to_string();
-            let text = response
-                .text()
-                .await
-                .map_err(|error| transport_error("read JSON response", &endpoint, error))?;
-            serde_json::from_str(&text).map_err(|error| {
-                LlmError::stream_parse(format!(
+            let body =
+                read_bounded_response_body(response, &endpoint, MAX_JSON_RESPONSE_BYTES, "JSON")
+                    .await
+                    .map_err(StreamAttemptError::not_replayable)?;
+            serde_json::from_slice(&body).map_err(|error| {
+                StreamAttemptError::not_replayable(LlmError::stream_parse(format!(
                     "failed to parse LLM JSON response from {}: {error}",
                     redacted_endpoint(&endpoint)
-                ))
+                )))
             })
         })
         .await
@@ -661,19 +713,14 @@ impl HttpPostRequest {
 
     /// 共享的重试循环：流式（`run`）与 JSON（`json`）请求只差成功响应的处理方式，
     /// 重试计数、退避与事件上报集中在这里，避免两处策略漂移。
-    ///
-    /// `stream_replay` 仅流式请求提供：成功响应之后、消费响应体期间的传输错误，
-    /// 只有在流尚未开始或输出仍可安全重放时才允许重试。JSON 请求无重放上下文，
-    /// 成功后的读取错误直接返回。
     async fn request_with_retries<T, F, Fut>(
         &self,
         events: Option<&mpsc::UnboundedSender<LlmEvent>>,
-        stream_replay: Option<(&AtomicBool, &AtomicBool)>,
         mut on_success: F,
     ) -> Result<T, LlmError>
     where
         F: FnMut(reqwest::Response) -> Fut,
-        Fut: std::future::Future<Output = Result<T, LlmError>>,
+        Fut: std::future::Future<Output = Result<T, StreamAttemptError>>,
     {
         let mut request_attempt = 0;
         let mut http_retry_attempt = 0;
@@ -718,11 +765,12 @@ impl HttpPostRequest {
                 }
                 match on_success(response).await {
                     Ok(value) => return Ok(value),
-                    Err(error) => {
-                        if let (LlmError::Transport { message }, Some((started, replay_safe))) =
-                            (&error, stream_replay)
-                            && (!started.load(Ordering::SeqCst)
-                                || replay_safe.load(Ordering::SeqCst))
+                    Err(StreamAttemptError {
+                        error,
+                        replay_safety,
+                    }) => {
+                        if replay_safety == StreamReplaySafety::Replayable
+                            && let LlmError::Transport { message } = &error
                             && self
                                 .try_retry_transport(
                                     events,
@@ -733,8 +781,6 @@ impl HttpPostRequest {
                                 )
                                 .await
                         {
-                            started.store(false, Ordering::SeqCst);
-                            replay_safe.store(true, Ordering::SeqCst);
                             continue;
                         }
                         return Err(error);
@@ -809,6 +855,43 @@ impl HttpPostRequest {
 }
 
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 读取有大小上限的 HTTP 响应体，防止异常大响应导致 OOM。
+pub(crate) async fn read_bounded_response_body(
+    mut response: reqwest::Response,
+    endpoint: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, LlmError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(LlmError::stream_parse(format!(
+            "{label} response exceeds {max_bytes} bytes"
+        )));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| transport_error(&format!("read {label} response"), endpoint, error))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LlmError::stream_parse(format!(
+                "{label} response exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 async fn wait_before_retry(
     events: Option<&mpsc::UnboundedSender<LlmEvent>>,
@@ -870,7 +953,7 @@ pub(crate) async fn read_http_error_body(
                     error = %error,
                     "failed to read LLM error response body"
                 );
-                return String::new();
+                break;
             },
         }
     }
@@ -1001,11 +1084,12 @@ pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &st
     match status {
         401 | 403 => LlmError::InvalidApiKey { status, message },
         404 => LlmError::ModelNotFound { status, message },
-        400 if haystack.contains("context window")
-            || haystack.contains("context length")
-            || haystack.contains("context_length")
-            || haystack.contains("prompt too long")
-            || haystack.contains("maximum context") =>
+        400 | 422
+            if haystack.contains("context window")
+                || haystack.contains("context length")
+                || haystack.contains("context_length")
+                || haystack.contains("prompt too long")
+                || haystack.contains("maximum context") =>
         {
             LlmError::ContextWindowExceeded { message }
         },
@@ -1013,7 +1097,9 @@ pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &st
             LlmError::ContentFilter { message }
         },
         400 | 422 => LlmError::InvalidParameter { status, message },
-        429 if haystack.contains("quota") || haystack.contains("billing") => {
+        429 if (haystack.contains("quota") || haystack.contains("billing"))
+            && !is_transient_rate_limit(&haystack) =>
+        {
             LlmError::QuotaExceeded { status, message }
         },
         402 => LlmError::QuotaExceeded { status, message },
@@ -1027,6 +1113,16 @@ pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &st
         },
         _ => LlmError::ClientError { status, message },
     }
+}
+
+fn is_transient_rate_limit(haystack: &str) -> bool {
+    haystack.contains("per minute")
+        || haystack.contains("per-minute")
+        || haystack.contains("per second")
+        || haystack.contains("per-second")
+        || haystack.contains("rate limit")
+        || haystack.contains("rate_limit")
+        || haystack.contains("too many requests")
 }
 
 /// 从 `Retry-After` 响应头解析退避毫秒数。仅支持 delta-seconds 形式(常见于 LLM API)。
@@ -1087,11 +1183,18 @@ fn error_source_chain(error: &reqwest::Error) -> String {
 
 fn redacted_endpoint(endpoint: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(endpoint) else {
-        return endpoint
+        let without_query = endpoint
             .split_once('?')
             .map(|(base, _)| format!("{base}?<redacted>"))
             .unwrap_or_else(|| endpoint.to_string());
+        return redact_raw_userinfo(&without_query);
     };
+    if url.password().is_some() {
+        let _ = url.set_password(None);
+    }
+    if !url.username().is_empty() {
+        let _ = url.set_username("");
+    }
     let Some(query) = url.query() else {
         return url.to_string();
     };
@@ -1114,6 +1217,18 @@ fn redacted_endpoint(endpoint: &str) -> String {
         .collect::<Vec<_>>();
     url.query_pairs_mut().clear().extend_pairs(pairs);
     url.to_string()
+}
+
+fn redact_raw_userinfo(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return endpoint.to_string();
+    };
+    format!("{scheme}://{host}{tail}")
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {
@@ -1223,6 +1338,8 @@ pub(crate) async fn spawn_test_server(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     #[test]
@@ -1233,6 +1350,47 @@ mod tests {
         assert_eq!(accumulated.push("The user"), None);
         assert_eq!(accumulated.push(" asks"), Some(" asks".into()));
         assert_eq!(accumulated.into_accumulated(), "The user asks");
+    }
+
+    #[test]
+    fn text_delta_accumulator_does_not_corrupt_incremental_short_or_prefix_second_tokens() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["```", "`"], "````"),
+            (&["  ", " "], "   "),
+            (&["a", "ab"], "aab"),
+            (&["the", "t"], "thet"),
+            (&["*", "*"], "**"),
+            (&["\n", "\n"], "\n\n"),
+            (&["   ", "    "], "       "),
+        ];
+        for (chunks, expected) in cases {
+            let mut retaining = TextDeltaAccumulator::default();
+            let mut non_retaining = TextDeltaAccumulator::non_retaining();
+            let mut emitted_retaining = String::new();
+            let mut emitted_non_retaining = String::new();
+            for chunk in *chunks {
+                if let Some(delta) = retaining.push(*chunk) {
+                    emitted_retaining.push_str(&delta);
+                }
+                if let Some(delta) = non_retaining.push(*chunk) {
+                    emitted_non_retaining.push_str(&delta);
+                }
+            }
+            assert_eq!(emitted_retaining, *expected, "retaining chunks={chunks:?}");
+            assert_eq!(
+                retaining.into_accumulated(),
+                *expected,
+                "accumulated chunks={chunks:?}"
+            );
+            assert_eq!(
+                emitted_non_retaining, *expected,
+                "non_retaining chunks={chunks:?}"
+            );
+            assert!(
+                non_retaining.into_accumulated().is_empty(),
+                "non_retaining should release buffer once incremental: chunks={chunks:?}"
+            );
+        }
     }
 
     #[test]
@@ -1297,12 +1455,50 @@ mod tests {
     }
 
     #[test]
-    fn transport_errors_redact_sensitive_query_values() {
-        let endpoint = redacted_endpoint("https://api.example.com/v1/models/m?alt=sse&key=secret");
+    fn transport_errors_redact_sensitive_query_values_and_userinfo() {
+        let endpoint = redacted_endpoint(
+            "https://user:topsecret@api.example.com/v1/models/m?alt=sse&key=secret",
+        );
 
         assert!(endpoint.contains("alt=sse"));
         assert!(endpoint.contains("key=%3Credacted%3E"));
         assert!(!endpoint.contains("secret"));
+        assert!(!endpoint.contains("user"));
+        assert!(!endpoint.contains("topsecret"));
+
+        let no_query = redacted_endpoint("https://user:topsecret@api.example.com/v1/messages");
+        assert_eq!(no_query, "https://api.example.com/v1/messages");
+
+        let malformed = redacted_endpoint("https://user:topsecret@:bad/v1/messages?key=secret");
+        assert!(!malformed.contains("user"));
+        assert!(!malformed.contains("topsecret"));
+        assert!(!malformed.contains("secret"));
+    }
+
+    #[test]
+    fn retry_policy_from_config_preserves_bounded_transport_retries() {
+        let default_transport = RetryPolicy::default().max_transport_retries;
+
+        let zero = retry_policy_from_config(&LlmClientConfig {
+            max_retries: 0,
+            ..LlmClientConfig::default()
+        });
+        assert_eq!(zero.max_retries, 0);
+        assert_eq!(zero.max_transport_retries, 0);
+
+        let one = retry_policy_from_config(&LlmClientConfig {
+            max_retries: 1,
+            ..LlmClientConfig::default()
+        });
+        assert_eq!(one.max_retries, 1);
+        assert_eq!(one.max_transport_retries, 1);
+
+        let high = retry_policy_from_config(&LlmClientConfig {
+            max_retries: 10,
+            ..LlmClientConfig::default()
+        });
+        assert_eq!(high.max_retries, 10);
+        assert_eq!(high.max_transport_retries, default_transport);
     }
 
     #[test]
@@ -1344,6 +1540,14 @@ mod tests {
             classify_error(400, None, "prompt too long"),
             LlmError::ContextWindowExceeded { .. }
         ));
+        assert!(matches!(
+            classify_error(
+                422,
+                None,
+                r#"{"error":{"message":"maximum context length exceeded"}}"#
+            ),
+            LlmError::ContextWindowExceeded { .. }
+        ));
 
         // 内容过滤
         assert!(matches!(
@@ -1355,7 +1559,7 @@ mod tests {
             LlmError::ContentFilter { .. }
         ));
 
-        // 配额类 429 vs 限流 429(携带 retry_after)
+        // 配额类 429 vs 限流 429(携带 retry_after 或含 quota 字样的瞬态限流)
         assert!(matches!(
             classify_error(
                 429,
@@ -1363,6 +1567,34 @@ mod tests {
                 r#"{"error":{"message":"billing quota exceeded"}}"#
             ),
             LlmError::QuotaExceeded { status: 429, .. }
+        ));
+        assert!(matches!(
+            classify_error(
+                429,
+                Some(2000),
+                r#"{"error":{"message":"Quota exceeded for requests per minute"}}"#
+            ),
+            LlmError::RateLimited {
+                status: 429,
+                retry_after_ms: Some(2000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_error(
+                429,
+                None,
+                r#"{"error":{"message":"Rate limit reached: token quota exceeded"}}"#
+            ),
+            LlmError::RateLimited { status: 429, .. }
+        ));
+        assert!(matches!(
+            classify_error(
+                429,
+                None,
+                r#"{"error":{"message":"Too many requests; quota per-second limit hit"}}"#
+            ),
+            LlmError::RateLimited { status: 429, .. }
         ));
         assert!(matches!(
             classify_error(429, Some(1500), r#"{"error":{"message":"slow down"}}"#),
@@ -1434,17 +1666,10 @@ mod tests {
             }
         })
         .await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, mut rx) = mpsc::unbounded_channel();
 
         let result = test_request(addr)
-            .run(
-                &stream_started,
-                &stream_replay_safe,
-                &tx,
-                |_response| async { Ok(()) },
-            )
+            .run(&tx, |_response| async { Ok(()) })
             .await;
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
 
@@ -1498,6 +1723,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_request_rejects_oversized_response_and_error_body_preserves_partial_bytes() {
+        let declared_len = MAX_JSON_RESPONSE_BYTES + 1;
+        let oversized_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+             {declared_len}\r\nConnection: close\r\n\r\n"
+        );
+        let (addr, _) = spawn_test_server(move |_| oversized_resp.as_bytes().to_vec()).await;
+        let err = test_request(addr).json().await.unwrap_err();
+        assert!(matches!(err, LlmError::StreamParse { .. }));
+        assert!(err.to_string().contains("JSON response exceeds"));
+
+        let partial_err_body = r#"{"error":{"message":"prompt too long"}}"#;
+        let truncated_err_resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: \
+             10000\r\nConnection: close\r\n\r\n{partial_err_body}"
+        );
+        let (err_addr, _) =
+            spawn_test_server(move |_| truncated_err_resp.as_bytes().to_vec()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.post(&err_addr).body("{}").send().await.unwrap();
+        let body = read_http_error_body(response, &err_addr).await;
+        assert_eq!(body, partial_err_body);
+    }
+
+    #[tokio::test]
     async fn run_does_not_retry_transport_error_after_stream_lines_were_consumed() {
         let (addr, requests) = spawn_test_server(|_| {
             // 声明 Content-Length 但只发送部分 body 后断开 → 流中途传输错误。
@@ -1505,23 +1755,23 @@ mod tests {
                 .to_vec()
         })
         .await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, _rx) = mpsc::unbounded_channel();
         let result = test_request(addr)
-            .run(&stream_started, &stream_replay_safe, &tx, |response| {
+            .run(&tx, |response| {
                 let tx = &tx;
-                let stream_started = &stream_started;
-                let stream_replay_safe = &stream_replay_safe;
                 async move {
+                    let mut replay_safety = StreamReplaySafety::Replayable;
                     consume_sse_lines(response, tx, |line| {
                         let _ = line;
-                        stream_started.store(true, Ordering::SeqCst);
-                        stream_replay_safe.store(false, Ordering::SeqCst);
+                        replay_safety = StreamReplaySafety::NotReplayable;
                         !tx.is_closed()
                     })
                     .await
                     .map(|_| ())
+                    .map_err(|error| StreamAttemptError {
+                        error,
+                        replay_safety,
+                    })
                 }
             })
             .await;
@@ -1543,21 +1793,16 @@ mod tests {
             }
         })
         .await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, mut rx) = mpsc::unbounded_channel();
 
         let result = test_request(addr)
-            .run(&stream_started, &stream_replay_safe, &tx, |response| {
+            .run(&tx, |response| {
                 let tx = &tx;
-                let stream_started = &stream_started;
                 async move {
-                    consume_sse_lines(response, tx, |_| {
-                        stream_started.store(true, Ordering::SeqCst);
-                        !tx.is_closed()
-                    })
-                    .await
-                    .map(|_| ())
+                    consume_sse_lines(response, tx, |_| !tx.is_closed())
+                        .await
+                        .map(|_| ())
+                        .map_err(StreamAttemptError::replayable)
                 }
             })
             .await;
@@ -1590,21 +1835,23 @@ mod tests {
                 .to_vec()
         })
         .await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, _rx) = mpsc::unbounded_channel();
         let result = test_request(addr)
-            .run(&stream_started, &stream_replay_safe, &tx, |response| {
+            .run(&tx, |response| {
                 let tx = &tx;
-                let stream_started = &stream_started;
                 async move {
+                    let mut replay_safety = StreamReplaySafety::Replayable;
                     consume_sse_lines(response, tx, |line| {
                         let _ = line;
-                        stream_started.store(true, Ordering::SeqCst);
+                        replay_safety = StreamReplaySafety::NotReplayable;
                         !tx.is_closed()
                     })
                     .await
                     .map(|_| ())
+                    .map_err(|error| StreamAttemptError {
+                        error,
+                        replay_safety,
+                    })
                 }
             })
             .await;
@@ -1625,20 +1872,11 @@ mod tests {
             }
         })
         .await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut req = test_request(addr);
         req.retry.max_delay_ms = 25;
 
-        let result = req
-            .run(
-                &stream_started,
-                &stream_replay_safe,
-                &tx,
-                |_response| async { Ok(()) },
-            )
-            .await;
+        let result = req.run(&tx, |_response| async { Ok(()) }).await;
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(result.is_ok());
         assert_eq!(requests.load(Ordering::SeqCst), 2);
@@ -1684,17 +1922,10 @@ mod tests {
             quota_body
         );
         let (addr, requests) = spawn_test_server(move |_| quota_resp.as_bytes().to_vec()).await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, _rx) = mpsc::unbounded_channel();
         let req = test_request(addr);
         let err = req
-            .run(
-                &stream_started,
-                &stream_replay_safe,
-                &tx,
-                |_response| async { Ok(()) },
-            )
+            .run(&tx, |_response| async { Ok(()) })
             .await
             .unwrap_err();
         assert!(matches!(err, LlmError::QuotaExceeded { .. }));
@@ -1709,19 +1940,10 @@ mod tests {
             }
         })
         .await;
-        let stream_started = AtomicBool::new(false);
-        let stream_replay_safe = AtomicBool::new(true);
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut req_529 = test_request(addr_529);
         req_529.retry.max_delay_ms = 5;
-        let ok = req_529
-            .run(
-                &stream_started,
-                &stream_replay_safe,
-                &tx,
-                |_response| async { Ok(()) },
-            )
-            .await;
+        let ok = req_529.run(&tx, |_response| async { Ok(()) }).await;
         assert!(ok.is_ok());
         assert_eq!(requests_529.load(Ordering::SeqCst), 2);
     }

@@ -2,7 +2,6 @@ import { memo, useState, type ReactNode } from 'react'
 import {
   toolCallHasError,
   toolCallIsTerminal,
-  type AgentSessionLink,
   type ConversationBlock,
 } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
@@ -53,7 +52,8 @@ function ToolDetails({
   }
   if (approvalUi) return approvalUi
   const rendered = renderer?.render?.(toolContext)
-  if (rendered != null) {
+  if (rendered !== undefined) {
+    if (rendered === null) return agentChildUi ?? null
     return (
       <div className="space-y-3">
         {rendered}
@@ -84,7 +84,7 @@ function DetailRow({
 
 function DetailValue({ children }: { children: ReactNode }) {
   return (
-    <div className="min-w-0 overflow-wrap-anywhere rounded bg-transparent font-mono text-[12px] leading-relaxed text-text-secondary">
+    <div className="min-w-0 wrap-anywhere rounded bg-transparent font-mono text-[12px] leading-relaxed text-text-secondary">
       {children}
     </div>
   )
@@ -103,32 +103,59 @@ function formatArgs(args: Record<string, unknown>, fallback: string): string {
   }
 }
 
+function formatMetadata(metadata: unknown): string {
+  if (metadata === undefined || metadata === null) return ''
+  try {
+    return JSON.stringify(metadata, null, 2)
+  } catch {
+    return String(metadata)
+  }
+}
+
 function ToolCallDetailsPanel({
-  context,
+  block,
   sessionId,
-  approvalUi,
-  renderer,
-  linkedAgent,
-  onOpenChild,
   gatePending,
   headerAction,
 }: {
-  context: ToolRendererContext
+  block: Extract<ConversationBlock, { kind: 'toolCall' }>
   sessionId: string | null
-  approvalUi: ReactNode | null
-  renderer?: ToolRenderer
-  linkedAgent?: AgentSessionLink
-  onOpenChild: (childSessionId: string) => void
   gatePending: boolean
   headerAction?: ReactNode
 }) {
-  const { block, args } = context
   const [showRaw, setShowRaw] = useState(false)
-  const detailArgs = showRaw ? formatArgs(args, block.arguments) : ''
-  const agentChildUi =
-    linkedAgent && !toolCallIsTerminal(block.status) ? (
-      <AgentChildSessionPanel agent={linkedAgent} onOpenChild={onOpenChild} />
+  const switchSession = useAppStore((s) => s.switchSession)
+  const linkedAgent = useAppStore((state) =>
+    block.name === 'agent'
+      ? state.agentSessions.find((agent) => agent.toolCallId === block.id)
+      : undefined
+  )
+  const args = toolArgs(block)
+  const meta = toolMeta(block)
+  const agentSpec =
+    block.name === 'agent' && block.argumentsJson
+      ? buildStreamingAgentSpec(block.argumentsJson)
+      : undefined
+  const context: ToolRendererContext = {
+    block,
+    args,
+    meta,
+    agentSpec,
+  }
+  const renderer = getToolRenderer(context)
+  const approvalUi =
+    block.name === 'askUser' ? (
+      <AskUserCard block={block} sessionId={sessionId} args={args} />
     ) : null
+
+  const detailArgs = showRaw ? formatArgs(args, block.arguments) : ''
+  const detailMeta = showRaw ? formatMetadata(block.metadata) : ''
+  const agentChildUi = linkedAgent ? (
+    <AgentChildSessionPanel
+      agent={linkedAgent}
+      onOpenChild={(childSessionId) => void switchSession(childSessionId)}
+    />
+  ) : null
 
   return (
     <div
@@ -169,6 +196,13 @@ function ToolCallDetailsPanel({
                   {detailArgs}
                 </pre>
               </DetailRow>
+              {detailMeta ? (
+                <DetailRow label="Metadata">
+                  <pre className="m-0 max-h-[180px] overflow-auto whitespace-pre-wrap bg-transparent font-mono text-[11.5px] leading-relaxed text-text-secondary">
+                    {detailMeta}
+                  </pre>
+                </DetailRow>
+              ) : null}
             </div>
           ) : null}
 
@@ -202,32 +236,6 @@ function ToolCallBlock({
   headerAction,
 }: ToolCallBlockProps) {
   const [isOpen, setIsOpen] = useState(defaultOpen)
-  const switchSession = useAppStore((s) => s.switchSession)
-  const linkedAgent = useAppStore((state) =>
-    block.name === 'agent'
-      ? state.agentSessions.find((agent) => agent.toolCallId === block.id)
-      : undefined
-  )
-  const args = toolArgs(block)
-  const meta = toolMeta(block)
-
-  const agentSpec =
-    block.name === 'agent' && block.argumentsJson
-      ? buildStreamingAgentSpec(block.argumentsJson)
-      : undefined
-
-  const context: ToolRendererContext = {
-    block,
-    args,
-    meta,
-    agentSpec,
-  }
-  const renderer = getToolRenderer(context)
-  const approvalUi =
-    block.name === 'askUser' ? (
-      <AskUserCard block={block} sessionId={sessionId} args={args} />
-    ) : null
-
   const gatePending =
     !toolCallIsTerminal(block.status) && block.approval != null
   const forceOpen = isPendingAskUser(block) || gatePending
@@ -250,12 +258,8 @@ function ToolCallBlock({
       </summary>
       {open ? (
         <ToolCallDetailsPanel
-          context={context}
+          block={block}
           sessionId={sessionId}
-          approvalUi={approvalUi}
-          renderer={renderer}
-          linkedAgent={linkedAgent}
-          onOpenChild={(childSessionId) => void switchSession(childSessionId)}
           gatePending={gatePending}
           headerAction={headerAction}
         />

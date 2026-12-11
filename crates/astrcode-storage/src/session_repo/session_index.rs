@@ -195,16 +195,20 @@ pub(super) struct IndexedSessionEntry {
     pub(super) summary: SessionSummary,
 }
 
-/// SQLite 冷查询页：携带当前页候选行与未分页前冷会话匹配总数。
+/// SQLite 冷查询页：携带当前页候选行、未分页前冷会话匹配总数以及查询时对应的库代数。
 pub(super) struct ColdQueryResult {
     pub(super) summaries: Vec<SessionSummary>,
     pub(super) total_count: usize,
+    pub(super) generation: u64,
 }
 
 /// 冷查询对账结果：稳态直接返回查询结果，仅在缺失行时要求调用方从 JSONL 补齐。
 pub(super) enum ColdQueryPlan {
     Ready(ColdQueryResult),
-    NeedsBackfill(Vec<SessionId>),
+    NeedsBackfill {
+        missing: Vec<SessionId>,
+        generation: u64,
+    },
 }
 
 /// 在单次冷日志扫描中以有界内存收集可搜索对话摘录。
@@ -334,6 +338,7 @@ pub(super) enum FastColdQueryOutcome {
 }
 
 pub(super) struct SessionIndex {
+    projects_base: PathBuf,
     db_path: PathBuf,
     conn: Mutex<Option<Connection>>,
     /// 单调递增的库代数：每当数据库文件被新建、因 schema 升级重建或损坏自愈时递增，
@@ -344,13 +349,14 @@ pub(super) struct SessionIndex {
 impl SessionIndex {
     pub(super) fn new(projects_base: &Path) -> Self {
         Self {
+            projects_base: projects_base.to_path_buf(),
             db_path: projects_base.join(FILE_NAME),
             conn: Mutex::new(None),
             generation: AtomicU64::new(1),
         }
     }
 
-    pub(super) fn generation(&self) -> u64 {
+    fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
@@ -366,8 +372,11 @@ impl SessionIndex {
 
     /// 写入或更新单条会话索引记录；仅在索引写入成功时返回 `true`。
     pub(super) fn upsert_session(&self, entry: &IndexedSessionUpsert) -> bool {
-        self.with_conn("upsert session", |conn| upsert_row(conn, entry))
-            .is_some()
+        let projects_base = self.projects_base.as_path();
+        self.with_conn("upsert session", |conn| {
+            upsert_row(conn, projects_base, entry)
+        })
+        .is_some()
     }
 
     /// 仅当索引中尚无完全一致（目录、印记、settled 状态）的记录时才构建并写入，
@@ -383,6 +392,7 @@ impl SessionIndex {
         let Ok(encoded_stamp) = serde_json::to_string(stamp) else {
             return false;
         };
+        let projects_base = self.projects_base.as_path();
         let mut build = Some(build);
         self.with_conn("upsert session if stale", |conn| {
             let existing: Option<(String, String, i64, i64)> = conn
@@ -404,7 +414,7 @@ impl SessionIndex {
             }
             if let Some(builder) = build.take() {
                 let entry = builder();
-                upsert_row(conn, &entry)?;
+                upsert_row(conn, projects_base, &entry)?;
             }
             Ok(true)
         })
@@ -416,27 +426,9 @@ impl SessionIndex {
         if entries.is_empty() {
             return;
         }
+        let projects_base = self.projects_base.as_path();
         let _ = self.with_conn("batch upsert sessions", |conn| {
-            let tx = conn.transaction()?;
-            {
-                let mut stmt = tx.prepare_cached(UPSERT_SQL)?;
-                for entry in entries {
-                    if let Err(error) = execute_upsert(&mut stmt, entry) {
-                        match error {
-                            rusqlite::Error::ToSqlConversionFailure(_) => {
-                                tracing::warn!(
-                                    session_id = %entry.summary.session_id,
-                                    error = %error,
-                                    "skipping invalid session index entry during batch upsert"
-                                );
-                            },
-                            other => return Err(other),
-                        }
-                    }
-                }
-            }
-            tx.commit()?;
-            Ok(())
+            upsert_batch_in_tx(conn, projects_base, entries)
         });
     }
 
@@ -469,9 +461,8 @@ impl SessionIndex {
             let mut rows = stmt.query(params![i64::from(EVENT_FORMAT_VERSION)])?;
             let mut entries = HashMap::new();
             while let Some(row) = rows.next()? {
-                if let Some((session_id, entry)) = decode_indexed_entry(row)? {
-                    entries.insert(session_id, entry);
-                }
+                let (session_id, entry) = decode_indexed_entry(row)?;
+                entries.insert(session_id, entry);
             }
             Ok(entries)
         })
@@ -611,13 +602,17 @@ impl SessionIndex {
                 .cloned()
                 .collect();
             if !missing.is_empty() {
-                return Ok(ColdQueryPlan::NeedsBackfill(missing));
+                return Ok(ColdQueryPlan::NeedsBackfill {
+                    missing,
+                    generation: self.generation(),
+                });
             }
             Ok(ColdQueryPlan::Ready(run_cold_query(
                 conn,
                 query,
                 exclude_ids,
                 fetch_limit,
+                self.generation(),
             )?))
         })
     }
@@ -631,7 +626,8 @@ impl SessionIndex {
         fetch_limit: Option<usize>,
     ) -> FastColdQueryOutcome {
         match self.with_conn("fast query session summaries", |conn| {
-            if self.generation() != expected_generation {
+            let current_generation = self.generation();
+            if current_generation != expected_generation {
                 return Ok(FastColdQueryOutcome::NeedsReconcile);
             }
             Ok(FastColdQueryOutcome::Hit(run_cold_query(
@@ -639,6 +635,7 @@ impl SessionIndex {
                 query,
                 exclude_ids,
                 fetch_limit,
+                current_generation,
             )?))
         }) {
             Some(outcome) => outcome,
@@ -646,16 +643,34 @@ impl SessionIndex {
         }
     }
 
-    /// 使用 SQLite + FTS5 执行结构化筛选与全文检索，排除指定热会话（由调用方按内存快照合并）。
-    pub(super) fn query_cold_summaries(
+    /// 在同一连接锁内校验库代数未变化、写入缺失补齐行并执行冷查询，
+    /// 避免对账与记录代数间发生重建竞态。
+    pub(super) fn upsert_and_query_cold_summaries(
         &self,
+        expected_generation: u64,
+        entries: &[IndexedSessionUpsert],
         query: &SessionQuery,
         exclude_ids: &HashSet<SessionId>,
         fetch_limit: Option<usize>,
     ) -> Option<ColdQueryResult> {
-        self.with_conn("query session summaries", |conn| {
-            run_cold_query(conn, query, exclude_ids, fetch_limit)
+        let projects_base = self.projects_base.as_path();
+        self.with_conn("backfill and query session summaries", |conn| {
+            let current_generation = self.generation();
+            if current_generation != expected_generation {
+                return Ok(None);
+            }
+            if !entries.is_empty() {
+                upsert_batch_in_tx(conn, projects_base, entries)?;
+            }
+            Ok(Some(run_cold_query(
+                conn,
+                query,
+                exclude_ids,
+                fetch_limit,
+                current_generation,
+            )?))
         })
+        .flatten()
     }
 
     fn with_conn<T>(
@@ -729,6 +744,7 @@ fn run_cold_query(
     query: &SessionQuery,
     exclude_ids: &HashSet<SessionId>,
     fetch_limit: Option<usize>,
+    generation: u64,
 ) -> rusqlite::Result<ColdQueryResult> {
     let mut from_clause = String::from(" FROM sessions AS s");
     let mut conditions = vec![
@@ -798,6 +814,7 @@ fn run_cold_query(
         return Ok(ColdQueryResult {
             summaries: Vec::new(),
             total_count: count_matching()?,
+            generation,
         });
     }
 
@@ -823,14 +840,13 @@ fn run_cold_query(
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_values.iter()))?;
     let mut summaries = Vec::new();
     while let Some(row) = rows.next()? {
-        if let Some(summary) = decode_summary_columns(row)? {
-            summaries.push(summary);
-        }
+        summaries.push(decode_summary_columns(row)?);
     }
     let total_count = total_count_from_sql.unwrap_or(summaries.len());
     Ok(ColdQueryResult {
         summaries,
         total_count,
+        generation,
     })
 }
 
@@ -878,13 +894,45 @@ fn open_or_recreate(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
     )
 }
 
-fn upsert_row(conn: &Connection, entry: &IndexedSessionUpsert) -> rusqlite::Result<()> {
+fn upsert_batch_in_tx(
+    conn: &mut Connection,
+    projects_base: &Path,
+    entries: &[IndexedSessionUpsert],
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(UPSERT_SQL)?;
+        for entry in entries {
+            if let Err(error) = execute_upsert(&mut stmt, projects_base, entry) {
+                match error {
+                    rusqlite::Error::ToSqlConversionFailure(_) => {
+                        tracing::warn!(
+                            session_id = %entry.summary.session_id,
+                            error = %error,
+                            "skipping invalid session index entry during batch upsert"
+                        );
+                    },
+                    other => return Err(other),
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn upsert_row(
+    conn: &Connection,
+    projects_base: &Path,
+    entry: &IndexedSessionUpsert,
+) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare_cached(UPSERT_SQL)?;
-    execute_upsert(&mut stmt, entry)
+    execute_upsert(&mut stmt, projects_base, entry)
 }
 
 fn execute_upsert(
     stmt: &mut rusqlite::Statement<'_>,
+    projects_base: &Path,
     entry: &IndexedSessionUpsert,
 ) -> rusqlite::Result<()> {
     let log_stamp = serde_json::to_string(&entry.stamp)
@@ -906,7 +954,7 @@ fn execute_upsert(
     stmt.execute(params![
         entry.summary.session_id.as_str(),
         entry.session_dir.to_string_lossy().as_ref(),
-        i64::from(!is_subagent_dir(&entry.session_dir)),
+        i64::from(!is_subagent_dir(&entry.session_dir, projects_base)),
         0i64,
         i64::from(entry.settled),
         i64::from(EVENT_FORMAT_VERSION),
@@ -931,20 +979,24 @@ fn execute_upsert(
     Ok(())
 }
 
+fn corrupt_index_row(message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        Some(message.into()),
+    )
+}
+
 fn decode_indexed_entry(
     row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Option<(SessionId, IndexedSessionEntry)>> {
-    let Some(summary) = decode_summary_columns(row)? else {
-        return Ok(None);
-    };
+) -> rusqlite::Result<(SessionId, IndexedSessionEntry)> {
+    let summary = decode_summary_columns(row)?;
     let session_dir = PathBuf::from(row.get::<_, String>(12)?);
     let settled =
         row.get::<_, i64>(13)? != 0 && matches!(summary.phase, Phase::Idle | Phase::Error);
     let stamp_json: String = row.get(14)?;
-    let Ok(stamp) = serde_json::from_str::<LogStamp>(&stamp_json) else {
-        return Ok(None);
-    };
-    Ok(Some((
+    let stamp = serde_json::from_str::<LogStamp>(&stamp_json)
+        .map_err(|error| corrupt_index_row(format!("corrupt log_stamp JSON in index: {error}")))?;
+    Ok((
         summary.session_id.clone(),
         IndexedSessionEntry {
             session_dir,
@@ -952,11 +1004,11 @@ fn decode_indexed_entry(
             stamp,
             summary,
         },
-    )))
+    ))
 }
 
 /// 解码列 0..12 的 `SessionSummary` 固定列序（`load_active_entries` 与 `run_cold_query` 共用）。
-fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SessionSummary>> {
+fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let session_id = SessionId::new(row.get::<_, String>(0)?);
     let created_at: String = row.get(1)?;
     let updated_at: String = row.get(2)?;
@@ -966,13 +1018,11 @@ fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Se
     let override_id: Option<String> = row.get(6)?;
     let parent_session_id = row.get::<_, Option<String>>(7)?.map(SessionId::new);
     let phase_str: String = row.get(8)?;
-    let Some(phase) = str_to_phase(&phase_str) else {
-        return Ok(None);
-    };
+    let phase = str_to_phase(&phase_str)
+        .ok_or_else(|| corrupt_index_row(format!("invalid session phase '{phase_str}'")))?;
     let latest_cursor_raw: i64 = row.get(9)?;
-    let Ok(latest_cursor) = u64::try_from(latest_cursor_raw) else {
-        return Ok(None);
-    };
+    let latest_cursor = u64::try_from(latest_cursor_raw)
+        .map_err(|_| corrupt_index_row(format!("negative latest_cursor {latest_cursor_raw}")))?;
     let first_user_message: Option<String> = row.get(10)?;
     let source_extension: Option<String> = row.get(11)?;
     let model_override = match (override_profile, override_id) {
@@ -981,9 +1031,13 @@ fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Se
             model_id,
         }),
         (None, None) => None,
-        _ => return Ok(None),
+        _ => {
+            return Err(corrupt_index_row(
+                "malformed partial model_override columns in session index",
+            ));
+        },
     };
-    Ok(Some(SessionSummary {
+    Ok(SessionSummary {
         session_id,
         created_at,
         updated_at,
@@ -995,7 +1049,7 @@ fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Se
         latest_cursor: latest_cursor.to_string(),
         first_user_message,
         source_extension,
-    }))
+    })
 }
 
 const fn phase_to_str(phase: Phase) -> &'static str {

@@ -31,11 +31,13 @@ use astrcode_runtime::{
 };
 
 use super::{events, handler_error_to_acp, send_session_notification};
-use crate::bootstrap::ServerApp;
+use crate::{bootstrap::ServerApp, http::ConversationTimelineReader};
 
 const MODEL_CONFIG_ID: &str = "model";
 const MODEL_DEFAULT_VALUE: &str = "default";
 const MODE_COMMAND_NAME: &str = "mode";
+const MODE_EXTENSION_ID: &str = "astrcode-mode";
+const DEFAULT_MODE_ID: &str = "code";
 const LIST_SESSIONS_PAGE_SIZE: usize = 100;
 
 /// Session-scoped mode, model config, and slash-command state shared by
@@ -49,6 +51,7 @@ struct SessionControls {
 impl SessionControls {
     async fn load(
         server_app: &ServerApp,
+        session_id: &SessionId,
         working_dir: &str,
         model_override: Option<&SessionModelOverride>,
     ) -> Self {
@@ -57,7 +60,12 @@ impl SessionControls {
             .command_list_for_working_dir(working_dir, false)
             .await
             .commands;
-        let modes = build_session_mode_state(&commands);
+        let current_mode = if commands.iter().any(|cmd| cmd.name == MODE_COMMAND_NAME) {
+            load_persisted_session_mode(server_app, session_id).await
+        } else {
+            DEFAULT_MODE_ID.to_owned()
+        };
+        let modes = build_session_mode_state(&commands, &current_mode);
         let config_options = non_empty_options(build_session_config_options_from_override(
             server_app,
             model_override,
@@ -100,7 +108,13 @@ pub(super) async fn handle_new_session(
         .await
         .ok()
         .and_then(|model| model.identity.model_override.clone());
-    let controls = SessionControls::load(server_app, &working_dir, model_override.as_ref()).await;
+    let controls = SessionControls::load(
+        server_app,
+        &session_id,
+        &working_dir,
+        model_override.as_ref(),
+    )
+    .await;
     let acp_sid = AcpSessionId::new(session_id.to_string());
     let response = NewSessionResponse::new(acp_sid.clone())
         .modes(controls.modes.clone())
@@ -182,6 +196,7 @@ async fn open_existing_session<Resp: agent_client_protocol::JsonRpcResponse>(
 
     let controls = SessionControls::load(
         server_app,
+        &session_id,
         &read_model.identity.working_dir,
         read_model.identity.model_override.as_ref(),
     )
@@ -253,6 +268,7 @@ pub(super) async fn handle_close_session(
 
 pub(super) async fn handle_delete_session(
     server_app: &ServerApp,
+    timeline: Option<&dyn ConversationTimelineReader>,
     req: DeleteSessionRequest,
 ) -> Result<DeleteSessionResponse, Error> {
     let session_id = SessionId::from(req.session_id.to_string());
@@ -260,8 +276,11 @@ pub(super) async fn handle_delete_session(
         .session_commands()
         .delete_session(&session_id)
         .await
-        .map(|()| DeleteSessionResponse::new())
-        .map_err(handler_error_to_acp)
+        .map_err(handler_error_to_acp)?;
+    if let Some(timeline) = timeline {
+        timeline.invalidate_session(&session_id).await;
+    }
+    Ok(DeleteSessionResponse::new())
 }
 
 pub(super) async fn handle_set_mode(
@@ -425,13 +444,48 @@ fn parse_model_config_target(raw: &str) -> Result<SessionModelTarget, Error> {
     Ok(SessionModelTarget::Preference(trimmed.to_owned()))
 }
 
-fn build_session_mode_state(commands: &[SessionCommandEntry]) -> Option<SessionModeState> {
+async fn load_persisted_session_mode(server_app: &ServerApp, session_id: &SessionId) -> String {
+    let Ok(Some(store_dir)) = server_app
+        .runtime()
+        .event_store()
+        .session_store_dir(session_id)
+        .await
+    else {
+        return DEFAULT_MODE_ID.to_owned();
+    };
+    let state_path =
+        astrcode_core::config::defaults::extension_data_dir(&store_dir, MODE_EXTENSION_ID)
+            .join("mode")
+            .join("mode-state.json");
+    let Ok(raw) = tokio::fs::read_to_string(&state_path).await else {
+        return DEFAULT_MODE_ID.to_owned();
+    };
+    #[derive(serde::Deserialize)]
+    struct PersistedModeState {
+        current_mode: String,
+    }
+    serde_json::from_str::<PersistedModeState>(&raw)
+        .ok()
+        .map(|state| state.current_mode.trim().to_owned())
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or_else(|| DEFAULT_MODE_ID.to_owned())
+}
+
+fn build_session_mode_state(
+    commands: &[SessionCommandEntry],
+    current_mode_id: &str,
+) -> Option<SessionModeState> {
     commands
         .iter()
         .any(|cmd| cmd.name == MODE_COMMAND_NAME)
         .then(|| {
+            let active_mode = if current_mode_id.trim().is_empty() {
+                DEFAULT_MODE_ID.to_owned()
+            } else {
+                current_mode_id.trim().to_owned()
+            };
             SessionModeState::new(
-                "code",
+                active_mode,
                 vec![
                     SessionMode::new("code", "Code")
                         .description("Full coding execution mode with all enabled tools"),

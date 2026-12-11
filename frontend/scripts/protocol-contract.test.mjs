@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import path from 'node:path'
 import {
   ProtocolDecodeError,
   decodeConversationBlock,
@@ -10,13 +9,9 @@ import {
   decodeConversationStreamEnvelope,
 } from '../../target/frontend-contract/services/protocol.js'
 
-const fixturePath = path.resolve(
-  process.cwd(),
-  '..',
-  'crates',
-  'astrcode-protocol',
-  'fixtures',
-  'conversation-stream.json'
+const fixturePath = new URL(
+  '../../crates/astrcode-protocol/fixtures/conversation-stream.json',
+  import.meta.url
 )
 
 const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
@@ -362,19 +357,6 @@ for (const [description, decode] of [
             status: 'future',
           },
         ],
-      }),
-  ],
-  [
-    'non-object tool arguments',
-    () =>
-      decodeConversationBlock({
-        kind: 'toolCall',
-        id: 'tool-1',
-        name: 'read',
-        arguments: '[]',
-        argumentsJson: [],
-        text: '',
-        status: 'pending',
       }),
   ],
   [

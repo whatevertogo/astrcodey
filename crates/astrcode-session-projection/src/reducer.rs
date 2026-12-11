@@ -7,7 +7,8 @@ use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
     event::{
-        CustomEventAudience, DurableEvent, DurableEventPayload, Phase, SessionStarted, StoredEvent,
+        AssistantAttemptOutcome, CustomEventAudience, DurableEvent, DurableEventPayload, Phase,
+        SessionStarted, StoredEvent,
     },
     time::format_rfc3339,
     types::{SessionId, ToolCallId, TurnId},
@@ -89,7 +90,16 @@ impl PreparedProjectionBatch {
             .then(|| ModelContextValidationState::new(&model.system_prompt, &model.model_context));
 
         let mut current_seq = model.stats.last_seq;
-        let mut pending_calls: Option<HashSet<&str>> = None;
+        let mut tool_calls = stored_events
+            .iter()
+            .any(|event| {
+                matches!(
+                    event.payload,
+                    DurableEventPayload::ToolCallRequested { .. }
+                        | DurableEventPayload::ToolCallSettled { .. }
+                )
+            })
+            .then(|| ToolCallValidationTracker::from_model(model));
         let mut pending_inputs = stored_events
             .iter()
             .any(|event| execution::settled_input_seq(&event.payload).is_some())
@@ -124,35 +134,14 @@ impl PreparedProjectionBatch {
                     });
                 }
             }
-            if let DurableEventPayload::ToolCallRequested { call_id, .. }
-            | DurableEventPayload::ToolCallSettled { call_id, .. } = &event.payload
-            {
-                let pending = pending_calls.get_or_insert_with(|| {
-                    let mut pending: HashSet<&str> = model
-                        .execution
-                        .pending_tool_calls
-                        .iter()
-                        .map(|id| id.as_str())
-                        .collect();
-                    pending.extend(model.model_context.tail_unanswered_call_ids());
-                    pending
-                });
-                match &event.payload {
-                    DurableEventPayload::ToolCallRequested { .. }
-                        if !pending.insert(call_id.as_str()) =>
-                    {
-                        return Err(ProjectionError::ToolCallAlreadyPending(event.seq));
-                    },
-                    DurableEventPayload::ToolCallSettled { .. }
-                        if !pending.remove(call_id.as_str()) =>
-                    {
-                        return Err(ProjectionError::UnmatchedToolCallSettlement(event.seq));
-                    },
-                    _ => {},
-                }
+            if let Some(tool_calls) = tool_calls.as_ref() {
+                tool_calls.validate(event)?;
             }
             if let Some(model_context) = model_context.as_mut() {
                 model_context.validate_and_apply(event)?;
+            }
+            if let Some(tool_calls) = tool_calls.as_mut() {
+                tool_calls.apply(event, model_context.as_ref());
             }
             current_seq = event.seq;
         }
@@ -362,6 +351,92 @@ fn apply_validated_event(event: &StoredEvent, model: &mut SessionReadModel) {
     }
 }
 
+/// 在多事件批次校验中镜像 `execution.pending_tool_calls` 与 `model_context` 未结算尾窗，
+/// 确保 `PreparedProjectionBatch::prepare` 与 `reduce()` / `replay()`
+/// 执行完全一致的工具调用配对约束。
+struct ToolCallValidationTracker {
+    phase: Phase,
+    unsettled_turn_id: Option<TurnId>,
+    pending_tool_calls: HashSet<ToolCallId>,
+    tail_unanswered_tool_calls: HashSet<String>,
+    tail_coalesces_tool_call: bool,
+}
+
+impl ToolCallValidationTracker {
+    fn from_model(model: &SessionReadModel) -> Self {
+        Self {
+            phase: model.execution.phase,
+            unsettled_turn_id: model.execution.unsettled_turn_id.clone(),
+            pending_tool_calls: model.execution.pending_tool_calls.clone(),
+            tail_unanswered_tool_calls: model
+                .model_context
+                .tail_unanswered_call_ids()
+                .map(str::to_owned)
+                .collect(),
+            tail_coalesces_tool_call: model.model_context.tail_coalesces_tool_call(),
+        }
+    }
+
+    fn validate(&self, event: &StoredEvent) -> Result<(), ProjectionError> {
+        validate_tool_call_event(event.seq, &event.payload, |call_id| {
+            self.pending_tool_calls.contains(call_id)
+                || self.tail_unanswered_tool_calls.contains(call_id.as_str())
+        })
+    }
+
+    fn apply(
+        &mut self,
+        event: &StoredEvent,
+        rewritten_context: Option<&ModelContextValidationState>,
+    ) {
+        execution::apply_phase_transition(
+            event,
+            &mut self.phase,
+            &mut self.unsettled_turn_id,
+            &mut self.pending_tool_calls,
+        );
+        match &event.payload {
+            DurableEventPayload::UserMessage { .. } | DurableEventPayload::TurnAbortedContext => {
+                self.tail_unanswered_tool_calls.clear();
+                self.tail_coalesces_tool_call = false;
+            },
+            DurableEventPayload::AssistantMessage { outcome, .. } => {
+                self.tail_unanswered_tool_calls.clear();
+                self.tail_coalesces_tool_call = *outcome == AssistantAttemptOutcome::Completed;
+            },
+            DurableEventPayload::ToolCallRequested { call_id, .. } => {
+                if !self.tail_coalesces_tool_call {
+                    self.tail_unanswered_tool_calls.clear();
+                }
+                self.tail_unanswered_tool_calls.insert(call_id.to_string());
+                self.tail_coalesces_tool_call = true;
+            },
+            DurableEventPayload::ToolCallSettled { call_id, .. } => {
+                self.tail_unanswered_tool_calls.remove(call_id.as_str());
+                self.tail_coalesces_tool_call = false;
+            },
+            DurableEventPayload::SessionForked { messages, .. } => {
+                self.tail_unanswered_tool_calls =
+                    model_context::transcript_tail_unanswered_call_ids(messages)
+                        .map(str::to_owned)
+                        .collect();
+                self.tail_coalesces_tool_call =
+                    model_context::transcript_tail_coalesces_tool_call(messages);
+            },
+            DurableEventPayload::TranscriptRewritten { .. } => {
+                if let Some(context) = rewritten_context {
+                    self.tail_unanswered_tool_calls = context
+                        .tail_unanswered_call_ids()
+                        .map(str::to_owned)
+                        .collect();
+                    self.tail_coalesces_tool_call = context.tail_coalesces_tool_call();
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 /// 校验事件能否作为读模型的下一条事实，不修改读模型。
 fn validate_next_event(
     seq: u64,
@@ -376,26 +451,29 @@ fn validate_next_event(
             .iter()
             .any(|input| input.accepted_seq == accepted_seq)
     })?;
-    match &event.payload {
-        DurableEventPayload::ToolCallRequested { call_id, .. }
-            if model.execution.pending_tool_calls.contains(call_id)
-                || model
-                    .model_context
-                    .has_tail_unanswered_tool_call(call_id.as_str()) =>
-        {
-            return Err(ProjectionError::ToolCallAlreadyPending(seq));
-        },
-        DurableEventPayload::ToolCallSettled { call_id, .. }
-            if !model.execution.pending_tool_calls.contains(call_id)
-                && !model
-                    .model_context
-                    .has_tail_unanswered_tool_call(call_id.as_str()) =>
-        {
-            return Err(ProjectionError::UnmatchedToolCallSettlement(seq));
-        },
-        _ => {},
-    }
+    validate_tool_call_event(seq, &event.payload, |call_id| {
+        model.execution.pending_tool_calls.contains(call_id)
+            || model
+                .model_context
+                .has_tail_unanswered_tool_call(call_id.as_str())
+    })?;
     model_context::validate_rewrite_fingerprint(event, &model.system_prompt, &model.model_context)
+}
+
+fn validate_tool_call_event(
+    seq: u64,
+    payload: &DurableEventPayload,
+    is_pending: impl Fn(&ToolCallId) -> bool,
+) -> Result<(), ProjectionError> {
+    match payload {
+        DurableEventPayload::ToolCallRequested { call_id, .. } if is_pending(call_id) => {
+            Err(ProjectionError::ToolCallAlreadyPending(seq))
+        },
+        DurableEventPayload::ToolCallSettled { call_id, .. } if !is_pending(call_id) => {
+            Err(ProjectionError::UnmatchedToolCallSettlement(seq))
+        },
+        _ => Ok(()),
+    }
 }
 
 fn validate_pending_input(

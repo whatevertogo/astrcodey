@@ -1,5 +1,7 @@
 import type { KeybindingInfo } from '../services/types'
 
+const MODIFIER_ORDER = ['ctrl', 'alt', 'shift'] as const
+
 /** 与后端/CLI 一致的快捷键 id（如 `shift+tab`）。 */
 export function keyIdFromKeyboardEvent(event: KeyboardEvent): string {
   const parts: string[] = []
@@ -12,27 +14,41 @@ export function keyIdFromKeyboardEvent(event: KeyboardEvent): string {
     return parts.join('+')
   }
 
-  let key = raw
-  if (key === 'Tab') key = 'tab'
-  else if (key === ' ') key = 'space'
-  else if (key === 'Escape') key = 'escape'
-  else if (key.length === 1) key = key.toLowerCase()
-  else key = key.toLowerCase()
-
+  const key = raw === ' ' ? 'space' : raw.toLowerCase()
   parts.push(key)
   return parts.join('+')
 }
 
 /** 规范化扩展注册的 key 字段，便于与按键事件比较。 */
 export function canonicalBindingKey(key: string): string {
-  return key
-    .split('+')
-    .map((part) => {
-      const p = part.trim().toLowerCase()
-      if (p === 'meta' || p === 'cmd' || p === 'command') return 'ctrl'
-      return p
-    })
-    .join('+')
+  const modifiers = new Set<string>()
+  const keys: string[] = []
+  for (const rawPart of key.split('+')) {
+    const part = rawPart.trim().toLowerCase()
+    if (!part) continue
+    const normalized =
+      part === 'meta' ||
+      part === 'cmd' ||
+      part === 'command' ||
+      part === 'control'
+        ? 'ctrl'
+        : part === 'option'
+          ? 'alt'
+          : part === 'esc'
+            ? 'escape'
+            : part
+    if (
+      normalized === 'ctrl' ||
+      normalized === 'alt' ||
+      normalized === 'shift'
+    ) {
+      modifiers.add(normalized)
+    } else {
+      keys.push(normalized)
+    }
+  }
+  const ordered = MODIFIER_ORDER.filter((mod) => modifiers.has(mod))
+  return [...ordered, ...keys].join('+')
 }
 
 export function findKeybinding(

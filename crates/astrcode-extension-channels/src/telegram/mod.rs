@@ -149,6 +149,7 @@ async fn sync_bot_metadata(
     bot_token: &str,
     state: &mut TelegramPollState,
     status: &ChannelStatusTracker,
+    shutdown: &CancellationToken,
 ) {
     if cfg.streaming && !state.streaming_warned {
         state.streaming_warned = true;
@@ -159,7 +160,12 @@ async fn sync_bot_metadata(
         );
     }
     if !state.bot_username_checked {
-        match api.get_me(bot_token, cfg.request_timeout_secs).await {
+        let get_me_result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            result = api.get_me(bot_token, cfg.request_timeout_secs) => result,
+        };
+        match get_me_result {
             Ok(username) => {
                 state.bot_username = username;
                 state.bot_username_checked = true;
@@ -181,10 +187,12 @@ async fn sync_bot_metadata(
         }
     }
     if cfg.register_commands && !state.commands_registered {
-        match api
-            .set_commands(bot_token, telegram_commands(), cfg.request_timeout_secs)
-            .await
-        {
+        let set_cmd_result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            result = api.set_commands(bot_token, telegram_commands(), cfg.request_timeout_secs) => result,
+        };
+        match set_cmd_result {
             Ok(()) => {
                 state.commands_registered = true;
                 status.set_telegram_metadata(state.bot_username.clone(), true);
@@ -212,6 +220,7 @@ pub(crate) async fn poll_telegram(
     let mut state = TelegramPollState::default();
     let policy = AccessPolicy::from_telegram(&cfg);
     let retry_delay = Duration::from_secs(CONFIG_SLEEP_SECS);
+    let mut cached_sink: Option<(Option<u64>, Arc<dyn ChannelSink>)> = None;
 
     loop {
         if shutdown.is_cancelled() {
@@ -249,9 +258,21 @@ pub(crate) async fn poll_telegram(
         };
 
         state.activate(&bot_token);
-        sync_bot_metadata(api.as_ref(), &cfg, &bot_token, &mut state, &status).await;
+        sync_bot_metadata(
+            api.as_ref(),
+            &cfg,
+            &bot_token,
+            &mut state,
+            &status,
+            &shutdown,
+        )
+        .await;
+        if shutdown.is_cancelled() {
+            break;
+        }
 
         let updates = tokio::select! {
+            biased;
             () = shutdown.cancelled() => break,
             result = api.get_updates(
                 &bot_token,
@@ -268,8 +289,18 @@ pub(crate) async fn poll_telegram(
                     ChannelHealthStateDto::Polling,
                     None,
                 );
-                let sink: Arc<dyn ChannelSink> =
-                    Arc::new(TelegramSink::new(Arc::clone(&api), bot_token, cfg.clone()));
+                if updates.is_empty() {
+                    continue;
+                }
+                let sink = match &cached_sink {
+                    Some((fp, existing)) if *fp == state.token_fingerprint => Arc::clone(existing),
+                    _ => {
+                        let created: Arc<dyn ChannelSink> =
+                            Arc::new(TelegramSink::new(Arc::clone(&api), bot_token, cfg.clone()));
+                        cached_sink = Some((state.token_fingerprint, Arc::clone(&created)));
+                        created
+                    },
+                };
                 for update in updates {
                     state.observe(update.update_id);
                     if let Some(envelope) =

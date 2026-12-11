@@ -21,8 +21,8 @@ function parseArgs(argv) {
   }
 }
 
-function executableName(name) {
-  return process.platform === 'win32' ? `${name}.exe` : name
+function executableName(name, targetTriple) {
+  return targetTriple.includes('windows') ? `${name}.exe` : name
 }
 
 function hostTargetTriple() {
@@ -51,10 +51,14 @@ function cargoProfile(release) {
 }
 
 function cargoTargetDir(targetTriple, profile) {
+  const configuredTargetDir = process.env.CARGO_TARGET_DIR?.trim()
+  const baseTargetDir = configuredTargetDir
+    ? path.resolve(REPO_ROOT, configuredTargetDir)
+    : path.join(REPO_ROOT, 'target')
   if (process.env.CARGO_BUILD_TARGET || process.env.TARGET) {
-    return path.join(REPO_ROOT, 'target', targetTriple, profile)
+    return path.join(baseTargetDir, targetTriple, profile)
   }
-  return path.join(REPO_ROOT, 'target', profile)
+  return path.join(baseTargetDir, profile)
 }
 
 function killRunningSidecar() {
@@ -91,7 +95,7 @@ function sidecarDestination(targetTriple) {
   const destinationDir = path.join(REPO_ROOT, 'src-tauri', 'binaries')
   const destination = path.join(
     destinationDir,
-    executableName(`${SIDECAR_BIN}-${targetTriple}`)
+    executableName(`${SIDECAR_BIN}-${targetTriple}`, targetTriple)
   )
   return { destinationDir, destination }
 }
@@ -109,7 +113,7 @@ function writeStubSidecar({ targetTriple }) {
 }
 
 function copySidecar({ targetTriple, profile }) {
-  const exe = executableName(SIDECAR_BIN)
+  const exe = executableName(SIDECAR_BIN, targetTriple)
   const source = path.join(cargoTargetDir(targetTriple, profile), exe)
   statSync(source)
 

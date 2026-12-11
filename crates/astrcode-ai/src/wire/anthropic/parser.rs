@@ -24,6 +24,13 @@ use crate::common::{
 
 #[derive(Default, Deserialize)]
 struct AnthropicSseEvent<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow"
+    )]
+    kind: Option<Cow<'a, str>>,
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     index: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_object")]
@@ -354,11 +361,14 @@ fn handle_anthropic_event(
                     let Some(partial) = delta.partial_json else {
                         return true;
                     };
-                    let call_id = state
-                        .index_to_call_id
-                        .get(&index)
-                        .cloned()
-                        .unwrap_or_else(|| index.to_string());
+                    let Some(call_id) = state.index_to_call_id.get(&index).cloned() else {
+                        tracing::warn!(
+                            index,
+                            "Anthropic input_json_delta for unknown tool_use block index; \
+                             skipping event"
+                        );
+                        return true;
+                    };
                     send_event(
                         tx,
                         LlmEvent::ToolCallDelta {
@@ -460,7 +470,7 @@ fn merge_anthropic_token_usage(accumulated: &mut Option<LlmTokenUsage>, usage: A
     accumulated.source = token_usage.source;
 }
 
-fn emit_anthropic_token_usage(
+pub(super) fn emit_anthropic_token_usage(
     tx: &mpsc::UnboundedSender<LlmEvent>,
     state: &mut AnthropicStreamState,
 ) -> bool {
@@ -479,8 +489,8 @@ fn emit_anthropic_token_usage(
 
 /// 处理单行 SSE 输出。返回 `false` 表示接收端已关闭。
 ///
-/// 跟踪 `event:` 行并在每条 `data:` 派发后清空事件类型（Anthropic SSE 语义）；
-/// `[DONE]` 与空 `data:` 行被静默跳过。
+/// 跟踪 `event:` 行并在空行或每条 `data:` 派发后清空事件类型（Anthropic SSE 语义）；
+/// 当代理省略 `event:` 头时回退读取 JSON 载荷中的 `type` 字段；`[DONE]` 与空 `data:` 行被静默跳过。
 pub(crate) fn process_sse_line(
     line: &str,
     tx: &mpsc::UnboundedSender<LlmEvent>,
@@ -488,6 +498,11 @@ pub(crate) fn process_sse_line(
     current_event_type: &mut String,
     has_data_line: &mut bool,
 ) -> bool {
+    if line.trim().is_empty() {
+        current_event_type.clear();
+        return true;
+    }
+
     // event: 行
     if let Some(ev_type) = line.strip_prefix("event:") {
         current_event_type.clear();
@@ -502,16 +517,26 @@ pub(crate) fn process_sse_line(
     *has_data_line = true;
     let data = data.trim();
     if data.is_empty() || data == "[DONE]" {
+        current_event_type.clear();
         return true;
     }
 
     if tx.is_closed() {
+        current_event_type.clear();
         return false;
     }
 
     match serde_json::from_str::<TolerantObject<AnthropicSseEvent<'_>>>(data) {
         Ok(TolerantObject(event)) => {
-            if !handle_anthropic_event(current_event_type, event.unwrap_or_default(), tx, state) {
+            let mut event = event.unwrap_or_default();
+            let payload_kind = event.kind.take();
+            let event_type = if current_event_type.is_empty() {
+                payload_kind.as_deref().unwrap_or("")
+            } else {
+                current_event_type.as_str()
+            };
+            if !handle_anthropic_event(event_type, event, tx, state) {
+                current_event_type.clear();
                 return false;
             }
         },
@@ -579,7 +604,7 @@ mod tests {
             &mut has_data_line,
         ));
 
-        // 没有 event: 前导的下一条 data: 以空事件类型派发。
+        // 没有 event: 前导的下一条 data: 回退读取 JSON 内的 type 字段并派发。
         assert!(process_sse_line(
             r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
             &tx,
@@ -589,6 +614,67 @@ mod tests {
         ));
         assert_eq!(current_event_type, "");
         assert!(has_data_line);
+    }
+
+    #[test]
+    fn process_sse_line_falls_back_to_payload_type_and_resets_stale_event_headers() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+        let mut ev = String::new();
+        let mut has_data = false;
+
+        let lines = [
+            // 1. 代理省略 event: 头时，按 JSON 内 type 字段派发
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#,
+            // 2. 孤立 event: error 后跟空行，必须清空，不能污染后续帧
+            "event: error",
+            "",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}"#,
+            // 3. event: ping 后跟空 data: 或 [DONE]，同样必须清空
+            "event: ping",
+            "data:",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"!"}}"#,
+            "event: error",
+            "data: [DONE]",
+            r#"data: {"type":"message_stop"}"#,
+        ];
+        for line in lines {
+            assert!(process_sse_line(
+                line,
+                &tx,
+                &mut state,
+                &mut ev,
+                &mut has_data
+            ));
+        }
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::ContentDelta { delta: d1 },
+                LlmEvent::ContentDelta { delta: d2 },
+                LlmEvent::ContentDelta { delta: d3 },
+                LlmEvent::Done { finish_reason },
+            ] if d1 == "hello" && d2 == " world" && d3 == "!" && finish_reason == "stop"
+        ));
+    }
+
+    #[test]
+    fn orphan_input_json_delta_is_skipped_without_synthetic_call_id() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+
+        let delta = serde_json::json!({
+            "index": 3,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"a.rs\"}"}
+        });
+        assert!(handle_json("content_block_delta", &delta, &tx, &mut state));
+        assert!(
+            rx.try_recv().is_err(),
+            "未映射的 tool_use index 不应伪造 call_id 发送孤儿增量"
+        );
     }
 
     #[test]

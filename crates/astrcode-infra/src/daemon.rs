@@ -62,17 +62,33 @@ impl DaemonEndpoint {
 
     /// Returns the WebSocket lease URL for the given client kind and optional client identifier.
     pub fn lease_ws_url(&self, client_kind: &str, client_id: Option<&str>) -> String {
+        let kind = percent_encode_query_component(client_kind);
         match client_id.filter(|id| !id.is_empty()) {
-            Some(id) => format!(
-                "ws://{}/api/daemon/lease?clientKind={client_kind}&clientId={id}",
-                self.addr
-            ),
-            None => format!(
-                "ws://{}/api/daemon/lease?clientKind={client_kind}",
-                self.addr
-            ),
+            Some(id) => {
+                let id = percent_encode_query_component(id);
+                format!(
+                    "ws://{}/api/daemon/lease?clientKind={kind}&clientId={id}",
+                    self.addr
+                )
+            },
+            None => format!("ws://{}/api/daemon/lease?clientKind={kind}", self.addr),
         }
     }
+}
+
+fn percent_encode_query_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
 }
 
 /// Result of probing the daemon runtime directory for a live instance.
@@ -156,7 +172,12 @@ impl DaemonPaths {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
+            if let Err(error) = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700)) {
+                tracing::warn!(
+                    path = %self.root.display(),
+                    "failed to restrict daemon runtime directory permissions to 0700: {error}"
+                );
+            }
         }
         Ok(())
     }
@@ -224,11 +245,23 @@ impl DaemonPaths {
     pub fn probe_live_endpoint(&self) -> io::Result<LiveEndpointProbe> {
         let endpoint_path = self.endpoint_path();
         if !self.is_daemon_lock_held()? {
-            if endpoint_path.exists() {
-                let _ = fs::remove_file(&endpoint_path);
-                return Ok(LiveEndpointProbe::StaleCleaned);
+            if !endpoint_path.exists() {
+                return Ok(LiveEndpointProbe::NotRunning);
             }
-            return Ok(LiveEndpointProbe::NotRunning);
+            // Acquire `daemon.lock` before deleting a stale `endpoint.json` so a concurrently
+            // starting daemon's freshly written endpoint can never be removed.
+            if let Some(_daemon_lock) = self.try_acquire_daemon_lock()? {
+                if !endpoint_path.exists() {
+                    return Ok(LiveEndpointProbe::NotRunning);
+                }
+                return match fs::remove_file(&endpoint_path) {
+                    Ok(()) => Ok(LiveEndpointProbe::StaleCleaned),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Ok(LiveEndpointProbe::NotRunning)
+                    },
+                    Err(error) => Err(error),
+                };
+            }
         }
 
         let content = match fs::read_to_string(&endpoint_path) {
@@ -589,7 +622,6 @@ mod lease_client {
         lease_id: String,
         alive: Arc<AtomicBool>,
         cancel_tx: Option<oneshot::Sender<()>>,
-        task: tokio::task::JoinHandle<()>,
     }
 
     impl DaemonLeaseHandle {
@@ -630,7 +662,7 @@ mod lease_client {
             let alive = Arc::new(AtomicBool::new(true));
             let task_alive = Arc::clone(&alive);
             let (cancel_tx, mut cancel_rx) = oneshot::channel();
-            let task = tokio::spawn(async move {
+            tokio::spawn(async move {
                 let mut closed_by_peer = false;
                 loop {
                     tokio::select! {
@@ -664,7 +696,6 @@ mod lease_client {
                 lease_id: granted.lease_id,
                 alive,
                 cancel_tx: Some(cancel_tx),
-                task,
             })
         }
 
@@ -680,10 +711,11 @@ mod lease_client {
     impl Drop for DaemonLeaseHandle {
         fn drop(&mut self) {
             self.alive.store(false, Ordering::SeqCst);
+            // Signal cancellation without aborting the keeper task so it runs the bounded
+            // `ws.close(None)` handshake (LEASE_CLOSE_TIMEOUT) and exits cleanly on its own.
             if let Some(tx) = self.cancel_tx.take() {
                 let _ = tx.send(());
             }
-            self.task.abort();
         }
     }
 }
@@ -793,6 +825,50 @@ mod tests {
             paths.probe_live_endpoint().unwrap(),
             LiveEndpointProbe::InvalidEndpoint(_)
         ));
+    }
+
+    #[test]
+    fn lease_ws_url_percent_encodes_query_values() {
+        let endpoint = sample_endpoint("inst-1", 4222);
+
+        assert_eq!(
+            endpoint.lease_ws_url("cli-1_a.b~2", None),
+            "ws://127.0.0.1:4222/api/daemon/lease?clientKind=cli-1_a.b~2"
+        );
+        assert_eq!(
+            endpoint.lease_ws_url("cli", Some("")),
+            "ws://127.0.0.1:4222/api/daemon/lease?clientKind=cli"
+        );
+        assert_eq!(
+            endpoint.lease_ws_url("a&b=c", Some("id with space#frag%20/中文")),
+            "ws://127.0.0.1:4222/api/daemon/lease?clientKind=a%26b%3Dc&clientId=id%20with%20space%\
+             23frag%2520%2F%E4%B8%AD%E6%96%87"
+        );
+    }
+
+    #[test]
+    fn probe_stale_cleanup_releases_daemon_lock_and_preserves_live_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DaemonPaths::from_runtime_dir(dir.path().to_path_buf());
+
+        let stale = sample_endpoint("inst-stale", 4111);
+        paths.write_endpoint(&stale).unwrap();
+        assert_eq!(
+            paths.probe_live_endpoint().unwrap(),
+            LiveEndpointProbe::StaleCleaned
+        );
+        assert!(!paths.endpoint_path().exists());
+        assert!(!paths.is_daemon_lock_held().unwrap());
+
+        // While a daemon holds the lock, probing never deletes its endpoint file.
+        let _lock = paths.try_acquire_daemon_lock().unwrap().unwrap();
+        let live = sample_endpoint("inst-live", 4222);
+        paths.write_endpoint(&live).unwrap();
+        assert_eq!(
+            paths.probe_live_endpoint().unwrap(),
+            LiveEndpointProbe::Live(live)
+        );
+        assert!(paths.endpoint_path().exists());
     }
 
     #[cfg(windows)]

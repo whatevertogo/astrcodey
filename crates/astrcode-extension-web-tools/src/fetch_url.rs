@@ -5,6 +5,7 @@ use std::{
 };
 
 use astrcode_extension_sdk::{
+    WireErrorCode,
     host::{
         HOST_NETWORK_MAX_BYTES, HostNetworkRedirectPolicy, HostNetworkRequest, HostNetworkResponse,
         ModelClient, NetworkClient, llm_chat_request,
@@ -35,7 +36,6 @@ struct FinalizeInput<'a> {
     bytes: usize,
     markdown: &'a str,
     is_preapproved: bool,
-    max_output_chars: usize,
     summarizer_max_output_tokens: usize,
     llm: Option<&'a ModelClient>,
 }
@@ -188,7 +188,6 @@ pub(crate) async fn run_fetch_url(
             .ok()
             .as_ref()
             .is_some_and(is_preapproved_url),
-        max_output_chars: config.max_output_chars,
         summarizer_max_output_tokens: config.summarizer_max_output_tokens,
         llm: llm.as_ref(),
     })
@@ -253,10 +252,11 @@ async fn fetch_with_redirect_policy(
                 redirect_policy: HostNetworkRedirectPolicy::Manual,
             })
             .await
-            .map_err(|error| match error.code.as_str() {
-                "response_too_large" => FetchError::ResponseTooLarge {
+            .map_err(|error| match error.code_enum() {
+                Some(WireErrorCode::ResponseTooLarge) => FetchError::ResponseTooLarge {
                     limit: response_limit,
                 },
+                Some(WireErrorCode::Timeout) => FetchError::Timeout,
                 _ => FetchError::Http(error.to_string()),
             })?;
 
@@ -344,7 +344,7 @@ async fn finalize_result(input: FinalizeInput<'_>) -> Result<String, FetchError>
         )
     };
 
-    Ok(truncate_text(&result, input.max_output_chars))
+    Ok(result)
 }
 
 async fn apply_prompt_to_markdown(
@@ -385,15 +385,29 @@ fn make_secondary_model_prompt(
 }
 
 fn truncate_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
     let marker_chars = TRUNCATION_MARKER.chars().count();
-    if max_chars <= marker_chars {
-        return text.chars().take(max_chars).collect();
+    let keep_chars = max_chars.saturating_sub(marker_chars);
+    let mut keep_byte = 0;
+    let mut cutoff_byte = None;
+    for (count, (byte_idx, _)) in text.char_indices().enumerate() {
+        if count == keep_chars {
+            keep_byte = byte_idx;
+        }
+        if count == max_chars {
+            cutoff_byte = Some(byte_idx);
+            break;
+        }
     }
-    let prefix: String = text.chars().take(max_chars - marker_chars).collect();
-    format!("{prefix}{TRUNCATION_MARKER}")
+    let Some(cutoff_byte) = cutoff_byte else {
+        return text.to_string();
+    };
+    if max_chars <= marker_chars {
+        return text[..cutoff_byte].to_string();
+    }
+    let mut out = String::with_capacity(keep_byte + TRUNCATION_MARKER.len());
+    out.push_str(&text[..keep_byte]);
+    out.push_str(TRUNCATION_MARKER);
+    out
 }
 
 fn content_type(response: &HostNetworkResponse) -> String {
@@ -584,30 +598,30 @@ mod tests {
                 bytes: 1_000,
                 markdown: &markdown,
                 is_preapproved,
-                max_output_chars: 80,
                 summarizer_max_output_tokens: 256,
                 llm: None,
             })
             .await
-            .expect("bounded result");
-            assert_eq!(result.chars().count(), 80);
-            assert!(result.ends_with(TRUNCATION_MARKER));
+            .expect("untruncated intermediate result");
 
-            let rendered = render_fetch_content(
-                &FetchUrlOutcome {
-                    url: "https://example.com/start".into(),
-                    final_url: "https://example.com/final".into(),
-                    status_code,
-                    content_type: content_type.into(),
-                    bytes: 1_000,
-                    duration_ms: 1,
-                    cached: false,
-                    result,
-                },
-                80,
-            );
-            assert_eq!(rendered.chars().count(), 80);
-            assert!(rendered.ends_with(TRUNCATION_MARKER));
+            for limit in [80, 260] {
+                let rendered = render_fetch_content(
+                    &FetchUrlOutcome {
+                        url: "https://example.com/start".into(),
+                        final_url: "https://example.com/final".into(),
+                        status_code,
+                        content_type: content_type.into(),
+                        bytes: 1_000,
+                        duration_ms: 1,
+                        cached: false,
+                        result: result.clone(),
+                    },
+                    limit,
+                );
+                assert_eq!(rendered.chars().count(), limit);
+                assert!(rendered.ends_with(TRUNCATION_MARKER));
+                assert_eq!(rendered.matches(TRUNCATION_MARKER).count(), 1);
+            }
         }
 
         let redirect = render_fetch_redirect(

@@ -115,27 +115,37 @@ pub(crate) fn split_native_deferred_tools(
     (eager, deferred)
 }
 
-/// 激活新发现的 deferred 工具，按发现顺序返回本次新增的工具名（用于持久化）。
-pub(crate) fn activate_deferred_tools(
-    active_deferred_tools: &mut Vec<String>,
+/// 计算本次可新激活的 deferred 工具列表（按发现顺序去重，不修改当前激活状态）。
+pub(crate) fn plan_deferred_tool_activations(
+    active_deferred_tools: &[String],
     tools: &[ToolSnapshot],
-    discovered: Vec<String>,
+    discovered: &[String],
 ) -> Vec<String> {
     let mut available: HashSet<&str> = tools
         .iter()
         .filter(|tool| is_deferred_tool(tool) && !is_deferred_gate(tool))
         .map(|tool| tool.definition.name.as_str())
         .collect();
-    for existing in active_deferred_tools.iter() {
+    for existing in active_deferred_tools {
         available.remove(existing.as_str());
     }
     let mut newly_activated = Vec::new();
     for name in discovered {
         if available.remove(name.as_str()) {
-            active_deferred_tools.push(name.clone());
-            newly_activated.push(name);
+            newly_activated.push(name.clone());
         }
     }
+    newly_activated
+}
+
+/// 激活新发现的 deferred 工具，按发现顺序返回本次新增的工具名（用于持久化）。
+pub(crate) fn activate_deferred_tools(
+    active_deferred_tools: &mut Vec<String>,
+    tools: &[ToolSnapshot],
+    discovered: Vec<String>,
+) -> Vec<String> {
+    let newly_activated = plan_deferred_tool_activations(active_deferred_tools, tools, &discovered);
+    active_deferred_tools.extend(newly_activated.iter().cloned());
     newly_activated
 }
 

@@ -70,6 +70,7 @@ pub enum HostResourceDto {
     Event,
     ExtensionHttp,
     ExtensionService,
+    Storage,
 }
 
 impl From<&ToolPlan> for ToolPlanDto {
@@ -164,6 +165,7 @@ bijective_enum_from!(HostResource, HostResourceDto, {
     Event,
     ExtensionHttp,
     ExtensionService,
+    Storage,
 });
 
 #[cfg(test)]

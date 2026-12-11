@@ -19,7 +19,6 @@ def parse_csv_line(line):
 
 def validate_email(email):
     """Basic email validation."""
-    # Bug: doesn't handle + addresses correctly
     if '@' not in email:
         return False
     local, domain = email.rsplit('@', 1)
@@ -27,7 +26,6 @@ def validate_email(email):
         return False
     if '.' not in domain:
         return False
-    # Bug: rejects valid + addresses
     if '+' in local:
         return False
     return True

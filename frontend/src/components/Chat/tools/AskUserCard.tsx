@@ -168,6 +168,7 @@ export function AskUserCard({
     byQuestion: {},
   })
   const [submitting, setSubmitting] = useState(false)
+  const [rejected, setRejected] = useState(false)
   const [submittedAnswers, setSubmittedAnswers] = useState<Record<
     string,
     string
@@ -184,15 +185,36 @@ export function AskUserCard({
 
   useEffect(() => {
     if (
-      pendingQuestion?.autoSelectAt === undefined ||
+      !pendingQuestion ||
+      pendingQuestion.autoSelectAt === undefined ||
       pendingQuestion.serverTime === undefined
     ) {
       return
     }
-    const timer = window.setInterval(() => {
-      setMonotonicMillis(performance.now())
-    }, 1000)
-    return () => window.clearInterval(timer)
+    let timer: number | undefined
+    const tick = () => {
+      const now = performance.now()
+      setMonotonicMillis(now)
+      const remaining = remainingAutoSelectSeconds(pendingQuestion, now)
+      if (remaining === null || remaining <= 0) {
+        if (timer !== undefined) {
+          window.clearInterval(timer)
+          timer = undefined
+        }
+      }
+    }
+    const immediate = window.setTimeout(tick, 0)
+    if (
+      (remainingAutoSelectSeconds(pendingQuestion, performance.now()) ?? 0) > 0
+    ) {
+      timer = window.setInterval(tick, 1000)
+    }
+    return () => {
+      window.clearTimeout(immediate)
+      if (timer !== undefined) {
+        window.clearInterval(timer)
+      }
+    }
   }, [pendingQuestion])
   const current = questions[state.index]
   const qState = current
@@ -230,17 +252,20 @@ export function AskUserCard({
   }, [allAnswers, sessionId, block.id])
 
   const handleReject = useCallback(async () => {
-    if (!sessionId) return
+    if (!sessionId || rejected) return
     setSubmitting(true)
     setSubmitError(null)
     try {
       await rejectAskUserQuestion(sessionId, block.id)
+      setRejected(true)
     } catch (e) {
       setSubmitError(errorMessage(e))
     } finally {
       setSubmitting(false)
     }
-  }, [sessionId, block.id])
+  }, [sessionId, block.id, rejected])
+
+  const controlsDisabled = submitting || rejected
 
   const visibleCompletedAnswers = completed?.answers ?? submittedAnswers
 
@@ -307,6 +332,7 @@ export function AskUserCard({
                 <button
                   key={opt.label}
                   type="button"
+                  disabled={controlsDisabled}
                   onClick={() =>
                     dispatch({
                       type: 'select',
@@ -316,7 +342,7 @@ export function AskUserCard({
                     })
                   }
                   className={cn(
-                    'rounded-lg border px-3 py-2 text-left transition-colors',
+                    'rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50',
                     selected
                       ? 'border-accent bg-accent/10'
                       : 'border-border bg-surface hover:border-accent/40'
@@ -349,6 +375,7 @@ export function AskUserCard({
                 <input
                   type="checkbox"
                   checked={qState.useOther}
+                  disabled={controlsDisabled}
                   onChange={(e) =>
                     dispatch({
                       type: 'toggleOther',
@@ -362,7 +389,8 @@ export function AskUserCard({
               {qState.useOther && (
                 <input
                   type="text"
-                  className="mt-2 w-full rounded-md border border-border bg-panel-bg px-2 py-1.5 text-[13px] text-text-primary"
+                  disabled={controlsDisabled}
+                  className="mt-2 w-full rounded-md border border-border bg-panel-bg px-2 py-1.5 text-[13px] text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
                   placeholder="输入你的回答…"
                   value={qState.otherText}
                   onChange={(e) =>
@@ -383,7 +411,8 @@ export function AskUserCard({
         {state.index > 0 && (
           <button
             type="button"
-            className="rounded-md border border-border px-3 py-1.5 text-[12px] text-text-secondary hover:bg-surface"
+            disabled={controlsDisabled}
+            className="rounded-md border border-border px-3 py-1.5 text-[12px] text-text-secondary hover:bg-surface disabled:opacity-40"
             onClick={() => dispatch({ type: 'prev' })}
           >
             上一题
@@ -392,8 +421,8 @@ export function AskUserCard({
         {state.index < questions.length - 1 ? (
           <button
             type="button"
-            disabled={!canAdvanceCurrent}
-            className="rounded-md bg-accent px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+            disabled={!canAdvanceCurrent || controlsDisabled}
+            className="rounded-md bg-btn-primary-bg px-3 py-1.5 text-[12px] font-medium text-btn-primary-fg disabled:opacity-40"
             onClick={() =>
               dispatch({ type: 'next', max: questions.length - 1 })
             }
@@ -403,8 +432,8 @@ export function AskUserCard({
         ) : (
           <button
             type="button"
-            disabled={!canAdvanceCurrent || !sessionId || submitting}
-            className="rounded-md bg-accent px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+            disabled={!canAdvanceCurrent || !sessionId || controlsDisabled}
+            className="rounded-md bg-btn-primary-bg px-3 py-1.5 text-[12px] font-medium text-btn-primary-fg disabled:opacity-40"
             onClick={() => void handleSubmit()}
           >
             {submitting ? '提交中…' : '提交回答'}
@@ -412,14 +441,14 @@ export function AskUserCard({
         )}
         <button
           type="button"
-          disabled={!sessionId || submitting}
+          disabled={!sessionId || controlsDisabled}
           className="rounded-md border border-border px-3 py-1.5 text-[12px] text-text-secondary hover:bg-surface disabled:opacity-40"
           onClick={() => void handleReject()}
         >
-          拒绝
+          {rejected ? '已拒绝' : '拒绝'}
         </button>
       </div>
-      {submitError && <p className="text-[12px] text-red-500">{submitError}</p>}
+      {submitError && <p className="text-[12px] text-danger">{submitError}</p>}
     </div>
   )
 }

@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo, useRef } from 'react'
 import type { AvailableModel, CurrentModelInfo } from '../../services/types'
 import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
 import { providerWireFormatLabel } from '../../lib/providerLabels'
-import { cn } from '../../lib/utils'
+import { cn, errorMessage } from '../../lib/utils'
 import { Icon } from '../ui'
 
 type ModelSelectorValue = CurrentModelInfo & { isOverride?: boolean }
@@ -28,14 +28,34 @@ export default function ModelSelector({
   resetToGlobalDefault,
 }: ModelSelectorProps) {
   const wrapperRef = useRef<HTMLDivElement>(null)
-  const [currentModel, setCurrentModel] = useState<ModelSelectorValue | null>(
-    null
-  )
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const [scopedState, setScopedState] = useState<{
+    scopeKey: string | null | undefined
+    currentModel: ModelSelectorValue | null
+    actionError: string | null
+  }>({
+    scopeKey,
+    currentModel: null,
+    actionError: null,
+  })
   const [options, setOptions] = useState<AvailableModel[]>([])
   const [loading, setLoading] = useState(true)
   const [open, setOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const searchInputRef = useRef<HTMLInputElement>(null)
+
+  if (scopedState.scopeKey !== scopeKey) {
+    setScopedState({
+      scopeKey,
+      currentModel: null,
+      actionError: null,
+    })
+  }
+
+  const currentModel =
+    scopedState.scopeKey === scopeKey ? scopedState.currentModel : null
+  const actionError =
+    scopedState.scopeKey === scopeKey ? scopedState.actionError : null
 
   useEffect(() => {
     let cancelled = false
@@ -54,7 +74,11 @@ export default function ModelSelector({
       }
 
       if (currentResult.status === 'fulfilled') {
-        setCurrentModel(currentResult.value)
+        setScopedState((prev) =>
+          prev.scopeKey === scopeKey
+            ? { ...prev, currentModel: currentResult.value }
+            : prev
+        )
       } else {
         console.warn('Failed to load current model:', currentResult.reason)
       }
@@ -80,6 +104,16 @@ export default function ModelSelector({
   useEffect(() => {
     if (!open) return
     requestAnimationFrame(() => searchInputRef.current?.focus())
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
+      setSearchQuery('')
+      triggerRef.current?.focus()
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
   }, [open])
 
   const groupedOptions = useMemo(() => {
@@ -100,29 +134,60 @@ export default function ModelSelector({
   }, [options, searchQuery])
 
   const handleSelect = async (option: AvailableModel) => {
+    const requestScopeKey = scopeKey
     setOpen(false)
     setSearchQuery('')
+    setScopedState((prev) =>
+      prev.scopeKey === requestScopeKey ? { ...prev, actionError: null } : prev
+    )
     try {
       const updated = await setModel(option.profileName, option.modelId)
-      setCurrentModel(updated ?? option)
-    } catch {
-      /* error silently */
+      setScopedState((prev) =>
+        prev.scopeKey === requestScopeKey
+          ? { ...prev, currentModel: updated ?? option }
+          : prev
+      )
+    } catch (err) {
+      console.error('Failed to update model selection:', err)
+      setScopedState((prev) =>
+        prev.scopeKey === requestScopeKey
+          ? { ...prev, actionError: errorMessage(err) }
+          : prev
+      )
     }
   }
 
   const handleResetToGlobalDefault = async () => {
     if (!resetToGlobalDefault) return
+    const requestScopeKey = scopeKey
     setOpen(false)
     setSearchQuery('')
+    setScopedState((prev) =>
+      prev.scopeKey === requestScopeKey ? { ...prev, actionError: null } : prev
+    )
     try {
       const updated = await resetToGlobalDefault()
       if (updated) {
-        setCurrentModel(updated)
+        setScopedState((prev) =>
+          prev.scopeKey === requestScopeKey
+            ? { ...prev, currentModel: updated }
+            : prev
+        )
       } else {
-        setCurrentModel(await getCurrentModel())
+        const current = await getCurrentModel()
+        setScopedState((prev) =>
+          prev.scopeKey === requestScopeKey
+            ? { ...prev, currentModel: current }
+            : prev
+        )
       }
-    } catch {
-      /* error silently */
+    } catch (err) {
+      console.error('Failed to reset model to global default:', err)
+      setScopedState((prev) =>
+        prev.scopeKey === requestScopeKey
+          ? { ...prev, actionError: errorMessage(err) }
+          : prev
+      )
     }
   }
 
@@ -131,8 +196,12 @@ export default function ModelSelector({
   )
 
   return (
-    <div ref={wrapperRef} className="relative">
+    <div
+      ref={wrapperRef}
+      className="relative flex min-w-0 items-center gap-1.5"
+    >
       <button
+        ref={triggerRef}
         type="button"
         className={cn(
           'flex h-9 items-center gap-1.5 rounded-full px-2.5 text-[13px] transition-colors duration-150 ease-out disabled:cursor-not-allowed disabled:opacity-60',
@@ -142,6 +211,9 @@ export default function ModelSelector({
         )}
         onClick={() => {
           if (!loading) {
+            setScopedState((prev) =>
+              prev.scopeKey === scopeKey ? { ...prev, actionError: null } : prev
+            )
             setOpen((v) => {
               if (v) setSearchQuery('')
               return !v
@@ -150,6 +222,8 @@ export default function ModelSelector({
         }}
         disabled={loading}
         aria-label="选择模型"
+        aria-expanded={open}
+        aria-haspopup="listbox"
         title={
           isSessionOverride
             ? '当前会话已单独指定模型（点击可切换或恢复跟随全局默认）'
@@ -174,8 +248,22 @@ export default function ModelSelector({
         />
       </button>
 
+      {actionError && !open && (
+        <span
+          role="alert"
+          className="max-w-[160px] truncate text-[11px] text-danger"
+          title={actionError}
+        >
+          {actionError}
+        </span>
+      )}
+
       {open && (
-        <div className="absolute bottom-[calc(100%+8px)] left-0 z-[9999] flex w-[240px] origin-bottom-left flex-col rounded-2xl border border-border bg-surface shadow-soft animate-in fade-in zoom-in-95 duration-100">
+        <div
+          role="listbox"
+          aria-label="模型列表"
+          className="absolute bottom-[calc(100%+8px)] left-0 z-[9999] flex w-[240px] origin-bottom-left flex-col rounded-2xl border border-border bg-surface shadow-soft"
+        >
           <div className="p-1.5 border-b border-border">
             <input
               ref={searchInputRef}

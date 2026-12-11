@@ -192,8 +192,8 @@ fn load_project_rules(working_dir: &Path) -> (Option<String>, Vec<PathBuf>) {
     }
 
     let mut content = String::from(
-        "以下内容来自项目指令文件（AGENTS.md / \
-         CLAUDE.md）。必须遵守；如果规则冲突，目录更深的规则优先。\n",
+        "The following instructions come from project rule files (AGENTS.md / CLAUDE.md). Follow \
+         them; when rules conflict, deeper directories take precedence.\n",
     );
     for (path, text) in sections {
         content.push_str("\n--- ");
@@ -222,6 +222,8 @@ mod tests {
 
         let (rules, loaded) = load_project_rules(&child);
         let rules = rules.expect("rules loaded");
+        assert!(rules.contains("project rule files (AGENTS.md / CLAUDE.md)"));
+        assert!(rules.contains("deeper directories take precedence"));
         assert!(rules.contains("root agents rule"));
         assert!(!rules.contains("root claude ignored"));
         assert!(rules.contains("pkg claude rule"));

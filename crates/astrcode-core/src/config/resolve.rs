@@ -4,7 +4,12 @@
 //! - [`Config::effective_from()`] / [`Config::into_effective()`]：将原始配置解析为有效配置
 //! - [`merge_overlay()`]：合并项目级覆盖配置
 
-use std::{collections::BTreeMap, process::Command};
+use std::{
+    collections::BTreeMap,
+    io::Read as _,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 use crate::{
     config::{
@@ -48,7 +53,18 @@ pub enum ResolveError {
     /// 配置策略禁止执行 API key shell 命令。
     #[error("API key shell command is disabled by runtime config")]
     ApiKeyCommandDisabled,
+    /// 配置字段的值非法。
+    #[error("Invalid value for '{field}': '{value}' ({expected})")]
+    InvalidFieldValue {
+        field: &'static str,
+        value: String,
+        expected: &'static str,
+    },
 }
+
+const API_KEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const API_KEY_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const API_KEY_COMMAND_MAX_OUTPUT_BYTES: u64 = 64 * 1024;
 
 fn known_env_keys_for_profile(profile: &Profile) -> &'static [&'static str] {
     fallback_api_key_env_vars(
@@ -59,28 +75,98 @@ fn known_env_keys_for_profile(profile: &Profile) -> &'static [&'static str] {
     )
 }
 
+fn read_bounded_pipe(pipe: Option<impl std::io::Read>, max_bytes: u64) -> Vec<u8> {
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let _ = pipe.by_ref().take(max_bytes).read_to_end(&mut buf);
+    // Drain any excess output so the child process cannot block on a full pipe buffer.
+    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    buf
+}
+
 fn resolve_shell_command(raw_command: &str) -> Result<String, ResolveError> {
-    let output = if cfg!(windows) {
-        Command::new("cmd")
-            .args(["/C", raw_command])
-            .output()
-            .map_err(|e| ResolveError::ApiKeyCommandFailed(e.to_string()))?
+    resolve_shell_command_with_timeout(raw_command, API_KEY_COMMAND_TIMEOUT)
+}
+
+fn resolve_shell_command_with_timeout(
+    raw_command: &str,
+    timeout: Duration,
+) -> Result<String, ResolveError> {
+    if raw_command.trim().is_empty() {
+        return Err(ResolveError::ApiKeyCommandFailed(
+            "empty API key shell command".into(),
+        ));
+    }
+
+    let mut command = if cfg!(windows) {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", raw_command]);
+        cmd
     } else {
-        Command::new("sh")
-            .args(["-lc", raw_command])
-            .output()
-            .map_err(|e| ResolveError::ApiKeyCommandFailed(e.to_string()))?
+        let mut cmd = Command::new("sh");
+        cmd.args(["-lc", raw_command]);
+        cmd
     };
 
-    if !output.status.success() {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ResolveError::ApiKeyCommandFailed(e.to_string()))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        read_bounded_pipe(stdout_pipe, API_KEY_COMMAND_MAX_OUTPUT_BYTES)
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        read_bounded_pipe(stderr_pipe, API_KEY_COMMAND_MAX_OUTPUT_BYTES)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ResolveError::ApiKeyCommandFailed(format!(
+                        "command timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(API_KEY_COMMAND_POLL_INTERVAL));
+            },
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ResolveError::ApiKeyCommandFailed(e.to_string()));
+            },
+        }
+    };
+
+    let stdout_bytes = stdout_thread
+        .join()
+        .map_err(|_| ResolveError::ApiKeyCommandFailed("failed to read command stdout".into()))?;
+    let stderr_bytes = stderr_thread
+        .join()
+        .map_err(|_| ResolveError::ApiKeyCommandFailed("failed to read command stderr".into()))?;
+
+    if !status.success() {
         return Err(ResolveError::ApiKeyCommandFailed(format!(
             "exit_code={:?} stderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            status.code(),
+            String::from_utf8_lossy(&stderr_bytes).trim()
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let key = stdout.trim().to_string();
     if key.is_empty() {
         return Err(ResolveError::ApiKeyCommandFailed(
@@ -207,7 +293,7 @@ pub fn resolve_model_limits(
         remote: Option<T>,
         default: T,
     ) -> (T, ModelLimitSource) {
-        if let Some(value) = explicit {
+        if let Some(value) = explicit.filter(|&v| v > T::from(0)) {
             (value, ModelLimitSource::Explicit)
         } else if let Some(value) = remote.filter(|&v| v > T::from(0)) {
             (value, ModelLimitSource::Remote)
@@ -378,19 +464,28 @@ impl Config {
         &self,
         remote_hints: Option<ModelLimitHints>,
     ) -> Result<EffectiveConfig, ResolveError> {
+        self.effective_from_with_limits_and_env(remote_hints, &process_env_lookup)
+    }
+
+    fn effective_from_with_limits_and_env(
+        &self,
+        remote_hints: Option<ModelLimitHints>,
+        env: EnvLookup<'_>,
+    ) -> Result<EffectiveConfig, ResolveError> {
         let llm = resolve_llm_settings_with_hints(
             &self.profiles,
             &self.active_profile,
             &self.active_model,
             &self.runtime,
             remote_hints,
-            &process_env_lookup,
+            env,
         )?;
+        let agent = build_agent_settings(&self.runtime)?;
 
         Ok(EffectiveConfig {
             llm,
             context: build_context_settings(&self.runtime),
-            agent: build_agent_settings(&self.runtime),
+            agent,
             permissions: self.permissions.clone().unwrap_or_default(),
             extensions: build_extension_settings(&self.runtime, self.extensions.as_ref()),
         })
@@ -421,7 +516,13 @@ fn resolve_api_key_with_policy(
     };
     match kind {
         ApiKeyInputKind::EnvRef => {
-            env(value).ok_or_else(|| ResolveError::MissingEnvVar(value.into()))
+            let var = value.trim();
+            if var.is_empty() {
+                return Err(ResolveError::MissingEnvVar(String::new()));
+            }
+            env(var)
+                .filter(|val| !val.trim().is_empty())
+                .ok_or_else(|| ResolveError::MissingEnvVar(var.into()))
         },
         ApiKeyInputKind::ShellCommand => {
             if !allow_shell_command {
@@ -430,7 +531,8 @@ fn resolve_api_key_with_policy(
             resolve_shell_command(value)
         },
         ApiKeyInputKind::EnvVarLike => match env(value) {
-            Some(val) => Ok(val),
+            Some(val) if !val.trim().is_empty() => Ok(val),
+            Some(_) => Err(ResolveError::MissingEnvVar(value.into())),
             None => {
                 tracing::warn!(
                     key = value,
@@ -445,26 +547,58 @@ fn resolve_api_key_with_policy(
     }
 }
 
-/// 用于 UI 展示：profile 是否“看起来”能解析出 API key。
+/// 用于 UI 展示：profile 是否"看起来"能解析出 API key（按默认策略，禁用 `!command`）。
 ///
+/// 若需结合 `runtime.allow_api_key_shell_command` 策略判断，请使用
+/// [`profile_has_resolvable_api_key_with_runtime`]。
 /// 注意：此函数不会执行 `!command`，只做静态判断和 env var presence 检测。
 pub fn profile_has_resolvable_api_key(profile: &Profile) -> bool {
+    profile_has_resolvable_api_key_inner(profile, false, &process_env_lookup)
+}
+
+/// 用于 UI 展示：结合 `runtime` 策略判断 profile 是否"看起来"能解析出 API key。
+///
+/// 注意：此函数不会执行 `!command`，只做静态判断和 env var presence 检测。
+pub fn profile_has_resolvable_api_key_with_runtime(
+    profile: &Profile,
+    runtime: &RuntimeSection,
+) -> bool {
+    profile_has_resolvable_api_key_inner(
+        profile,
+        runtime.allow_api_key_shell_command.unwrap_or(false),
+        &process_env_lookup,
+    )
+}
+
+fn profile_has_resolvable_api_key_inner(
+    profile: &Profile,
+    allow_shell_command: bool,
+    env: EnvLookup<'_>,
+) -> bool {
     if let Some(raw) = profile.api_key.as_deref()
         && let Some((kind, value)) = classify_api_key_input(raw)
     {
-        match kind {
+        return match kind {
             ApiKeyInputKind::EnvRef => {
-                return process_env_lookup(value).is_some_and(|v| !v.trim().is_empty());
+                let var = value.trim();
+                !var.is_empty() && env(var).is_some_and(|v| !v.trim().is_empty())
             },
-            ApiKeyInputKind::ShellCommand
-            | ApiKeyInputKind::EnvVarLike
-            | ApiKeyInputKind::PlainText => return true,
-        }
+            ApiKeyInputKind::ShellCommand => allow_shell_command && !value.is_empty(),
+            ApiKeyInputKind::EnvVarLike => match env(value) {
+                Some(v) => !v.trim().is_empty(),
+                None => true,
+            },
+            ApiKeyInputKind::PlainText => true,
+        };
+    }
+
+    if profile.auth_scheme == ProviderAuthScheme::None {
+        return true;
     }
 
     known_env_keys_for_profile(profile)
         .iter()
-        .any(|k| process_env_lookup(k).is_some_and(|v| !v.trim().is_empty()))
+        .any(|k| env(k).is_some_and(|v| !v.trim().is_empty()))
 }
 
 fn build_context_settings(runtime: &RuntimeSection) -> ContextSettings {
@@ -508,20 +642,24 @@ fn build_context_settings(runtime: &RuntimeSection) -> ContextSettings {
     }
 }
 
-fn build_agent_settings(runtime: &RuntimeSection) -> AgentSettings {
-    AgentSettings {
+fn build_agent_settings(runtime: &RuntimeSection) -> Result<AgentSettings, ResolveError> {
+    let approval_mode = match runtime.approval_mode.as_deref() {
+        None => ApprovalMode::default(),
+        Some(raw) => ApprovalMode::parse(raw).ok_or_else(|| ResolveError::InvalidFieldValue {
+            field: "runtime.approvalMode",
+            value: raw.to_owned(),
+            expected: "expected 'manual' or 'yolo'",
+        })?,
+    };
+    Ok(AgentSettings {
         max_depth: runtime
             .agent_max_depth
             .unwrap_or(defaults::DEFAULT_AGENT_MAX_DEPTH),
         tool_max_parallel_calls: runtime
             .agent_tool_max_parallel_calls
             .unwrap_or(defaults::DEFAULT_AGENT_TOOL_MAX_PARALLEL_CALLS),
-        approval_mode: runtime
-            .approval_mode
-            .as_deref()
-            .and_then(ApprovalMode::parse)
-            .unwrap_or_default(),
-    }
+        approval_mode,
+    })
 }
 
 fn build_extension_settings(
@@ -542,22 +680,30 @@ fn build_extension_settings(
 /// - `permissions`：有值则整体替换。
 /// - `extensions`：同扩展 id 合并；双方均为 JSON 对象时按 key 合并，否则覆盖层整段替换。
 pub fn merge_overlay(mut base: Config, overlay: ConfigOverlay) -> Config {
-    if let Some(p) = overlay.active_profile {
+    let ConfigOverlay {
+        active_profile,
+        active_model,
+        profiles,
+        runtime,
+        permissions,
+        extensions,
+    } = overlay;
+    if let Some(p) = active_profile {
         base.active_profile = p;
     }
-    if let Some(m) = overlay.active_model {
+    if let Some(m) = active_model {
         base.active_model = m;
     }
-    if let Some(profiles) = overlay.profiles {
+    if let Some(profiles) = profiles {
         base.profiles = profiles;
     }
-    if let Some(runtime) = overlay.runtime {
+    if let Some(runtime) = runtime {
         merge_runtime_section(&mut base.runtime, runtime);
     }
-    if let Some(permissions) = overlay.permissions {
+    if let Some(permissions) = permissions {
         base.permissions = Some(permissions);
     }
-    if let Some(extensions) = overlay.extensions {
+    if let Some(extensions) = extensions {
         let base_extensions = base.extensions.get_or_insert_with(BTreeMap::new);
         merge_extension_configs(base_extensions, extensions);
     }
@@ -602,10 +748,33 @@ fn merge_json_values(base: &mut serde_json::Value, overlay: serde_json::Value) {
 
 /// 将覆盖层 `runtime` 中已设置的字段合并进基础 `runtime`。
 fn merge_runtime_section(base: &mut RuntimeSection, overlay: RuntimeSection) {
+    let RuntimeSection {
+        llm_connect_timeout_secs,
+        llm_read_timeout_secs,
+        llm_max_retries,
+        llm_retry_base_delay_ms,
+        compact_auto_enabled,
+        compact_threshold_percent,
+        compact_max_retry_attempts,
+        compact_max_output_tokens,
+        compact_keep_recent_turns,
+        compact_circuit_breaker_threshold,
+        compact_circuit_breaker_cooldown_secs,
+        predictive_compact_enabled,
+        predictive_compact_baseline_growth_tokens,
+        post_compact_max_files,
+        post_compact_token_budget,
+        post_compact_max_tokens_per_file,
+        agent_max_depth,
+        agent_tool_max_parallel_calls,
+        allow_api_key_shell_command,
+        approval_mode,
+        extension_states,
+    } = overlay;
     macro_rules! merge_field {
         ($field:ident) => {
-            if overlay.$field.is_some() {
-                base.$field = overlay.$field;
+            if $field.is_some() {
+                base.$field = $field;
             }
         };
     }
@@ -629,7 +798,7 @@ fn merge_runtime_section(base: &mut RuntimeSection, overlay: RuntimeSection) {
     merge_field!(agent_tool_max_parallel_calls);
     merge_field!(allow_api_key_shell_command);
     merge_field!(approval_mode);
-    if let Some(states) = overlay.extension_states {
+    if let Some(states) = extension_states {
         let base_states = base.extension_states.get_or_insert_with(BTreeMap::new);
         for (k, v) in states {
             base_states.insert(k, v);
@@ -721,7 +890,7 @@ mod tests {
             active_model: "test-model".into(),
             ..Config::default()
         };
-        let result = config.into_effective();
+        let result = config.effective_from_with_limits_and_env(None, &|_| None);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("api_key"));
     }
@@ -1132,5 +1301,186 @@ mod tests {
         assert_eq!(explicit.context_limit_source, ModelLimitSource::Explicit);
         assert_eq!(explicit.max_tokens, 16_384);
         assert_eq!(explicit.max_tokens_source, ModelLimitSource::Explicit);
+
+        // Explicit zero values must be rejected just like zero remote hints.
+        let zero_explicit = ModelConfig {
+            context_limit: Some(0),
+            max_tokens: Some(0),
+            ..explicit_model
+        };
+        let fallback_to_remote = resolve_model_limits(
+            &zero_explicit,
+            Some(ModelLimitHints {
+                context_limit: Some(512_000),
+                max_tokens: Some(64_000),
+            }),
+        );
+        assert_eq!(fallback_to_remote.context_limit, 512_000);
+        assert_eq!(
+            fallback_to_remote.context_limit_source,
+            ModelLimitSource::Remote
+        );
+        assert_eq!(fallback_to_remote.max_tokens, 64_000);
+        assert_eq!(
+            fallback_to_remote.max_tokens_source,
+            ModelLimitSource::Remote
+        );
+
+        let fallback_to_default = resolve_model_limits(&zero_explicit, None);
+        assert_eq!(
+            fallback_to_default.context_limit,
+            defaults::DEFAULT_LLM_CONTEXT_LIMIT
+        );
+        assert_eq!(
+            fallback_to_default.context_limit_source,
+            ModelLimitSource::Default
+        );
+        assert_eq!(
+            fallback_to_default.max_tokens,
+            defaults::DEFAULT_LLM_MAX_TOKENS
+        );
+        assert_eq!(
+            fallback_to_default.max_tokens_source,
+            ModelLimitSource::Default
+        );
+    }
+
+    #[test]
+    fn invalid_approval_mode_returns_typed_resolve_error() {
+        for bad in ["yoloo", "", "   ", "auto"] {
+            let config = Config {
+                runtime: RuntimeSection {
+                    approval_mode: Some(bad.into()),
+                    ..RuntimeSection::default()
+                },
+                ..Config::default()
+            };
+            let err = config
+                .effective_from_with_limits_and_env(None, &|_| None)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ResolveError::InvalidFieldValue {
+                        field: "runtime.approvalMode",
+                        ..
+                    }
+                ),
+                "expected InvalidFieldValue for {bad:?}, got {err:?}"
+            );
+        }
+
+        let valid = Config {
+            runtime: RuntimeSection {
+                approval_mode: Some("YOLO".into()),
+                ..RuntimeSection::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            valid
+                .effective_from_with_limits_and_env(None, &|_| None)
+                .unwrap()
+                .agent
+                .approval_mode,
+            ApprovalMode::Yolo
+        );
+    }
+
+    #[test]
+    fn resolve_api_key_rejects_empty_and_whitespace_env_values() {
+        let env = |key: &str| match key {
+            "EMPTY_KEY" => Some(String::new()),
+            "SPACE_KEY" => Some("   \t\n ".to_string()),
+            "REAL_KEY" => Some("sk-valid".to_string()),
+            _ => None,
+        };
+
+        assert!(matches!(
+            resolve_api_key_with_policy("env:EMPTY_KEY", false, &env),
+            Err(ResolveError::MissingEnvVar(ref name)) if name == "EMPTY_KEY"
+        ));
+        assert!(matches!(
+            resolve_api_key_with_policy("env:SPACE_KEY", false, &env),
+            Err(ResolveError::MissingEnvVar(ref name)) if name == "SPACE_KEY"
+        ));
+        assert!(matches!(
+            resolve_api_key_with_policy("env:", false, &env),
+            Err(ResolveError::MissingEnvVar(_))
+        ));
+        assert!(matches!(
+            resolve_api_key_with_policy("EMPTY_KEY", false, &env),
+            Err(ResolveError::MissingEnvVar(ref name)) if name == "EMPTY_KEY"
+        ));
+        assert!(matches!(
+            resolve_api_key_with_policy("SPACE_KEY", false, &env),
+            Err(ResolveError::MissingEnvVar(ref name)) if name == "SPACE_KEY"
+        ));
+        assert_eq!(
+            resolve_api_key_with_policy("REAL_KEY", false, &env).unwrap(),
+            "sk-valid"
+        );
+    }
+
+    #[test]
+    fn profile_has_resolvable_api_key_handles_auth_none_and_shell_command_policy() {
+        let no_env = |_: &str| None;
+        let base_profile = Profile {
+            name: "local".into(),
+            provider_kind: "openai-compatible".into(),
+            wire_format: ProviderWireFormat::OpenAiChatCompletions,
+            auth_scheme: ProviderAuthScheme::None,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: None,
+            models: Vec::new(),
+            capabilities: ProviderCapabilities::default(),
+        };
+        assert!(profile_has_resolvable_api_key_inner(
+            &base_profile,
+            false,
+            &no_env
+        ));
+
+        let shell_profile = Profile {
+            auth_scheme: ProviderAuthScheme::Bearer,
+            api_key: Some("!echo sk-123".into()),
+            ..base_profile.clone()
+        };
+        assert!(!profile_has_resolvable_api_key_inner(
+            &shell_profile,
+            false,
+            &no_env
+        ));
+        assert!(profile_has_resolvable_api_key_inner(
+            &shell_profile,
+            true,
+            &no_env
+        ));
+
+        let empty_shell_profile = Profile {
+            auth_scheme: ProviderAuthScheme::Bearer,
+            api_key: Some("!   ".into()),
+            ..base_profile
+        };
+        assert!(!profile_has_resolvable_api_key_inner(
+            &empty_shell_profile,
+            true,
+            &no_env
+        ));
+    }
+
+    #[test]
+    fn resolve_shell_command_enforces_execution_timeout() {
+        let slow_cmd = if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >nul"
+        } else {
+            "sleep 5"
+        };
+        let err = resolve_shell_command_with_timeout(slow_cmd, Duration::from_millis(150))
+            .expect_err("hung command should time out");
+        assert!(
+            matches!(err, ResolveError::ApiKeyCommandFailed(ref msg) if msg.contains("timed out")),
+            "expected timeout error, got {err:?}"
+        );
     }
 }

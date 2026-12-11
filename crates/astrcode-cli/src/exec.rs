@@ -27,12 +27,15 @@ pub(crate) enum ExecError {
     WriteStdout(#[from] std::io::Error),
     #[error("serialize jsonl: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("{0}")]
+    Failed(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum NotificationAction {
     Continue,
     Finish,
+    Fail(String),
 }
 
 enum NotificationKind<'a> {
@@ -110,8 +113,10 @@ async fn run_prompt(
             &mut std::io::stdout(),
             &mut std::io::stderr(),
         )?;
-        if action == NotificationAction::Finish {
-            break;
+        match action {
+            NotificationAction::Continue => {},
+            NotificationAction::Finish => break,
+            NotificationAction::Fail(message) => return Err(ExecError::Failed(message)),
         }
     }
     Ok(())
@@ -128,27 +133,40 @@ fn render_stream_item(
         RuntimeStreamEvent::BootstrapError(message) => {
             if jsonl {
                 write_jsonl_error(message, out)?;
+                out.flush()?;
             } else {
                 writeln!(err, "Error: {message}")?;
+                err.flush()?;
             }
-            Ok(NotificationAction::Finish)
+            Ok(NotificationAction::Fail(message.clone()))
         },
         RuntimeStreamEvent::Notification(notification) => match notification.as_ref() {
             RuntimeNotification::Event(event) if event.session_id == *session_id => {
                 let kind = classify_event(event);
                 if jsonl {
                     write_jsonl_event(event, out)?;
+                    out.flush()?;
                 } else {
                     match kind {
-                        NotificationKind::AssistantTextDelta(delta) => write!(out, "{delta}")?,
-                        NotificationKind::TurnEnded => writeln!(out)?,
-                        NotificationKind::Error(message) => writeln!(err, "Error: {message}")?,
+                        NotificationKind::AssistantTextDelta(delta) => {
+                            write!(out, "{delta}")?;
+                            out.flush()?;
+                        },
+                        NotificationKind::TurnEnded => {
+                            writeln!(out)?;
+                            out.flush()?;
+                        },
+                        NotificationKind::Error(message) => {
+                            writeln!(err, "Error: {message}")?;
+                            err.flush()?;
+                        },
                         NotificationKind::Ignore => {},
                     }
                 }
                 Ok(match kind {
-                    NotificationKind::TurnEnded | NotificationKind::Error(_) => {
-                        NotificationAction::Finish
+                    NotificationKind::TurnEnded => NotificationAction::Finish,
+                    NotificationKind::Error(message) => {
+                        NotificationAction::Fail(message.to_owned())
                     },
                     NotificationKind::AssistantTextDelta(_) | NotificationKind::Ignore => {
                         NotificationAction::Continue
@@ -261,5 +279,28 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "hello");
         assert!(err.is_empty());
         assert_eq!(action, NotificationAction::Continue);
+    }
+
+    #[test]
+    fn bootstrap_and_runtime_errors_return_fail_action() {
+        let sid = SessionId::from("session-1");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let bootstrap = RuntimeStreamEvent::BootstrapError("config invalid".into());
+        let action = render_stream_item(&bootstrap, &sid, false, &mut out, &mut err).unwrap();
+        assert_eq!(action, NotificationAction::Fail("config invalid".into()));
+        assert!(String::from_utf8(err).unwrap().contains("config invalid"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let runtime_err = stream_event(EventPayload::Live(LiveEventPayload::ErrorOccurred {
+            code: 500,
+            message: "provider down".into(),
+            recoverable: false,
+        }));
+        let action = render_stream_item(&runtime_err, &sid, false, &mut out, &mut err).unwrap();
+        assert_eq!(action, NotificationAction::Fail("provider down".into()));
+        assert!(String::from_utf8(err).unwrap().contains("provider down"));
     }
 }

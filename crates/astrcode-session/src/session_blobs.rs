@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    blob::InlineOrBlob,
+    blob::{InlineOrBlob, SessionBlobRef},
     llm::{LlmContent, LlmMessage, format_text_attachment},
     message_attachment::MessageAttachment,
     tool::read_image::ReadToolInlinePayload,
@@ -116,94 +116,163 @@ pub(crate) async fn hydrate_messages_for_provider(
         .await
 }
 
+enum HydrationTarget {
+    ImageBlob {
+        image_ordinal: usize,
+    },
+    Attachment,
+    ToolImageBlob {
+        image_ordinal: usize,
+        blob_ref: SessionBlobRef,
+        media_type: String,
+    },
+}
+
+struct HydrationOp {
+    msg_idx: usize,
+    block_idx: usize,
+    target: HydrationTarget,
+}
+
 async fn hydrate_messages_for_provider_with_image_limit(
     session: &Session,
-    messages: Vec<Arc<LlmMessage>>,
+    mut messages: Vec<Arc<LlmMessage>>,
     max_inline_images: usize,
 ) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
-    if !messages.iter().any(|msg| message_needs_hydration(msg)) {
-        return Ok(messages);
-    }
-
-    let total_images = count_image_blocks(&messages);
-    let offload_before_ordinal = total_images.saturating_sub(max_inline_images);
-    let mut image_ordinal = 0usize;
-    let mut hydrated = Vec::with_capacity(messages.len());
-    for message in messages {
-        if !message_needs_hydration(&message) {
-            image_ordinal += count_message_image_blocks(&message);
-            hydrated.push(message);
-            continue;
-        }
-        let mut next = (*message).clone();
-        for block in &mut next.content {
+    // 单遍扫描完成图片计数与需要水合的块规划，避免对每个工具结果反复 JSON 解析 `parse_image_blob`。
+    let mut total_images = 0usize;
+    let mut ops = Vec::new();
+    for (msg_idx, message) in messages.iter().enumerate() {
+        for (block_idx, block) in message.content.iter().enumerate() {
             match block {
-                LlmContent::Image {
-                    media_type, source, ..
-                } => {
-                    let current = image_ordinal;
-                    image_ordinal += 1;
-                    if let InlineOrBlob::Blob(blob_ref) = source {
-                        if current < offload_before_ordinal {
-                            *block = LlmContent::Text {
-                                text: format_offloaded_image_notice(
-                                    &blob_ref.blob_id,
-                                    media_type,
-                                    false,
-                                ),
-                            };
-                        } else {
-                            let raw_bytes = session.read_session_blob(&blob_ref.blob_id).await?;
-                            *source = InlineOrBlob::Inline(BASE64_STANDARD.encode(&raw_bytes));
-                        }
+                LlmContent::Image { source, .. } => {
+                    let image_ordinal = total_images;
+                    total_images += 1;
+                    if source.is_blob() {
+                        ops.push(HydrationOp {
+                            msg_idx,
+                            block_idx,
+                            target: HydrationTarget::ImageBlob { image_ordinal },
+                        });
                     }
                 },
-                LlmContent::Attachment {
-                    blob,
-                    media_type,
-                    filename,
-                } => {
-                    let raw_bytes = session.read_session_blob(&blob.blob_id).await?;
-                    let name = filename.as_deref().unwrap_or(blob.blob_id.as_str());
-                    let text = String::from_utf8_lossy(&raw_bytes);
-                    *block = LlmContent::Text {
-                        text: format_text_attachment(name, media_type, &text),
-                    };
+                LlmContent::Attachment { .. } => {
+                    ops.push(HydrationOp {
+                        msg_idx,
+                        block_idx,
+                        target: HydrationTarget::Attachment,
+                    });
                 },
                 LlmContent::ToolResult {
-                    content, is_error, ..
-                } if !*is_error => {
+                    content,
+                    is_error: false,
+                    ..
+                } => {
                     if let Some((blob_ref, media_type)) =
                         ReadToolInlinePayload::parse_image_blob(content)
                     {
-                        let current = image_ordinal;
-                        image_ordinal += 1;
-                        if current < offload_before_ordinal {
-                            *content =
-                                format_offloaded_image_notice(&blob_ref.blob_id, &media_type, true);
-                        } else {
-                            let raw_bytes = session.read_session_blob(&blob_ref.blob_id).await?;
-                            let base64 = BASE64_STANDARD.encode(&raw_bytes);
-                            *content = ReadToolInlinePayload::image(media_type, base64)
-                                .to_content_string()
-                                .map_err(|error| {
-                                    SessionError::Storage(
-                                        astrcode_storage::StorageError::InvalidEvent(format!(
-                                            "serialize hydrated image tool result: {error}"
-                                        )),
-                                    )
-                                })?;
-                        }
+                        let image_ordinal = total_images;
+                        total_images += 1;
+                        ops.push(HydrationOp {
+                            msg_idx,
+                            block_idx,
+                            target: HydrationTarget::ToolImageBlob {
+                                image_ordinal,
+                                blob_ref,
+                                media_type,
+                            },
+                        });
                     } else if ReadToolInlinePayload::is_inline_image_json(content) {
-                        image_ordinal += 1;
+                        total_images += 1;
                     }
                 },
                 _ => {},
             }
         }
-        hydrated.push(Arc::new(next));
     }
-    Ok(hydrated)
+
+    if ops.is_empty() {
+        return Ok(messages);
+    }
+
+    let offload_before_ordinal = total_images.saturating_sub(max_inline_images);
+    let mut ops_iter = ops.into_iter().peekable();
+    while let Some(first_op) = ops_iter.next() {
+        let msg_idx = first_op.msg_idx;
+        let mut next = (*messages[msg_idx]).clone();
+        apply_hydration_op(session, &mut next, first_op, offload_before_ordinal).await?;
+        while let Some(op) = ops_iter.next_if(|op| op.msg_idx == msg_idx) {
+            apply_hydration_op(session, &mut next, op, offload_before_ordinal).await?;
+        }
+        messages[msg_idx] = Arc::new(next);
+    }
+    Ok(messages)
+}
+
+async fn apply_hydration_op(
+    session: &Session,
+    message: &mut LlmMessage,
+    op: HydrationOp,
+    offload_before_ordinal: usize,
+) -> Result<(), SessionError> {
+    let Some(block) = message.content.get_mut(op.block_idx) else {
+        return Ok(());
+    };
+    match op.target {
+        HydrationTarget::ImageBlob { image_ordinal } => {
+            if let LlmContent::Image {
+                media_type, source, ..
+            } = block
+                && let InlineOrBlob::Blob(blob_ref) = source
+            {
+                if image_ordinal < offload_before_ordinal {
+                    *block = LlmContent::Text {
+                        text: format_offloaded_image_notice(&blob_ref.blob_id, media_type, false),
+                    };
+                } else {
+                    let raw_bytes = session.read_session_blob(&blob_ref.blob_id).await?;
+                    *source = InlineOrBlob::Inline(BASE64_STANDARD.encode(&raw_bytes));
+                }
+            }
+        },
+        HydrationTarget::Attachment => {
+            if let LlmContent::Attachment {
+                blob,
+                media_type,
+                filename,
+            } = block
+            {
+                let raw_bytes = session.read_session_blob(&blob.blob_id).await?;
+                let name = filename.as_deref().unwrap_or(blob.blob_id.as_str());
+                let text = String::from_utf8_lossy(&raw_bytes);
+                *block = LlmContent::Text {
+                    text: format_text_attachment(name, media_type, &text),
+                };
+            }
+        },
+        HydrationTarget::ToolImageBlob {
+            image_ordinal,
+            blob_ref,
+            media_type,
+        } => {
+            if let LlmContent::ToolResult { content, .. } = block {
+                if image_ordinal < offload_before_ordinal {
+                    *content = format_offloaded_image_notice(&blob_ref.blob_id, &media_type, true);
+                } else {
+                    let raw_bytes = session.read_session_blob(&blob_ref.blob_id).await?;
+                    let base64 = BASE64_STANDARD.encode(&raw_bytes);
+                    *content = ReadToolInlinePayload::image(media_type, base64)
+                        .to_content_string()
+                        .map_err(|error| {
+                            SessionError::Storage(astrcode_storage::StorageError::InvalidEvent(
+                                format!("serialize hydrated image tool result: {error}"),
+                            ))
+                        })?;
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 fn format_offloaded_image_notice(blob_id: &str, media_type: &str, from_tool: bool) -> String {
@@ -218,41 +287,6 @@ fn format_offloaded_image_notice(blob_id: &str, media_type: &str, from_tool: boo
              media_type={media_type}]"
         )
     }
-}
-
-fn count_image_blocks(messages: &[Arc<LlmMessage>]) -> usize {
-    messages
-        .iter()
-        .map(|message| count_message_image_blocks(message))
-        .sum()
-}
-
-fn count_message_image_blocks(message: &LlmMessage) -> usize {
-    message
-        .content
-        .iter()
-        .filter(|block| match block {
-            LlmContent::Image { .. } => true,
-            LlmContent::ToolResult {
-                content, is_error, ..
-            } if !*is_error => {
-                ReadToolInlinePayload::parse_image_blob(content).is_some()
-                    || ReadToolInlinePayload::is_inline_image_json(content)
-            },
-            _ => false,
-        })
-        .count()
-}
-
-fn message_needs_hydration(message: &LlmMessage) -> bool {
-    message.content.iter().any(|block| match block {
-        LlmContent::Image { source, .. } => source.is_blob(),
-        LlmContent::Attachment { .. } => true,
-        LlmContent::ToolResult {
-            content, is_error, ..
-        } if !*is_error => ReadToolInlinePayload::parse_image_blob(content).is_some(),
-        _ => false,
-    })
 }
 
 #[cfg(test)]

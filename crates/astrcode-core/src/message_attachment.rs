@@ -104,10 +104,9 @@ pub fn validate_attachments(
                         max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
                     });
                 }
-                let decoded = BASE64_STANDARD
-                    .decode(content)
-                    .map_err(|_| AttachmentValidationError::InvalidImageEncoding { index })?;
-                if decoded.len() > MAX_ATTACHMENT_CONTENT_BYTES {
+                let decoded_len = validate_base64_decoded_len(content)
+                    .map_err(|()| AttachmentValidationError::InvalidImageEncoding { index })?;
+                if decoded_len > MAX_ATTACHMENT_CONTENT_BYTES {
                     return Err(AttachmentValidationError::ContentTooLarge {
                         index,
                         max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
@@ -117,6 +116,38 @@ pub fn validate_attachments(
         }
     }
     Ok(())
+}
+
+/// Validates standard Base64 in fixed-size chunks without allocating a full decoded buffer,
+/// returning the exact decoded byte count.
+fn validate_base64_decoded_len(content: &str) -> Result<usize, ()> {
+    const CHUNK_ENCODED_LEN: usize = 4 * 1024;
+    // `decode_slice` requires at least `decoded_len_estimate(CHUNK_ENCODED_LEN)` bytes
+    // (`(4096 / 4 + 1) * 3 = 3075`); a 4 KiB stack buffer stays above that without heap alloc.
+    let mut scratch = [0_u8; CHUNK_ENCODED_LEN];
+    let mut chunks = content.as_bytes().chunks(CHUNK_ENCODED_LEN).peekable();
+    let mut total_decoded = 0usize;
+
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        let decoded_len = BASE64_STANDARD
+            .decode_slice(chunk, &mut scratch)
+            .map_err(|_| ())?;
+        if !is_last && decoded_len != (chunk.len() / 4) * 3 {
+            // Padding (`=`) is only valid in the final quantum.
+            return Err(());
+        }
+        total_decoded += decoded_len;
+    }
+
+    Ok(total_decoded)
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 impl MessageAttachment {
@@ -161,20 +192,21 @@ impl MessageAttachment {
     }
 
     pub fn is_image(&self) -> bool {
-        self.media_type.starts_with("image/")
+        starts_with_ignore_ascii_case(&self.media_type, "image/")
     }
 
     pub fn is_text_media_type(&self) -> bool {
-        self.media_type.starts_with("text/")
-            || matches!(
-                self.media_type.as_str(),
-                "application/json"
-                    | "application/xml"
-                    | "application/javascript"
-                    | "application/toml"
-                    | "application/yaml"
-                    | "application/x-yaml"
-            )
+        starts_with_ignore_ascii_case(&self.media_type, "text/")
+            || [
+                "application/json",
+                "application/xml",
+                "application/javascript",
+                "application/toml",
+                "application/yaml",
+                "application/x-yaml",
+            ]
+            .iter()
+            .any(|candidate| self.media_type.eq_ignore_ascii_case(candidate))
     }
 
     /// 零磁盘 I/O 估算水合为线缆字符串（图片 Base64 / 非图片 UTF-8）后的字节数。
@@ -314,5 +346,52 @@ mod tests {
         assert!(big_text.should_externalize());
         assert!(MessageAttachment::image_png("a.png", "AAAA").should_externalize());
         assert!(MessageAttachment::inline("a.pdf", "pdf", "application/pdf").should_externalize());
+    }
+
+    #[test]
+    fn media_type_checks_are_ascii_case_insensitive() {
+        let upper_image = MessageAttachment::inline("pic.PNG", "AAAA", "IMAGE/PNG");
+        assert!(upper_image.is_image());
+        assert!(upper_image.should_externalize());
+        assert!(validate_attachments(std::slice::from_ref(&upper_image)).is_ok());
+
+        let broken_upper = MessageAttachment::inline("pic.PNG", "not base64!", "IMAGE/PNG");
+        assert!(matches!(
+            validate_attachments(&[broken_upper]),
+            Err(AttachmentValidationError::InvalidImageEncoding { index: 0 })
+        ));
+
+        let oversized_upper = MessageAttachment::inline(
+            "huge.PNG",
+            BASE64_STANDARD.encode(vec![0_u8; MAX_ATTACHMENT_CONTENT_BYTES + 1]),
+            "IMAGE/PNG",
+        );
+        assert!(matches!(
+            validate_attachments(&[oversized_upper]),
+            Err(AttachmentValidationError::ContentTooLarge {
+                index: 0,
+                max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
+            })
+        ));
+
+        let upper_text = MessageAttachment::inline("note.txt", "hello", "TEXT/PLAIN");
+        assert!(upper_text.is_text_media_type());
+        assert!(!upper_text.should_externalize());
+
+        let mixed_json = MessageAttachment::inline("data.json", "{}", "Application/JSON");
+        assert!(mixed_json.is_text_media_type());
+        assert!(!mixed_json.should_externalize());
+    }
+
+    #[test]
+    fn streaming_base64_validation_rejects_mid_stream_padding_across_chunks() {
+        let mut bad = "A".repeat(4092);
+        bad.push_str("AA==");
+        bad.push_str("AAAA");
+        let attachment = MessageAttachment::image_png("bad-pad.png", bad);
+        assert!(matches!(
+            validate_attachments(&[attachment]),
+            Err(AttachmentValidationError::InvalidImageEncoding { index: 0 })
+        ));
     }
 }

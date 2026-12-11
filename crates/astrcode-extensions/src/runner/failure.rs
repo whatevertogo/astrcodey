@@ -65,6 +65,7 @@ impl ExtensionRunner {
                 .filter(|h| affected.contains(h.manifest.id()))
             {
                 hosted.generation_gate.deactivate();
+                let _ = hosted.supervisor.control().mark_draining();
                 cancel_extension_tasks(&hosted.tasks);
                 gates.push((
                     hosted.manifest.id().to_owned(),
@@ -98,10 +99,16 @@ impl ExtensionRunner {
         for (id, gate) in gates {
             guards.insert(id, gate.lock_owned().await);
         }
-        self.record_extension_load_failure(id, message, None);
         let _lifecycle = self.coordination.registry.lock().await;
         let removed = {
             let mut current = self.registry.extensions.write().await;
+            if !current
+                .iter()
+                .any(|h| h.manifest.id() == id && h.instance_id == instance)
+            {
+                return;
+            }
+            self.record_runtime_failure(id, message);
             let removed = current
                 .extract_if(.., |h| affected.contains(h.manifest.id()))
                 .collect::<Vec<_>>();
@@ -135,14 +142,16 @@ impl ExtensionRunner {
                 continue;
             };
             let dependent_gates = retirement_plan.dependent_gates(hosted.manifest.id(), &gate_map);
-            self.retirements.retire_after(
-                hosted,
-                StopReason::Disabled,
-                self.operation_timeout,
-                guard,
-                self.host_router(),
-                dependent_gates,
-            );
+            self.retirements
+                .retire_detached_after(super::retirement::DetachedRetirementRequest {
+                    hosted,
+                    reason: StopReason::Disabled,
+                    operation_timeout: self.operation_timeout,
+                    operation_guard: guard,
+                    cleanup_host_resources: self.host_router(),
+                    dependent_gates,
+                    drain_supervisor: true,
+                });
         }
     }
 }

@@ -116,12 +116,8 @@ function CompactSummaryCard({ block }: CompactSummaryCardProps) {
         <div
           className={cn(
             'mt-2.5 border-l border-border/80 pl-3 whitespace-pre-wrap text-[12.5px] leading-relaxed text-text-secondary',
-            hasExpandableDetail && 'cursor-pointer',
             !expanded && lines.length > 2 && 'line-clamp-2 text-text-muted'
           )}
-          onClick={() => {
-            if (hasExpandableDetail) setExpanded((current) => !current)
-          }}
         >
           {expanded ? trimmedSummary : previewText}
         </div>

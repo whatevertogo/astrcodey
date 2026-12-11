@@ -314,7 +314,15 @@ impl SessionRuntimeState {
         store: Arc<dyn SessionStore>,
         event_sink: Arc<SessionEventSink>,
     ) -> Self {
-        let context = ContextSettings::default();
+        Self::new_with_context_settings(session_id, store, event_sink, &ContextSettings::default())
+    }
+
+    pub fn new_with_context_settings(
+        session_id: SessionId,
+        store: Arc<dyn SessionStore>,
+        event_sink: Arc<SessionEventSink>,
+        context: &ContextSettings,
+    ) -> Self {
         Self {
             session_id,
             store,
@@ -330,6 +338,13 @@ impl SessionRuntimeState {
             creation: Mutex::new(SessionCreationState::Ready),
             lifecycle_initialized: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn configure_compact_circuit_breaker(&self, context: &ContextSettings) {
+        self.compact_circuit_breaker.lock().configure(
+            context.compact_circuit_breaker_threshold,
+            Duration::from_secs(context.compact_circuit_breaker_cooldown_secs),
+        );
     }
 
     pub(crate) fn file_observation_store(&self) -> Arc<dyn FileObservationStore> {
@@ -400,19 +415,24 @@ impl SessionRuntimeState {
 
     /// Blocks [`Self::wait_for_creation`] until the returned guard commits or fails.
     ///
-    /// 不变式：同一 runtime 同时只能有一个进行中的创建（单创建者）。该检查只有
-    /// `debug_assert!`，release 下若被违反：后一个 guard 会覆盖前一个的 `Pending`
-    /// 状态，前一个 guard 的 commit/Drop 因 `Arc::ptr_eq` 不匹配而不再 `finish()`
-    /// 其 token——等待旧 token 的 [`Self::wait_for_creation`] 调用将永久挂起。
-    /// 因此 `wait_for_creation` 对每次等待设置了超时兜底，超时按创建失败返回。
+    /// 若已有未完成的创建被新创建替换，立即唤醒等待旧 token 的并发调用方重新检查状态，
+    /// 避免遗留孤立 token 导致等待方挂起到 [`CREATION_WAIT_TIMEOUT`]。
     pub fn begin_creation(self: &Arc<Self>) -> SessionCreationGuard {
         let mut creation = self.creation.lock();
-        debug_assert!(
-            matches!(*creation, SessionCreationState::Ready),
-            "session creation must have one owner"
-        );
+        let replaced = match &*creation {
+            SessionCreationState::Pending(existing) => Some(Arc::clone(existing)),
+            SessionCreationState::Ready | SessionCreationState::Failed => None,
+        };
         let pending = Arc::new(PendingSessionCreation::default());
         *creation = SessionCreationState::Pending(Arc::clone(&pending));
+        drop(creation);
+        if let Some(previous) = replaced {
+            tracing::warn!(
+                session_id = %self.session_id,
+                "begin_creation replaced an in-flight creation; waking prior waiters"
+            );
+            previous.finish();
+        }
         SessionCreationGuard {
             runtime: Arc::clone(self),
             pending,
@@ -557,5 +577,26 @@ mod tests {
             runtime.resolve_tool_approval(&cleanup_call_id, ApprovalDecision::DenyOnce),
             Err(ToolApprovalResolveError::NotPending { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn duplicate_begin_creation_wakes_prior_waiters_without_hanging() {
+        let runtime = Arc::new(runtime());
+        let first_guard = runtime.begin_creation();
+
+        let waiter_runtime = Arc::clone(&runtime);
+        let waiter = tokio::spawn(async move { waiter_runtime.wait_for_creation().await });
+        tokio::task::yield_now().await;
+
+        let second_guard = runtime.begin_creation();
+        // Dropping the superseded guard must not corrupt the replacement creation.
+        drop(first_guard);
+        second_guard.commit();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must wake promptly instead of hitting CREATION_WAIT_TIMEOUT")
+            .unwrap();
+        assert!(result.is_ok());
     }
 }

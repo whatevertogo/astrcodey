@@ -132,7 +132,7 @@ export default function SettingsPage({
   const handleSavePermissions = useCallback(async () => {
     if (!configView) return
     await runOperation({ kind: 'save-permissions' }, async () => {
-      await api.updateActiveSelection(
+      const res = await api.updateActiveSelection(
         configView.activeProfile,
         configView.activeModel,
         yoloEnabled ? 'yolo' : 'manual'
@@ -140,17 +140,23 @@ export default function SettingsPage({
       const nextConfig = await api.getConfig()
       applyConfig(nextConfig)
       bumpModelRefreshKey()
-      setFeedback({ kind: 'success', message: '已保存权限设置' })
+      setFeedback(
+        res.warning
+          ? { kind: 'warning', message: res.warning }
+          : { kind: 'success', message: '已保存权限设置' }
+      )
     })
   }, [applyConfig, bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
-  const handleReload = useCallback(async () => {
-    await runOperation({ kind: 'reload' }, async () => {
+  const handleReload = useCallback(async (): Promise<boolean> => {
+    const ok = await runOperation({ kind: 'reload' }, async () => {
       await api.reloadConfig()
       await refreshConfig()
       bumpModelRefreshKey()
       setFeedback({ kind: 'success', message: '已从磁盘重载' })
+      return true
     })
+    return Boolean(ok)
   }, [bumpModelRefreshKey, refreshConfig, runOperation])
 
   const handleThemeChange = useCallback((preference: ThemePreference) => {
@@ -262,6 +268,14 @@ export default function SettingsPage({
                 </span>
               </div>
             </div>
+            {configView?.warning && (
+              <div
+                role="status"
+                className="mb-4 rounded-lg border border-warning/25 bg-warning-soft px-4 py-3 text-[13px] text-warning"
+              >
+                {configView.warning}
+              </div>
+            )}
             {sectionContent}
             <SettingsFeedbackView feedback={feedback} />
           </section>

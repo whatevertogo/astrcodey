@@ -6,12 +6,16 @@ import collections.abc
 import dataclasses
 import enum
 import inspect
+import logging
 import re
+import sys
 import types
 import typing
 from typing import Any, Callable, Mapping
 
 from .context import WorkerInvocationContext
+
+_logger = logging.getLogger(__name__)
 
 _REQUIRED_TYPING = getattr(typing, "Required", None)
 _NOT_REQUIRED_TYPING = getattr(typing, "NotRequired", None)
@@ -152,6 +156,36 @@ def parse_docstring(doc: str | None) -> tuple[str, dict[str, str]]:
     return summary, params
 
 
+def _eval_annotation_map(
+    annotations: Mapping[str, Any],
+    globalns: dict[str, Any],
+    localns: dict[str, Any],
+    *,
+    skip_return: bool,
+    owner: str,
+) -> dict[str, Any]:
+    resolved: dict[str, Any] = {}
+    for name, ann in annotations.items():
+        if skip_return and name == "return":
+            continue
+        if not isinstance(ann, str):
+            resolved[name] = type(None) if ann is None else ann
+            continue
+        try:
+            value = eval(ann, globalns, localns)
+        except Exception as error:
+            _logger.debug(
+                "failed to resolve annotation %r on %s.%s: %s",
+                ann,
+                owner,
+                name,
+                error,
+            )
+            continue
+        resolved[name] = type(None) if value is None else value
+    return resolved
+
+
 def _resolve_type_hints(fn: Callable[..., Any]) -> dict[str, Any]:
     localns: dict[str, Any] = {}
     closure = getattr(fn, "__closure__", None)
@@ -164,15 +198,52 @@ def _resolve_type_hints(fn: Callable[..., Any]) -> dict[str, Any]:
                 pass
     try:
         return typing.get_type_hints(fn, localns=localns or None, include_extras=True)
-    except Exception:
-        return {}
+    except Exception as error:
+        _logger.debug(
+            "get_type_hints failed for %r (%s); falling back to per-parameter resolution",
+            fn,
+            error,
+        )
+        annotations = getattr(fn, "__annotations__", None)
+        if not isinstance(annotations, Mapping):
+            return {}
+        globalns = getattr(fn, "__globals__", {})
+        return _eval_annotation_map(
+            annotations,
+            globalns,
+            localns,
+            skip_return=True,
+            owner=getattr(fn, "__qualname__", repr(fn)),
+        )
 
 
 def _resolve_class_hints(tp: type[Any]) -> dict[str, Any]:
+    localns: dict[str, Any] = {tp.__name__: tp}
     try:
-        return typing.get_type_hints(tp, include_extras=True)
-    except Exception:
-        return getattr(tp, "__annotations__", {})
+        return typing.get_type_hints(tp, localns=localns, include_extras=True)
+    except Exception as error:
+        _logger.debug(
+            "get_type_hints failed for class %s (%s); falling back to per-field resolution",
+            tp.__qualname__,
+            error,
+        )
+        module = sys.modules.get(tp.__module__)
+        globalns = vars(module) if module is not None else {}
+        annotations: dict[str, Any] = {}
+        for base in reversed(tp.__mro__):
+            base_ann = base.__dict__.get("__annotations__")
+            if isinstance(base_ann, Mapping):
+                annotations.update(base_ann)
+        resolved = _eval_annotation_map(
+            annotations,
+            globalns,
+            localns,
+            skip_return=False,
+            owner=tp.__qualname__,
+        )
+        for name, ann in annotations.items():
+            resolved.setdefault(name, ann)
+        return resolved
 
 
 def _unwrap_annotated(tp: Any) -> tuple[Any, str | None]:
@@ -242,7 +313,9 @@ def _mapping_object_schema(properties_map: Mapping[str, Any], required: list[str
     return schema
 
 
-def _type_to_schema(tp: Any) -> dict[str, Any]:
+def _type_to_schema(
+    tp: Any, *, _seen: frozenset[type[Any]] = frozenset()
+) -> dict[str, Any]:
     tp, annotated_desc = _unwrap_annotated(tp)
 
     if tp is inspect.Parameter.empty or tp is Any:
@@ -260,22 +333,32 @@ def _type_to_schema(tp: Any) -> dict[str, Any]:
     elif isinstance(tp, type) and issubclass(tp, enum.Enum):
         schema = _enum_schema(tp)
     elif _is_typed_dict(tp):
+        if tp in _seen:
+            raise TypeError(
+                f"recursive type is not supported in tool schema: {tp.__name__}"
+            )
+        next_seen = _seen | {tp}
         hints = _resolve_class_hints(tp)
         required_keys = getattr(tp, "__required_keys__", frozenset())
         props: dict[str, Any] = {}
         req: list[str] = []
         for field_name, field_type in hints.items():
-            props[field_name] = _type_to_schema(field_type)
+            props[field_name] = _type_to_schema(field_type, _seen=next_seen)
             if field_name in required_keys:
                 req.append(field_name)
         schema = _mapping_object_schema(props, req)
     elif dataclasses.is_dataclass(tp) and isinstance(tp, type):
+        if tp in _seen:
+            raise TypeError(
+                f"recursive type is not supported in tool schema: {tp.__name__}"
+            )
+        next_seen = _seen | {tp}
         hints = _resolve_class_hints(tp)
         props = {}
         req = []
         for field_info in dataclasses.fields(tp):
             field_type = hints.get(field_info.name, field_info.type)
-            props[field_info.name] = _type_to_schema(field_type)
+            props[field_info.name] = _type_to_schema(field_type, _seen=next_seen)
             has_default = (
                 field_info.default is not dataclasses.MISSING
                 or field_info.default_factory is not dataclasses.MISSING
@@ -289,22 +372,25 @@ def _type_to_schema(tp: Any) -> dict[str, Any]:
         if origin is typing.Literal:
             schema = _literal_schema(args)
         elif origin is typing.Union or (_UNION_TYPE is not None and origin is _UNION_TYPE):
-            branches = [_type_to_schema(arg) for arg in args]
+            branches = [_type_to_schema(arg, _seen=_seen) for arg in args]
             schema = {"anyOf": branches}
         elif origin in (list, collections.abc.Sequence, set, frozenset):
-            item_schema = _type_to_schema(args[0]) if args else {}
+            item_schema = _type_to_schema(args[0], _seen=_seen) if args else {}
             schema = {"type": "array", "items": item_schema}
             if origin in (set, frozenset):
                 schema["uniqueItems"] = True
         elif origin is tuple:
             if len(args) == 2 and args[1] is Ellipsis:
-                schema = {"type": "array", "items": _type_to_schema(args[0])}
+                schema = {
+                    "type": "array",
+                    "items": _type_to_schema(args[0], _seen=_seen),
+                }
             elif not args:
                 schema = {"type": "array"}
             else:
                 schema = {
                     "type": "array",
-                    "prefixItems": [_type_to_schema(arg) for arg in args],
+                    "prefixItems": [_type_to_schema(arg, _seen=_seen) for arg in args],
                     "minItems": len(args),
                     "maxItems": len(args),
                 }
@@ -313,7 +399,9 @@ def _type_to_schema(tp: Any) -> dict[str, Any]:
                 raise TypeError(
                     f"dict keys in tool schemas must be str (got {args[0]!r})"
                 )
-            value_schema = _type_to_schema(args[1]) if len(args) == 2 else {}
+            value_schema = (
+                _type_to_schema(args[1], _seen=_seen) if len(args) == 2 else {}
+            )
             schema = {"type": "object", "additionalProperties": value_schema}
         elif tp is list or tp is set or tp is frozenset or tp is tuple:
             schema = {"type": "array"}
@@ -333,12 +421,26 @@ def _is_context_param(param: inspect.Parameter, hint: Any) -> bool:
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
     ):
         return False
+    inner_hint, _ = _unwrap_annotated(hint)
+    if inner_hint is WorkerInvocationContext:
+        return True
+    if (
+        isinstance(inner_hint, str)
+        and inner_hint.rsplit(".", 1)[-1] == "WorkerInvocationContext"
+    ):
+        return True
+    if (
+        isinstance(param.annotation, str)
+        and param.annotation.rsplit(".", 1)[-1] == "WorkerInvocationContext"
+    ):
+        return True
     if param.name in ("ctx", "context"):
-        return True
-    if hint is WorkerInvocationContext:
-        return True
-    if hint == "WorkerInvocationContext" or param.annotation == "WorkerInvocationContext":
-        return True
+        return (
+            param.annotation is inspect.Parameter.empty
+            or inner_hint is Any
+            or param.annotation is Any
+            or param.annotation == "Any"
+        )
     return False
 
 

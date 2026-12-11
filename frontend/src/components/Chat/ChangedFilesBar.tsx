@@ -88,7 +88,7 @@ export function ChangedFilesBar({ sessionId }: { sessionId: string }) {
                       {file.status !== 'deleted' ? (
                         <button
                           type="button"
-                          className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100"
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100 focus-visible:opacity-100"
                           onClick={() => void openFile(sessionId, file.path)}
                         >
                           源码

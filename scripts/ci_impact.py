@@ -551,7 +551,7 @@ def _crate_has_lib_target(manifest: Path) -> bool:
     return "lib" in data
 
 
-def _is_Under_cfg_test_module_tree(crate_dir: Path, rel_in_crate: Path) -> bool:
+def _is_under_cfg_test_module_tree(crate_dir: Path, rel_in_crate: Path) -> bool:
     """Check whether `src/.../foo.rs` sits inside a submodule mounted via `#[cfg(test)] mod ...;`."""
     parts = rel_in_crate.parts
     if not parts or parts[0] != "src":
@@ -724,7 +724,9 @@ def compute_impact(
 
         # Documentation / markdown / license / git metadata outside crates & frontend
         if (
-            path_str.startswith(("docs/", "npm/", "eval-tasks/", "docker/", ".agents/"))
+            path_str.startswith(
+                ("docs/", "npm/", "eval-tasks/", "docker/", ".agents/", ".astrcode/")
+            )
             or path_str in (".gitattributes", ".gitignore", "LICENSE", "cliff.toml")
             or (
                 "/" not in path_str
@@ -787,7 +789,7 @@ def compute_impact(
             continue
 
         # External `#[cfg(test)] mod ...;` subtree inside `src/`
-        if _is_Under_cfg_test_module_tree(crate_abs_dir, rel_in_crate):
+        if _is_under_cfg_test_module_tree(crate_abs_dir, rel_in_crate):
             local_only_crates.add(crate_name)
             continue
 

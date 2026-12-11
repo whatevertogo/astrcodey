@@ -2,7 +2,8 @@
 //!
 //! Provides a mode system that controls agent behavior at runtime:
 //! - **Code mode** (default): full tool access, allows delegation. No prompt injection needed.
-//! - **Plan mode**: full tool access, produces a structured plan artifact.
+//! - **Plan mode**: read-only planning (mutating and shell tools blocked), produces a structured
+//!   plan artifact.
 //!
 //! Mode instructions are injected via `BeforeProviderRequest` as user messages on transition,
 //! keeping the system prompt stable so KV cache is preserved across mode switches.
@@ -28,7 +29,8 @@ use astrcode_extension_sdk::{
         CommandContext, CommandHandler, CompactContributions, CompactRetainedContext, Extension,
         ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
         ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpResponse, ExtensionHttpRoute,
-        ExtensionManifest, HttpContext, PreCompactContext, PreCompactHandler, PreCompactResult,
+        ExtensionManifest, HookMode, HookResult, HttpContext, LifecycleContext, LifecycleEvent,
+        LifecycleHandler, PreCompactContext, PreCompactHandler, PreCompactResult,
         PreToolUseContext, PreToolUseHandler, PreToolUseResult, PreparedProviderContribution,
         PreparedProviderEffect, ProviderContext, ProviderContributionHandler,
         ProviderContributionId, ProviderSettlementContext, Registrar, SlashCommand, ToolContext,
@@ -43,9 +45,10 @@ use serde_json::json;
 use crate::{
     catalog::{ModeCatalog, ModeId, builtin_catalog},
     tools::{
-        ModeTransitionSource, SWITCH_MODE_TOOL_NAME, UPSERT_PLAN_TOOL_NAME, apply_mode_transition,
-        handle_switch_mode, handle_upsert_plan, switch_mode_tool_definition,
-        upsert_plan_tool_definition,
+        ModeTransitionSource, SWITCH_MODE_TOOL_NAME, SwitchModeArgs, UPSERT_PLAN_TOOL_NAME,
+        UpsertPlanArgs, apply_mode_transition, handle_switch_mode, handle_upsert_plan,
+        switch_mode_tool_definition, upsert_plan_tool_definition, validate_switch_mode_args,
+        validate_upsert_plan_args,
     },
 };
 
@@ -55,11 +58,13 @@ pub(crate) const PLAN_WORKBENCH_VIEW_TITLE: &str = "Implementation Plan";
 pub fn extension() -> Arc<dyn Extension> {
     Arc::new(ModeExtension {
         catalog: Arc::new(builtin_catalog()),
+        state_cache: Arc::new(store::ModeStateCache::default()),
     })
 }
 
 struct ModeExtension {
     catalog: Arc<ModeCatalog>,
+    state_cache: Arc<store::ModeStateCache>,
 }
 
 #[async_trait::async_trait]
@@ -67,7 +72,7 @@ impl Extension for ModeExtension {
     fn manifest(&self) -> ExtensionManifest {
         manifest("astrcode-mode")
             .version(env!("CARGO_PKG_VERSION"))
-            .description("Agent running mode switching extension (code / plan)")
+            .description(env!("CARGO_PKG_DESCRIPTION"))
             .capability(ExtensionCapability::ProviderRequest)
             .capability(ExtensionCapability::SessionHistory)
             .capability(ExtensionCapability::ToolIntercept)
@@ -76,13 +81,15 @@ impl Extension for ModeExtension {
     }
 
     fn register(&self, reg: &mut Registrar) {
-        let catalog = self.catalog.clone();
+        let catalog = Arc::clone(&self.catalog);
+        let state_cache = Arc::clone(&self.state_cache);
         let tool_prompt = mode_tool_prompt();
         reg.tool(
             ExtensionToolDefinition::from_definition(switch_mode_tool_definition())
                 .with_prompt(tool_prompt.clone()),
             Arc::new(ModeToolHandler {
                 catalog: Arc::clone(&catalog),
+                state_cache: Arc::clone(&state_cache),
             }),
         );
         reg.tool(
@@ -90,16 +97,31 @@ impl Extension for ModeExtension {
                 .with_prompt(tool_prompt),
             Arc::new(ModeToolHandler {
                 catalog: Arc::clone(&catalog),
+                state_cache: Arc::clone(&state_cache),
             }),
         );
         reg.on_pre_tool_use(
             100,
             Arc::new(ModePreToolUseHandler {
                 catalog: Arc::clone(&catalog),
+                state_cache: Arc::clone(&state_cache),
             }),
         );
-        reg.on_provider_contribution(50, Arc::new(ModeProviderHandler));
+        reg.on_provider_contribution(
+            50,
+            Arc::new(ModeProviderHandler {
+                state_cache: Arc::clone(&state_cache),
+            }),
+        );
         reg.on_pre_compact(100, Arc::new(ModePreCompactHandler));
+        reg.on_lifecycle(
+            LifecycleEvent::SessionShutdown,
+            HookMode::Advisory,
+            0,
+            Arc::new(ModeSessionCleanupHandler {
+                state_cache: Arc::clone(&state_cache),
+            }),
+        );
         // 注册快捷键：Shift+Tab 切换模式
         reg.keybinding(astrcode_extension_sdk::extension::Keybinding {
             key: "shift+tab".into(),
@@ -120,6 +142,7 @@ impl Extension for ModeExtension {
             },
             Arc::new(ModeSlashCommandHandler {
                 catalog: Arc::clone(&catalog),
+                state_cache: Arc::clone(&state_cache),
             }),
         );
         // 向右侧工作区 Dock 贡献当前会话的 Implementation Plan 视图。
@@ -131,18 +154,30 @@ impl Extension for ModeExtension {
         );
         reg.http_route(
             ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/plan"),
-            Arc::new(ModePlanHttpHandler),
+            Arc::new(ModePlanHttpHandler { state_cache }),
         );
     }
 }
 
 struct ModeToolHandler {
     catalog: Arc<ModeCatalog>,
+    state_cache: Arc<store::ModeStateCache>,
 }
 
 #[async_trait::async_trait]
 impl ToolHandler for ModeToolHandler {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+    async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+        match ctx.tool_name() {
+            SWITCH_MODE_TOOL_NAME => {
+                let args: SwitchModeArgs = ctx.arguments()?;
+                validate_switch_mode_args(&args, &self.catalog)?;
+            },
+            UPSERT_PLAN_TOOL_NAME => {
+                let args: UpsertPlanArgs = ctx.arguments()?;
+                validate_upsert_plan_args(&args)?;
+            },
+            other => return Err(ExtensionError::NotFound(other.into())),
+        }
         Ok(ToolPlan::host(HostResource::Session))
     }
 
@@ -157,10 +192,17 @@ impl ToolHandler for ModeToolHandler {
 
         let result = match tool_name {
             SWITCH_MODE_TOOL_NAME => {
-                handle_switch_mode(ctx.arguments()?, &mode_root, &plan_dir, &self.catalog).await
+                handle_switch_mode(
+                    ctx.arguments()?,
+                    &mode_root,
+                    &plan_dir,
+                    &self.catalog,
+                    &self.state_cache,
+                )
+                .await
             },
             UPSERT_PLAN_TOOL_NAME => {
-                handle_upsert_plan(ctx.arguments()?, &mode_root, &plan_dir).await
+                handle_upsert_plan(ctx.arguments()?, &mode_root, &plan_dir, &self.state_cache).await
             },
             _ => return Err(ExtensionError::NotFound(tool_name.into())),
         };
@@ -177,6 +219,7 @@ impl ToolHandler for ModeToolHandler {
 
 struct ModePreToolUseHandler {
     catalog: Arc<ModeCatalog>,
+    state_cache: Arc<store::ModeStateCache>,
 }
 
 #[async_trait::async_trait]
@@ -188,7 +231,9 @@ impl PreToolUseHandler for ModePreToolUseHandler {
 
         let base = ctx.paths().require_session_data_dir()?;
         let mode_root = store::mode_dir_from_base(base);
-        let state = store::load_mode_state(&mode_root)
+        let state = self
+            .state_cache
+            .get_or_load(&mode_root)
             .await
             .map_err(ExtensionError::Internal)?;
         let mode_id = ModeId::from_raw(&state.current_mode);
@@ -210,7 +255,23 @@ impl PreToolUseHandler for ModePreToolUseHandler {
     }
 }
 
-struct ModeProviderHandler;
+struct ModeProviderHandler {
+    state_cache: Arc<store::ModeStateCache>,
+}
+
+struct ModeSessionCleanupHandler {
+    state_cache: Arc<store::ModeStateCache>,
+}
+
+#[async_trait::async_trait]
+impl LifecycleHandler for ModeSessionCleanupHandler {
+    async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
+        if let Ok(base) = ctx.paths().session_data_dir() {
+            self.state_cache.evict(&store::mode_dir_from_base(base));
+        }
+        Ok(HookResult::Allow)
+    }
+}
 
 struct ModePreCompactHandler;
 
@@ -218,7 +279,10 @@ struct ModePreCompactHandler;
 impl PreCompactHandler for ModePreCompactHandler {
     async fn handle(&self, ctx: PreCompactContext) -> Result<PreCompactResult, ExtensionError> {
         let plan_dir = store::plan_dir_from_base(ctx.paths().require_session_data_dir()?);
-        let Some(plan) = store::load_plan(&plan_dir).map_err(ExtensionError::Internal)? else {
+        let Some(plan) = store::load_plan_async(&plan_dir)
+            .await
+            .map_err(ExtensionError::Internal)?
+        else {
             return Ok(PreCompactResult::Allow);
         };
         Ok(PreCompactResult::Contributions(CompactContributions {
@@ -234,6 +298,7 @@ impl PreCompactHandler for ModePreCompactHandler {
 /// /mode 斜杠命令处理器：切换或设置当前模式。
 struct ModeSlashCommandHandler {
     catalog: Arc<ModeCatalog>,
+    state_cache: Arc<store::ModeStateCache>,
 }
 
 #[async_trait::async_trait]
@@ -241,14 +306,15 @@ impl CommandHandler for ModeSlashCommandHandler {
     async fn execute(&self, ctx: CommandContext) -> Result<ExtensionCommandResult, ExtensionError> {
         let extension_data_dir = ctx.paths().require_session_data_dir()?;
         let mode_root = store::mode_dir_from_base(extension_data_dir);
-        execute_mode_command(ctx.argument(), &mode_root, &self.catalog).await
+        execute_mode_command(ctx.argument(), &mode_root, &self.catalog, &self.state_cache).await
     }
 }
 
 async fn execute_mode_command(
     argument: &str,
     mode_root: &Path,
-    catalog: &ModeCatalog,
+    catalog: &Arc<ModeCatalog>,
+    state_cache: &store::ModeStateCache,
 ) -> Result<ExtensionCommandResult, ExtensionError> {
     let trimmed = argument.trim();
     if !trimmed.is_empty() && catalog.get(&ModeId::from_raw(trimmed)).is_none() {
@@ -259,30 +325,58 @@ async fn execute_mode_command(
     }
 
     let trimmed_owned = trimmed.to_owned();
-    let catalog = catalog.clone();
-    store::update_mode_state(mode_root, move |state| {
-        let target_id = if trimmed_owned.is_empty() {
-            // 切换：code → plan, plan → code
-            if state.current_mode == "plan" {
-                ModeId::code()
+    let catalog = Arc::clone(catalog);
+    state_cache
+        .update(mode_root, move |state| {
+            let target_id = if trimmed_owned.is_empty() {
+                // 切换：code → plan, plan → code
+                if state.current_mode == "plan" {
+                    ModeId::code()
+                } else {
+                    ModeId::plan()
+                }
             } else {
-                ModeId::plan()
-            }
-        } else {
-            ModeId::from_raw(&trimmed_owned)
-        };
-        let changed = apply_mode_transition(
-            state,
-            &catalog,
-            &target_id,
-            ModeTransitionSource::SlashCommand,
-        )?;
-        Ok((changed, ()))
-    })
-    .await
-    .map_err(ExtensionError::Internal)?;
+                ModeId::from_raw(&trimmed_owned)
+            };
+            let changed = apply_mode_transition(
+                state,
+                &catalog,
+                &target_id,
+                ModeTransitionSource::SlashCommand,
+            )?;
+            Ok((changed, ()))
+        })
+        .await
+        .map_err(ExtensionError::Internal)?;
 
     Ok(ExtensionCommandResult::handled(String::new()))
+}
+
+async fn prepare_pending_transition(
+    base: &Path,
+    state: store::ModeState,
+) -> Result<Option<PreparedProviderContribution>, ExtensionError> {
+    let Some(pending) = state.pending_transition else {
+        return Ok(None);
+    };
+    let mut context = pending.context;
+    if state.current_mode == "code" && state.previous_mode.as_deref() == Some("plan") {
+        let plan_dir = store::plan_dir_from_base(base);
+        if let Some(plan) = store::load_plan_async(&plan_dir)
+            .await
+            .map_err(ExtensionError::Internal)?
+        {
+            let trimmed = plan.trim();
+            if !trimmed.is_empty() {
+                context.push_str("\n\n---\n\n");
+                context.push_str(trimmed);
+            }
+        }
+    }
+    Ok(Some(PreparedProviderContribution::new(
+        ProviderContributionId::new(pending.id),
+        PreparedProviderEffect::AppendMessages(vec![LlmMessage::user(context)]),
+    )))
 }
 
 #[async_trait::async_trait]
@@ -293,30 +387,27 @@ impl ProviderContributionHandler for ModeProviderHandler {
     ) -> Result<Option<PreparedProviderContribution>, ExtensionError> {
         let base = ctx.paths().require_session_data_dir()?;
         let mode_root = store::mode_dir_from_base(base);
-        let state = store::load_mode_state(&mode_root)
+        let state = self
+            .state_cache
+            .get_or_load(&mode_root)
             .await
             .map_err(ExtensionError::Internal)?;
-
-        if let Some(pending) = state.pending_transition {
-            return Ok(Some(PreparedProviderContribution::new(
-                ProviderContributionId::new(pending.id),
-                PreparedProviderEffect::AppendMessages(vec![LlmMessage::user(pending.context)]),
-            )));
-        }
-
-        Ok(None)
+        prepare_pending_transition(base, state).await
     }
 
     async fn acknowledge(&self, ctx: ProviderSettlementContext) -> Result<(), ExtensionError> {
         let base = ctx.paths().require_session_data_dir()?;
         let mode_root = store::mode_dir_from_base(base);
-        store::acknowledge_mode_transition(&mode_root, ctx.contribution_id().as_str())
+        self.state_cache
+            .acknowledge(&mode_root, ctx.contribution_id().as_str())
             .await
             .map_err(ExtensionError::Internal)
     }
 }
 
-struct ModePlanHttpHandler;
+struct ModePlanHttpHandler {
+    state_cache: Arc<store::ModeStateCache>,
+}
 
 #[async_trait::async_trait]
 impl ExtensionHttpHandler for ModePlanHttpHandler {
@@ -329,10 +420,14 @@ impl ExtensionHttpHandler for ModePlanHttpHandler {
         };
         let mode_root = store::mode_dir_from_base(base);
         let plan_dir = store::plan_dir_from_base(base);
-        let state = store::load_mode_state(&mode_root)
+        let state = self
+            .state_cache
+            .get_or_load(&mode_root)
             .await
             .map_err(ExtensionError::Internal)?;
-        let plan = store::load_plan(&plan_dir).map_err(ExtensionError::Internal)?;
+        let plan = store::load_plan_async(&plan_dir)
+            .await
+            .map_err(ExtensionError::Internal)?;
         Ok(ExtensionHttpResponse::json(
             200,
             build_plan_render_spec(Some(&state), plan.as_deref()),
@@ -340,21 +435,41 @@ impl ExtensionHttpHandler for ModePlanHttpHandler {
     }
 }
 
+fn strip_list_marker(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('*'))
+        .or_else(|| trimmed.strip_prefix('+'))
+    {
+        return rest.strip_prefix([' ', '\t']).map(str::trim_start);
+    }
+    let digit_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let after_punct = trimmed[digit_len..]
+        .strip_prefix('.')
+        .or_else(|| trimmed[digit_len..].strip_prefix(')'))?;
+    after_punct.strip_prefix([' ', '\t']).map(str::trim_start)
+}
+
 fn count_plan_checklist_items(markdown: &str) -> (usize, usize) {
     let mut done = 0usize;
     let mut total = 0usize;
     for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        let rest = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "));
-        let Some(rest) = rest else {
+        let Some(rest) = strip_list_marker(line.trim_start()) else {
             continue;
         };
-        if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+        if rest == "[x]"
+            || rest == "[X]"
+            || rest.starts_with("[x] ")
+            || rest.starts_with("[X] ")
+            || rest.starts_with("[x]\t")
+            || rest.starts_with("[X]\t")
+        {
             done += 1;
             total += 1;
-        } else if rest.starts_with("[ ] ") {
+        } else if rest == "[ ]" || rest.starts_with("[ ] ") || rest.starts_with("[ ]\t") {
             total += 1;
         }
     }
@@ -452,9 +567,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mode_root = dir.path().join("mode");
         let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
+        let catalog = Arc::new(builtin_catalog());
+        let cache = store::ModeStateCache::default();
 
-        let toggled = execute_mode_command("", &mode_root, &catalog)
+        let toggled = execute_mode_command("", &mode_root, &catalog, &cache)
             .await
             .unwrap();
         match toggled {
@@ -476,7 +592,7 @@ mod tests {
         );
 
         // User slash command / Shift+Tab toggle back to code injects exit prompt and clears flag.
-        execute_mode_command("code", &mode_root, &catalog)
+        execute_mode_command("code", &mode_root, &catalog, &cache)
             .await
             .unwrap();
         let exited = store::load_mode_state(&mode_root).await.unwrap();
@@ -492,20 +608,22 @@ mod tests {
 
         // Entering `/mode plan` then letting `switchMode` exit injects approval-gated prompt and
         // resets `user_initiated`.
-        execute_mode_command("plan", &mode_root, &catalog)
+        execute_mode_command("plan", &mode_root, &catalog, &cache)
             .await
             .unwrap();
-        store::save_plan(&plan_dir, "# Plan\n\n## Goal\nShip fix.\n").unwrap();
+        let plan_text = "# Plan\n\n## Goal\nShip fix.\n";
+        store::save_plan(&plan_dir, plan_text).unwrap();
         let tool_exit = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "code" })).unwrap(),
             &mode_root,
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .unwrap();
         assert!(!tool_exit.is_error);
-        let after_tool_exit = store::load_mode_state(&mode_root).await.unwrap();
+        let after_tool_exit = cache.get_or_load(&mode_root).await.unwrap();
         assert_eq!(after_tool_exit.current_mode, "code");
         assert_eq!(after_tool_exit.previous_mode.as_deref(), Some("plan"));
         assert!(!after_tool_exit.user_initiated);
@@ -516,6 +634,25 @@ mod tests {
                 .map(|pending| pending.context.as_str()),
             Some(prompts::plan_exit_prompt().trim())
         );
+
+        // Provider contribution attaches the plan content below the plan-exit prompt.
+        let contribution = prepare_pending_transition(dir.path(), after_tool_exit)
+            .await
+            .unwrap()
+            .expect("expected pending exit contribution");
+        match contribution.into_parts().1 {
+            PreparedProviderEffect::AppendMessages(messages) => {
+                assert_eq!(messages.len(), 1);
+                let astrcode_extension_sdk::llm::LlmContent::Text { text } =
+                    &messages[0].content[0]
+                else {
+                    panic!("expected text content");
+                };
+                assert!(text.contains("The plan content is attached below."));
+                assert!(text.contains("## Goal\nShip fix."));
+            },
+            other => panic!("unexpected effect: {other:?}"),
+        }
     }
 
     #[test]
@@ -527,10 +664,18 @@ mod tests {
         assert_eq!(empty["children"][0]["entries"][1]["value"], "未创建");
 
         state.current_mode = "plan".into();
-        let plan_md = "# Upgrade Workbench\n\n- [x] Fix split scrollbar\n- [ ] Add Side Question\n";
+        let plan_md = concat!(
+            "# Upgrade Workbench\n\n",
+            "- [x] Fix split scrollbar\n",
+            "* [ ] Add Side Question\n",
+            "1. [X] Verify build\n",
+            "12. [ ] Update changelog\n",
+            "3) [x] Run tests\n",
+            "10) [ ] Ship release\n",
+        );
         let populated = build_plan_render_spec(Some(&state), Some(plan_md));
         assert_eq!(populated["children"][0]["entries"][0]["value"], "plan");
-        assert_eq!(populated["children"][0]["entries"][2]["value"], "1/2");
+        assert_eq!(populated["children"][0]["entries"][2]["value"], "3/6");
         assert_eq!(populated["children"][1]["type"], "progress");
         assert_eq!(populated["children"][2]["type"], "markdown");
         assert_eq!(populated["children"][2]["text"], plan_md.trim());

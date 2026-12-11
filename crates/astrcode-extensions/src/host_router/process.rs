@@ -145,7 +145,12 @@ impl ProcessGroup {
             },
             ProcessInput => operations::ProcessInput => |request| async move {
                 self.handles
-                    .input(request, session_id, extension_instance_id)
+                    .input(
+                        request,
+                        session_id,
+                        extension_instance_id,
+                        context.cancel_token.as_ref(),
+                    )
                     .await?;
                 Ok(acknowledgement())
             },
@@ -202,14 +207,14 @@ impl ProcessRunner {
         cancel_token: Option<&CancellationToken>,
     ) -> Result<HostProcessOutput, ErrorPayload> {
         let timeout = validated_timeout(request.timeout_ms)?;
-        let deadline = Instant::now() + timeout;
-        let _permit = self.acquire_permit(deadline, cancel_token).await?;
-        if request.command.is_empty() {
+        if request.command.trim().is_empty() {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
                 "command must not be empty",
             ));
         }
+        let deadline = Instant::now() + timeout;
+        let _permit = self.acquire_permit(deadline, cancel_token).await?;
         let HostProcessRequest {
             command,
             args,
@@ -227,11 +232,13 @@ impl ProcessRunner {
         process
             .args(args)
             .current_dir(cwd)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if stdin.is_some() {
-            process.stdin(Stdio::piped());
-        }
 
         let mut child = spawn_supervised(process)?;
         let mut child_stdin = child.take_stdin();
@@ -239,10 +246,14 @@ impl ProcessRunner {
         let mut stderr = take_pipe(child.take_stderr(), "stderr")?;
 
         let write_stdin = async move {
-            if let (Some(content), Some(mut pipe)) = (stdin, child_stdin.take()) {
-                pipe.write_all(content.as_bytes()).await.map_err(|error| {
-                    ErrorPayload::new(WireErrorCode::StdinFailed, error.to_string())
-                })?;
+            if let (Some(content), Some(mut pipe)) = (stdin, child_stdin.take())
+                && let Err(error) = pipe.write_all(content.as_bytes()).await
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(ErrorPayload::new(
+                    WireErrorCode::StdinFailed,
+                    error.to_string(),
+                ));
             }
             Ok::<(), ErrorPayload>(())
         };

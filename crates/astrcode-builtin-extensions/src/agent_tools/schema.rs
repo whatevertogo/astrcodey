@@ -20,7 +20,58 @@ pub(super) fn parse_output_schema(raw: &Value) -> Result<Value, String> {
     if !schema.is_object() {
         return Err("outputSchema must decode to a JSON object".to_owned());
     }
+    validate_schema_definition(&schema, "$")?;
     Ok(schema)
+}
+
+fn is_known_json_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "object" | "array" | "string" | "boolean" | "integer" | "number" | "null"
+    )
+}
+
+fn validate_schema_definition(schema: &Value, path: &str) -> Result<(), String> {
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(expected_type) = obj.get("type") {
+        match expected_type {
+            Value::String(ty) => {
+                if !is_known_json_type(ty) {
+                    return Err(format!("{path} has unsupported JSON Schema type `{ty}`"));
+                }
+            },
+            Value::Array(types) => {
+                if types.is_empty() {
+                    return Err(format!("{path} has empty JSON Schema `type` array"));
+                }
+                for entry in types {
+                    let Some(ty) = entry.as_str() else {
+                        return Err(format!("{path} has non-string entry in JSON Schema `type`"));
+                    };
+                    if !is_known_json_type(ty) {
+                        return Err(format!("{path} has unsupported JSON Schema type `{ty}`"));
+                    }
+                }
+            },
+            _ => {
+                return Err(format!("{path} has invalid JSON Schema `type` constraint"));
+            },
+        }
+    }
+    if let Some(Value::Object(properties)) = obj.get("properties") {
+        for (key, prop_schema) in properties {
+            validate_schema_definition(prop_schema, &format!("{path}.{key}"))?;
+        }
+    }
+    if let Some(additional @ Value::Object(_)) = obj.get("additionalProperties") {
+        validate_schema_definition(additional, &format!("{path}.<additionalProperties>"))?;
+    }
+    if let Some(item_schema) = obj.get("items") {
+        validate_schema_definition(item_schema, &format!("{path}[]"))?;
+    }
+    Ok(())
 }
 
 /// Appends crisp structured-output instructions to the subagent task prompt.
@@ -50,8 +101,8 @@ pub(super) fn build_repair_prompt(
     )
 }
 
-/// Extracts and validates JSON from a subagent response (stripping an outer ```json fence if
-/// present).
+/// Extracts and validates JSON from a subagent response (stripping an outer or prose-wrapped
+/// fenced JSON code block if present).
 pub(super) fn extract_and_validate_json(
     response_text: &str,
     schema: &Value,
@@ -65,22 +116,87 @@ pub(super) fn extract_and_validate_json(
 
 fn extract_json_candidate(text: &str) -> &str {
     let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(body) = rest.strip_suffix("```")
-    {
-        let body = body.trim_start();
-        if let Some(newline_idx) = body.find('\n') {
-            let first_line = body[..newline_idx].trim();
-            if first_line.is_empty()
-                || first_line.eq_ignore_ascii_case("json")
-                || first_line.eq_ignore_ascii_case("jsonc")
-            {
-                return body[newline_idx + 1..].trim();
-            }
-        }
-        return body.trim();
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return trimmed;
+    }
+    if let Some(inner) = strip_outer_code_fence(trimmed) {
+        return inner;
+    }
+    if let Some(inner) = find_fenced_json_block(trimmed) {
+        return inner;
     }
     trimmed
+}
+
+fn strip_outer_code_fence(trimmed: &str) -> Option<&str> {
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let after_open = &trimmed[ticks..];
+    let close_pattern = &trimmed[..ticks];
+    let body = after_open.strip_suffix(close_pattern)?;
+    let body = body.trim_start();
+    if let Some(newline_idx) = body.find('\n') {
+        let first_line = body[..newline_idx].trim();
+        if first_line.is_empty()
+            || first_line.eq_ignore_ascii_case("json")
+            || first_line.eq_ignore_ascii_case("jsonc")
+        {
+            return Some(body[newline_idx + 1..].trim());
+        }
+    }
+    Some(body.trim())
+}
+
+fn find_fenced_json_block(text: &str) -> Option<&str> {
+    let mut offset = 0usize;
+    let mut fallback: Option<&str> = None;
+
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let line_len = rest.find('\n').map_or(rest.len(), |idx| idx + 1);
+        let line = &rest[..line_len];
+        let trimmed = line.trim_start();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        offset += line_len;
+
+        if ticks < 3 {
+            continue;
+        }
+        let lang = trimmed[ticks..].trim();
+        let is_json_lang = lang.is_empty()
+            || lang.eq_ignore_ascii_case("json")
+            || lang.eq_ignore_ascii_case("jsonc");
+        if !is_json_lang {
+            continue;
+        }
+
+        let body_start = offset;
+        let mut scan = body_start;
+        while scan < text.len() {
+            let block_rest = &text[scan..];
+            let block_line_len = block_rest
+                .find('\n')
+                .map_or(block_rest.len(), |idx| idx + 1);
+            let block_line = &block_rest[..block_line_len];
+            let block_trimmed = block_line.trim();
+            let close_ticks = block_trimmed.bytes().take_while(|&b| b == b'`').count();
+            if close_ticks >= ticks && block_trimmed[close_ticks..].is_empty() {
+                let candidate = text[body_start..scan].trim();
+                offset = scan + block_line_len;
+                if serde_json::from_str::<Value>(candidate).is_ok() {
+                    return Some(candidate);
+                }
+                if fallback.is_none() && !candidate.is_empty() {
+                    fallback = Some(candidate);
+                }
+                break;
+            }
+            scan += block_line_len;
+        }
+    }
+    fallback
 }
 
 fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
@@ -114,12 +230,20 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<(), Strin
                 }
             }
         }
-        if let Some(Value::Object(properties)) = obj.get("properties") {
-            for (key, prop_value) in map {
-                if let Some(prop_schema) = properties.get(key) {
-                    validate_value(prop_value, prop_schema, &format!("{path}.{key}"))?;
-                } else if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
-                    return Err(format!("unexpected property {path}.{key}"));
+        let properties = obj.get("properties").and_then(Value::as_object);
+        let additional = obj.get("additionalProperties");
+        for (key, prop_value) in map {
+            if let Some(prop_schema) = properties.and_then(|props| props.get(key)) {
+                validate_value(prop_value, prop_schema, &format!("{path}.{key}"))?;
+            } else {
+                match additional {
+                    Some(Value::Bool(false)) => {
+                        return Err(format!("unexpected property {path}.{key}"));
+                    },
+                    Some(additional_schema @ Value::Object(_)) => {
+                        validate_value(prop_value, additional_schema, &format!("{path}.{key}"))?;
+                    },
+                    _ => {},
                 }
             }
         }
@@ -136,34 +260,48 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn validate_type(value: &Value, expected: &Value, path: &str) -> Result<(), String> {
-    let matches_one = |ty: &str| match ty {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "number" => value.is_number(),
-        "null" => value.is_null(),
-        _ => true,
-    };
+fn matches_json_type(value: &Value, ty: &str) -> Result<bool, String> {
+    match ty {
+        "object" => Ok(value.is_object()),
+        "array" => Ok(value.is_array()),
+        "string" => Ok(value.is_string()),
+        "boolean" => Ok(value.is_boolean()),
+        "integer" => Ok(value.is_i64() || value.is_u64()),
+        "number" => Ok(value.is_number()),
+        "null" => Ok(value.is_null()),
+        other => Err(format!("unsupported JSON Schema type `{other}`")),
+    }
+}
 
+fn validate_type(value: &Value, expected: &Value, path: &str) -> Result<(), String> {
     match expected {
         Value::String(ty) => {
-            if matches_one(ty) {
+            if matches_json_type(value, ty).map_err(|err| format!("{path}: {err}"))? {
                 Ok(())
             } else {
                 Err(format!("{path} must be of type {ty}"))
             }
         },
         Value::Array(types) => {
-            if types.iter().filter_map(Value::as_str).any(matches_one) {
+            if types.is_empty() {
+                return Err(format!("{path} has empty JSON Schema `type` array"));
+            }
+            let mut matched = false;
+            for entry in types {
+                let Some(ty) = entry.as_str() else {
+                    return Err(format!("{path} has non-string entry in JSON Schema `type`"));
+                };
+                if matches_json_type(value, ty).map_err(|err| format!("{path}: {err}"))? {
+                    matched = true;
+                }
+            }
+            if matched {
                 Ok(())
             } else {
                 Err(format!("{path} does not match any allowed type"))
             }
         },
-        _ => Ok(()),
+        _ => Err(format!("{path} has invalid JSON Schema `type` constraint")),
     }
 }
 
@@ -199,5 +337,39 @@ mod tests {
             extract_and_validate_json(r#"{"status":"ok","findings":[],"extra":true}"#, &schema)
                 .expect_err("additional property should fail");
         assert!(extra_key.contains("$.extra"));
+    }
+
+    #[test]
+    fn enforces_additional_properties_without_properties_unknown_types_and_prose_fences() {
+        // additionalProperties: false without `properties` must reject any key.
+        let empty_obj_schema =
+            parse_output_schema(&json!({"type": "object", "additionalProperties": false})).unwrap();
+        assert!(extract_and_validate_json("{}", &empty_obj_schema).is_ok());
+        assert!(
+            extract_and_validate_json(r#"{"unexpected": 1}"#, &empty_obj_schema)
+                .unwrap_err()
+                .contains("$.unexpected")
+        );
+
+        // Unknown schema type must be rejected during both parse and validation.
+        assert!(parse_output_schema(&json!({"type": "str"})).is_err());
+        assert!(parse_output_schema(&json!({"type": ["string", "bogus"]})).is_err());
+        assert!(
+            extract_and_validate_json("123", &json!({"type": "bogus"}))
+                .unwrap_err()
+                .contains("unsupported JSON Schema type")
+        );
+
+        // Prose-wrapped ```json code fence must be extracted cleanly.
+        let schema = parse_output_schema(&json!({
+            "type": "object",
+            "required": ["ok"],
+            "properties": { "ok": { "type": "boolean" } },
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let prose = "Here is the structured summary:\n\n```json\n{\"ok\": true}\n```\n\nDone.";
+        let parsed = extract_and_validate_json(prose, &schema).unwrap();
+        assert_eq!(parsed["ok"], true);
     }
 }

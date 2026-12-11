@@ -235,6 +235,11 @@ impl Drop for SessionLifecycleLane {
 
 /// 会话的内部元数据，持有事件日志。
 struct SessionMeta {
+    /// 事件日志实例（SWMR：读端按发布水印无锁并发，写端由独占 `WriteHandle` 串行）。
+    ///
+    /// Invariant: declared before `owner_lease` so `EventLog` closes/flushes its file handles
+    /// before `.astrcode-session-owner.lock` is released on drop.
+    log: EventLog,
     /// 本进程对该 session 目录的所有权租约。
     ///
     /// 当前文件系统仓库刻意采用单 repository owner 模型：同一 repository 可复用
@@ -243,8 +248,6 @@ struct SessionMeta {
     owner_lease: Mutex<Option<SessionOwnerLease>>,
     /// `owner_lease` 初始化时缓存的规范会话目录，供只读路径无锁访问。
     canonical_dir: PathBuf,
-    /// 事件日志实例（SWMR：读端按发布水印无锁并发，写端由独占 `WriteHandle` 串行）。
-    log: EventLog,
     /// 当前会话所在目录。
     dir: PathBuf,
     /// 对外可见状态：读模型快照、已发布日志水印与 sticky durability 状态在同一原子提交点推进。
@@ -273,9 +276,9 @@ impl SessionMeta {
         let last_indexed_state = indexed_on_open.then_some((projection.stats.last_seq, settled));
         let published = log.published();
         Self {
+            log,
             owner_lease: Mutex::new(Some(owner_lease)),
             canonical_dir,
-            log,
             dir,
             visibility: Arc::new(SessionVisibility::new(projection, published)),
             last_indexed_state: Arc::new(Mutex::new(last_indexed_state)),
@@ -291,14 +294,16 @@ impl SessionMeta {
         self.last_accessed_ms.store(elapsed_ms, Ordering::Relaxed);
     }
 
-    /// 判断本热会话是否满足全部安全驱逐不变式：无未确认 durability、已处于 `Idle` 且无需启动修复、
-    /// 写句柄已落盘且空闲、SQLite 索引已追平当前 `last_seq`。
+    /// 判断本热会话是否满足全部安全驱逐不变式：无未确认 durability、已处于 `Idle` 或 `Error`
+    /// 且无需启动修复、写句柄已落盘且空闲、SQLite 索引已追平当前 `last_seq`。
     pub(super) fn is_evictable(&self) -> bool {
         if self.visibility.pending_through_seq().is_some() {
             return false;
         }
         let model = self.visibility.snapshot();
-        if model.execution.phase != Phase::Idle || model.needs_startup_repair() {
+        if !matches!(model.execution.phase, Phase::Idle | Phase::Error)
+            || model.needs_startup_repair()
+        {
             return false;
         }
         if *self.last_indexed_state.lock() != Some((model.stats.last_seq, true)) {
@@ -608,7 +613,7 @@ impl FileSystemSessionRepository {
             return Ok(meta);
         }
 
-        let (result, newly_inserted) = {
+        let opened = {
             let lane = self.session_lifecycle_lane(session_id);
             let _permit = lane.lock().await;
 
@@ -659,22 +664,13 @@ impl FileSystemSessionRepository {
                 elapsed_ms,
             ));
 
-            let (result, inserted) = {
-                let mut sessions = self.sessions.write();
-                if let Some(meta) = sessions.get(session_id) {
-                    meta.touch(tick, elapsed_ms);
-                    (Arc::clone(meta), false)
-                } else {
-                    sessions.insert(session_id.clone(), Arc::clone(&opened));
-                    (opened, true)
-                }
-            };
+            self.sessions
+                .write()
+                .insert(session_id.clone(), Arc::clone(&opened));
             self.cold_summaries.write().remove(session_id);
-            (result, inserted)
+            opened
         };
-        if newly_inserted {
-            self.evict_cold_sessions(Some(session_id)).await;
-        }
-        Ok(result)
+        self.evict_cold_sessions(Some(session_id)).await;
+        Ok(opened)
     }
 }

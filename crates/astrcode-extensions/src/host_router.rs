@@ -152,14 +152,12 @@ where
     let name = Op::OPERATION.wire_name();
     let typed = matches!(input, HostPayload::Typed(_));
     let request = input.into_request::<Op::Request>(name)?;
-    if typed {
-        request.validate().map_err(|error| {
-            ErrorPayload::new(
-                WireErrorCode::InvalidInput,
-                format!("invalid {name} request: {error}"),
-            )
-        })?;
-    }
+    request.validate().map_err(|error| {
+        ErrorPayload::new(
+            WireErrorCode::InvalidInput,
+            format!("invalid {name} request: {error}"),
+        )
+    })?;
     let output = handler(request).await?;
     HostPayload::from_response(output, typed, name)
 }
@@ -378,14 +376,15 @@ pub(crate) struct InvokeContext {
 
 impl InvokeContext {
     pub(super) fn require_extension_id(&self) -> Result<&str, ErrorPayload> {
-        (!self.extension_id.is_empty())
-            .then_some(self.extension_id.as_str())
-            .ok_or_else(|| {
-                ErrorPayload::new(
-                    WireErrorCode::ContextUnavailable,
-                    "host operation requires an attributed extension context",
-                )
-            })
+        if self.extension_id.is_empty() {
+            return Err(ErrorPayload::new(
+                WireErrorCode::ContextUnavailable,
+                "host operation requires an attributed extension context",
+            ));
+        }
+        astrcode_extension_sdk::manifest::validate_extension_id(&self.extension_id)
+            .map_err(|error| ErrorPayload::new(WireErrorCode::InvalidInput, error.to_string()))?;
+        Ok(self.extension_id.as_str())
     }
 
     pub(super) fn require_session_id(
@@ -742,7 +741,8 @@ fn enforce_static_resource_lease(
     let resource = match operation.spec().group {
         // Workspace and ToolResultRead evaluate their lease right after single-pass request
         // deserialization so `InvalidInput` precedes `PermissionDenied` without double parsing.
-        HostOperationGroup::Workspace | HostOperationGroup::Storage => return Ok(()),
+        HostOperationGroup::Workspace => return Ok(()),
+        HostOperationGroup::Storage => HostResource::Storage,
         HostOperationGroup::ToolResult if operation == HostOperation::ToolResultRead => {
             return Ok(());
         },
@@ -3633,5 +3633,94 @@ mod tests {
                 operation.wire_name()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn storage_operations_enforce_storage_resource_lease() {
+        use astrcode_core::tool::access::{HostResource, ResourceLease, ToolPlan};
+        use astrcode_extension_sdk::host::{
+            HostStorageDeleteRequest, HostStorageGetRequest, HostStorageListRequest,
+            HostStorageSetRequest,
+        };
+
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let router = HostRouter::from_backends(HostBackends {
+            global_store_dir: Some(store_dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        let denied_ctx = InvokeContext {
+            extension_id: "storage-lease-ext".into(),
+            declared_capabilities: vec![],
+            resource_lease: Some(ResourceLease::from_plan(&ToolPlan::host(
+                HostResource::Session,
+            ))),
+            tasks: Some(
+                astrcode_extension_sdk::extension::internal::extension_tasks("storage-lease-test"),
+            ),
+            ..Default::default()
+        };
+
+        let denied_cases: Vec<(HostOperation, serde_json::Value)> = vec![
+            (
+                HostOperation::StorageSet,
+                serde_json::to_value(HostStorageSetRequest {
+                    key: "k".into(),
+                    value: json!({"v": 1}),
+                })
+                .unwrap(),
+            ),
+            (
+                HostOperation::StorageGet,
+                serde_json::to_value(HostStorageGetRequest { key: "k".into() }).unwrap(),
+            ),
+            (
+                HostOperation::StorageList,
+                serde_json::to_value(HostStorageListRequest { prefix: None }).unwrap(),
+            ),
+            (
+                HostOperation::StorageDelete,
+                serde_json::to_value(HostStorageDeleteRequest { key: "k".into() }).unwrap(),
+            ),
+        ];
+
+        for (operation, payload) in denied_cases {
+            let error = router
+                .invoke_operation(operation, payload, &denied_ctx)
+                .await
+                .expect_err("storage op without HostResource::Storage lease must fail");
+            assert_eq!(
+                error.code_enum(),
+                Some(WireErrorCode::PermissionDenied),
+                "unexpected error for {}: {error:?}",
+                operation.wire_name()
+            );
+        }
+
+        let allowed_ctx = InvokeContext {
+            resource_lease: Some(ResourceLease::from_plan(&ToolPlan::host(
+                HostResource::Storage,
+            ))),
+            ..denied_ctx
+        };
+        router
+            .invoke_operation_typed(
+                HostOperation::StorageSet,
+                Box::new(HostStorageSetRequest {
+                    key: "k".into(),
+                    value: json!({"ok": true}),
+                }),
+                &allowed_ctx,
+            )
+            .await
+            .expect("storage set with HostResource::Storage lease must succeed");
+        let got = router
+            .invoke_operation(
+                HostOperation::StorageGet,
+                serde_json::to_value(HostStorageGetRequest { key: "k".into() }).unwrap(),
+                &allowed_ctx,
+            )
+            .await
+            .expect("storage get with HostResource::Storage lease must succeed");
+        assert_eq!(got["value"]["ok"], true);
     }
 }

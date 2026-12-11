@@ -109,9 +109,9 @@ fn format_edit_summary(output: &astrcode_extension_sdk::host::HostWorkspaceEditO
         .map(str::trim)
         .filter(|diff| !diff.is_empty())
     {
-        let excerpt: String = diff.chars().take(MAX_INLINE_EDIT_DIFF_CHARS).collect();
-        let truncated =
-            diff.chars().count() > MAX_INLINE_EDIT_DIFF_CHARS || output.change.diff_truncated;
+        let mut chars = diff.chars();
+        let excerpt: String = chars.by_ref().take(MAX_INLINE_EDIT_DIFF_CHARS).collect();
+        let truncated = chars.next().is_some() || output.change.diff_truncated;
         summary.push_str("\n\n");
         summary.push_str(&excerpt);
         if truncated {
@@ -122,6 +122,12 @@ fn format_edit_summary(output: &astrcode_extension_sdk::host::HostWorkspaceEditO
 }
 
 fn validate(args: &EditArgs) -> Result<(), ExtensionError> {
+    if args.path.trim().is_empty() {
+        return Err(invalid_input(
+            "path cannot be empty",
+            "provide a target file path",
+        ));
+    }
     let has_top_level = args.old_text.is_some() || args.new_text.is_some();
     if has_top_level && !args.edits.is_empty() {
         return Err(invalid_input(

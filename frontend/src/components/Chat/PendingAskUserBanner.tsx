@@ -1,3 +1,5 @@
+import { useMemo } from 'react'
+import type { PendingAskUserQuestion } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
 import { pendingAskUserKey } from '../../store/delta/applyDelta'
 import { Icon } from '../ui'
@@ -7,28 +9,54 @@ import {
   recoveredAskUserBlock,
 } from './tools/askUser'
 
-// 当前会话在重连时可能丢失 live tool block，此处用 pending 快照恢复问卷；
-// 其他会话的待回答问题仍渲染成可点击横幅。
-export function PendingAskUserBanner() {
-  const pendingAskUserQuestions = useAppStore((s) => s.pendingAskUserQuestions)
+function PendingAskUserBannerContent({
+  pendingAskUserQuestions,
+}: {
+  pendingAskUserQuestions: Record<string, PendingAskUserQuestion>
+}) {
   const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const blocks = useAppStore((s) => s.blocks)
   const sessions = useAppStore((s) => s.sessions)
   const switchSession = useAppStore((s) => s.switchSession)
+  const recoveredCallIdsKey = useAppStore((s) => {
+    const active = s.activeSessionId
+    if (!active) return ''
+    let key = ''
+    for (const question of Object.values(s.pendingAskUserQuestions)) {
+      if (question.sessionId !== active) continue
+      if (!pendingAskUserHasVisibleBlock(s.blocks, question)) {
+        key += key ? `\0${question.callId}` : question.callId
+      }
+    }
+    return key
+  })
 
-  const questions = Object.values(pendingAskUserQuestions)
-  const recoveredCurrentSessionQuestions = questions.filter(
-    (question) =>
-      question.sessionId === activeSessionId &&
-      !pendingAskUserHasVisibleBlock(blocks, question)
+  const questions = useMemo(
+    () => Object.values(pendingAskUserQuestions),
+    [pendingAskUserQuestions]
   )
-  const otherSessionQuestions = questions.filter(
-    (question) => question.sessionId !== activeSessionId
+  const recoveredItems = useMemo(() => {
+    if (!recoveredCallIdsKey || !activeSessionId) return []
+    const recoveredCallIds = new Set(recoveredCallIdsKey.split('\0'))
+    return questions
+      .filter(
+        (question) =>
+          question.sessionId === activeSessionId &&
+          recoveredCallIds.has(question.callId)
+      )
+      .map((question) => ({
+        key: pendingAskUserKey(question.sessionId, question.callId),
+        question,
+        block: recoveredAskUserBlock(question),
+      }))
+  }, [activeSessionId, questions, recoveredCallIdsKey])
+
+  const otherSessionQuestions = useMemo(
+    () =>
+      questions.filter((question) => question.sessionId !== activeSessionId),
+    [activeSessionId, questions]
   )
-  if (
-    recoveredCurrentSessionQuestions.length === 0 &&
-    otherSessionQuestions.length === 0
-  ) {
+
+  if (recoveredItems.length === 0 && otherSessionQuestions.length === 0) {
     return null
   }
 
@@ -39,21 +67,18 @@ export function PendingAskUserBanner() {
   return (
     <div className="border-b border-border bg-surface-soft/60 px-[var(--layout-page-padding-x)] py-2">
       <div className="mx-auto flex w-full max-w-[var(--layout-content-max-width)] flex-col gap-1.5">
-        {recoveredCurrentSessionQuestions.map((question) => {
-          const block = recoveredAskUserBlock(question)
-          return (
-            <div
-              key={pendingAskUserKey(question.sessionId, question.callId)}
-              className="rounded-lg border border-accent/30 bg-accent/5 p-3"
-            >
-              <AskUserCard
-                block={block}
-                sessionId={question.sessionId}
-                args={block.argumentsJson ?? {}}
-              />
-            </div>
-          )
-        })}
+        {recoveredItems.map(({ key, question, block }) => (
+          <div
+            key={key}
+            className="rounded-lg border border-accent/30 bg-accent/5 p-3"
+          >
+            <AskUserCard
+              block={block}
+              sessionId={question.sessionId}
+              args={block.argumentsJson ?? {}}
+            />
+          </div>
+        ))}
         {otherSessionQuestions.map((question) => (
           <button
             key={pendingAskUserKey(question.sessionId, question.callId)}
@@ -73,5 +98,19 @@ export function PendingAskUserBanner() {
         ))}
       </div>
     </div>
+  )
+}
+
+// 当前会话在重连时可能丢失 live tool block，此处用 pending 快照恢复问卷；
+// 其他会话的待回答问题仍渲染成可点击横幅。
+export function PendingAskUserBanner() {
+  const pendingAskUserQuestions = useAppStore((s) => s.pendingAskUserQuestions)
+  if (Object.keys(pendingAskUserQuestions).length === 0) {
+    return null
+  }
+  return (
+    <PendingAskUserBannerContent
+      pendingAskUserQuestions={pendingAskUserQuestions}
+    />
   )
 }

@@ -12,8 +12,8 @@ use std::{
 use astrcode_extension_sdk::host::HOST_NETWORK_DEFAULT_TIMEOUT_MS;
 use astrcode_extension_sdk::{
     host::{
-        HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRequest,
-        HostNetworkResponse, HostOperation,
+        HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_REQUEST_BODY_BYTES, HOST_NETWORK_MAX_TIMEOUT_MS,
+        HostNetworkRequest, HostNetworkResponse, HostOperation,
         internal::{
             HostOperationGroup, NetworkRedirectPolicy, OutboundNetworkError,
             OutboundNetworkRequest, OutboundNetworkResponse, OutboundNetworkService, operations,
@@ -38,6 +38,9 @@ use super::{HostPayload, backend_unavailable, route_ops, wire_payload};
 
 const MAX_CONCURRENT_REQUESTS: usize = 64;
 const MAX_REDIRECTS: usize = 10;
+const MAX_REQUEST_URL_BYTES: usize = 8 * 1024;
+const MAX_REQUEST_HEADERS: usize = 128;
+const MAX_REQUEST_HEADERS_BYTES: usize = 64 * 1024;
 
 type DnsError = Box<dyn Error + Send + Sync>;
 
@@ -83,10 +86,10 @@ impl NetworkGroup {
                 format!("timeout_ms must be between 1 and {HOST_NETWORK_MAX_TIMEOUT_MS}"),
             ));
         }
-        if request.max_bytes > HOST_NETWORK_MAX_BYTES {
+        if !(1..=HOST_NETWORK_MAX_BYTES).contains(&request.max_bytes) {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
-                format!("max_bytes must not exceed {HOST_NETWORK_MAX_BYTES}"),
+                format!("max_bytes must be between 1 and {HOST_NETWORK_MAX_BYTES}"),
             ));
         }
         let service = self
@@ -154,7 +157,8 @@ impl OutboundNetworkService for RestrictedNetworkService {
         input: OutboundNetworkRequest,
         cancel_token: Option<CancellationToken>,
     ) -> Result<OutboundNetworkResponse, OutboundNetworkError> {
-        let timeout = Duration::from_millis(input.timeout_ms.min(HOST_NETWORK_MAX_TIMEOUT_MS));
+        validate_outbound_request_bounds(&input)?;
+        let timeout = Duration::from_millis(input.timeout_ms);
         let deadline = Instant::now() + timeout;
         let client = match input.redirect_policy {
             NetworkRedirectPolicy::Follow => &self.follow_redirects_client,
@@ -164,7 +168,7 @@ impl OutboundNetworkService for RestrictedNetworkService {
         .map_err(|message| {
             OutboundNetworkError::new(
                 WireErrorCode::BackendUnavailable,
-                true,
+                false,
                 format!("failed to initialize network client: {message}"),
             )
         })?;
@@ -188,7 +192,7 @@ impl OutboundNetworkService for RestrictedNetworkService {
         if !input.body.is_empty() {
             request = request.body(input.body);
         }
-        let max_bytes = input.max_bytes.min(HOST_NETWORK_MAX_BYTES);
+        let max_bytes = input.max_bytes;
         let _permit = self.acquire_permit(deadline, cancel_token.as_ref()).await?;
 
         let operation = async move {
@@ -262,6 +266,59 @@ impl RestrictedNetworkService {
         )
         .await
     }
+}
+
+fn validate_outbound_request_bounds(
+    input: &OutboundNetworkRequest,
+) -> Result<(), OutboundNetworkError> {
+    if !(1..=HOST_NETWORK_MAX_TIMEOUT_MS).contains(&input.timeout_ms) {
+        return Err(OutboundNetworkError::new(
+            WireErrorCode::InvalidInput,
+            false,
+            format!("timeout_ms must be between 1 and {HOST_NETWORK_MAX_TIMEOUT_MS}"),
+        ));
+    }
+    if !(1..=HOST_NETWORK_MAX_BYTES).contains(&input.max_bytes) {
+        return Err(OutboundNetworkError::new(
+            WireErrorCode::InvalidInput,
+            false,
+            format!("max_bytes must be between 1 and {HOST_NETWORK_MAX_BYTES}"),
+        ));
+    }
+    if input.body.len() > HOST_NETWORK_MAX_REQUEST_BODY_BYTES {
+        return Err(OutboundNetworkError::new(
+            WireErrorCode::InvalidInput,
+            false,
+            format!("network request body exceeds {HOST_NETWORK_MAX_REQUEST_BODY_BYTES} bytes"),
+        ));
+    }
+    if input.url.is_empty() || input.url.len() > MAX_REQUEST_URL_BYTES {
+        return Err(OutboundNetworkError::new(
+            WireErrorCode::InvalidInput,
+            false,
+            format!("URL length must be between 1 and {MAX_REQUEST_URL_BYTES} bytes"),
+        ));
+    }
+    if input.headers.len() > MAX_REQUEST_HEADERS {
+        return Err(OutboundNetworkError::new(
+            WireErrorCode::InvalidInput,
+            false,
+            format!("header count must not exceed {MAX_REQUEST_HEADERS}"),
+        ));
+    }
+    let header_bytes: usize = input
+        .headers
+        .iter()
+        .map(|(name, value)| name.len().saturating_add(value.len()))
+        .sum();
+    if header_bytes > MAX_REQUEST_HEADERS_BYTES {
+        return Err(OutboundNetworkError::new(
+            WireErrorCode::InvalidInput,
+            false,
+            format!("total header size must not exceed {MAX_REQUEST_HEADERS_BYTES} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_redirect(attempt: Attempt<'_>) -> reqwest::redirect::Action {
@@ -351,21 +408,24 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return is_public_ipv4(ipv4);
     }
     let segments = ip.segments();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || (segments[0] == 0x0064
-            && segments[1] == 0xff9b
-            && (segments[2] == 1 || segments[2..6].iter().all(|segment| *segment == 0)))
-        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
-        || (segments[0] == 0x2001 && segments[1] <= 0x01ff)
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xffc0) == 0xfec0
-        || (segments[0] & 0xff00) == 0xff00
-        || segments[0] == 0x2002
-        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
-        || segments[0] == 0x5f00)
+    // Fail-closed: allow only IANA global unicast (`2000::/3`) minus non-routable / special-purpose
+    // subranges inside `2000::/3`. Everything outside (unspecified, loopback, IPv4-compatible
+    // `::/96`, IPv4-translated `::ffff:0:0/96`, NAT64, discard, ULA, link/site-local, multicast,
+    // unallocated blocks) is rejected automatically.
+    if (segments[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    !(
+        // IETF protocol assignments (`2001::/23`): covers TEREDO (`2001::/32`), benchmarking
+        // (`2001:2::/48`), AMT (`2001:3::/32`), ORCHID (`2001:10::/28`), ORCHIDv2 (`2001:20::/28`).
+        (segments[0] == 0x2001 && segments[1] <= 0x01ff)
+            // Documentation (`2001:db8::/32`, RFC 3849).
+            || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+            // 6to4 (`2002::/16`, RFC 3056 — may encapsulate private IPv4 destinations).
+            || segments[0] == 0x2002
+            // Documentation (`3fff::/20`, RFC 9637).
+            || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+    )
 }
 
 fn validate_resolved_addresses(
@@ -556,5 +616,99 @@ mod tests {
             .expect_err("cancelled capacity wait must stop");
 
         assert_eq!(error.code, WireErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn ipv6_global_unicast_allowlist_rejects_compat_reserved_and_special_ranges() {
+        for blocked in [
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            "3fff::1",
+            "4000::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            let ip: Ipv6Addr = blocked.parse().expect("valid test IPv6");
+            assert!(
+                !is_public_ipv6(ip),
+                "{blocked} must not be treated as public"
+            );
+        }
+
+        for allowed in [
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2001:4860:4860::8888",
+            "::ffff:93.184.216.34",
+        ] {
+            let ip: Ipv6Addr = allowed.parse().expect("valid test IPv6");
+            assert!(
+                is_public_ipv6(ip),
+                "{allowed} should be allowed as global unicast"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_network_service_request_enforces_input_bounds() {
+        let client = RestrictedNetworkService::default();
+
+        let zero_timeout = OutboundNetworkRequest {
+            timeout_ms: 0,
+            ..request("https://example.com")
+        };
+        assert_eq!(
+            client.request(zero_timeout, None).await.unwrap_err().code,
+            WireErrorCode::InvalidInput
+        );
+
+        let excessive_timeout = OutboundNetworkRequest {
+            timeout_ms: HOST_NETWORK_MAX_TIMEOUT_MS + 1,
+            ..request("https://example.com")
+        };
+        assert_eq!(
+            client
+                .request(excessive_timeout, None)
+                .await
+                .unwrap_err()
+                .code,
+            WireErrorCode::InvalidInput
+        );
+
+        let zero_max_bytes = OutboundNetworkRequest {
+            max_bytes: 0,
+            ..request("https://example.com")
+        };
+        assert_eq!(
+            client.request(zero_max_bytes, None).await.unwrap_err().code,
+            WireErrorCode::InvalidInput
+        );
+
+        let oversized_body = OutboundNetworkRequest {
+            body: vec![b'a'; HOST_NETWORK_MAX_REQUEST_BODY_BYTES + 1],
+            ..request("https://example.com")
+        };
+        assert_eq!(
+            client.request(oversized_body, None).await.unwrap_err().code,
+            WireErrorCode::InvalidInput
+        );
+
+        let oversized_url = request(&format!("https://example.com/{}", "a".repeat(9 * 1024)));
+        assert_eq!(
+            client.request(oversized_url, None).await.unwrap_err().code,
+            WireErrorCode::InvalidInput
+        );
     }
 }

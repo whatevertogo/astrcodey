@@ -74,6 +74,8 @@ fn discover_agents_with_home(
     agents
 }
 
+const MAX_AGENT_FILES_PER_DIR: usize = 256;
+
 /// 将目录中的 Agent 合并到列表中。
 ///
 /// # 参数
@@ -89,11 +91,25 @@ fn merge_dir(agents: &mut Vec<AgentConfig>, dir: &std::path::Path, override_exis
     };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|entry| entry.file_name());
+    let mut scanned = 0usize;
     for entry in entries {
-        let path = entry.path();
-        if !is_agent_file(&path) {
+        if scanned >= MAX_AGENT_FILES_PER_DIR {
+            tracing::warn!(
+                dir = %dir.display(),
+                limit = MAX_AGENT_FILES_PER_DIR,
+                "reached agent discovery file cap; skipping remaining entries"
+            );
+            break;
+        }
+        let file_name = entry.file_name();
+        if matches!(file_name.to_str(), Some(".git" | "node_modules")) {
             continue;
         }
+        let path = entry.path();
+        if !path.is_file() || !is_agent_file(&path) {
+            continue;
+        }
+        scanned += 1;
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };

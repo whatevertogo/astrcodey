@@ -122,9 +122,16 @@
     return String(n).padStart(2, '0');
   }
 
+  function effectiveTimezone(timezone) {
+    var explicit = String(timezone || '').trim();
+    if (explicit) return explicit;
+    var hostTz = String(state.systemTimezone || '').trim();
+    return hostTz && hostTz !== 'local' ? hostTz : '';
+  }
+
   function formatDatetimeLocalInZone(date, timezone) {
     if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '';
-    var tz = String(timezone || '').trim();
+    var tz = effectiveTimezone(timezone);
     if (tz) {
       try {
         var parts = new Intl.DateTimeFormat('en-US', {
@@ -172,33 +179,22 @@
     return formatDatetimeLocalInZone(new Date(iso), timezone);
   }
 
-  function toIsoDatetime(localValue) {
-    if (!localValue) return '';
-    var d = new Date(localValue);
-    return Number.isNaN(d.getTime()) ? localValue : d.toISOString();
-  }
-
-  function formatTimestamp(iso) {
+  function formatTimestamp(iso, timezone) {
     if (!iso) return '—';
     var d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
-    return (
-      d.getFullYear() +
-      '-' +
-      pad2(d.getMonth() + 1) +
-      '-' +
-      pad2(d.getDate()) +
-      ' ' +
-      pad2(d.getHours()) +
-      ':' +
-      pad2(d.getMinutes())
-    );
+    var formatted = formatDatetimeLocalInZone(d, timezone);
+    return formatted ? formatted.replace('T', ' ') : iso;
   }
 
-  function formatShortTime(iso) {
+  function formatShortTime(iso, timezone) {
     if (!iso) return '';
     var d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
+    var formatted = formatDatetimeLocalInZone(d, timezone);
+    if (formatted && formatted.length >= 16) {
+      return formatted.slice(5, 10) + ' ' + formatted.slice(11, 16);
+    }
     return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   }
 
@@ -375,7 +371,7 @@
 
   function scheduleChipText(task) {
     if (task.runOnce) {
-      var shortAt = formatShortTime(task.runAt);
+      var shortAt = formatShortTime(task.runAt, task.timezone);
       return shortAt ? '一次性 · ' + shortAt : '一次性任务';
     }
     return describeCronHuman(task.cronExpr);
@@ -386,21 +382,14 @@
       if (!form.runAt) {
         return { error: '请选择一次性任务的执行时间。' };
       }
-      var tz = String(form.timezone || '').trim();
-      if (tz) {
-        return {
-          runOnce: true,
-          runAt: form.runAt,
-          cronExpr: null,
-          preview: '一次性执行 · ' + form.runAt.replace('T', ' ') + ' (' + tz + ')',
-        };
-      }
-      var iso = toIsoDatetime(form.runAt);
+      // Send naive civil wall-clock digits directly so the backend resolves them against
+      // `form.timezone` (or the host `systemTimezone` when omitted) instead of browser local time.
+      var tzLabel = effectiveTimezone(form.timezone) || state.systemTimezone || '系统时区';
       return {
         runOnce: true,
-        runAt: iso,
+        runAt: form.runAt,
         cronExpr: null,
-        preview: '一次性执行 · ' + formatTimestamp(iso),
+        preview: '一次性执行 · ' + form.runAt.replace('T', ' ') + ' (' + tzLabel + ')',
       };
     }
 
@@ -508,10 +497,10 @@
 
   function nextRunSummary(task) {
     if (task.enabled && task.nextRunAt) {
-      return (task.runOnce ? '将于 ' : '下次执行：') + formatTimestamp(task.nextRunAt);
+      return (task.runOnce ? '将于 ' : '下次执行：') + formatTimestamp(task.nextRunAt, task.timezone);
     }
     if (task.runOnce && task.lastRunAt && !task.enabled) {
-      return '已于 ' + formatTimestamp(task.lastRunAt) + ' 触发';
+      return '已于 ' + formatTimestamp(task.lastRunAt, task.timezone) + ' 触发';
     }
     if (!task.enabled) {
       return '已暂停';
@@ -547,7 +536,7 @@
               : task.lastStatus === 'cancelled'
                 ? '已取消'
                 : task.lastStatus || '';
-      parts.push('上次执行：' + formatTimestamp(task.lastRunAt) + (statusText ? '（' + statusText + '）' : ''));
+      parts.push('上次执行：' + formatTimestamp(task.lastRunAt, task.timezone) + (statusText ? '（' + statusText + '）' : ''));
     } else {
       parts.push('尚未执行过');
     }

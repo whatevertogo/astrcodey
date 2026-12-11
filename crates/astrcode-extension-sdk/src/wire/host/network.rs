@@ -44,9 +44,15 @@ pub struct HostNetworkRequest {
         with = "bounded_request_body"
     )]
     pub body: Vec<u8>,
-    #[serde(default = "default_network_max_bytes")]
+    #[serde(
+        default = "default_network_max_bytes",
+        deserialize_with = "deserialize_network_max_bytes"
+    )]
     pub max_bytes: usize,
-    #[serde(default = "default_network_timeout_ms")]
+    #[serde(
+        default = "default_network_timeout_ms",
+        deserialize_with = "deserialize_network_timeout_ms"
+    )]
     pub timeout_ms: u64,
     #[serde(default)]
     pub redirect_policy: HostNetworkRedirectPolicy,
@@ -73,8 +79,47 @@ impl ValidateHostRequest for HostNetworkRequest {
                 "network request body exceeds {HOST_NETWORK_MAX_REQUEST_BODY_BYTES} bytes"
             ));
         }
-        Ok(())
+        validate_network_max_bytes(self.max_bytes)?;
+        validate_network_timeout_ms(self.timeout_ms)
     }
+}
+
+fn validate_network_max_bytes(max_bytes: usize) -> Result<(), String> {
+    if max_bytes > HOST_NETWORK_MAX_BYTES {
+        return Err(format!(
+            "max_bytes must not exceed {HOST_NETWORK_MAX_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_network_timeout_ms(timeout_ms: u64) -> Result<(), String> {
+    if !(1..=HOST_NETWORK_MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(format!(
+            "timeout_ms must be between 1 and {HOST_NETWORK_MAX_TIMEOUT_MS}"
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_network_max_bytes<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = usize::deserialize(deserializer)?;
+    validate_network_max_bytes(value)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
+}
+
+fn deserialize_network_timeout_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    validate_network_timeout_ms(value)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 fn default_network_method() -> String {

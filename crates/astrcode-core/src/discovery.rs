@@ -42,6 +42,9 @@ pub fn layered_config_dirs(
     if let Some(ref user) = user_dirs {
         dirs.extend(user.iter().cloned());
     }
+    let user_keys = user_dirs
+        .as_ref()
+        .map(|user| [dir_dedup_key(&user[0].0), dir_dedup_key(&user[1].0)]);
 
     if let Some(wd) = working_dir {
         let mut ancestors: Vec<&Path> = wd.ancestors().collect();
@@ -57,9 +60,10 @@ pub fn layered_config_dirs(
                     ConfigDirOrigin::ProjectAstrcode,
                 ),
             ] {
-                if user_dirs
+                let key = dir_dedup_key(&dir);
+                if user_keys
                     .as_ref()
-                    .is_some_and(|user| user.iter().any(|(u, _)| u == &dir))
+                    .is_some_and(|keys| keys.iter().any(|u| u == &key))
                 {
                     continue;
                 }
@@ -69,6 +73,20 @@ pub fn layered_config_dirs(
     }
 
     dirs
+}
+
+fn dir_dedup_key(path: &Path) -> PathBuf {
+    let normalized = crate::hostpaths::normalize_lexical_path(path);
+    let raw = normalized.to_string_lossy();
+    let stripped = crate::config::defaults::strip_windows_verbatim_prefix(&raw);
+    #[cfg(windows)]
+    {
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(stripped)
+    }
 }
 
 /// Caches discovery results (skills, agents, ...) keyed by working directory so
@@ -179,5 +197,41 @@ mod tests {
                 ConfigDirOrigin::ProjectAstrcode
             ))
         );
+    }
+
+    #[test]
+    fn layered_config_dirs_deduplicates_lexically_equivalent_user_paths() {
+        let home = Path::new("/home/dev/.");
+        let work = Path::new("/home/dev/repo");
+        let dirs = layered_config_dirs("skills", Some(work), Some(home));
+        let user_equivalent_count = dirs
+            .iter()
+            .filter(|(p, _)| {
+                dir_dedup_key(p) == dir_dedup_key(Path::new("/home/dev/.claude/skills"))
+            })
+            .count();
+        assert_eq!(user_equivalent_count, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn layered_config_dirs_deduplicates_case_and_verbatim_prefix_on_windows() {
+        let home = Path::new(r"\\?\C:\Users\Dev");
+        let work = Path::new(r"c:\users\dev\repo\sub");
+        let dirs = layered_config_dirs("skills", Some(work), Some(home));
+        let claude_matches = dirs
+            .iter()
+            .filter(|(p, _)| {
+                dir_dedup_key(p) == dir_dedup_key(Path::new(r"C:\Users\Dev\.claude\skills"))
+            })
+            .count();
+        assert_eq!(claude_matches, 1);
+        let astrcode_matches = dirs
+            .iter()
+            .filter(|(p, _)| {
+                dir_dedup_key(p) == dir_dedup_key(Path::new(r"C:\Users\Dev\.astrcode\skills"))
+            })
+            .count();
+        assert_eq!(astrcode_matches, 1);
     }
 }

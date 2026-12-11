@@ -1,6 +1,6 @@
 //! astrcode-extension-todo-tool — session-local progress todo list.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest},
@@ -19,7 +19,7 @@ use astrcode_extension_sdk::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 const TODO_WRITE_TOOL_NAME: &str = "todoWrite";
 
@@ -39,6 +39,7 @@ const TODO_WRITE_DESCRIPTION: &str =
      `activeForm` (continuous: \"Fixing auth bug\").";
 const PROGRESS_SCHEMA_VERSION: u32 = 2;
 const PROGRESS_FILE: &str = "progress.json";
+const REMINDER_SCHEMA_VERSION: u32 = 1;
 const REMINDER_THRESHOLD: u32 = 15;
 const REMINDER_STATE_FILE: &str = ".reminder-state.json";
 
@@ -252,8 +253,6 @@ struct ProgressItem {
     agent_type: Option<String>,
     #[serde(default)]
     mode: Option<StepMode>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    metadata: BTreeMap<String, Value>,
 }
 
 /// Persisted session-local progress list.
@@ -358,12 +357,39 @@ impl ProgressListStore {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+const fn default_reminder_schema_version() -> u32 {
+    REMINDER_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ProgressReminderState {
+    #[serde(default = "default_reminder_schema_version")]
+    schema_version: u32,
     revision: u64,
     assistant_cycles_since_todo_write: u32,
     assistant_cycles_since_reminder: u32,
+}
+
+impl Default for ProgressReminderState {
+    fn default() -> Self {
+        Self {
+            schema_version: REMINDER_SCHEMA_VERSION,
+            revision: 0,
+            assistant_cycles_since_todo_write: 0,
+            assistant_cycles_since_reminder: 0,
+        }
+    }
+}
+
+fn validate_reminder_schema(state: &ProgressReminderState) -> std::io::Result<()> {
+    if state.schema_version != REMINDER_SCHEMA_VERSION {
+        return Err(std::io::Error::other(format!(
+            "unsupported reminder state schema version {}",
+            state.schema_version
+        )));
+    }
+    Ok(())
 }
 
 struct ProgressReminder {
@@ -411,6 +437,7 @@ impl ProgressReminder {
             self.root.join(REMINDER_STATE_FILE),
             move |state: Option<ProgressReminderState>| {
                 let mut state = state.unwrap_or_default();
+                validate_reminder_schema(&state)?;
                 if contribution_id != format!("todo-cycle:{}", state.revision) {
                     return Ok((None, ()));
                 }
@@ -437,6 +464,7 @@ impl ProgressReminder {
             self.root.join(REMINDER_STATE_FILE),
             |state: Option<ProgressReminderState>| {
                 let mut state = state.unwrap_or_default();
+                validate_reminder_schema(&state)?;
                 state.assistant_cycles_since_todo_write = 0;
                 state.revision = state.revision.saturating_add(1);
                 Ok((Some(state), ()))
@@ -448,12 +476,13 @@ impl ProgressReminder {
 
     async fn load_state(&self) -> Result<ProgressReminderState, String> {
         let path = self.root.join(REMINDER_STATE_FILE);
-        Ok(
-            astrcode_extension_sdk::hostpaths::read_json_state_async(path)
+        let state =
+            astrcode_extension_sdk::hostpaths::read_json_state_async::<ProgressReminderState>(path)
                 .await
                 .map_err(|error| format!("read reminder state: {error}"))?
-                .unwrap_or_default(),
-        )
+                .unwrap_or_default();
+        validate_reminder_schema(&state).map_err(|error| error.to_string())?;
+        Ok(state)
     }
 
     #[cfg(test)]
@@ -565,7 +594,6 @@ impl TodoInputItem {
                     executor: self.executor,
                     agent_type: Some(agent_type),
                     mode: self.mode,
-                    metadata: BTreeMap::new(),
                 })
             },
             TodoExecutor::MainAgent => {
@@ -582,7 +610,6 @@ impl TodoInputItem {
                     executor: self.executor,
                     agent_type: None,
                     mode: None,
-                    metadata: BTreeMap::new(),
                 })
             },
         }
@@ -596,7 +623,7 @@ fn needs_verification_nudge(items: &[ProgressItem]) -> bool {
             .all(|item| item.status == ProgressStatus::Completed)
         && !items.iter().any(|item| {
             let text = format!("{} {}", item.content, item.active_form).to_ascii_lowercase();
-            ["verif", "test", "check"]
+            ["verif", "test", "check", "验证", "测试", "检查"]
                 .iter()
                 .any(|needle| text.contains(needle))
         })
@@ -681,7 +708,6 @@ mod tests {
             executor: TodoExecutor::MainAgent,
             agent_type: None,
             mode: None,
-            metadata: BTreeMap::new(),
         }
     }
 
@@ -913,6 +939,7 @@ mod tests {
         let reminder = ProgressReminder::new(root);
         reminder
             .save_state(&ProgressReminderState {
+                schema_version: REMINDER_SCHEMA_VERSION,
                 revision: 7,
                 assistant_cycles_since_todo_write: REMINDER_THRESHOLD - 1,
                 assistant_cycles_since_reminder: REMINDER_THRESHOLD - 1,
@@ -973,6 +1000,7 @@ mod tests {
         let reminder = ProgressReminder::new(dir.path().to_path_buf());
         reminder
             .save_state(&ProgressReminderState {
+                schema_version: REMINDER_SCHEMA_VERSION,
                 revision: 0,
                 assistant_cycles_since_todo_write: REMINDER_THRESHOLD - 1,
                 assistant_cycles_since_reminder: REMINDER_THRESHOLD - 1,
@@ -1007,11 +1035,77 @@ mod tests {
                 executor: TodoExecutor::SubAgent,
                 agent_type: Some("reviewer".into()),
                 mode: Some(StepMode::Parallel),
-                metadata: BTreeMap::new(),
             },
         ];
         let rendered = format_todos_for_compact(&items);
         assert!(rendered.contains("- [completed] Audit compaction"));
         assert!(rendered.contains("- [in_progress] [agent:reviewer] Review security boundary"));
+    }
+
+    #[tokio::test]
+    async fn chinese_verification_keywords_suppress_verification_nudge() {
+        for keyword in ["运行验证", "执行单元测试", "进行最终检查"] {
+            let (_dir, store) = test_store();
+            let outcome = store
+                .replace(vec![
+                    item("分析代码", "正在分析代码", ProgressStatus::Completed),
+                    item("修改实现", "正在修改实现", ProgressStatus::Completed),
+                    item(keyword, keyword, ProgressStatus::Completed),
+                ])
+                .await
+                .unwrap();
+            assert!(
+                !outcome.verification_nudge_needed,
+                "Chinese verification keyword `{keyword}` should suppress verification nudge"
+            );
+        }
+
+        let (_dir, store) = test_store();
+        let outcome = store
+            .replace(vec![
+                item("分析代码", "正在分析代码", ProgressStatus::Completed),
+                item("修改实现", "正在修改实现", ProgressStatus::Completed),
+                item("整理说明", "正在整理说明", ProgressStatus::Completed),
+            ])
+            .await
+            .unwrap();
+        assert!(outcome.verification_nudge_needed);
+    }
+
+    #[tokio::test]
+    async fn reminder_state_defaults_legacy_schema_version_and_rejects_unknown_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let reminder = ProgressReminder::new(dir.path().to_path_buf());
+        let state_path = dir.path().join(REMINDER_STATE_FILE);
+
+        // Legacy persisted state without `schemaVersion` loads cleanly as version 1.
+        astrcode_extension_sdk::hostpaths::write_json_state_async(
+            state_path.clone(),
+            &json!({
+                "revision": 3,
+                "assistantCyclesSinceTodoWrite": 4,
+                "assistantCyclesSinceReminder": 5
+            }),
+        )
+        .await
+        .unwrap();
+        let loaded = reminder.load_state().await.unwrap();
+        assert_eq!(loaded.schema_version, REMINDER_SCHEMA_VERSION);
+        assert_eq!(loaded.revision, 3);
+
+        // Unsupported future schema version fails loudly.
+        astrcode_extension_sdk::hostpaths::write_json_state_async(
+            state_path,
+            &json!({
+                "schemaVersion": 99,
+                "revision": 3,
+                "assistantCyclesSinceTodoWrite": 4,
+                "assistantCyclesSinceReminder": 5
+            }),
+        )
+        .await
+        .unwrap();
+        let err = reminder.load_state().await.unwrap_err();
+        assert!(err.contains("unsupported reminder state schema version 99"));
     }
 }

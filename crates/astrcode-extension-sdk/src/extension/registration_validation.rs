@@ -177,7 +177,9 @@ fn valid_extension_http_route_path(path: &str) -> bool {
             return false;
         }
         match (segment.starts_with('{'), segment.ends_with('}')) {
-            (false, false) => !segment.contains('{') && !segment.contains('}'),
+            (false, false) => !segment
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '{' | '}' | '?' | '#' | '\\')),
             (true, true) => {
                 let name = &segment[1..segment.len() - 1];
                 !name.is_empty()
@@ -228,5 +230,23 @@ mod tests {
             "producer",
             "completed"
         ));
+    }
+
+    #[test]
+    fn http_route_path_rejects_whitespace_query_fragment_and_backslash() {
+        assert!(valid_extension_http_route_path("/v1.0/jobs/{job_id}"));
+        for invalid in [
+            "/jobs list",
+            "/jobs\tlist",
+            "/jobs?active=true",
+            "/jobs#section",
+            r"/jobs\escape",
+            "/jobs/{id}/bad?q=1",
+        ] {
+            assert!(
+                !valid_extension_http_route_path(invalid),
+                "expected invalid route path: {invalid:?}"
+            );
+        }
     }
 }

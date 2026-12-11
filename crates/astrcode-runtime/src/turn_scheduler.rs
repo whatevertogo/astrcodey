@@ -207,6 +207,7 @@ const ABORT_WAIT_POLL_MS: u64 = 50;
 const ABORT_WAIT_EXTRA_MS: u64 = 500;
 const FINALIZATION_RETRY_INITIAL_MS: u64 = 100;
 const FINALIZATION_RETRY_MAX_MS: u64 = 5_000;
+const MAX_NON_TRANSIENT_FINALIZATION_RETRIES: u32 = 5;
 
 #[derive(Clone)]
 pub struct TurnScheduler {
@@ -277,10 +278,19 @@ impl TurnScheduler {
         if !self.registry.active_session_ids().is_empty() {
             let grace_deadline =
                 tokio::time::Instant::now() + std::time::Duration::from_millis(FORCE_KILL_GRACE_MS);
-            while !self.registry.active_session_ids().is_empty()
-                && tokio::time::Instant::now() < grace_deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(ABORT_WAIT_POLL_MS)).await;
+            loop {
+                let notified = self.registry.notified_change();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.registry.active_session_ids().is_empty() {
+                    break;
+                }
+                if tokio::time::timeout_at(grace_deadline, notified)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
         self.settle_all_active_turns_for_shutdown().await;
@@ -307,6 +317,9 @@ impl TurnScheduler {
         const SHUTDOWN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
         let deadline = tokio::time::Instant::now() + SHUTDOWN_SETTLE_TIMEOUT;
         while !self.registry.active_session_ids().is_empty() {
+            let notified = self.registry.notified_change();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             for session_id in self.registry.active_session_ids() {
                 let operation = self.delivery_gates.lock(&session_id).await;
                 operation.wait_for_starts().await;
@@ -319,14 +332,16 @@ impl TurnScheduler {
                 }
             }
             if !self.registry.active_session_ids().is_empty() {
-                if tokio::time::Instant::now() >= deadline {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
                     tracing::error!(
                         remaining = self.registry.active_session_ids().len(),
                         "timed out settling active turns during shutdown"
                     );
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let wait_until = deadline.min(now + std::time::Duration::from_millis(100));
+                let _ = tokio::time::timeout_at(wait_until, notified).await;
             }
         }
     }
@@ -693,7 +708,9 @@ impl TurnScheduler {
         mut watch: CompletionWatch,
     ) {
         loop {
-            let (completion, finalization, tracked_output) = match handle.wait().await {
+            let wait_result = handle.wait().await;
+            self.registry.notify_state_changed();
+            let (completion, finalization, tracked_output) = match wait_result {
                 Some(result) => {
                     let finalization = result.finalization.clone();
                     let (completion, tracked_output) = match result.output {
@@ -732,6 +749,7 @@ impl TurnScheduler {
             };
 
             let mut retry_attempt = 0u32;
+            let mut non_transient_retries = 0u32;
             let mut shutdown_retries = 0u32;
             let mut retry_delay_ms = FINALIZATION_RETRY_INITIAL_MS;
             let next = loop {
@@ -743,6 +761,35 @@ impl TurnScheduler {
                     Ok(FinishOutcome::Stale) => return,
                     Err(error) => {
                         retry_attempt += 1;
+                        if is_session_not_found_error(&error) {
+                            tracing::warn!(
+                                %session_id,
+                                %turn_id,
+                                %error,
+                                "session no longer exists during turn finalization; dropping ownership"
+                            );
+                            self.registry.remove_if_matches(&session_id, &turn_id);
+                            if let Some(tx) = watch.output_tx.take() {
+                                let _ = tx.send(Err(error));
+                            }
+                            return;
+                        }
+                        if !is_transient_finalization_error(&error) {
+                            non_transient_retries += 1;
+                            if non_transient_retries >= MAX_NON_TRANSIENT_FINALIZATION_RETRIES {
+                                tracing::error!(
+                                    %session_id,
+                                    %turn_id,
+                                    %error,
+                                    non_transient_retries,
+                                    "abandoning turn finalization after repeated non-transient errors"
+                                );
+                                if let Some(tx) = watch.output_tx.take() {
+                                    let _ = tx.send(Err(error));
+                                }
+                                return;
+                            }
+                        }
                         if self.background_shutdown.is_cancelled() {
                             shutdown_retries += 1;
                             if shutdown_retries >= 5 {
@@ -811,6 +858,61 @@ impl TurnScheduler {
             handle = next_handle;
             drop(admission);
         }
+    }
+}
+
+fn is_session_not_found_error(error: &TurnScheduleError) -> bool {
+    match error {
+        TurnScheduleError::SessionNotFound(_) => true,
+        TurnScheduleError::SessionManager(err) => err.is_not_found(),
+        TurnScheduleError::Session(err) | TurnScheduleError::EventEmit(err) => {
+            matches!(
+                err,
+                SessionError::Storage(astrcode_storage::StorageError::NotFound(_))
+            ) || matches!(
+                err,
+                SessionError::EventPublish(astrcode_session::SessionEventPublishError::Storage(
+                    storage
+                )) if matches!(storage.as_ref(), astrcode_storage::StorageError::NotFound(_))
+            )
+        },
+        _ => false,
+    }
+}
+
+fn is_transient_storage_error(error: &astrcode_storage::StorageError) -> bool {
+    error.is_retryable()
+        || matches!(
+            error,
+            astrcode_storage::StorageError::LockError(_)
+                | astrcode_storage::StorageError::DurabilityUncertain { .. }
+        )
+}
+
+fn is_transient_session_error(error: &SessionError) -> bool {
+    error.is_retryable()
+        || match error {
+            SessionError::Storage(storage) => is_transient_storage_error(storage),
+            SessionError::EventPublish(astrcode_session::SessionEventPublishError::Storage(
+                storage,
+            )) => is_transient_storage_error(storage),
+            SessionError::RuntimeUnstable { .. } => true,
+            _ => false,
+        }
+}
+
+fn is_transient_finalization_error(error: &TurnScheduleError) -> bool {
+    match error {
+        TurnScheduleError::Session(err) | TurnScheduleError::EventEmit(err) => {
+            is_transient_session_error(err)
+        },
+        TurnScheduleError::SessionManager(SessionManagerError::Session(err)) => {
+            is_transient_session_error(err)
+        },
+        TurnScheduleError::SessionManager(SessionManagerError::Storage(storage)) => {
+            is_transient_storage_error(storage)
+        },
+        _ => false,
     }
 }
 

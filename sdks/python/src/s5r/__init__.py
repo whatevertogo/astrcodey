@@ -74,6 +74,7 @@ from .protocol import (
     FEATURE_EXTENSION_SERVICES_V1,
     FEATURE_MODEL_STREAM_V1,
     FEATURE_NESTED_INVOKE_V1,
+    FEATURE_PROVIDER_REWRITE_V1,
     S5R_VERSION,
 )
 from .results import (
@@ -128,6 +129,7 @@ __all__ = [
     "FEATURE_EXTENSION_SERVICES_V1",
     "FEATURE_MODEL_STREAM_V1",
     "FEATURE_NESTED_INVOKE_V1",
+    "FEATURE_PROVIDER_REWRITE_V1",
     "FileOperation",
     "FrameError",
     "FrameTransport",

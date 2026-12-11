@@ -98,6 +98,20 @@ function optionalObject(
   return value as Record<string, unknown>
 }
 
+/**
+ * Accepts any JSON value matching Rust `ts-rs` `JsonValue | null` fields:
+ * preserves plain objects for structured frontend consumers and ignores
+ * non-object JSON without failing stream decoding.
+ */
+function optionalJsonObject(
+  source: JsonObject,
+  name: string
+): Record<string, unknown> | undefined {
+  const value = source[name]
+  if (value == null) return undefined
+  return isObject(value) ? value : undefined
+}
+
 function optionalNumber(source: JsonObject, name: string): number | undefined {
   return source[name] == null ? undefined : requiredNumber(source, name)
 }
@@ -201,12 +215,12 @@ export function decodeConversationBlock(value: unknown): ConversationBlock {
         status: decodeBlockStatus(object.status),
       }
     case 'toolCall': {
-      const metadata = optionalObject(object, 'metadata')
+      const metadata = optionalJsonObject(object, 'metadata')
       const approval =
         object.approval == null
           ? undefined
           : decodeToolApproval(object.approval)
-      const argumentsJson = optionalObject(object, 'argumentsJson')
+      const argumentsJson = optionalJsonObject(object, 'argumentsJson')
       return {
         kind,
         id,
@@ -306,7 +320,7 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
         callId: requiredString(object, 'callId'),
       }
     case 'toolCallSettled': {
-      const metadata = optionalObject(object, 'metadata')
+      const metadata = optionalJsonObject(object, 'metadata')
       return {
         kind,
         callId: requiredString(object, 'callId'),
@@ -341,6 +355,9 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
     case 'extensionRegistryChanged':
       return { kind }
     case 'customEvent':
+      if (!('payload' in object)) {
+        throw new ProtocolDecodeError('missing payload')
+      }
       return {
         kind,
         extensionId: requiredString(object, 'extensionId'),
@@ -386,7 +403,8 @@ export function decodeAskUserQuestion(value: unknown): AskUserQuestion {
 }
 
 export function decodePendingAskUserQuestion(
-  value: unknown
+  value: unknown,
+  nowMs: number = performance.now()
 ): PendingAskUserQuestion {
   const object = decodeObject(value, 'pending ask-user question')
   const metadata = optionalObject(object, 'metadata')
@@ -399,17 +417,45 @@ export function decodePendingAskUserQuestion(
       ? { source: optionalString(metadata, 'source') }
       : undefined,
     serverTime: optionalNumber(object, 'serverTime'),
-    receivedAtMonotonic: performance.now(),
+    receivedAtMonotonic: nowMs,
   }
 }
 
+export type DecodedAskUserCustomEvent =
+  | { kind: 'pending'; question: PendingAskUserQuestion }
+  | { kind: 'resolved'; sessionId: string; callId: string }
+
+export function decodeAskUserCustomEvent(
+  eventType: string,
+  payload: unknown,
+  nowMs: number
+): DecodedAskUserCustomEvent | null {
+  if (eventType === 'ask_user.pending') {
+    return {
+      kind: 'pending',
+      question: decodePendingAskUserQuestion(payload, nowMs),
+    }
+  }
+  if (eventType === 'ask_user.resolved') {
+    if (!isObject(payload)) return null
+    const sessionId = payload.sessionId
+    const callId = payload.callId
+    if (typeof sessionId !== 'string' || typeof callId !== 'string') {
+      return null
+    }
+    return { kind: 'resolved', sessionId, callId }
+  }
+  return null
+}
+
 export function decodePendingAskUserQuestionsResponse(
-  value: unknown
+  value: unknown,
+  nowMs: number = performance.now()
 ): PendingAskUserQuestionsResponse {
   const object = decodeObject(value, 'pending ask-user questions response')
   return {
-    questions: arrayField(object, 'questions').map(
-      decodePendingAskUserQuestion
+    questions: arrayField(object, 'questions').map((item) =>
+      decodePendingAskUserQuestion(item, nowMs)
     ),
   }
 }

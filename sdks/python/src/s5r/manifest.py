@@ -22,15 +22,21 @@ class LifecycleEvent:
     TOOL_INPUT_TRANSFORM = "tool_input_transform"
     PRE_TOOL_USE = "pre_tool_use"
     POST_TOOL_USE = "post_tool_use"
+    POST_TOOL_USE_FAILURE = "post_tool_use_failure"
+    TOOL_APPROVAL_REQUESTED = "tool_approval_requested"
+    TOOL_APPROVAL_RESOLVED = "tool_approval_resolved"
     BEFORE_PROVIDER_REQUEST = "before_provider_request"
     PROVIDER_CONTRIBUTION = "provider_contribution"
     AFTER_PROVIDER_RESPONSE = "after_provider_response"
+    PROVIDER_RETRY = "provider_retry"
     PROVIDER_REQUEST_ERROR = "provider_request_error"
     CONTINUE_AFTER_STOP = "continue_after_stop"
     USER_PROMPT_SUBMIT = "user_prompt_submit"
     USER_MESSAGE_ENVELOPE = "user_message_envelope"
     PROMPT_BUILD = "prompt_build"
     POST_RECAP = "post_recap"
+    SUBAGENT_SPAWNED = "subagent_spawned"
+    SUBAGENT_COMPLETED = "subagent_completed"
 
 
 ALL_LIFECYCLE_EVENTS = frozenset(
@@ -280,7 +286,11 @@ def validate_extension_http_route(route: ExtensionHttpRoute) -> str | None:
         return f"unknown extension HTTP access {route.access!r}"
     if not _valid_extension_http_route_path(route.path):
         return f"invalid extension HTTP route path: {route.path}"
-    if not 1 <= route.max_body_bytes <= MAX_EXTENSION_HTTP_BODY_BYTES:
+    if (
+        isinstance(route.max_body_bytes, bool)
+        or not isinstance(route.max_body_bytes, int)
+        or not 1 <= route.max_body_bytes <= MAX_EXTENSION_HTTP_BODY_BYTES
+    ):
         return (
             "extension HTTP max_body_bytes must be between 1 and"
             f" {MAX_EXTENSION_HTTP_BODY_BYTES}"

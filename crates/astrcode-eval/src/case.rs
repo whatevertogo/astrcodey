@@ -1,6 +1,9 @@
 //! Eval case 定义与加载。
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use serde::Deserialize;
 use walkdir::WalkDir;
@@ -87,7 +90,12 @@ fn default_true() -> bool {
     true
 }
 
-/// 从目录递归加载所有 .toml case 文件。
+fn is_skipped_fixture_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0 && entry.file_type().is_dir() && entry.file_name() == "fixtures"
+}
+
+/// 从目录递归加载所有 .toml case 文件（跳过 `fixtures/` 子目录与 `Cargo.toml`），
+/// 按 `case.id` 稳定排序并拒绝重复的 case ID。
 pub fn load_case_set(dir: &Path) -> Result<Vec<EvalCase>, EvalError> {
     if !dir.exists() {
         return Err(EvalError::CaseLoad(format!(
@@ -97,21 +105,87 @@ pub fn load_case_set(dir: &Path) -> Result<Vec<EvalCase>, EvalError> {
     }
 
     let mut cases = Vec::new();
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    let mut seen_ids: HashMap<String, PathBuf> = HashMap::new();
+    let walker = WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| !is_skipped_fixture_dir(entry));
+    for entry in walker {
+        let entry = entry.map_err(|e| EvalError::CaseLoad(e.to_string()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
         let path = entry.path();
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            continue;
+        }
         if path.extension().is_some_and(|ext| ext == "toml") {
-            match load_single_case(path) {
-                Ok(case) => cases.push(case),
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "skipping invalid case file");
-                },
+            let case = load_single_case(path)?;
+            if let Some(first_path) = seen_ids.insert(case.id.clone(), path.to_path_buf()) {
+                return Err(EvalError::CaseLoad(format!(
+                    "duplicate eval case id `{}` in {} and {}",
+                    case.id,
+                    first_path.display(),
+                    path.display()
+                )));
             }
+            cases.push(case);
         }
     }
+    cases.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(cases)
 }
 
 fn load_single_case(path: &Path) -> Result<EvalCase, EvalError> {
     let content = std::fs::read_to_string(path).map_err(|e| EvalError::CaseLoad(e.to_string()))?;
     toml::from_str(&content).map_err(|e| EvalError::CaseLoad(format!("{path:?}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_case_toml(id: &str) -> String {
+        format!(
+            r#"
+id = "{id}"
+prompts = ["hello"]
+[[judges]]
+type = "file_exists"
+path = "out.txt"
+"#
+        )
+    }
+
+    #[test]
+    fn load_case_set_skips_fixtures_cargo_toml_and_sorts_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases_dir = dir.path().join("cases");
+        let fixture_pkg = dir.path().join("fixtures").join("buggy-rust");
+        std::fs::create_dir_all(&cases_dir).unwrap();
+        std::fs::create_dir_all(&fixture_pkg).unwrap();
+
+        std::fs::write(cases_dir.join("zeta.toml"), sample_case_toml("case-z")).unwrap();
+        std::fs::write(cases_dir.join("alpha.toml"), sample_case_toml("case-a")).unwrap();
+        std::fs::write(
+            fixture_pkg.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(fixture_pkg.join("ignored.toml"), "not valid eval case").unwrap();
+
+        let loaded = load_case_set(dir.path()).unwrap();
+        let ids: Vec<&str> = loaded.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["case-a", "case-z"]);
+    }
+
+    #[test]
+    fn load_case_set_rejects_duplicate_case_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first.toml"), sample_case_toml("dup-id")).unwrap();
+        std::fs::write(dir.path().join("second.toml"), sample_case_toml("dup-id")).unwrap();
+
+        let err = load_case_set(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("duplicate eval case id `dup-id`"));
+    }
 }

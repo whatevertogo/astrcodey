@@ -30,7 +30,7 @@ export default function ComposerAttachments({
             className={cn(
               'absolute right-0.5 top-0.5 inline-flex h-5 w-5 items-center justify-center',
               'rounded-md bg-panel-bg/90 text-text-muted opacity-0 transition-opacity',
-              'group-hover:opacity-100 hover:text-text-primary'
+              'group-hover:opacity-100 focus-visible:opacity-100 hover:text-text-primary'
             )}
             onClick={() => onRemove(attachment.id)}
             aria-label={`移除 ${attachment.filename}`}

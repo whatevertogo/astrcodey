@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from '../../services/api'
 import type { ListDirectoriesResponse } from '../../services/types'
 import { cn, errorMessage, projectNameFromDir } from '../../lib/utils'
@@ -34,9 +34,20 @@ export default function NewProjectModal({
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
   const [creatingLoading, setCreatingLoading] = useState(false)
+  const mountedRef = useRef(true)
+  const loadSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      loadSeqRef.current += 1
+    }
+  }, [])
 
   const loadDirectory = useCallback(
     async (targetPath?: string, includeHidden?: boolean) => {
+      const seq = ++loadSeqRef.current
       setListingLoading(true)
       setListingError(null)
       try {
@@ -44,57 +55,58 @@ export default function NewProjectModal({
           targetPath,
           includeHidden ?? showHidden
         )
+        if (!mountedRef.current || loadSeqRef.current !== seq) return
         setListing(res)
         setSearchQuery('')
       } catch (err) {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return
         setListingError(errorMessage(err))
       } finally {
-        setListingLoading(false)
+        if (mountedRef.current && loadSeqRef.current === seq) {
+          setListingLoading(false)
+        }
       }
     },
     [showHidden]
   )
 
   useEffect(() => {
-    let active = true
+    const seq = ++loadSeqRef.current
     const preload = async () => {
       try {
         const res = await api.listDirectories(undefined, false)
-        if (active) {
+        if (mountedRef.current && loadSeqRef.current === seq) {
           setListing(res)
         }
       } catch (err) {
-        if (active) {
+        if (mountedRef.current && loadSeqRef.current === seq) {
           setListingError(errorMessage(err))
         }
       }
     }
     void preload()
-    return () => {
-      active = false
-    }
   }, [])
 
   const handleOpenBrowser = useCallback(() => {
-    setBrowserOpen((prev) => {
-      const next = !prev
-      if (next && !listing && !listingLoading) {
-        void loadDirectory(path.trim() || undefined, showHidden)
-      }
-      return next
-    })
-  }, [listing, listingLoading, loadDirectory, path, showHidden])
+    const next = !browserOpen
+    setBrowserOpen(next)
+    if (next && !listing && !listingLoading) {
+      void loadDirectory(path.trim() || undefined, showHidden)
+    }
+  }, [browserOpen, listing, listingLoading, loadDirectory, path, showHidden])
 
   const handlePrimaryBrowse = useCallback(async () => {
     setError(null)
     if (canBrowse) {
       try {
         const dir = await onSelectDirectory()
-        if (dir) {
+        if (mountedRef.current && dir) {
           setPath(dir)
         }
       } catch (err) {
-        setError(errorMessage(err))
+        if (mountedRef.current) {
+          setError(errorMessage(err))
+        }
       }
       return
     }
@@ -115,14 +127,19 @@ export default function NewProjectModal({
     setListingError(null)
     try {
       const created = await api.createDirectory(parent, trimmed)
+      if (!mountedRef.current) return
       setNewFolderName('')
       setCreatingFolder(false)
       setPath(created.path)
       await loadDirectory(created.path, showHidden)
     } catch (err) {
-      setListingError(errorMessage(err))
+      if (mountedRef.current) {
+        setListingError(errorMessage(err))
+      }
     } finally {
-      setCreatingLoading(false)
+      if (mountedRef.current) {
+        setCreatingLoading(false)
+      }
     }
   }, [
     creatingLoading,
@@ -140,8 +157,13 @@ export default function NewProjectModal({
     try {
       await onConfirm(trimmed)
     } catch (err) {
-      setError(errorMessage(err))
-      setSubmitting(false)
+      if (mountedRef.current) {
+        setError(errorMessage(err))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSubmitting(false)
+      }
     }
   }, [onConfirm, path, submitting])
 
@@ -350,9 +372,13 @@ export default function NewProjectModal({
                       disabled={creatingLoading}
                       className="py-1.5 text-[12px]"
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault()
                           void handleCreateFolder()
                         } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          e.nativeEvent.stopPropagation()
                           setCreatingFolder(false)
                         }
                       }}
@@ -514,7 +540,7 @@ export default function NewProjectModal({
                 placeholder="输入或粘贴绝对路径，如 E:\projects\demo 或 ~/demo"
                 disabled={submitting}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     void handleSubmit()
                   }
                 }}

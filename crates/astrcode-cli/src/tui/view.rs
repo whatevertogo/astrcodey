@@ -24,10 +24,10 @@ use crate::tui::{
     },
     overlays::{render_active_modal, render_composer_popup},
     state::{AppState, FoldHitRegion, FrameHitRegions, format_tokens},
-    theme::{BRAND_EMBLEM, GrokPalette},
+    theme::{BRAND_EMBLEM, GrokPalette, ThemeKind},
     transcript::{
-        AssistantEntry, NoticeTone, ThinkingVisibility, ToolCardState, ToolStatus, TranscriptEntry,
-        format_duration,
+        AssistantEntry, NoticeTone, ThinkingVisibility, ToolCardState, ToolDensity, ToolStatus,
+        TranscriptEntry, format_duration,
     },
 };
 
@@ -81,9 +81,6 @@ pub(crate) fn render_frame(frame: &mut Frame<'_>, state: &mut AppState) {
         Constraint::Length(1),
     ])
     .areas(area);
-
-    state.hit_regions.transcript_area = transcript_area;
-    state.hit_regions.composer_area = composer_area;
 
     render_header(frame, header_area, state, &palette);
     render_transcript_pager(frame, transcript_area, state, &palette);
@@ -197,10 +194,38 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryRenderKey {
+    revision: u64,
+    width: usize,
+    theme: ThemeKind,
+    tool_density: ToolDensity,
+    thinking_visibility: ThinkingVisibility,
+    spinner_frame: Option<&'static str>,
+}
+
+struct CachedEntryLines {
+    key: EntryRenderKey,
+    lines: Vec<RenderedTranscriptLine>,
+}
+
+/// Per-entry rendered line cache avoiding full-transcript Markdown/diff reparsing on every tick.
+#[derive(Default)]
+pub(crate) struct TranscriptRenderCache {
+    entries: Vec<CachedEntryLines>,
+}
+
 struct RenderedTranscriptLine {
     line: Line<'static>,
     /// If `Some(entry_idx)`, clicking this rendered row toggles fold on that transcript entry.
     fold_entry: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct RenderEntryOptions {
+    tool_density: ToolDensity,
+    thinking_visibility: ThinkingVisibility,
+    tick: u64,
 }
 
 fn render_transcript_pager(
@@ -212,6 +237,7 @@ fn render_transcript_pager(
     state.viewport_height = area.height as usize;
 
     if state.transcript.is_empty() {
+        state.render_cache.entries.clear();
         state.total_rendered_lines = 0;
         state.scroll_offset_from_bottom = 0;
         render_welcome_banner(frame, area, state, palette);
@@ -225,19 +251,59 @@ fn render_transcript_pager(
         area
     };
     let text_width = (content_area.width as usize).saturating_sub(2).max(12);
+    let opts = RenderEntryOptions {
+        tool_density: state.tool_density,
+        thinking_visibility: state.thinking_visibility,
+        tick: state.tick,
+    };
 
-    let mut rendered: Vec<RenderedTranscriptLine> = Vec::new();
-    for (idx, entry) in state.transcript.entries().iter().enumerate() {
-        if !rendered.is_empty() {
-            rendered.push(RenderedTranscriptLine {
-                line: Line::default(),
-                fold_entry: None,
-            });
+    let entry_count = state.transcript.entries().len();
+    state.render_cache.entries.truncate(entry_count);
+
+    let mut total_lines = 0usize;
+    for idx in 0..entry_count {
+        let entry = &state.transcript.entries()[idx];
+        let revision = state.transcript.entry_revision(idx);
+        let spinner_frame = match entry {
+            TranscriptEntry::Assistant(a) if a.streaming => Some(palette.spinner_frame(opts.tick)),
+            TranscriptEntry::Tool(c)
+                if matches!(c.status, ToolStatus::Preparing | ToolStatus::Running) =>
+            {
+                Some(palette.spinner_frame(opts.tick))
+            },
+            _ => None,
+        };
+        let key = EntryRenderKey {
+            revision,
+            width: text_width,
+            theme: state.theme,
+            tool_density: opts.tool_density,
+            thinking_visibility: opts.thinking_visibility,
+            spinner_frame,
+        };
+        let needs_rebuild = state
+            .render_cache
+            .entries
+            .get(idx)
+            .is_none_or(|cached| cached.key != key);
+        if needs_rebuild {
+            let mut lines = Vec::new();
+            render_transcript_entry(idx, entry, text_width, opts, palette, &mut lines);
+            if idx < state.render_cache.entries.len() {
+                state.render_cache.entries[idx] = CachedEntryLines { key, lines };
+            } else {
+                state
+                    .render_cache
+                    .entries
+                    .push(CachedEntryLines { key, lines });
+            }
         }
-        render_transcript_entry(idx, entry, text_width, state, palette, &mut rendered);
+        if total_lines > 0 {
+            total_lines += 1;
+        }
+        total_lines += state.render_cache.entries[idx].lines.len();
     }
 
-    let total_lines = rendered.len();
     state.total_rendered_lines = total_lines;
     let viewport_h = content_area.height as usize;
     let max_scroll = total_lines.saturating_sub(viewport_h);
@@ -248,20 +314,43 @@ fn render_transcript_pager(
     let top_line = max_scroll.saturating_sub(state.scroll_offset_from_bottom);
     let end_line = (top_line + viewport_h).min(total_lines);
 
-    let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end_line - top_line);
-    for (row_offset, item) in rendered[top_line..end_line].iter().enumerate() {
-        visible_lines.push(item.line.clone());
-        if let Some(entry_index) = item.fold_entry {
-            state.hit_regions.fold_targets.push(FoldHitRegion {
-                rect: Rect::new(
-                    content_area.x,
-                    content_area.y + row_offset as u16,
-                    content_area.width,
-                    1,
-                ),
-                entry_index,
-            });
+    let mut visible_lines: Vec<Line<'static>> =
+        Vec::with_capacity(end_line.saturating_sub(top_line));
+    let mut cursor = 0usize;
+    for cached in &state.render_cache.entries {
+        if cursor >= end_line {
+            break;
         }
+        if cursor > 0 {
+            if cursor >= top_line {
+                visible_lines.push(Line::default());
+            }
+            cursor += 1;
+            if cursor >= end_line {
+                break;
+            }
+        }
+        let entry_end = cursor + cached.lines.len();
+        if entry_end > top_line {
+            let slice_start = top_line.saturating_sub(cursor);
+            let slice_end = end_line.min(entry_end) - cursor;
+            for (rel_idx, item) in cached.lines[slice_start..slice_end].iter().enumerate() {
+                let row_offset = cursor + slice_start + rel_idx - top_line;
+                visible_lines.push(item.line.clone());
+                if let Some(entry_index) = item.fold_entry {
+                    state.hit_regions.fold_targets.push(FoldHitRegion {
+                        rect: Rect::new(
+                            content_area.x,
+                            content_area.y + row_offset as u16,
+                            content_area.width,
+                            1,
+                        ),
+                        entry_index,
+                    });
+                }
+            }
+        }
+        cursor = entry_end;
     }
 
     frame.render_widget(Paragraph::new(visible_lines), content_area);
@@ -368,7 +457,7 @@ fn render_transcript_entry(
     entry_idx: usize,
     entry: &TranscriptEntry,
     width: usize,
-    state: &AppState,
+    opts: RenderEntryOptions,
     palette: &GrokPalette,
     out: &mut Vec<RenderedTranscriptLine>,
 ) {
@@ -404,10 +493,10 @@ fn render_transcript_entry(
             }
         },
         TranscriptEntry::Assistant(assistant) => {
-            render_assistant_entry(entry_idx, assistant, width, state, palette, out);
+            render_assistant_entry(entry_idx, assistant, width, opts, palette, out);
         },
         TranscriptEntry::Tool(card) => {
-            render_tool_card(entry_idx, card, width, state, palette, out);
+            render_tool_card(entry_idx, card, width, opts, palette, out);
         },
         TranscriptEntry::Notice { title, body, tone } => {
             let (icon, style) = match tone {
@@ -447,7 +536,7 @@ fn render_assistant_entry(
     entry_idx: usize,
     entry: &AssistantEntry,
     width: usize,
-    state: &AppState,
+    opts: RenderEntryOptions,
     palette: &GrokPalette,
     out: &mut Vec<RenderedTranscriptLine>,
 ) {
@@ -457,7 +546,7 @@ fn render_assistant_entry(
     ];
     if entry.streaming {
         header.push(Span::styled(
-            format!("  {} streaming", palette.spinner_frame(state.tick)),
+            format!("  {} streaming", palette.spinner_frame(opts.tick)),
             palette.warning(),
         ));
     }
@@ -467,9 +556,9 @@ fn render_assistant_entry(
     });
 
     // Collapsible Thinking / Reasoning block.
-    if !entry.reasoning.trim().is_empty() && state.thinking_visibility != ThinkingVisibility::Hidden
+    if !entry.reasoning.trim().is_empty() && opts.thinking_visibility != ThinkingVisibility::Hidden
     {
-        let expanded = entry.is_reasoning_expanded(state.thinking_visibility);
+        let expanded = entry.is_reasoning_expanded(opts.thinking_visibility);
         let arrow = if expanded { "▾" } else { "▸" };
         let preview = if expanded {
             String::new()
@@ -527,16 +616,16 @@ fn render_tool_card(
     entry_idx: usize,
     card: &ToolCardState,
     width: usize,
-    state: &AppState,
+    opts: RenderEntryOptions,
     palette: &GrokPalette,
     out: &mut Vec<RenderedTranscriptLine>,
 ) {
-    let expanded = card.is_expanded(state.tool_density);
+    let expanded = card.is_expanded(opts.tool_density);
     let arrow = if expanded { "▾" } else { "▸" };
 
     let (status_glyph, status_style) = match card.status {
         ToolStatus::Preparing | ToolStatus::Running => {
-            (palette.spinner_frame(state.tick), palette.warning())
+            (palette.spinner_frame(opts.tick), palette.warning())
         },
         ToolStatus::PendingApproval => ("⚠", palette.warning()),
         ToolStatus::Completed => ("✓", palette.success()),
@@ -638,10 +727,9 @@ fn render_tool_card(
                 fold_entry: None,
             });
         }
-        return;
     }
 
-    // Error details.
+    // Error details (shown even when a diff is also present).
     if let Some(err) = &card.error {
         for line in wrap_plain_text(
             err,
@@ -655,6 +743,10 @@ fn render_tool_card(
                 fold_entry: None,
             });
         }
+        return;
+    }
+
+    if card.diff.is_some() {
         return;
     }
 

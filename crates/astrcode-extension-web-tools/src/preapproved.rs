@@ -62,7 +62,10 @@ pub(crate) fn is_preapproved_url(url: &url::Url) -> bool {
     }
     index().path_prefixes.get(hostname).is_some_and(|prefixes| {
         prefixes.iter().any(|prefix| {
-            pathname == prefix.as_str() || pathname.starts_with(&format!("{prefix}/"))
+            pathname == prefix.as_str()
+                || pathname
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
         })
     })
 }

@@ -43,6 +43,15 @@ struct ExtensionHostInner {
 }
 
 impl ExtensionHost {
+    /// List configured provider profiles and models without requiring
+    /// [`ExtensionCapability::Model`].
+    ///
+    /// `astrcode.llm.list_models` only exposes configured model metadata and carries no capability
+    /// gate; per-request availability is checked against the host LLM backend.
+    pub async fn list_models(&self) -> Result<HostListModelsOutput, HostError> {
+        domain_client::invoke_list_models(self).await
+    }
+
     /// Access the model domain. Requires [`ExtensionCapability::Model`]; per-operation
     /// availability is reported by [`ModelClient::available`].
     pub fn models(&self) -> Result<ModelClient, HostError> {

@@ -1,7 +1,4 @@
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock as StdRwLock},
-};
+use std::{path::PathBuf, sync::Arc};
 
 use astrcode_core::{
     event::{EventDeliveryReceipt, EventSendError, EventSender},
@@ -197,13 +194,13 @@ impl ExtensionCallContextInput {
 #[derive(Clone)]
 pub(super) struct ExtensionCallContextFactory {
     router: Arc<HostRouter>,
-    session_ops: Arc<StdRwLock<Option<Arc<dyn SessionOperations>>>>,
+    session_ops: Arc<parking_lot::RwLock<Option<Arc<dyn SessionOperations>>>>,
 }
 
 impl ExtensionCallContextFactory {
     pub(super) fn new(
         router: Arc<HostRouter>,
-        session_ops: Arc<StdRwLock<Option<Arc<dyn SessionOperations>>>>,
+        session_ops: Arc<parking_lot::RwLock<Option<Arc<dyn SessionOperations>>>>,
     ) -> Self {
         Self {
             router,
@@ -272,12 +269,7 @@ impl ExtensionCallContextFactory {
                     | ExtensionCapability::InputDelivery
             )
         }) {
-            // 不变式：锁保护的 Option<Arc> 只在绑定与 shutdown 时整体替换，替换本身不会 panic，
-            // 因此 poison 不可能留下不一致状态，直接取回内部值是安全的。
-            self.session_ops
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
+            self.session_ops.read().clone()
         } else {
             None
         };

@@ -115,10 +115,19 @@ fn normalize_scope_path(path: &Path) -> String {
 }
 
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
+    let absolute = if path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
         return canonical;
     }
-    let mut current = path.to_path_buf();
+    let mut current = absolute.clone();
     let mut tail = Vec::new();
     while let Some(name) = current.file_name().map(std::ffi::OsStr::to_os_string) {
         let Some(parent) = current.parent() else {
@@ -136,7 +145,7 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
             return canonical;
         }
     }
-    path.to_path_buf()
+    absolute
 }
 
 /// Strips Windows verbatim path prefixes (`\\?\UNC\` → `\\`, `\\?\` → stripped).
@@ -209,6 +218,20 @@ mod tests {
             // SAFETY: tests accessing this variable serialize through `env_lock`.
             None => unsafe { std::env::remove_var(RUNTIME_DIR_ENV) },
         }
+    }
+
+    #[test]
+    fn daemon_scope_id_matches_for_relative_and_absolute_nonexistent_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let relative = Path::new("nonexistent-astrcode-scope-probe").join(".astrcode");
+        let absolute = cwd.join(&relative);
+        assert_eq!(daemon_scope_id(&relative), daemon_scope_id(&absolute));
+
+        let single_segment = Path::new("nonexistent-astrcode-single-segment");
+        assert_eq!(
+            daemon_scope_id(single_segment),
+            daemon_scope_id(&cwd.join(single_segment))
+        );
     }
 
     fn env_lock() -> &'static Mutex<()> {

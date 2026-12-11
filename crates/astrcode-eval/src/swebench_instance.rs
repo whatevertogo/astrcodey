@@ -32,13 +32,22 @@ use crate::{
 
 const INSTANCE_WORKDIR: &str = "/testbed";
 const SERVER_PORT: &str = "3847/tcp";
-const PROVIDER_GATEWAY_URL: &str = "http://astrcode-swebench-egress:8080";
+const PROVIDER_GATEWAY_PORT: u16 = 8080;
 const PROVIDER_GATEWAY_PLACEHOLDER_KEY: &str = "gateway-managed";
 const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
+const GIT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(120);
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const IMAGE_PULL_RETRY_DELAY: Duration = Duration::from_secs(15);
 const MAX_IMAGE_PULL_ATTEMPTS: u32 = 3;
+
+fn provider_gateway_url(provider_gateway_container: &str) -> String {
+    format!("http://{provider_gateway_container}:{PROVIDER_GATEWAY_PORT}")
+}
+
+fn solver_no_proxy(provider_gateway_container: &str) -> String {
+    format!("127.0.0.1,localhost,{provider_gateway_container}")
+}
 
 fn streaming_harness_image_cache_args() -> [&'static str; 4] {
     ["--cache_level", "instance", "--clean", "false"]
@@ -62,7 +71,7 @@ pub(crate) struct InstanceOutcome {
 pub(crate) async fn validate(config: &SweBenchInstanceConfig) -> Result<(), EvalError> {
     validate_file(&config.solver_binary, "solver binary")?;
     validate_file(&config.server_config, "server config")?;
-    validate_server_config(&config.server_config)?;
+    validate_server_config(&config.server_config, &config.provider_gateway_container)?;
 
     let control = docker_output([
         "network",
@@ -323,7 +332,8 @@ async fn run_case_in_image(
     relay_name: &str,
     network_name: &str,
 ) -> Result<InstanceOutcome, EvalError> {
-    let model_name_or_path = validate_server_config(&config.server_config)?;
+    let model_name_or_path =
+        validate_server_config(&config.server_config, &config.provider_gateway_container)?;
     prepare_case_state(case_audit_dir, &config.server_config)?;
     create_isolated_network(network_name).await?;
     if let Err(error) = docker_checked([
@@ -558,7 +568,7 @@ async fn create_solver(
     let state_dir = audit_dir.join("state");
     let solver_mount = bind_mount(&config.solver_binary, "/opt/astrcode", true)?;
     let state_mount = bind_mount(&state_dir, "/astrcode-state", false)?;
-    let no_proxy = "127.0.0.1,localhost,astrcode-swebench-egress";
+    let no_proxy = solver_no_proxy(&config.provider_gateway_container);
     let output = docker_output([
         "create",
         "--platform",
@@ -615,7 +625,7 @@ async fn create_solver(
     ])
     .await?;
     stdout(&output)?;
-    containers.names.push(name.to_string());
+    containers.register_container(name.to_string());
     Ok(())
 }
 
@@ -656,7 +666,7 @@ async fn create_control_relay(
     ])
     .await?;
     stdout(&output)?;
-    containers.names.push(relay_name.to_string());
+    containers.register_container(relay_name.to_string());
     docker_checked(["network", "connect", network_name, relay_name]).await
 }
 
@@ -800,28 +810,86 @@ async fn git_capture(container_name: &str, args: &[&str]) -> Result<String, Eval
 
 async fn abort_git_child<T>(
     child: &mut tokio::process::Child,
-    other_task: &tokio::task::JoinHandle<T>,
+    stdout_task: &tokio::task::JoinHandle<T>,
+    stderr_task: &tokio::task::JoinHandle<T>,
 ) {
     let _ = child.kill().await;
     let _ = child.wait().await;
-    other_task.abort();
+    stdout_task.abort();
+    stderr_task.abort();
 }
 
-async fn finish_after_stream_capture(
-    first: Result<Result<Vec<u8>, EvalError>, tokio::task::JoinError>,
-    other_task: tokio::task::JoinHandle<Result<Vec<u8>, EvalError>>,
-    child: &mut tokio::process::Child,
+async fn run_bounded_command(
+    mut child: tokio::process::Child,
+    stdout_limit: usize,
+    stdout_label: &'static str,
+    stderr_limit: usize,
+    stderr_label: &'static str,
+    timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), EvalError> {
-    let first = match join_capture(first) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            abort_git_child(child, &other_task).await;
-            return Err(error);
-        },
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| EvalError::Other("failed to capture git stdout".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| EvalError::Other("failed to capture git stderr".to_string()))?;
+    let mut stdout_task = tokio::spawn(read_bounded(stdout, stdout_limit, stdout_label));
+    let mut stderr_task = tokio::spawn(read_bounded(stderr, stderr_limit, stderr_label));
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let mut stdout_done = None;
+    let mut stderr_done = None;
+    let mut status_done = None;
+
+    while stdout_done.is_none() || stderr_done.is_none() || status_done.is_none() {
+        tokio::select! {
+            () = &mut deadline => {
+                abort_git_child(&mut child, &stdout_task, &stderr_task).await;
+                return Err(EvalError::Other(format!(
+                    "git command in instance timed out after {timeout:?}"
+                )));
+            },
+            res = &mut stdout_task, if stdout_done.is_none() => {
+                match join_capture(res) {
+                    Ok(bytes) => stdout_done = Some(bytes),
+                    Err(error) => {
+                        abort_git_child(&mut child, &stdout_task, &stderr_task).await;
+                        return Err(error);
+                    },
+                }
+            },
+            res = &mut stderr_task, if stderr_done.is_none() => {
+                match join_capture(res) {
+                    Ok(bytes) => stderr_done = Some(bytes),
+                    Err(error) => {
+                        abort_git_child(&mut child, &stdout_task, &stderr_task).await;
+                        return Err(error);
+                    },
+                }
+            },
+            res = child.wait(), if status_done.is_none() => {
+                match res {
+                    Ok(status) => status_done = Some(status),
+                    Err(error) => {
+                        abort_git_child(&mut child, &stdout_task, &stderr_task).await;
+                        return Err(docker_io_error(error));
+                    },
+                }
+            },
+        }
+    }
+
+    let (Some(status), Some(stdout), Some(stderr)) = (status_done, stdout_done, stderr_done) else {
+        return Err(EvalError::Other(
+            "git output capture terminated before collecting process status and streams"
+                .to_string(),
+        ));
     };
-    let status = child.wait().await.map_err(docker_io_error)?;
-    let other = join_capture(other_task.await)?;
-    Ok((status, first, other))
+    Ok((status, stdout, stderr))
 }
 
 async fn git_capture_output(container_name: &str, args: &[&str]) -> Result<Vec<u8>, EvalError> {
@@ -841,35 +909,18 @@ async fn git_capture_output(container_name: &str, args: &[&str]) -> Result<Vec<u
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(docker_io_error)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| EvalError::Other("failed to capture git stdout".to_string()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| EvalError::Other("failed to capture git stderr".to_string()))?;
-    let mut stdout_task = tokio::spawn(read_bounded(stdout, MAX_PATCH_BYTES, "model patch"));
-    let mut stderr_task = tokio::spawn(read_bounded(stderr, MAX_GIT_STDERR_BYTES, "git stderr"));
-
-    let (status, stdout, stderr) = tokio::select! {
-        stdout = &mut stdout_task => {
-            finish_after_stream_capture(stdout, stderr_task, &mut child).await?
-        },
-        stderr = &mut stderr_task => {
-            let (status, stderr, stdout) =
-                finish_after_stream_capture(stderr, stdout_task, &mut child).await?;
-            (status, stdout, stderr)
-        },
-        status = child.wait() => {
-            let status = status.map_err(docker_io_error)?;
-            let stdout = join_capture(stdout_task.await)?;
-            let stderr = join_capture(stderr_task.await)?;
-            (status, stdout, stderr)
-        },
-    };
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(docker_io_error)?;
+    let (status, stdout, stderr) = run_bounded_command(
+        child,
+        MAX_PATCH_BYTES,
+        "model patch",
+        MAX_GIT_STDERR_BYTES,
+        "git stderr",
+        GIT_CAPTURE_TIMEOUT,
+    )
+    .await?;
     if status.success() {
         Ok(stdout)
     } else {
@@ -1112,11 +1163,23 @@ fn validate_file(path: &Path, label: &str) -> Result<(), EvalError> {
     }
 }
 
-pub(crate) fn prediction_model_name(server_config: &Path) -> Result<String, EvalError> {
-    validate_server_config(server_config)
+pub(crate) fn prediction_model_name(
+    server_config: &Path,
+    provider_gateway_container: &str,
+) -> Result<String, EvalError> {
+    validate_server_config(server_config, provider_gateway_container)
 }
 
-fn validate_server_config(path: &Path) -> Result<String, EvalError> {
+fn validate_server_config(
+    path: &Path,
+    provider_gateway_container: &str,
+) -> Result<String, EvalError> {
+    let gateway_container = provider_gateway_container.trim();
+    if gateway_container.is_empty() {
+        return Err(EvalError::Setup(
+            "provider_gateway_container must not be empty".to_string(),
+        ));
+    }
     let raw = std::fs::read_to_string(path)
         .map_err(|error| EvalError::Setup(format!("read server config: {error}")))?;
     let config: astrcode_core::config::Config = toml::from_str(&raw)
@@ -1137,14 +1200,14 @@ fn validate_server_config(path: &Path) -> Result<String, EvalError> {
         .iter()
         .find(|profile| profile.name == config.active_profile)
         .ok_or_else(|| EvalError::Setup("active server profile was not found".to_string()))?;
-    if profile.base_url != PROVIDER_GATEWAY_URL
+    let expected_gateway_url = provider_gateway_url(gateway_container);
+    if profile.base_url != expected_gateway_url
         || profile.api_key.as_deref() != Some(PROVIDER_GATEWAY_PLACEHOLDER_KEY)
     {
-        return Err(EvalError::Setup(
-            "active server profile must use the trusted provider gateway and its non-secret \
-             placeholder key"
-                .to_string(),
-        ));
+        return Err(EvalError::Setup(format!(
+            "active server profile must use the trusted provider gateway ({expected_gateway_url}) \
+             and its non-secret placeholder key"
+        )));
     }
     Ok(format!("astrcode-eval-{active_model}"))
 }
@@ -1171,11 +1234,13 @@ async fn write_case_metadata(
     ])
     .await?;
     let provider_gateway_image_id = stdout(&gateway_inspect)?.trim();
+    let solver_binary_sha256 = sha256_file_async(&config.solver_binary).await?;
+    let server_config_sha256 = sha256_file_async(&config.server_config).await?;
     let metadata = serde_json::json!({
         "image": image,
         "image_identity": instance_image_identity,
-        "solver_binary_sha256": sha256_file(&config.solver_binary)?,
-        "server_config_sha256": sha256_file(&config.server_config)?,
+        "solver_binary_sha256": solver_binary_sha256,
+        "server_config_sha256": server_config_sha256,
         "provider_network": network_name,
         "provider_gateway_container": config.provider_gateway_container,
         "provider_gateway_image_id": provider_gateway_image_id,
@@ -1244,6 +1309,13 @@ fn unix_now_ms() -> Result<u128, EvalError> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|error| EvalError::Other(format!("system time: {error}")))?
         .as_millis())
+}
+
+async fn sha256_file_async(path: &Path) -> Result<String, EvalError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || sha256_file(&path))
+        .await
+        .map_err(|error| EvalError::Other(format!("sha256_file task failed: {error}")))?
 }
 
 fn sha256_file(path: &Path) -> Result<String, EvalError> {
@@ -1355,6 +1427,7 @@ mod tests {
 
     #[test]
     fn server_config_requires_trusted_gateway_and_requested_model() {
+        const DEFAULT_GATEWAY: &str = "astrcode-swebench-egress";
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         std::fs::write(
@@ -1373,8 +1446,14 @@ apiKey = "gateway-managed"
         )
         .unwrap();
         assert_eq!(
-            validate_server_config(&path).unwrap(),
+            validate_server_config(&path, DEFAULT_GATEWAY).unwrap(),
             "astrcode-eval-deepseek-v4-flash"
+        );
+        // Changing configured gateway container must reject mismatched baseUrl and update NO_PROXY.
+        assert!(validate_server_config(&path, "custom-gateway").is_err());
+        assert_eq!(
+            solver_no_proxy("custom-gateway"),
+            "127.0.0.1,localhost,custom-gateway"
         );
 
         std::fs::write(
@@ -1387,13 +1466,13 @@ name = "openai"
 providerKind = "openai"
 wireFormat = "openai_chat_completions"
 authScheme = "bearer"
-baseUrl = "http://astrcode-swebench-egress:8080"
+baseUrl = "http://custom-gateway:8080"
 apiKey = "gateway-managed"
 "#,
         )
         .unwrap();
         assert_eq!(
-            validate_server_config(&path).unwrap(),
+            validate_server_config(&path, "custom-gateway").unwrap(),
             "astrcode-eval-gpt-5-mini"
         );
 
@@ -1412,7 +1491,7 @@ apiKey = "gateway-managed"
 "#,
         )
         .unwrap();
-        let error = validate_server_config(&path).unwrap_err();
+        let error = validate_server_config(&path, DEFAULT_GATEWAY).unwrap_err();
         assert!(error.to_string().contains("must not be empty"));
 
         std::fs::write(
@@ -1430,7 +1509,7 @@ apiKey = "plaintext-secret"
 "#,
         )
         .unwrap();
-        let error = validate_server_config(&path).unwrap_err();
+        let error = validate_server_config(&path, DEFAULT_GATEWAY).unwrap_err();
         assert!(error.to_string().contains("trusted provider gateway"));
 
         std::fs::write(
@@ -1455,7 +1534,7 @@ apiKey = "inactive-secret"
 "#,
         )
         .unwrap();
-        let error = validate_server_config(&path).unwrap_err();
+        let error = validate_server_config(&path, DEFAULT_GATEWAY).unwrap_err();
         assert!(error.to_string().contains("exactly one provider profile"));
     }
 
@@ -1481,5 +1560,42 @@ apiKey = "inactive-secret"
         );
         let error = read_bounded(&b"12345"[..], 4, "test").await.unwrap_err();
         assert!(error.to_string().contains("4-byte audit limit"));
+    }
+
+    #[tokio::test]
+    async fn run_bounded_command_kills_process_on_timeout_and_hashes_file_async() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "6", "127.0.0.1"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("5");
+            cmd
+        };
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let err = run_bounded_command(
+            child,
+            1024,
+            "stdout",
+            1024,
+            "stderr",
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.bin");
+        std::fs::write(&file_path, b"astrcode-eval").unwrap();
+        let digest = sha256_file_async(&file_path).await.unwrap();
+        assert_eq!(digest, sha256_file(&file_path).unwrap());
     }
 }

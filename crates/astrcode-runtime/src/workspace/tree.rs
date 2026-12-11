@@ -71,6 +71,27 @@ pub(super) fn list_tree_blocking(
     })
 }
 
+fn validate_symlink_target(canon_root: &Path, target: &Path, include_ignored: bool) -> bool {
+    let Ok(target_rel) = target.strip_prefix(canon_root) else {
+        return false;
+    };
+    let target_rel_str = normalize_rel_display(target_rel);
+    if target_rel_str.is_empty() || has_sensitive_path_component(Path::new(&target_rel_str)) {
+        return false;
+    }
+    if !include_ignored
+        && target_rel.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|s| WORKSPACE_IGNORED_DIRECTORIES.contains(&s))
+        })
+    {
+        return false;
+    }
+    true
+}
+
 fn collect_dir_entries(
     canon_root: &Path,
     dir: &Path,
@@ -96,18 +117,18 @@ fn collect_dir_entries(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let is_dir = if file_type.is_dir() {
-            true
+        let (is_dir, symlink_target) = if file_type.is_dir() {
+            (true, None)
         } else if file_type.is_symlink() {
             let Ok(target) = path.canonicalize() else {
                 continue;
             };
-            if !target.starts_with(canon_root) {
+            if !validate_symlink_target(canon_root, &target, include_ignored) {
                 continue;
             }
-            target.is_dir()
+            (target.is_dir(), Some(target))
         } else {
-            false
+            (false, None)
         };
         let Ok(rel) = path.strip_prefix(canon_root) else {
             continue;
@@ -118,11 +139,14 @@ fn collect_dir_entries(
         }
         let size = if is_dir {
             None
+        } else if let Some(target) = &symlink_target {
+            std::fs::metadata(target).ok().map(|m| m.len())
         } else {
             entry.metadata().ok().map(|m| m.len())
         };
+        let dir_to_probe = symlink_target.as_deref().unwrap_or(&path);
         let has_children = is_dir
-            && std::fs::read_dir(&path)
+            && std::fs::read_dir(dir_to_probe)
                 .ok()
                 .and_then(|mut it| it.next())
                 .is_some();
@@ -177,4 +201,85 @@ fn collect_dir_entries(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_symlink_target_rejects_sensitive_outside_and_ignored_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let outside = temp.path().join("outside.txt");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(root.join(".git/config"), "[core]").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("target/build.rs"), "// build").unwrap();
+
+        let canon_root = root.canonicalize().unwrap();
+        assert!(!validate_symlink_target(
+            &canon_root,
+            &outside.canonicalize().unwrap(),
+            false
+        ));
+        assert!(!validate_symlink_target(&canon_root, &canon_root, false));
+        assert!(!validate_symlink_target(
+            &canon_root,
+            &root.join(".env").canonicalize().unwrap(),
+            false
+        ));
+        assert!(!validate_symlink_target(
+            &canon_root,
+            &root.join(".git/config").canonicalize().unwrap(),
+            true
+        ));
+        assert!(!validate_symlink_target(
+            &canon_root,
+            &root.join("target/build.rs").canonicalize().unwrap(),
+            false
+        ));
+        assert!(validate_symlink_target(
+            &canon_root,
+            &root.join("target/build.rs").canonicalize().unwrap(),
+            true
+        ));
+        assert!(validate_symlink_target(
+            &canon_root,
+            &root.join("src/main.rs").canonicalize().unwrap(),
+            false
+        ));
+    }
+
+    #[test]
+    fn list_tree_hides_symlinks_pointing_to_sensitive_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(root.join(".git/config"), "[core]").unwrap();
+        std::fs::write(root.join("visible.txt"), "hello").unwrap();
+
+        let env_link = root.join("innocent_env.txt");
+        let git_link = root.join("innocent_git");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(root.join(".env"), &env_link).is_ok()
+            && std::os::unix::fs::symlink(root.join(".git"), &git_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(root.join(".env"), &env_link).is_ok()
+            && std::os::windows::fs::symlink_dir(root.join(".git"), &git_link).is_ok();
+        if !linked {
+            return;
+        }
+
+        let listing = list_tree_blocking(&root, None, 2, true).unwrap();
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"visible.txt"));
+        assert!(!names.contains(&"innocent_env.txt"));
+        assert!(!names.contains(&"innocent_git"));
+    }
 }

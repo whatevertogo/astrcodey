@@ -17,7 +17,7 @@ const TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 pub(crate) trait QqOfficialApi: Send + Sync {
     async fn access_token(&self) -> Result<String, QqOfficialError>;
 
-    async fn invalidate_token(&self);
+    async fn invalidate_token(&self, rejected_token: Option<&str>);
 
     async fn get_gateway_url(&self) -> Result<String, QqOfficialError>;
 
@@ -78,6 +78,23 @@ impl HttpQqOfficialApi {
         }
     }
 
+    fn scrub_http_error(&self, error: reqwest::Error, token: Option<&str>) -> QqOfficialError {
+        let mut msg =
+            crate::status::sanitize_secret(&error.without_url().to_string(), &self.client_secret);
+        if let Some(tok) = token {
+            msg = crate::status::sanitize_secret(&msg, tok);
+        }
+        QqOfficialError::Http(msg)
+    }
+
+    fn scrub_text(&self, text: &str, token: Option<&str>) -> String {
+        let mut scrubbed = crate::status::sanitize_secret(text, &self.client_secret);
+        if let Some(tok) = token {
+            scrubbed = crate::status::sanitize_secret(&scrubbed, tok);
+        }
+        scrubbed
+    }
+
     async fn fetch_fresh_token(&self) -> Result<CachedToken, QqOfficialError> {
         let response = self
             .client
@@ -88,12 +105,16 @@ impl HttpQqOfficialApi {
                 "clientSecret": self.client_secret,
             }))
             .send()
-            .await?;
+            .await
+            .map_err(|error| self.scrub_http_error(error, None))?;
 
         let status = response.status();
-        let text = response.text().await?;
+        let text = response
+            .text()
+            .await
+            .map_err(|error| self.scrub_http_error(error, None))?;
         if !status.is_success() {
-            let safe_text = crate::status::sanitize_secret(&text, &self.client_secret);
+            let safe_text = self.scrub_text(&text, None);
             return Err(QqOfficialError::Auth(format!(
                 "getAppAccessToken returned HTTP {}: {}",
                 status.as_u16(),
@@ -105,10 +126,7 @@ impl HttpQqOfficialApi {
             .map_err(|error| QqOfficialError::Auth(format!("invalid token response: {error}")))?;
         let expires_secs = parsed.expires_in_secs().unwrap_or(7200);
         let Some(token) = parsed.access_token.filter(|value| !value.is_empty()) else {
-            let reason = crate::status::sanitize_secret(
-                &parsed.message.unwrap_or(text),
-                &self.client_secret,
-            );
+            let reason = self.scrub_text(&parsed.message.unwrap_or(text), None);
             return Err(QqOfficialError::Auth(format!(
                 "missing access_token (code={:?}): {reason}",
                 parsed.code
@@ -143,14 +161,20 @@ impl HttpQqOfficialApi {
                 req = req.json(json_body);
             }
 
-            let response = req.send().await?;
+            let response = req
+                .send()
+                .await
+                .map_err(|error| self.scrub_http_error(error, Some(&token)))?;
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.invalidate_token().await;
+                self.invalidate_token(Some(&token)).await;
                 continue;
             }
 
-            let raw = response.text().await?;
+            let raw = response
+                .text()
+                .await
+                .map_err(|error| self.scrub_http_error(error, Some(&token)))?;
             if matches!(status.as_u16(), 200 | 202 | 204) {
                 if raw.trim().is_empty() {
                     return Ok(Value::Null);
@@ -160,10 +184,11 @@ impl HttpQqOfficialApi {
 
             let parsed_error = serde_json::from_str::<ApiErrorBody>(&raw).ok();
             let code = parsed_error.as_ref().and_then(|err| err.code);
-            let message = parsed_error
+            let raw_message = parsed_error
                 .and_then(|err| err.message)
                 .filter(|msg| !msg.is_empty())
                 .unwrap_or(raw);
+            let message = self.scrub_text(&raw_message, Some(&token));
             return Err(QqOfficialError::Api {
                 status: status.as_u16(),
                 code,
@@ -192,8 +217,12 @@ impl QqOfficialApi for HttpQqOfficialApi {
         Ok(token)
     }
 
-    async fn invalidate_token(&self) {
-        *self.token_cache.lock().await = None;
+    async fn invalidate_token(&self, rejected_token: Option<&str>) {
+        let mut cache = self.token_cache.lock().await;
+        match (cache.as_ref(), rejected_token) {
+            (Some(cached), Some(rejected)) if cached.value != rejected => {},
+            _ => *cache = None,
+        }
     }
 
     async fn get_gateway_url(&self) -> Result<String, QqOfficialError> {

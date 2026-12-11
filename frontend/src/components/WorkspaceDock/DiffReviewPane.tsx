@@ -24,7 +24,6 @@ import {
 } from './codemirrorTheme'
 
 interface ReviewFileCardProps {
-  sessionId: string
   file: WorkspaceFileChangeDto
   diffDoc?: WorkspaceDiffDoc
   mode: 'unified' | 'split'
@@ -130,11 +129,16 @@ const ReviewFileCard = memo(function ReviewFileCard({
       const aScroller = mergeView.a.scrollDOM
       const bScroller = mergeView.b.scrollDOM
       let syncing = false
+      let syncRafId: number | null = null
       const syncScroll = (source: HTMLElement, target: HTMLElement) => {
         if (syncing) return
         syncing = true
         target.scrollTop = source.scrollTop
-        window.requestAnimationFrame(() => {
+        if (syncRafId !== null) {
+          window.cancelAnimationFrame(syncRafId)
+        }
+        syncRafId = window.requestAnimationFrame(() => {
+          syncRafId = null
           syncing = false
         })
       }
@@ -143,6 +147,10 @@ const ReviewFileCard = memo(function ReviewFileCard({
       aScroller.addEventListener('scroll', onAScroll, { passive: true })
       bScroller.addEventListener('scroll', onBScroll, { passive: true })
       return () => {
+        if (syncRafId !== null) {
+          window.cancelAnimationFrame(syncRafId)
+          syncRafId = null
+        }
         aScroller.removeEventListener('scroll', onAScroll)
         bScroller.removeEventListener('scroll', onBScroll)
         mergeView.destroy()
@@ -333,6 +341,16 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
   )
   const [feedRoot, setFeedRoot] = useState<HTMLDivElement | null>(null)
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map())
+  const mountedRef = useRef(true)
+  const refreshGenerationRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      refreshGenerationRef.current += 1
+    }
+  }, [sessionId])
 
   const files = useMemo(() => changes?.files ?? [], [changes?.files])
   const trimmedFilter = filterQuery.trim().toLowerCase()
@@ -410,11 +428,30 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
   )
 
   const handleRefreshAll = useCallback(() => {
+    const generation = ++refreshGenerationRef.current
     void refreshChanges(sessionId)
-    for (const file of filteredFiles.slice(0, 8)) {
-      if (diffsByPath[file.path]) {
-        void loadFileDiff(sessionId, file.path, true)
+    const pathsToRefresh = filteredFiles
+      .filter((file) => Boolean(diffsByPath[file.path]))
+      .map((file) => file.path)
+    if (pathsToRefresh.length === 0) return
+
+    const concurrency = Math.min(6, pathsToRefresh.length)
+    let index = 0
+    const runWorker = async () => {
+      while (index < pathsToRefresh.length) {
+        if (
+          !mountedRef.current ||
+          refreshGenerationRef.current !== generation
+        ) {
+          return
+        }
+        const nextPath = pathsToRefresh[index]
+        index += 1
+        await loadFileDiff(sessionId, nextPath, true)
       }
+    }
+    for (let i = 0; i < concurrency; i += 1) {
+      void runWorker()
     }
   }, [filteredFiles, loadFileDiff, refreshChanges, sessionId, diffsByPath])
 
@@ -486,10 +523,12 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
             label="筛选变更文件"
             title="筛选变更文件"
             onClick={() => {
-              setFilterOpen((open) => {
-                if (open) setFilterQuery('')
-                return !open
-              })
+              if (filterOpen) {
+                setFilterQuery('')
+                setFilterOpen(false)
+              } else {
+                setFilterOpen(true)
+              }
             }}
             className={cn(
               'h-6 w-6',
@@ -551,7 +590,6 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
               filteredFiles.map((file) => (
                 <ReviewFileCard
                   key={file.path}
-                  sessionId={sessionId}
                   file={file}
                   diffDoc={diffsByPath[file.path]}
                   mode={mode}

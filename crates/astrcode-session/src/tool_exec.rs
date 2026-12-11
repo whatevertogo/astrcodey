@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    deferred_tools::suggest_tool_alias,
+    deferred_tools::{suggest_tool_alias, tool_is_visible},
     session::Session,
     tool_types::{ExecutableToolInvocation, ToolExecutionOutcome, ToolResultCommit},
 };
@@ -94,13 +94,16 @@ pub(crate) struct ToolCallRuntimeContext {
 fn tool_failure_outcome(
     tool_name: &str,
     err: ToolError,
+    visible_tools: &[ToolDefinition],
     duration: std::time::Duration,
 ) -> ToolExecutionOutcome {
     use astrcode_core::tool::tool_metadata;
 
     let (message, suggestion): (String, String) = match &err {
         ToolError::NotFound(name) => {
-            if let Some(alias) = suggest_tool_alias(name) {
+            if let Some(alias) = suggest_tool_alias(name)
+                && tool_is_visible(visible_tools, alias)
+            {
                 (
                     format!("Tool `{name}` not found."),
                     format!("Use `{alias}` instead (exact name from the provider tool list)."),
@@ -224,7 +227,8 @@ pub(crate) async fn execute_tool_call(
         tools,
         tool_result_reader,
     } = runtime;
-    let capabilities = tool_capabilities_from_runtime(&turn, tools, tool_result_reader);
+    let capabilities =
+        tool_capabilities_from_runtime(&turn, Arc::clone(&tools), tool_result_reader);
     let tool_ctx = ToolExecutionContext::new(
         turn.shared.session_id.clone(),
         turn.shared.working_dir.clone(),
@@ -265,7 +269,9 @@ pub(crate) async fn execute_tool_call(
                         Some(started_at.elapsed().as_millis() as u64);
                     ToolExecutionOutcome::Completed(ToolResultCommit::from_execution_result(result))
                 },
-                Err(error) => tool_failure_outcome(&tool_name, error, started_at.elapsed()),
+                Err(error) => {
+                    tool_failure_outcome(&tool_name, error, &tools, started_at.elapsed())
+                },
             }
         },
     };
@@ -334,7 +340,7 @@ pub(crate) async fn execute_tool_call(
 /// 进程内文件观察存储，用于 read/edit 工具的 read-before-edit 守卫。
 ///
 /// 以规范化路径为 key 记录最近一次 `read` 或成功 `edit` 后的文件快照。
-/// 生命周期与 session 一致（由 `TurnRunner` 创建，随 `TurnRunner` 销毁）。
+/// 生命周期与 session 一致（由 `SessionRuntimeState` 持有）。
 #[derive(Default)]
 pub(crate) struct InMemoryFileObservationStore {
     observations: Mutex<std::collections::HashMap<String, FileObservation>>,
@@ -476,6 +482,13 @@ mod tests {
 
     #[test]
     fn tool_failures_preserve_guidance_and_metadata() {
+        let visible_tools = [ToolDefinition {
+            name: "glob".into(),
+            description: String::new(),
+            parameters: serde_json::json!({"type": "object"}),
+            strict: false,
+            origin: ToolOrigin::Bundled,
+        }];
         let cases: [(&str, ToolError, &[&str], Option<u64>); 4] = [
             (
                 "my_tool",
@@ -496,8 +509,12 @@ mod tests {
         ];
 
         for (tool_name, tool_error, expected_fragments, expected_timeout_ms) in cases {
-            let outcome =
-                tool_failure_outcome(tool_name, tool_error, std::time::Duration::from_millis(50));
+            let outcome = tool_failure_outcome(
+                tool_name,
+                tool_error,
+                &visible_tools,
+                std::time::Duration::from_millis(50),
+            );
             let ToolExecutionOutcome::Failed {
                 error, metadata, ..
             } = outcome
@@ -517,5 +534,20 @@ mod tests {
                 expected_timeout_ms
             );
         }
+
+        // Hidden aliases (e.g., `write` absent from `visible_tools`) must not be suggested.
+        let hidden_outcome = tool_failure_outcome(
+            "write_file",
+            ToolError::NotFound("write_file".into()),
+            &visible_tools,
+            std::time::Duration::from_millis(10),
+        );
+        let ToolExecutionOutcome::Failed { error, .. } = hidden_outcome else {
+            panic!("expected failed outcome");
+        };
+        assert!(
+            !error.contains("Use `write` instead"),
+            "must not suggest hidden alias `write`: {error}"
+        );
     }
 }

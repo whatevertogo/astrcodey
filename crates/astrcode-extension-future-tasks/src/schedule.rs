@@ -11,6 +11,24 @@ use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
 /// Maximum forward scan window (4 years) when searching for the next matching cron minute.
 const MAX_SCAN_SECONDS: i64 = 4 * 366 * 24 * 3600;
 
+/// Typed schedule parsing and timezone resolution errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleError {
+    Timezone(String),
+    RunAt(String),
+    Cron(String),
+}
+
+impl std::fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timezone(msg) | Self::RunAt(msg) | Self::Cron(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ScheduleError {}
+
 /// Format a [`Timestamp`] as a fixed-width whole-second UTC RFC-3339 string
 /// (`YYYY-MM-DDTHH:MM:SSZ`) so SQLite lexicographical range comparisons stay exact.
 pub(crate) fn format_utc_second(ts: Timestamp) -> String {
@@ -23,11 +41,12 @@ pub(crate) fn truncate_to_second(ts: Timestamp) -> Timestamp {
 }
 
 /// Resolve an optional IANA timezone name, defaulting to the host system timezone when omitted.
-pub(crate) fn resolve_timezone(raw: Option<&str>) -> Result<TimeZone, String> {
+pub(crate) fn resolve_timezone(raw: Option<&str>) -> Result<TimeZone, ScheduleError> {
     let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(TimeZone::system());
     };
-    TimeZone::get(trimmed).map_err(|err| format!("invalid timezone `{trimmed}`: {err}"))
+    TimeZone::get(trimmed)
+        .map_err(|err| ScheduleError::Timezone(format!("invalid timezone `{trimmed}`: {err}")))
 }
 
 /// Return the best-effort IANA name of the host system timezone for UI display.
@@ -37,10 +56,12 @@ pub(crate) fn system_timezone_name() -> String {
 
 /// Parse a one-time execution timestamp from RFC-3339 (`2026-12-10T09:00:00+08:00` or `...Z`),
 /// zoned ISO-8601, or naive local civil datetime (`2026-12-10T09:00`) in the target timezone.
-pub(crate) fn parse_run_at(raw: &str, timezone: Option<&str>) -> Result<Timestamp, String> {
+pub(crate) fn parse_run_at(raw: &str, timezone: Option<&str>) -> Result<Timestamp, ScheduleError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("runAt cannot be empty for one-time tasks".into());
+        return Err(ScheduleError::RunAt(
+            "runAt cannot be empty for one-time tasks".into(),
+        ));
     }
     if let Ok(ts) = Timestamp::from_str(trimmed) {
         return Ok(truncate_to_second(ts));
@@ -50,14 +71,16 @@ pub(crate) fn parse_run_at(raw: &str, timezone: Option<&str>) -> Result<Timestam
     }
     let tz = resolve_timezone(timezone)?;
     let civil = DateTime::from_str(trimmed).map_err(|_| {
-        format!(
+        ScheduleError::RunAt(format!(
             "invalid runAt `{trimmed}`: expected ISO-8601 datetime such as \
              2026-12-10T09:00:00+08:00 or 2026-12-10T09:00"
-        )
+        ))
     })?;
-    let ts = tz
-        .to_timestamp(civil)
-        .map_err(|err| format!("failed to map runAt `{trimmed}` into timezone: {err}"))?;
+    let ts = tz.to_timestamp(civil).map_err(|err| {
+        ScheduleError::RunAt(format!(
+            "failed to map runAt `{trimmed}` into timezone: {err}"
+        ))
+    })?;
     Ok(truncate_to_second(ts))
 }
 
@@ -73,13 +96,13 @@ pub(crate) struct CronSchedule {
 }
 
 impl CronSchedule {
-    pub(crate) fn parse(expr: &str) -> Result<Self, String> {
+    pub(crate) fn parse(expr: &str) -> Result<Self, ScheduleError> {
         let fields: Vec<&str> = expr.split_whitespace().collect();
         if fields.len() != 5 {
-            return Err(format!(
+            return Err(ScheduleError::Cron(format!(
                 "cron expression must have 5 fields (min hour dom mon dow), got {}",
                 fields.len()
-            ));
+            )));
         }
         let mut minutes = [false; 60];
         parse_cron_field(fields[0], 0, 59, &mut minutes, parse_numeric_token, |v| v)?;
@@ -150,10 +173,10 @@ impl CronSchedule {
     }
 }
 
-fn parse_numeric_token(token: &str) -> Result<usize, String> {
+fn parse_numeric_token(token: &str) -> Result<usize, ScheduleError> {
     token
         .parse::<usize>()
-        .map_err(|_| format!("invalid cron number `{token}`"))
+        .map_err(|_| ScheduleError::Cron(format!("invalid cron number `{token}`")))
 }
 
 fn parse_cron_field<P, F>(
@@ -163,22 +186,24 @@ fn parse_cron_field<P, F>(
     out: &mut [bool],
     parse_token: P,
     map_idx: F,
-) -> Result<(), String>
+) -> Result<(), ScheduleError>
 where
-    P: Fn(&str) -> Result<usize, String>,
+    P: Fn(&str) -> Result<usize, ScheduleError>,
     F: Fn(usize) -> usize,
 {
     if raw.is_empty() {
-        return Err("empty cron field".into());
+        return Err(ScheduleError::Cron("empty cron field".into()));
     }
     for segment in raw.split(',') {
         let (base, step) = match segment.split_once('/') {
             Some((left, step_raw)) => {
                 let step = step_raw
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid cron step `{step_raw}`"))?;
-                if step == 0 {
-                    return Err("cron step must be >= 1".into());
+                    .map_err(|_| ScheduleError::Cron(format!("invalid cron step `{step_raw}`")))?;
+                if step == 0 || step > max {
+                    return Err(ScheduleError::Cron(format!(
+                        "cron step `{step}` out of bounds (1..={max})"
+                    )));
                 }
                 (left, step)
             },
@@ -194,13 +219,17 @@ where
                 end = 7;
             }
             if start < min || end > max || start > end {
-                return Err(format!("cron range `{base}` out of bounds ({min}..={max})"));
+                return Err(ScheduleError::Cron(format!(
+                    "cron range `{base}` out of bounds ({min}..={max})"
+                )));
             }
             (start, end)
         } else {
             let val = parse_token(base)?;
             if val < min || val > max {
-                return Err(format!("cron value `{val}` out of bounds ({min}..={max})"));
+                return Err(ScheduleError::Cron(format!(
+                    "cron value `{val}` out of bounds ({min}..={max})"
+                )));
             }
             let end = if step > 1 { max } else { val };
             (val, end)
@@ -212,16 +241,21 @@ where
             if let Some(slot) = out.get_mut(idx) {
                 *slot = true;
             }
-            value += step;
+            let Some(next) = value.checked_add(step) else {
+                break;
+            };
+            value = next;
         }
     }
     if !out.iter().any(|&v| v) {
-        return Err(format!("cron field `{raw}` matches no values"));
+        return Err(ScheduleError::Cron(format!(
+            "cron field `{raw}` matches no values"
+        )));
     }
     Ok(())
 }
 
-fn parse_month_token(raw: &str) -> Result<usize, String> {
+fn parse_month_token(raw: &str) -> Result<usize, ScheduleError> {
     if let Ok(num) = raw.parse::<usize>() {
         return Ok(num);
     }
@@ -238,11 +272,11 @@ fn parse_month_token(raw: &str) -> Result<usize, String> {
         "oct" => Ok(10),
         "nov" => Ok(11),
         "dec" => Ok(12),
-        _ => Err(format!("invalid cron month `{raw}`")),
+        _ => Err(ScheduleError::Cron(format!("invalid cron month `{raw}`"))),
     }
 }
 
-fn parse_weekday_token(raw: &str) -> Result<usize, String> {
+fn parse_weekday_token(raw: &str) -> Result<usize, ScheduleError> {
     if let Ok(num) = raw.parse::<usize>() {
         return Ok(num);
     }
@@ -254,7 +288,7 @@ fn parse_weekday_token(raw: &str) -> Result<usize, String> {
         "thu" => Ok(4),
         "fri" => Ok(5),
         "sat" => Ok(6),
-        _ => Err(format!("invalid cron weekday `{raw}`")),
+        _ => Err(ScheduleError::Cron(format!("invalid cron weekday `{raw}`"))),
     }
 }
 
@@ -304,9 +338,52 @@ mod tests {
 
     #[test]
     fn rejects_invalid_cron_expressions() {
-        assert!(CronSchedule::parse("* * *").is_err());
-        assert!(CronSchedule::parse("60 * * * *").is_err());
-        assert!(CronSchedule::parse("*/0 * * * *").is_err());
-        assert!(CronSchedule::parse("0 9 * * funday").is_err());
+        assert!(matches!(
+            CronSchedule::parse("* * *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(matches!(
+            CronSchedule::parse("60 * * * *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(matches!(
+            CronSchedule::parse("*/0 * * * *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(matches!(
+            CronSchedule::parse("0 9 * * funday"),
+            Err(ScheduleError::Cron(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_cron_step_overflow_and_out_of_bounds_steps_without_panicking() {
+        let max_step_dom = format!("0 0 */{} * *", usize::MAX);
+        assert!(matches!(
+            CronSchedule::parse(&max_step_dom),
+            Err(ScheduleError::Cron(_))
+        ));
+        let max_step_min = format!("*/{} * * * *", usize::MAX);
+        assert!(matches!(
+            CronSchedule::parse(&max_step_min),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(matches!(
+            CronSchedule::parse("*/60 * * * *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(matches!(
+            CronSchedule::parse("0 */24 * * *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(matches!(
+            CronSchedule::parse("0 0 */32 * *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        // Boundary steps equal to field max remain valid.
+        let valid_max_step = CronSchedule::parse("*/59 */23 */31 */12 */7").unwrap();
+        assert!(valid_max_step.minutes[0]);
+        assert!(valid_max_step.minutes[59]);
+        assert!(valid_max_step.days[1]);
     }
 }

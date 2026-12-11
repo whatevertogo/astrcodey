@@ -10,6 +10,7 @@ serve the `s5r-conformance` suite.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import inspect
 import json
 from collections import OrderedDict
@@ -40,6 +41,7 @@ from .manifest import (
     CompactEvent,
     CustomEventDeclaration,
     CustomEventSubscription,
+    ExtensionCapability,
     ExtensionHttpRoute,
     FIXED_HOOK_MODES,
     HookMode,
@@ -127,6 +129,15 @@ async def _resolve(value: Any) -> Any:
     return value
 
 
+async def _invoke_callable(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    if inspect.iscoroutinefunction(fn) or (
+        not inspect.isfunction(fn)
+        and inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+    ):
+        return await fn(*args, **kwargs)
+    return await _resolve(await asyncio.to_thread(fn, *args, **kwargs))
+
+
 def _wrap_auto_tool(fn: Callable[..., Any], *, takes_context: bool) -> ToolHandlerFn:
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())[1 if takes_context else 0 :]
@@ -165,7 +176,7 @@ def _wrap_auto_tool(fn: Callable[..., Any], *, takes_context: bool) -> ToolHandl
             else:
                 keyword[param.name] = value
 
-        raw_result = await _resolve(fn(*positional, **keyword))
+        raw_result = await _invoke_callable(fn, *positional, **keyword)
         if isinstance(raw_result, HandlerResult):
             return raw_result
         if isinstance(raw_result, str):
@@ -208,11 +219,20 @@ class Worker:
 
     # ── registration ────────────────────────────────────────────────────────
 
-    def on_activate(self, handler: ActivationHandlerFn) -> None:
-        """Handle the host-owned configuration before this worker goes ready."""
-        self._activation = handler
+    def _ensure_not_serving(self, action: str) -> None:
+        if self._serving:
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT,
+                f"{action} must be called before serve() starts",
+            )
 
-    def on_shutdown(self, handler: ShutdownHandlerFn) -> None:
+    def on_activate(self, handler: ActivationHandlerFn) -> ActivationHandlerFn:
+        """Handle the host-owned configuration before this worker goes ready."""
+        self._ensure_not_serving("on_activate()")
+        self._activation = handler
+        return handler
+
+    def on_shutdown(self, handler: ShutdownHandlerFn) -> ShutdownHandlerFn:
         """Register a best-effort cleanup hook that runs once after serving ends.
 
         The hook runs only after a successful activation and for any driver
@@ -222,7 +242,9 @@ class Worker:
         worker-local cleanup (flushing files, closing worker-owned
         connections), not for reporting results back to the host.
         """
+        self._ensure_not_serving("on_shutdown()")
         self._shutdown = handler
+        return handler
 
     def background_host(self) -> asyncio.Future[BackgroundHost]:
         """Register the receiver for the post-activation background host handle.
@@ -234,11 +256,7 @@ class Worker:
         sessions). Must be called inside the worker's event loop before
         `serve` starts; repeated calls supersede the previous future.
         """
-        if self._serving:
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT,
-                "background_host() must be called before serve() starts",
-            )
+        self._ensure_not_serving("background_host()")
         previous = self._background_host_future
         if previous is not None and not previous.done():
             previous.cancel()
@@ -249,12 +267,20 @@ class Worker:
         return future
 
     def capability(self, capability: str) -> None:
+        self._ensure_not_serving("capability()")
         if capability not in ALL_CAPABILITIES:
             raise ValueError(f"unknown extension capability {capability!r}")
+        if capability == ExtensionCapability.WORKSPACE_SENSITIVE_PATHS:
+            raise S5rError.of(
+                WireErrorCode.PERMISSION_DENIED,
+                f"capability {ExtensionCapability.WORKSPACE_SENSITIVE_PATHS} is"
+                " reserved for bundled first-party extensions",
+            )
         if capability not in self._capabilities:
             self._capabilities.append(capability)
 
     def require_transport(self, feature: str) -> None:
+        self._ensure_not_serving("require_transport()")
         if feature not in ALL_TRANSPORT_FEATURES:
             raise ValueError(f"unknown transport feature {feature!r}")
         if feature not in self._transport_features:
@@ -273,6 +299,7 @@ class Worker:
         planner: ToolPlannerFn | None = None,
     ) -> Any:
         """Register a tool: accepts `ToolDefinition`, `@worker.tool`, or `@worker.tool(...)`."""
+        self._ensure_not_serving("tool()")
         if isinstance(definition, ToolDefinition):
             if handler is None:
                 return lambda fn: self.tool(definition, fn, planner=planner)  # type: ignore[return-value]
@@ -311,6 +338,7 @@ class Worker:
         *,
         planner: ToolPlannerFn | None = None,
     ) -> ToolHandlerFn:
+        self._ensure_not_serving("tool()")
         name = definition.name.strip()
         if not name:
             raise S5rError.of(
@@ -324,13 +352,17 @@ class Worker:
             raise S5rError.of(
                 WireErrorCode.INVALID_INPUT, f"unknown tool mode {definition.mode!r}"
             )
-        if definition.timeout_ms is not None and definition.timeout_ms <= 0:
+        if definition.timeout_ms is not None and (
+            isinstance(definition.timeout_ms, bool)
+            or not isinstance(definition.timeout_ms, int)
+            or definition.timeout_ms <= 0
+        ):
             raise S5rError.of(
                 WireErrorCode.INVALID_INPUT, "tool timeout_ms must be greater than zero"
             )
-        definition.name = name
+        normalized = replace(definition, name=name)
         self._tools[name] = (planner, handler)
-        self._tool_manifest.append(definition.to_manifest())
+        self._tool_manifest.append(normalized.to_manifest())
         return handler
 
     def _register_auto_tool(
@@ -344,6 +376,7 @@ class Worker:
         timeout_ms: int | None = None,
         planner: ToolPlannerFn | None = None,
     ) -> Callable[..., Any]:
+        self._ensure_not_serving("tool()")
         schema, takes_context = schema_from_callable(fn)
         doc_summary, _ = parse_docstring(inspect.getdoc(fn))
         resolved_name = (name if name is not None else fn.__name__).strip()
@@ -380,6 +413,7 @@ class Worker:
         tool hook to exact tool names and is only valid for
         tool_input_transform / pre_tool_use / post_tool_use.
         """
+        self._ensure_not_serving("hook()")
         if handler is None:
             return lambda fn: self.hook(on, mode, fn, priority=priority, tools=tools)  # type: ignore[return-value]
         if on not in ALL_LIFECYCLE_EVENTS:
@@ -400,47 +434,53 @@ class Worker:
 
     def on_tool_input_transform(
         self,
-        handler: HookHandlerFn,
+        handler: HookHandlerFn | None = None,
         *,
         priority: int | None = None,
         tools: list[str] | None = None,
-    ) -> HookHandlerFn:
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._fixed_hook(
             LifecycleEvent.TOOL_INPUT_TRANSFORM, handler, priority=priority, tools=tools
         )
 
     def on_pre_tool_use(
         self,
-        handler: HookHandlerFn,
+        handler: HookHandlerFn | None = None,
         *,
         priority: int | None = None,
         tools: list[str] | None = None,
-    ) -> HookHandlerFn:
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._fixed_hook(
             LifecycleEvent.PRE_TOOL_USE, handler, priority=priority, tools=tools
         )
 
     def on_after_provider_response(
-        self, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._fixed_hook(
             LifecycleEvent.AFTER_PROVIDER_RESPONSE, handler, priority=priority
         )
 
     def on_provider_contribution(
-        self, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._fixed_hook(
             LifecycleEvent.PROVIDER_CONTRIBUTION, handler, priority=priority
         )
 
     def on_before_provider_request(
         self,
-        handler: HookHandlerFn,
+        handler: HookHandlerFn | None = None,
         *,
         mode: str = HookMode.BLOCKING,
         priority: int | None = None,
-    ) -> HookHandlerFn:
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self.hook(
             LifecycleEvent.BEFORE_PROVIDER_REQUEST,
             mode,
@@ -450,15 +490,23 @@ class Worker:
 
     def on_provider_request_error(
         self,
-        handler: HookHandlerFn,
+        handler: HookHandlerFn | None = None,
         *,
         max_retries: int = 1,
         priority: int | None = None,
-    ) -> HookHandlerFn:
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
+        self._ensure_not_serving("on_provider_request_error()")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise S5rError.of(
                 WireErrorCode.INVALID_INPUT,
                 "provider_request_error max_retries must be a non-negative integer",
+            )
+        if handler is None:
+            _hook_declaration(
+                LifecycleEvent.PROVIDER_REQUEST_ERROR, HookMode.BLOCKING, priority
+            )
+            return lambda fn: self.on_provider_request_error(  # type: ignore[return-value]
+                fn, max_retries=max_retries, priority=priority
             )
         return self._register_hook(
             LifecycleEvent.PROVIDER_REQUEST_ERROR,
@@ -469,35 +517,59 @@ class Worker:
         )
 
     def on_prompt_build(
-        self, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._fixed_hook(LifecycleEvent.PROMPT_BUILD, handler, priority=priority)
 
     def on_user_message_envelope(
-        self, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._fixed_hook(
             LifecycleEvent.USER_MESSAGE_ENVELOPE, handler, priority=priority
         )
 
     def on_pre_compact(
-        self, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._compact_hook(CompactEvent.PRE_COMPACT, handler, priority=priority)
 
     def on_post_compact(
-        self, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         return self._compact_hook(CompactEvent.POST_COMPACT, handler, priority=priority)
 
     def on_continue_after_stop(
-        self, max_per_turn: int, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        max_per_turn: int,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
         """`max_per_turn = -1` means unlimited; otherwise a non-negative cap."""
+        self._ensure_not_serving("on_continue_after_stop()")
         if isinstance(max_per_turn, bool) or not isinstance(max_per_turn, int) or max_per_turn < -1:
             raise S5rError.of(
                 WireErrorCode.INVALID_INPUT,
                 "continue_after_stop max_per_turn must be -1 or a non-negative integer",
+            )
+        if handler is None:
+            _hook_declaration(
+                LifecycleEvent.CONTINUE_AFTER_STOP, HookMode.BLOCKING, priority
+            )
+            return lambda fn: self.on_continue_after_stop(  # type: ignore[return-value]
+                max_per_turn, fn, priority=priority
             )
         return self._register_hook(
             LifecycleEvent.CONTINUE_AFTER_STOP,
@@ -512,6 +584,7 @@ class Worker:
         command: SlashCommand,
         handler: CommandHandlerFn | None = None,
     ) -> CommandHandlerFn | Callable[[CommandHandlerFn], CommandHandlerFn]:
+        self._ensure_not_serving("command()")
         if handler is None:
             return lambda fn: self.command(command, fn)  # type: ignore[return-value]
         name = _canonicalize_command_name(command.name)
@@ -520,46 +593,91 @@ class Worker:
                 WireErrorCode.INVALID_HOOK_REGISTRATION,
                 f"unknown command availability {command.availability!r}",
             )
+        if isinstance(command.priority, bool) or not isinstance(command.priority, int):
+            raise S5rError.of(
+                WireErrorCode.INVALID_HOOK_REGISTRATION,
+                "command priority must be an integer",
+            )
         if name in self._commands:
             raise S5rError.of(
                 WireErrorCode.DUPLICATE_REGISTRATION,
                 f"duplicate command registration: {name}",
             )
-        command.name = name
+        normalized = replace(command, name=name)
         self._commands[name] = handler
-        self._command_manifest.append(command.to_manifest())
+        self._command_manifest.append(normalized.to_manifest())
         return handler
 
     def custom_event(self, declaration: CustomEventDeclaration) -> None:
         """Declare an emittable custom-event schema."""
+        self._ensure_not_serving("custom_event()")
         if declaration.delivery not in ALL_CUSTOM_EVENT_DELIVERIES:
             raise S5rError.of(
                 WireErrorCode.INVALID_INPUT,
                 f"unknown custom event delivery {declaration.delivery!r}",
             )
-        declaration.event_type = declaration.event_type.strip()
-        self._custom_event_manifest.append(declaration.to_manifest())
+        if (
+            isinstance(declaration.schema_version, bool)
+            or not isinstance(declaration.schema_version, int)
+            or declaration.schema_version <= 0
+        ):
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT,
+                "custom event schema_version must be a positive integer",
+            )
+        if (
+            isinstance(declaration.max_payload_bytes, bool)
+            or not isinstance(declaration.max_payload_bytes, int)
+            or declaration.max_payload_bytes <= 0
+        ):
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT,
+                "custom event max_payload_bytes must be a positive integer",
+            )
+        normalized = replace(declaration, event_type=declaration.event_type.strip())
+        self._custom_event_manifest.append(normalized.to_manifest())
 
     def on_custom_event(
-        self, subscription: CustomEventSubscription, handler: CustomEventHandlerFn
-    ) -> CustomEventHandlerFn:
-        subscription.id = subscription.id.strip()
-        subscription.event_type = subscription.event_type.strip()
-        reason = _validate_custom_event_subscription(subscription)
+        self,
+        subscription: CustomEventSubscription,
+        handler: CustomEventHandlerFn | None = None,
+    ) -> CustomEventHandlerFn | Callable[[CustomEventHandlerFn], CustomEventHandlerFn]:
+        self._ensure_not_serving("on_custom_event()")
+        if handler is None:
+            return lambda fn: self.on_custom_event(subscription, fn)  # type: ignore[return-value]
+        source: Any = (
+            dict(subscription.source)
+            if isinstance(subscription.source, Mapping)
+            else subscription.source
+        )
+        if (
+            isinstance(source, dict)
+            and source.get("kind") == "extension"
+            and isinstance(source.get("extension_id"), str)
+        ):
+            source["extension_id"] = source["extension_id"].strip()
+        normalized = replace(
+            subscription,
+            id=subscription.id.strip(),
+            event_type=subscription.event_type.strip(),
+            source=source,
+        )
+        reason = _validate_custom_event_subscription(normalized)
         if reason is not None:
             raise S5rError.of(WireErrorCode.INVALID_INPUT, reason)
-        if subscription.id in self._custom_events:
+        if normalized.id in self._custom_events:
             raise S5rError.of(
                 WireErrorCode.DUPLICATE_REGISTRATION,
-                f"duplicate custom event subscription: {subscription.id}",
+                f"duplicate custom event subscription: {normalized.id}",
             )
-        self._custom_events[subscription.id] = handler
-        self._custom_event_subscription_manifest.append(subscription.to_manifest())
+        self._custom_events[normalized.id] = handler
+        self._custom_event_subscription_manifest.append(normalized.to_manifest())
         return handler
 
     def service(
         self, key: ServiceKey, handler: ServiceHandlerFn | None = None
     ) -> ServiceHandlerFn | Callable[[ServiceHandlerFn], ServiceHandlerFn]:
+        self._ensure_not_serving("service()")
         if handler is None:
             return lambda fn: self.service(key, fn)
         name = str(key)
@@ -571,6 +689,7 @@ class Worker:
         return handler
 
     def dependency(self, key: ServiceKey, kind: DependencyKind) -> None:
+        self._ensure_not_serving("dependency()")
         name = str(key)
         if name in self._services or any(
             dependency["service"] == name for dependency in self._service_dependencies
@@ -581,6 +700,7 @@ class Worker:
         )
 
     def allow_service(self, key: ServiceKey) -> None:
+        self._ensure_not_serving("allow_service()")
         name = str(key)
         if name not in self._service_permissions:
             self._service_permissions.append(name)
@@ -602,6 +722,7 @@ class Worker:
         `WorkerCallContext` (no session scope), and must return an
         `ExtensionHttpResponse` mapping `{"status": int, "body": ...}`.
         """
+        self._ensure_not_serving("http_route()")
         if handler is None:
             return lambda fn: self.http_route(route, fn)  # type: ignore[return-value]
         reason = validate_extension_http_route(route)
@@ -631,16 +752,32 @@ class Worker:
     def _fixed_hook(
         self,
         event: str,
-        handler: HookHandlerFn,
+        handler: HookHandlerFn | None = None,
         *,
         priority: int | None = None,
         tools: list[str] | None = None,
-    ) -> HookHandlerFn:
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
+        self._ensure_not_serving(f"on_{event}()")
+        if handler is None:
+            _hook_declaration(event, FIXED_HOOK_MODES[event], priority, tools)
+            return lambda fn: self._fixed_hook(  # type: ignore[return-value]
+                event, fn, priority=priority, tools=tools
+            )
         return self._register_hook(event, FIXED_HOOK_MODES[event], handler, priority, tools)
 
     def _compact_hook(
-        self, event: str, handler: HookHandlerFn, *, priority: int | None = None
-    ) -> HookHandlerFn:
+        self,
+        event: str,
+        handler: HookHandlerFn | None = None,
+        *,
+        priority: int | None = None,
+    ) -> HookHandlerFn | Callable[[HookHandlerFn], HookHandlerFn]:
+        self._ensure_not_serving(f"on_{event}()")
+        if handler is None:
+            _hook_declaration(event, HookMode.BLOCKING, priority)
+            return lambda fn: self._compact_hook(  # type: ignore[return-value]
+                event, fn, priority=priority
+            )
         return self._register_hook(event, HookMode.BLOCKING, handler, priority)
 
     def _register_hook(
@@ -652,6 +789,7 @@ class Worker:
         tools: list[str] | None = None,
         options: dict[str, Any] | None = None,
     ) -> HookHandlerFn:
+        self._ensure_not_serving("hook()")
         declaration = _hook_declaration(event, mode, priority, tools)
         if options is not None:
             declaration["options"] = options
@@ -755,9 +893,11 @@ class Worker:
         required: list[str] = []
         if self._uses_services():
             required.append(FEATURE_EXTENSION_SERVICES_V1)
+        if self._custom_event_manifest or self._custom_event_subscription_manifest:
+            required.append(FEATURE_CUSTOM_EVENT_V1)
         if LifecycleEvent.PROVIDER_REQUEST_ERROR in self._hooks:
             required.append(FEATURE_PROVIDER_REWRITE_V1)
-        return required
+        return sorted(required)
 
     async def _accept_initialize(self, transport: FrameTransport) -> tuple[set[str], list[str]]:
         try:
@@ -816,19 +956,18 @@ class Worker:
                     WireErrorCode.INVALID_REQUEST, f"duplicate host operation {operation}"
                 )
             seen.add(operation)
-        if (
-            self._uses_services()
-            and FEATURE_EXTENSION_SERVICES_V1 not in message.supported_features
-        ):
-            raise S5rError.of(
-                WireErrorCode.INVALID_REQUEST,
-                "plugin services require extension_services_v1",
-            )
-        return negotiate_features(
+        negotiated = negotiate_features(
             set(_SUPPORTED_FEATURES),
             message.supported_features,
             message.required_features,
         )
+        missing = sorted(set(self._required_features()) - negotiated)
+        if missing:
+            raise S5rError.of(
+                WireErrorCode.UNSUPPORTED_FEATURE,
+                f"host does not support required features: {', '.join(missing)}",
+            )
+        return negotiated
 
     async def _accept_activation(self, transport: FrameTransport) -> None:
         try:
@@ -1016,7 +1155,9 @@ class Worker:
             tool_call_id=tool_call_id,
             cancel_token=token,
         )
-        return _ensure_handler_result(await _resolve(handler(arguments, context)))
+        return _ensure_handler_result(
+            await _invoke_callable(handler, arguments, context)
+        )
 
     async def _dispatch_hook(
         self, name: str, event: Any, facts: _CallFacts, token: CancelToken
@@ -1264,6 +1405,14 @@ def _parse_tool_scope(scope: Any) -> tuple[str, str, str | None, str | None]:
             WireErrorCode.INVALID_INPUT,
             "invalid tool invocation scope: session_id and working_dir are required strings",
         )
+    if not session_id:
+        raise S5rError.of(
+            WireErrorCode.CONTEXT_UNAVAILABLE, "worker tool call requires session_id"
+        )
+    if not working_dir:
+        raise S5rError.of(
+            WireErrorCode.CONTEXT_UNAVAILABLE, "worker tool call requires working_dir"
+        )
     for label, value in (("turn_id", turn_id), ("tool_call_id", tool_call_id)):
         if value is not None and not isinstance(value, str):
             raise S5rError.of(
@@ -1285,7 +1434,11 @@ def _ensure_handler_result(result: Any) -> HandlerResult:
 def _validate_custom_event_subscription(subscription: CustomEventSubscription) -> str | None:
     if not subscription.id or len(subscription.id) > MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN:
         return f"invalid custom event subscription id `{subscription.id}`"
-    if subscription.consumer_version == 0:
+    if (
+        isinstance(subscription.consumer_version, bool)
+        or not isinstance(subscription.consumer_version, int)
+        or subscription.consumer_version <= 0
+    ):
         return "custom event consumer version must be greater than zero"
     if not subscription.event_type:
         return "custom event subscription type cannot be empty"
@@ -1302,10 +1455,12 @@ def _validate_custom_event_subscription(subscription: CustomEventSubscription) -
 def _hook_declaration(
     event: str, mode: str, priority: int | None, tools: list[str] | None = None
 ) -> dict[str, Any]:
-    if priority is not None and priority < 0:
+    if priority is not None and (
+        isinstance(priority, bool) or not isinstance(priority, int) or priority < 0
+    ):
         raise S5rError.of(
             WireErrorCode.INVALID_HOOK_REGISTRATION,
-            "hook priority must be non-negative",
+            "hook priority must be a non-negative integer",
         )
     if tools is not None:
         if event not in TOOL_TARGET_HOOK_EVENTS:
@@ -1324,7 +1479,7 @@ def _hook_declaration(
                 "hook tools target entries must be non-empty tool names",
             )
     declaration: dict[str, Any] = {"on": event, "mode": mode}
-    if priority is not None:
+    if priority is not None and priority != 0:
         declaration["priority"] = priority
     if tools is not None:
         declaration["tools"] = sorted(set(tools))
@@ -1336,14 +1491,23 @@ def _failed_stream_event(code: str, message: str) -> dict[str, Any]:
 
 
 def _validate_outbound_stream_event(
-    event: dict[str, Any], started: bool
+    event: Any, started: bool
 ) -> tuple[dict[str, Any], bool]:
     # Mirrors Rust `validate_outbound_stream_event`: an ordering violation is
     # replaced by a terminal `failed` event instead of reaching the wire.
-    event_type = event["type"]
+    if not isinstance(event, Mapping) or not isinstance(event.get("type"), str):
+        return (
+            _failed_stream_event(
+                WireErrorCode.INVALID_RESPONSE,
+                "stream event must be an object with a string 'type'",
+            ),
+            started,
+        )
+    event_dict = dict(event)
+    event_type = event_dict["type"]
     if event_type == "started":
         if not started:
-            return event, True
+            return event_dict, True
         return (
             _failed_stream_event(
                 WireErrorCode.INVALID_RESPONSE, "stream started more than once"
@@ -1351,7 +1515,7 @@ def _validate_outbound_stream_event(
             started,
         )
     if event_type == "failed" or started:
-        return event, started
+        return event_dict, started
     return (
         _failed_stream_event(
             WireErrorCode.INVALID_RESPONSE, "stream event arrived before started"
@@ -1415,6 +1579,13 @@ class _OutboundPermits:
             self._waiters[waiter] = None
             try:
                 await waiter
+            except BaseException:
+                self._waiters.pop(waiter, None)
+                # If a permit woke this waiter before cancellation arrived, pass
+                # the wakeup on so queued waiters cannot deadlock.
+                if self._available > 0 and not self._closed:
+                    self._wake_next_waiter()
+                raise
             finally:
                 self._waiters.pop(waiter, None)
         if self._closed:
@@ -1434,6 +1605,15 @@ class _OutboundPermits:
                 )
         self._waiters.clear()
 
+    def _wake_next_waiter(self) -> None:
+        if self._closed or self._available <= 0:
+            return
+        while self._waiters:
+            waiter, _ = self._waiters.popitem(last=False)
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+
     def _make_releaser(self) -> Callable[[], None]:
         released = False
 
@@ -1443,10 +1623,7 @@ class _OutboundPermits:
                 return
             released = True
             self._available += 1
-            for waiter in list(self._waiters):
-                if not waiter.done():
-                    waiter.set_result(None)
-                    break
+            self._wake_next_waiter()
 
         return release
 
@@ -1479,6 +1656,69 @@ class _StreamPending:
         self._release_permit()
 
 
+class _OutboundStream:
+    """Async iterator and context manager for one outbound S5R stream.
+
+    Unlike a bare async generator, `aclose()` / `async with` cleans up the
+    pending slot, outbound permit, and forwarding task even if iteration never
+    started or the host already queued a terminal event into `forward`.
+    """
+
+    def __init__(
+        self, driver: _Driver, request_id: str, pending: _StreamPending
+    ) -> None:
+        self._driver = driver
+        self._request_id = request_id
+        self._pending = pending
+        self._closed = False
+
+    def __aiter__(self) -> _OutboundStream:
+        return self
+
+    async def __anext__(self) -> dict[str, Any]:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            item = await self._pending.queue.get()
+        except asyncio.CancelledError:
+            await self.aclose()
+            raise
+        if isinstance(item, S5rError):
+            self._closed = True
+            await self._finish_close()
+            raise item
+        if item["type"] in TERMINAL_STREAM_EVENTS:
+            self._closed = True
+            await self._finish_close()
+        return item
+
+    async def __aenter__(self) -> _OutboundStream:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._finish_close()
+
+    async def _finish_close(self) -> None:
+        self._driver._close_stream(self._request_id, self._pending)
+        task = self._pending.forward_task
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+
+    def __del__(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._driver._close_stream(self._request_id, self._pending)
+            except Exception:
+                pass
+
+
 class _Driver:
     """Post-handshake I/O: read loop, FIFO write pump, pending calls, inbound tasks."""
 
@@ -1498,6 +1738,7 @@ class _Driver:
         )
         self._outbound_permits = _OutboundPermits(_MAX_IN_FLIGHT_REQUESTS)
         self._pending: dict[str, _UnaryPending | _StreamPending] = {}
+        self._active_streams: set[_StreamPending] = set()
         self._tombstones: OrderedDict[str, None] = OrderedDict()
         self._inbound: dict[str, tuple[asyncio.Task[None], CancelToken]] = {}
         self._next_request_id = 0
@@ -1562,7 +1803,7 @@ class _Driver:
 
     def invoke_stream(
         self, operation: str, input: Any, *, parent_invoke_id: str | None = None
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> _OutboundStream:
         self._validate_outbound(operation, parent_invoke_id, stream=True)
         release_permit = self._outbound_permits.try_acquire()
         request_id = self._allocate_request_id()
@@ -1581,27 +1822,17 @@ class _Driver:
         except BaseException:
             self._pop_pending(request_id)
             raise
+        self._active_streams.add(pending)
         pending.forward_task = asyncio.create_task(
             self._forward_stream(request_id, pending)
         )
-        return self._stream_events(request_id, pending)
+        return _OutboundStream(self, request_id, pending)
 
-    async def _stream_events(
-        self, request_id: str, pending: _StreamPending
-    ) -> AsyncIterator[dict[str, Any]]:
-        try:
-            while True:
-                item = await pending.queue.get()
-                if isinstance(item, S5rError):
-                    raise item
-                yield item
-                if item["type"] in TERMINAL_STREAM_EVENTS:
-                    return
-        finally:
-            if self._pop_pending(request_id) is not None:
-                self._stop_forward(pending)
-                self._tombstone(request_id)
-                self._enqueue_best_effort(cancel_message(request_id, "stream_dropped"))
+    def _close_stream(self, request_id: str, pending: _StreamPending) -> None:
+        self._stop_forward(pending)
+        if self._pop_pending(request_id) is not None:
+            self._tombstone(request_id)
+            self._enqueue_best_effort(cancel_message(request_id, "stream_dropped"))
 
     def _pop_pending(self, request_id: str) -> _UnaryPending | _StreamPending | None:
         pending = self._pending.pop(request_id, None)
@@ -1633,13 +1864,18 @@ class _Driver:
         if pending is None:
             raise ProtocolError(f"result references unknown request {message.id}")
         if isinstance(pending, _StreamPending):
-            self._fail_stream(
-                message.id,
-                pending,
+            error = (
                 S5rError.of(
                     WireErrorCode.INVALID_RESPONSE,
                     "stream request answered with a unary result",
-                ),
+                )
+                if message.is_success
+                else S5rError(message.error)  # type: ignore[arg-type]
+            )
+            self._fail_stream(
+                message.id,
+                pending,
+                error,
                 cancel_reason=None,
             )
             return
@@ -1698,28 +1934,36 @@ class _Driver:
     async def _forward_stream(
         self, request_id: str, pending: _StreamPending
     ) -> None:
-        while not pending.stopped:
-            event = await pending.forward.get()
-            if pending.stopped:
-                return
-            try:
-                await asyncio.wait_for(
-                    pending.queue.put(event), _STREAM_BACKPRESSURE_TIMEOUT
-                )
-            except asyncio.TimeoutError:
-                self._fail_stream(
-                    request_id,
-                    pending,
-                    S5rError.of(
-                        WireErrorCode.BACKPRESSURE_TIMEOUT,
-                        "stream consumer did not release capacity before the"
-                        " backpressure deadline",
-                    ),
-                    cancel_reason="backpressure_timeout",
-                )
-                return
-            if pending.stopped or event["type"] in TERMINAL_STREAM_EVENTS:
-                return
+        try:
+            while not pending.stopped:
+                event = await pending.forward.get()
+                if pending.stopped:
+                    return
+                try:
+                    await asyncio.wait_for(
+                        pending.queue.put(event), _STREAM_BACKPRESSURE_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    if pending.stopped or self._closed:
+                        return
+                    cancel_reason = None if pending.terminal else "backpressure_timeout"
+                    self._fail_stream(
+                        request_id,
+                        pending,
+                        S5rError.of(
+                            WireErrorCode.BACKPRESSURE_TIMEOUT,
+                            "stream consumer did not release capacity before the"
+                            " backpressure deadline",
+                        ),
+                        cancel_reason=cancel_reason,
+                    )
+                    return
+                if pending.stopped or event["type"] in TERMINAL_STREAM_EVENTS:
+                    return
+        except asyncio.CancelledError:
+            return
+        finally:
+            self._active_streams.discard(pending)
 
     def _fail_stream(
         self,
@@ -1814,40 +2058,46 @@ class _Driver:
         try:
             if token.is_cancelled():
                 return
-            kind, payload = await self._worker._dispatch(message, token, self)
-        except asyncio.CancelledError:
-            return
-        except S5rError as error:
-            await self._write(result_failure(message.id, "invoke", error.payload))
-            return
-        except Exception as error:
-            await self._write(
-                result_failure(
-                    message.id,
-                    "invoke",
-                    ErrorPayload(
-                        WireErrorCode.INTERNAL_ERROR, f"worker handler failed: {error}"
-                    ),
+            try:
+                kind, payload = await self._worker._dispatch(message, token, self)
+            except S5rError as error:
+                if not token.is_cancelled():
+                    await self._write(result_failure(message.id, "invoke", error.payload))
+                return
+            except Exception as error:
+                if not token.is_cancelled():
+                    await self._write(
+                        result_failure(
+                            message.id,
+                            "invoke",
+                            ErrorPayload(
+                                WireErrorCode.INTERNAL_ERROR,
+                                f"worker handler failed: {error}",
+                            ),
+                        )
+                    )
+                return
+            if token.is_cancelled():
+                return
+            if (kind == "stream") != message.stream:
+                await self._write(
+                    result_failure(
+                        message.id,
+                        "invoke",
+                        ErrorPayload(
+                            WireErrorCode.INVALID_RESPONSE,
+                            "handler response mode does not match invoke mode",
+                        ),
+                    )
                 )
-            )
+            elif kind == "stream":
+                await self._write_stream_events(message.id, token, payload)
+            else:
+                await self._write(result_success(message.id, "invoke", payload))
+        except asyncio.CancelledError:
             return
         finally:
             self._inbound.pop(message.id, None)
-        if (kind == "stream") != message.stream:
-            await self._write(
-                result_failure(
-                    message.id,
-                    "invoke",
-                    ErrorPayload(
-                        WireErrorCode.INVALID_RESPONSE,
-                        "handler response mode does not match invoke mode",
-                    ),
-                )
-            )
-        elif kind == "stream":
-            await self._write_stream_events(message.id, token, payload)
-        else:
-            await self._write(result_success(message.id, "invoke", payload))
 
     async def _write_stream_events(
         self, request_id: str, token: CancelToken, payload: Any
@@ -1857,25 +2107,42 @@ class _Driver:
         # started-first ordering validation before events reach the wire.
         events = _as_event_iterator(payload)
         started = False
-        while True:
-            if token.is_cancelled():
-                return
-            try:
-                event = await asyncio.wait_for(anext(events), _STREAM_IDLE_TIMEOUT)
-            except StopAsyncIteration:
-                event = _failed_stream_event(
-                    WireErrorCode.STREAM_CLOSED,
-                    "stream producer closed before a terminal event",
-                )
-            except asyncio.TimeoutError:
-                event = _failed_stream_event(
-                    WireErrorCode.STREAM_IDLE_TIMEOUT,
-                    "stream producer exceeded the idle deadline",
-                )
-            event, started = _validate_outbound_stream_event(event, started)
-            await self._write(stream_message(request_id, event))
-            if event["type"] in TERMINAL_STREAM_EVENTS:
-                return
+        try:
+            while True:
+                if token.is_cancelled():
+                    return
+                try:
+                    event = await asyncio.wait_for(anext(events), _STREAM_IDLE_TIMEOUT)
+                except StopAsyncIteration:
+                    event = _failed_stream_event(
+                        WireErrorCode.STREAM_CLOSED,
+                        "stream producer closed before a terminal event",
+                    )
+                except asyncio.TimeoutError:
+                    event = _failed_stream_event(
+                        WireErrorCode.STREAM_IDLE_TIMEOUT,
+                        "stream producer exceeded the idle deadline",
+                    )
+                except S5rError as error:
+                    event = {"type": "failed", "error": error.payload.to_json()}
+                except Exception as error:
+                    event = _failed_stream_event(
+                        WireErrorCode.INTERNAL_ERROR,
+                        f"stream producer failed: {error}",
+                    )
+                if token.is_cancelled():
+                    return
+                event, started = _validate_outbound_stream_event(event, started)
+                await self._write(stream_message(request_id, event))
+                if event["type"] in TERMINAL_STREAM_EVENTS:
+                    return
+        finally:
+            aclose = getattr(events, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     # ── plumbing ────────────────────────────────────────────────────────────
 
@@ -1971,16 +2238,18 @@ class _Driver:
         # invoke would never be answered (Rust's PeerHandle fails closed).
         self._closed = True
         self._outbound_permits.close()
-        for task, token in self._inbound.values():
+        inbound_entries = list(self._inbound.values())
+        for task, token in inbound_entries:
             token.cancel("peer_driver_stopped")
             task.cancel()
-        if self._inbound:
+        if inbound_entries:
             await asyncio.gather(
-                *(task for task, _ in self._inbound.values()), return_exceptions=True
+                *(task for task, _ in inbound_entries), return_exceptions=True
             )
         self._inbound.clear()
-        forward_tasks = []
-        for pending in self._pending.values():
+        forward_tasks: list[asyncio.Task[None]] = []
+        stopped_streams: set[_StreamPending] = set()
+        for pending in list(self._pending.values()):
             pending.release_permit()
             if isinstance(pending, _UnaryPending):
                 if not pending.future.done():
@@ -1991,6 +2260,7 @@ class _Driver:
                         )
                     )
             else:
+                stopped_streams.add(pending)
                 self._stop_forward(pending)
                 if pending.forward_task is not None:
                     forward_tasks.append(pending.forward_task)
@@ -2002,6 +2272,20 @@ class _Driver:
                     ),
                 )
         self._pending.clear()
+        for pending in list(self._active_streams):
+            if pending in stopped_streams:
+                continue
+            self._stop_forward(pending)
+            if pending.forward_task is not None:
+                forward_tasks.append(pending.forward_task)
+            self._enqueue_stream_terminal(
+                pending,
+                S5rError.of(
+                    WireErrorCode.PEER_CLOSED,
+                    "peer closed before the stream completed",
+                ),
+            )
+        self._active_streams.clear()
         if forward_tasks:
             await asyncio.gather(*forward_tasks, return_exceptions=True)
         if not writer.done():

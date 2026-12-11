@@ -96,7 +96,7 @@ export const astrcodeEditorTheme = EditorView.theme({
     color: 'var(--text-primary)',
   },
   '.cm-selectionBackground, ::selection': {
-    backgroundColor: 'rgba(110, 168, 254, 0.24) !important',
+    backgroundColor: 'var(--editor-selection) !important',
   },
   '.cm-cursor': {
     borderLeftColor: 'var(--accent)',
@@ -105,35 +105,51 @@ export const astrcodeEditorTheme = EditorView.theme({
     backgroundColor: 'var(--accent-soft)',
   },
   '.cm-changedLine': {
-    backgroundColor: 'rgba(74, 222, 128, 0.08)',
+    backgroundColor: 'var(--diff-added-bg)',
   },
   '.cm-deletedChunk': {
-    backgroundColor: 'rgba(248, 113, 113, 0.09)',
+    backgroundColor: 'var(--diff-removed-bg)',
   },
 })
 
 const highlightStyle = HighlightStyle.define([
   {
     tag: [tags.keyword, tags.controlKeyword, tags.moduleKeyword],
-    color: '#c792ea',
+    color: 'var(--syntax-keyword)',
   },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: '#e5c07b' },
+  {
+    tag: [tags.typeName, tags.className, tags.namespace],
+    color: 'var(--syntax-type)',
+  },
   {
     tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
-    color: '#82aaff',
+    color: 'var(--syntax-function)',
   },
-  { tag: [tags.string, tags.special(tags.string)], color: '#a5d687' },
-  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: '#f78c6c' },
+  {
+    tag: [tags.string, tags.special(tags.string)],
+    color: 'var(--syntax-string)',
+  },
+  {
+    tag: [tags.number, tags.bool, tags.null, tags.atom],
+    color: 'var(--syntax-number)',
+  },
   {
     tag: [tags.comment, tags.lineComment, tags.blockComment],
-    color: '#6b7280',
+    color: 'var(--syntax-comment)',
     fontStyle: 'italic',
   },
-  { tag: [tags.propertyName, tags.attributeName], color: '#7fdbca' },
-  { tag: [tags.operator, tags.punctuation], color: '#89ddff' },
-  { tag: [tags.meta, tags.macroName], color: '#e07a47' },
-  { tag: [tags.heading], color: '#eceef2', fontWeight: '600' },
-  { tag: [tags.link], color: '#6ea8fe', textDecoration: 'underline' },
+  {
+    tag: [tags.propertyName, tags.attributeName],
+    color: 'var(--syntax-property)',
+  },
+  { tag: [tags.operator, tags.punctuation], color: 'var(--syntax-operator)' },
+  { tag: [tags.meta, tags.macroName], color: 'var(--syntax-meta)' },
+  { tag: [tags.heading], color: 'var(--syntax-heading)', fontWeight: '600' },
+  {
+    tag: [tags.link],
+    color: 'var(--syntax-link)',
+    textDecoration: 'underline',
+  },
 ])
 
 export const astrcodeSyntaxHighlighting = syntaxHighlighting(highlightStyle)

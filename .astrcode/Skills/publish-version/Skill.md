@@ -11,15 +11,15 @@ description: 按开源项目标准发布 AstrCode 新版本。用户说“发版
 
 - 从受保护的 `main` 发布，不从脏工作区、未推送提交或临时分支发布。
 - 所有代码变更先经 PR 合入；发版动作只做版本 bump、tag、构建和发布。
-- 优先用 GitHub Actions `Release` workflow；不要本地手写改版本号。
+- 优先用 GitHub Actions `Prepare Release PR`（`.github/workflows/weekly-release.yml`）发起 Release PR；不要本地手写改版本号。
 - 推送 tag、触发 release workflow、npm publish 都属于发布动作，执行前必须获得用户明确确认。
 - 失败后先看 CI 日志并修正根因；不要直接重跑掩盖问题。
 
 ## 分流
 
-1. 用户要求 `patch` / `minor` / `major`：走 workflow dispatch 标准路径。
-2. 用户只说“发版”：建议 `patch`，先确认 bump 类型。
-3. 用户指定精确版本号：走 release PR 路径；PR 合并后再 tag 或让用户改用 bump workflow。
+1. 用户要求 `auto` / `patch` / `minor` / `major`：走 `weekly-release.yml` workflow dispatch（Release PR）标准路径。
+2. 用户只说“发版”：默认推荐 `auto`（或按变更建议 `patch` / `minor`），先确认 bump 类型。
+3. 用户指定精确版本号：走手动 release PR 路径；PR 合并后由 `tag-release.yml` 自动打 tag 并触发 `release.yml`（需包含 `CHANGELOG.md` 对应条目），或让用户改用 `weekly-release.yml`。
 4. 用户说“检查能不能发版”：只做 preflight，不触发 workflow，不创建 tag。
 5. 只有用户明确要求维护者应急发版，才允许本地直接 tag push。
 
@@ -78,20 +78,20 @@ git diff --check
 
 完整发布前最好由 CI 覆盖：clippy、tests、audit/deny、frontend lint/typecheck/format/contract/build、多平台 release binary build。
 
-## 标准路径：workflow dispatch
+## 标准路径：workflow dispatch（Release PR）
 
-适合 `patch` / `minor` / `major`。不要在本地改版本号。
+适合 `auto` / `patch` / `minor` / `major`。不要在本地改版本号。
 
 确认用户同意发布后执行：
 
 ```bash
-gh workflow run release.yml --ref main -f bump=<patch|minor|major>
+gh workflow run weekly-release.yml --ref main -f version_bump=<auto|patch|minor|major>
 ```
 
 跟踪：
 
 ```bash
-gh run list --workflow release.yml --limit 3
+gh run list --workflow weekly-release.yml --limit 3
 gh run watch <run-id> --exit-status
 ```
 
@@ -101,7 +101,12 @@ gh run watch <run-id> --exit-status
 gh run view <run-id> --log-failed
 ```
 
-workflow 会计算下一个版本，运行 `scripts/bump-release-version.sh`，提交版本 bump，创建 `v<version>` tag，并发布 GitHub Release / npm 包。
+完整发布链路（与 `docs/release.md` 一致）：
+
+1. `.github/workflows/weekly-release.yml`（`Prepare Release PR`）调用 `scripts/next-release-version.py` 计算下一版本、检查 `main` HEAD 的 `CI` workflow 已通过、运行 `scripts/bump-release-version.sh <version>` 与 `git-cliff` 更新 `CHANGELOG.md`，推送 `release/v<version>` 分支并创建/更新指向 `main` 的 Release PR（标题 `chore(release): prepare v<version>`）。
+2. 人工审核版本号与 `CHANGELOG.md`，待 PR 上的 CI 门禁全绿后合并至 `main`。
+3. 合并至 `main` 后，`.github/workflows/tag-release.yml`（`Tag Merged Release`）检测到 `Cargo.toml` 引入了未打 tag 且在 `CHANGELOG.md` 中有 `## [<version>]` 条目的新版本，执行 `scripts/bump-release-version.sh --check <version>` 严格校验，用 `git-cliff` 生成注释推送 `v<version>` tag，并通过 `workflow_call` 调用 `.github/workflows/release.yml`。
+4. `.github/workflows/release.yml`（`Release`）构建多平台 CLI / Tauri 桌面安装包、发布 npm 包并创建 GitHub Release。若构建或 npm 上传中途失败，可传入已有 tag 幂等重试：`gh workflow run release.yml --ref main -f tag=v<version>`。
 
 ## 精确版本：release PR 路径
 
@@ -124,7 +129,7 @@ git switch -c release/v${VERSION}
 bash scripts/bump-release-version.sh "$VERSION"
 ```
 
-脚本负责同步 `Cargo.toml`、lockfile、Tauri、frontend、npm 主包与 s5r fixture 的版本。
+脚本负责同步 `Cargo.toml`、lockfile、frontend、npm 主包与 s5r fixture lockfile 的版本，并确保 `src-tauri/tauri.conf.json` 省略 `"version"` 字段以自动继承 `src-tauri/Cargo.toml`。
 
 3. 验证：
 
@@ -147,17 +152,16 @@ gh pr create --base main --head release/v${VERSION} \
   --body "Release version metadata sync for v${VERSION}."
 ```
 
-5. 等 PR CI 通过并合并后，再从最新 `main` 创建 tag：
+5. 等 PR CI 通过并合并至 `main` 后：若 PR 已按 `docs/release.md` 同步更新 `CHANGELOG.md`（含 `## [${VERSION}]` 条目），`tag-release.yml` 会自动校验版本、打 `v${VERSION}` tag 并调用 `release.yml`；若未更新 `CHANGELOG.md` 需手动打 tag，再从最新 `main` 校验并创建 tag：
 
 ```bash
 git switch main
 git pull --ff-only origin main
-grep -q "^version = \"${VERSION}\"" Cargo.toml
-grep -q "\"version\": \"${VERSION}\"" src-tauri/tauri.conf.json
-grep -q "\"version\": \"${VERSION}\"" frontend/package.json
-grep -q "\"version\": \"${VERSION}\"" npm/astrcode/package.json
+bash scripts/bump-release-version.sh --check "${VERSION}"
 git tag -a "v${VERSION}" -m "v${VERSION}"
 ```
+
+（`scripts/bump-release-version.sh --check` 会校验 `Cargo.toml`、lockfile、`frontend/package*.json`、`npm/astrcode/package.json`，并确认 `src-tauri/tauri.conf.json` 未写入冲突版本、继续省略 `"version"` 继承 `src-tauri/Cargo.toml`。）
 
 推送 tag 前再次确认用户同意：
 
@@ -204,7 +208,7 @@ npm install -g @whatevertogo/astrcode@<version>
 ## 项目特定易错点
 
 - 不要把 `eval-tasks/fixtures/` 里的 fixture 版本随发版 bump。
-- `src-tauri/Cargo.toml` 使用 workspace 版本；桌面展示版本在 `src-tauri/tauri.conf.json`。
+- `src-tauri/Cargo.toml` 通过 `version.workspace = true` 继承根 `Cargo.toml` 版本；`src-tauri/tauri.conf.json` 刻意省略 `"version"` 字段以由 Tauri v2 自动继承 `src-tauri/Cargo.toml`（由 `scripts/bump-release-version.sh --check` 强制校验）。
 - npm 主包和平台包 license 必须是 `AGPL-3.0-only`。
 - Release notes 安装命令必须是 `@whatevertogo/astrcode`，不是裸 `astrcode`。
 - Weekly Release 只在上一个 `v*` tag 后有新提交时发布，不发布空版本。

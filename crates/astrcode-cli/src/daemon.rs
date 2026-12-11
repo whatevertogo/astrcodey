@@ -101,11 +101,27 @@ async fn fetch_status(
     response.json::<DaemonStatusResponseDto>().await.ok()
 }
 
+async fn probe_live_endpoint_async(paths: &DaemonPaths) -> Result<LiveEndpointProbe, String> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || paths.probe_live_endpoint())
+        .await
+        .map_err(|error| format!("daemon probe task failed: {error}"))?
+        .map_err(|error| format!("failed to probe daemon runtime directory: {error}"))
+}
+
+async fn is_daemon_lock_held_async(paths: &DaemonPaths) -> Result<bool, String> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || paths.is_daemon_lock_held())
+        .await
+        .map_err(|error| format!("daemon lock check task failed: {error}"))?
+        .map_err(|error| format!("failed to check daemon lock: {error}"))
+}
+
 async fn probe_healthy_status(
     paths: &DaemonPaths,
     client: &reqwest::Client,
 ) -> Option<DaemonStatusResponseDto> {
-    let LiveEndpointProbe::Live(endpoint) = paths.probe_live_endpoint().ok()? else {
+    let LiveEndpointProbe::Live(endpoint) = probe_live_endpoint_async(paths).await.ok()? else {
         return None;
     };
     fetch_status(client, &endpoint).await
@@ -122,10 +138,10 @@ fn print_daemon_ready(verb: &str, status: &DaemonStatusResponseDto) {
 
 async fn run_status(runtime_dir: Option<PathBuf>) -> ExitCode {
     let paths = DaemonPaths::resolve(runtime_dir);
-    let probe = match paths.probe_live_endpoint() {
+    let probe = match probe_live_endpoint_async(&paths).await {
         Ok(probe) => probe,
         Err(error) => {
-            eprintln!("Daemon error: failed to probe daemon runtime directory: {error}");
+            eprintln!("Daemon error: {error}");
             return ExitCode::from(1);
         },
     };
@@ -245,27 +261,40 @@ async fn run_start(
 
 async fn run_stop(runtime_dir: Option<PathBuf>) -> Result<(), String> {
     let paths = DaemonPaths::resolve(runtime_dir);
-    let probe = paths
-        .probe_live_endpoint()
-        .map_err(|error| format!("failed to probe daemon runtime directory: {error}"))?;
-    let LiveEndpointProbe::Live(endpoint) = probe else {
-        println!("AstrCode daemon is not running");
-        return Ok(());
+    let probe = probe_live_endpoint_async(&paths).await?;
+    let endpoint = match probe {
+        LiveEndpointProbe::Live(endpoint) => endpoint,
+        LiveEndpointProbe::NotRunning | LiveEndpointProbe::StaleCleaned => {
+            println!("AstrCode daemon is not running");
+            return Ok(());
+        },
+        LiveEndpointProbe::StartingOrStopping => {
+            return Err(
+                "AstrCode daemon is currently starting or stopping; retry shortly".to_owned(),
+            );
+        },
+        LiveEndpointProbe::InvalidEndpoint(reason) => {
+            return Err(format!("invalid daemon endpoint metadata: {reason}"));
+        },
     };
 
     let client = build_http_client()?;
     let url = format!("{}/api/shutdown", endpoint.http_base_url());
-    if let Err(error) = client.post(&url).send().await {
+    let response = client
+        .post(&url)
+        .send()
+        .await
+        .map_err(|error| format!("failed to request daemon shutdown at {url}: {error}"))?;
+    if !response.status().is_success() {
         return Err(format!(
-            "failed to request daemon shutdown at {url}: {error}"
+            "daemon shutdown request at {url} failed with HTTP {}",
+            response.status()
         ));
     }
 
     let deadline = tokio::time::Instant::now() + STOP_WAIT_TIMEOUT;
     loop {
-        let lock_held = paths
-            .is_daemon_lock_held()
-            .map_err(|error| format!("failed to check daemon lock: {error}"))?;
+        let lock_held = is_daemon_lock_held_async(&paths).await?;
         if !lock_held {
             println!(
                 "AstrCode daemon stopped (was pid {} at http://{})",
@@ -338,7 +367,10 @@ fn render_systemd_user_unit(exe: &Path, addr: SocketAddr) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn systemd_quote(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
     format!("\"{escaped}\"")
 }
 
@@ -502,21 +534,37 @@ fn run_install(addr: SocketAddr) -> Result<(), String> {
 fn run_uninstall() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("systemctl")
-            .args(["--user", "disable", "--now", "astrcode.service"])
-            .status();
         let unit_path = astrcode_infra::user_home_dir()
             .join(".config")
             .join("systemd")
             .join("user")
             .join("astrcode.service");
+        let disable = Command::new("systemctl")
+            .args(["--user", "disable", "--now", "astrcode.service"])
+            .output()
+            .map_err(|error| format!("failed to run systemctl --user disable: {error}"))?;
+        if !disable.status.success() {
+            return Err(format!(
+                "systemctl --user disable --now astrcode.service failed (exit {:?}): {}",
+                disable.status.code(),
+                String::from_utf8_lossy(&disable.stderr).trim()
+            ));
+        }
         if unit_path.exists() {
             std::fs::remove_file(&unit_path)
                 .map_err(|error| format!("failed to remove {}: {error}", unit_path.display()))?;
         }
-        let _ = Command::new("systemctl")
+        let reload = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
-            .status();
+            .output()
+            .map_err(|error| format!("failed to run systemctl --user daemon-reload: {error}"))?;
+        if !reload.status.success() {
+            return Err(format!(
+                "systemctl --user daemon-reload failed (exit {:?}): {}",
+                reload.status.code(),
+                String::from_utf8_lossy(&reload.stderr).trim()
+            ));
+        }
         println!("Uninstalled systemd user service: {}", unit_path.display());
         Ok(())
     }
@@ -530,10 +578,19 @@ fn run_uninstall() -> Result<(), String> {
         // SAFETY: `getuid` has no preconditions.
         let uid = unsafe { libc::getuid() };
         let domain = format!("gui/{uid}");
-        let _ = Command::new("launchctl")
+        let bootout = Command::new("launchctl")
             .args(["bootout", &domain])
             .arg(&plist_path)
-            .status();
+            .output()
+            .map_err(|error| format!("failed to run launchctl bootout: {error}"))?;
+        if !bootout.status.success() {
+            return Err(format!(
+                "launchctl bootout {domain} {} failed (exit {:?}): {}",
+                plist_path.display(),
+                bootout.status.code(),
+                String::from_utf8_lossy(&bootout.stderr).trim()
+            ));
+        }
         if plist_path.exists() {
             std::fs::remove_file(&plist_path)
                 .map_err(|error| format!("failed to remove {}: {error}", plist_path.display()))?;
@@ -544,7 +601,7 @@ fn run_uninstall() -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("reg")
+        let delete = Command::new("reg")
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -552,7 +609,15 @@ fn run_uninstall() -> Result<(), String> {
                 "AstrCodeDaemon",
                 "/f",
             ])
-            .status();
+            .output()
+            .map_err(|error| format!("failed to run reg delete: {error}"))?;
+        if !delete.status.success() {
+            return Err(format!(
+                "failed to remove Windows startup entry AstrCodeDaemon (exit {:?}): {}",
+                delete.status.code(),
+                String::from_utf8_lossy(&delete.stderr).trim()
+            ));
+        }
         println!("Removed Windows user startup background entry (AstrCodeDaemon)");
         Ok(())
     }
@@ -576,6 +641,10 @@ mod tests {
             unit.contains("ExecStart=\"/usr/local/bin/astrcode\" server --addr 127.0.0.1:3847")
         );
         assert!(unit.contains("WantedBy=default.target"));
+        assert_eq!(
+            systemd_quote(Path::new("/opt/100%local/astrcode")),
+            "\"/opt/100%%local/astrcode\""
+        );
 
         let plist = render_launchd_plist(Path::new("/Applications/AstrCode & Co/astrcode"), addr);
         assert!(plist.contains("<string>com.astrcode.daemon</string>"));

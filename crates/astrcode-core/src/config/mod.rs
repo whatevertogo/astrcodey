@@ -59,7 +59,8 @@ pub use raw::{
 };
 pub use resolve::{
     ModelLimitHints, ModelLimitSource, ResolveError, ResolvedModelLimits, merge_overlay,
-    profile_has_resolvable_api_key, resolve_llm_settings_for_profile_model, resolve_model_limits,
+    profile_has_resolvable_api_key, profile_has_resolvable_api_key_with_runtime,
+    resolve_llm_settings_for_profile_model, resolve_model_limits,
     resolve_profile_connection_api_key,
 };
 

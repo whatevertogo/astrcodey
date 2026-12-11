@@ -203,6 +203,20 @@ assert.equal(
 assert.equal(longRunModel.segments[0].id, 'process:t-long-0')
 assert.equal(longRunModel.processEntries.length, 50)
 
+// Multi-chunk run whose visible text lives in an earlier chunk must still
+// detect the inline fork action and avoid appending a duplicate forkRow.
+const multiChunkEmptyFinalItems = buildMessageListItems([
+  { kind: 'user', id: 'u-multi', text: 'run many tools' },
+  assistant('a-multi-early', 'summary from chunk 1', 'complete'),
+  ...Array.from({ length: 35 }, (_, index) => tool(`t-multi-${index}`, 'read')),
+  assistant('a-multi-final', '', 'complete', { storageSeq: 123 }),
+])
+assert.equal(
+  multiChunkEmptyFinalItems.some((item) => item.type === 'forkRow'),
+  false,
+  'a multi-chunk completed run with inline fork actions must not append a duplicate forkRow'
+)
+
 const latestPageBlocks = Array.from({ length: 40 }, (_, index) =>
   tool(`latest-page-${index}`, 'read')
 )
@@ -254,19 +268,36 @@ assert.equal(
   'visible'
 )
 
-const streamingChunks = [
+const streamingUnclosedThinking = assistant(
+  'a-stream',
   '<think-block>plan',
+  'streaming'
+)
+const unclosedModel = buildAssistantRunModel([streamingUnclosedThinking])
+assert.equal(unclosedModel.status, 'streaming')
+assert.equal(
+  unclosedModel.finalReplyBlock,
+  null,
+  'an unclosed think-block must not emit visible content while streaming'
+)
+assert.equal(assistantVisibleText(streamingUnclosedThinking), '')
+assert.equal(unclosedModel.processEntries[0]?.type, 'thinking')
+assert.equal(unclosedModel.processEntries[0]?.entry.text, 'plan')
+
+const streamingVisibleChunks = [
   '<think-block>plan</think-block>hello',
   '<think-block>plan</think-block>hello world',
 ]
-for (const chunk of streamingChunks) {
+for (const chunk of streamingVisibleChunks) {
   const streamingBlock = assistant('a-stream', chunk, 'streaming')
   const model = buildAssistantRunModel([streamingBlock])
   assert.equal(model.status, 'streaming')
   assert.equal(model.finalReplyBlock?.id, 'a-stream')
 }
 assert.equal(
-  assistantVisibleText(assistant('a-stream', streamingChunks[2], 'streaming')),
+  assistantVisibleText(
+    assistant('a-stream', streamingVisibleChunks[1], 'streaming')
+  ),
   'hello world'
 )
 

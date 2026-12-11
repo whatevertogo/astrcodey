@@ -22,7 +22,6 @@ fn asset_response(content_type: &'static str, bytes: &'static [u8]) -> Response<
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }

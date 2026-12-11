@@ -185,7 +185,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         CommandAvailabilityDto,
         ExtensionSourceDto,
         ExtensionStageStatusDto,
-        MessageRoleDto,
         ExtensionHttpMethodDto,
         ProviderWireFormatDto,
         ProviderAuthSchemeDto,
@@ -233,7 +232,6 @@ fn write_wire_values(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         "EXTENSION_STAGE_STATUSES",
         ExtensionStageStatusDto::ALL,
     )?;
-    push_wire_values(&mut output, "MESSAGE_ROLES", MessageRoleDto::ALL)?;
     push_wire_values(
         &mut output,
         "EXTENSION_HTTP_METHODS",
@@ -346,14 +344,59 @@ fn check_generated_files(staging: &Path, committed: &Path) -> Result<(), io::Err
 }
 
 fn replace_generated_files(staging: &Path, committed: &Path) -> Result<(), io::Error> {
-    if committed.exists() {
-        fs::remove_dir_all(committed)?;
-    }
     let parent = committed
         .parent()
         .ok_or_else(|| io::Error::other("generated directory has no parent"))?;
+    let dir_name = committed
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("generated directory has invalid UTF-8 name"))?;
     fs::create_dir_all(parent)?;
-    fs::rename(staging, committed)
+
+    let pid = std::process::id();
+    let temp_dir = parent.join(format!(".{dir_name}.tmp.{pid}"));
+    let backup_dir = parent.join(format!(".{dir_name}.bak.{pid}"));
+
+    // Stage into a sibling directory on the same filesystem so the final swap stays atomic
+    // and never suffers cross-device rename failures after deleting committed files.
+    recreate_dir(&temp_dir)?;
+    let staged_files = directory_files(staging)?;
+    for (relative_name, bytes) in staged_files {
+        let dest = temp_dir.join(relative_name);
+        if let Some(dest_parent) = dest.parent() {
+            fs::create_dir_all(dest_parent)?;
+        }
+        if let Err(err) = fs::write(&dest, bytes) {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(err);
+        }
+    }
+
+    if backup_dir.exists() {
+        fs::remove_dir_all(&backup_dir)?;
+    }
+
+    let had_committed = committed.exists();
+    if had_committed && let Err(err) = fs::rename(committed, &backup_dir) {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&temp_dir, committed) {
+        if had_committed && backup_dir.exists() {
+            let _ = fs::rename(&backup_dir, committed);
+        }
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(err);
+    }
+
+    if had_committed && backup_dir.exists() {
+        fs::remove_dir_all(&backup_dir)?;
+    }
+    if staging.exists() {
+        let _ = fs::remove_dir_all(staging);
+    }
+    Ok(())
 }
 
 fn directory_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>, io::Error> {

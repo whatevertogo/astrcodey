@@ -73,6 +73,27 @@ export async function consumeSseStream(
     eventType = 'message'
   }
 
+  const stripSingleLeadingSpace = (value: string): string =>
+    value.startsWith(' ') ? value.slice(1) : value
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (line === '') {
+      flushEvent()
+      return
+    }
+    if (line.startsWith(':')) return
+    if (line.startsWith('id:')) return
+    if (line.startsWith('event:')) {
+      const nextType = stripSingleLeadingSpace(line.slice(6))
+      eventType = nextType || 'message'
+      return
+    }
+    if (line.startsWith('data:')) {
+      dataLines.push(stripSingleLeadingSpace(line.slice(5)))
+    }
+  }
+
   try {
     while (!signal.aborted) {
       let chunk: ReadableStreamReadResult<Uint8Array>
@@ -93,29 +114,14 @@ export async function consumeSseStream(
       buffer = lines.pop() ?? ''
 
       for (const line of lines) {
-        if (line === '') {
-          flushEvent()
-          continue
-        }
-        if (line.startsWith(':')) continue
-        if (line.startsWith('id:')) {
-          continue
-        }
-        if (line.startsWith('event:')) {
-          const nextType = line.slice(6).trimStart()
-          eventType = nextType || 'message'
-          continue
-        }
-        if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart())
-        }
+        processLine(line)
       }
     }
 
     buffer += decoder.decode()
     if (buffer) {
       for (const line of buffer.split(/\r?\n/)) {
-        if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+        processLine(line)
       }
     }
     flushEvent()

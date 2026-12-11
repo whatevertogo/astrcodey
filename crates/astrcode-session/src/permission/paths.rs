@@ -9,7 +9,15 @@ use astrcode_core::{
 use globset::GlobSet;
 
 /// 常见工具参数字段名（当工具未在 `ToolPlan` 声明 `ResourceAccess::File` 时的兜底）。
-const PATH_KEYS: &[&str] = &["path", "file", "filePath", "target", "directory", "dir"];
+const PATH_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "filePath",
+    "target",
+    "directory",
+    "dir",
+    "cwd",
+];
 
 /// 合并 `ToolPlan` 声明的 `ResourceAccess::File` 与参数 JSON 中的路径字段，去重返回。
 pub(super) fn extract_permission_paths(
@@ -66,22 +74,28 @@ fn push_path_value(value: &serde_json::Value, out: &mut Vec<PathBuf>) {
 
 /// 将路径做词法归一化并尽量转为相对 `working_dir` 的 `/` 分隔字符串，供 glob 与规则键使用。
 pub(super) fn path_for_matching(path: &Path, working_dir: &Path) -> String {
-    let normalized_root = normalize_lexical_path(working_dir);
     let normalized_resolved = normalize_lexical_path(&resolve_path(working_dir, path));
+    relative_match_key(&normalized_resolved, working_dir)
+}
+
+fn relative_match_key(normalized_resolved: &Path, working_dir: &Path) -> String {
+    let normalized_root = normalize_lexical_path(working_dir);
     let matched = normalized_resolved
         .strip_prefix(&normalized_root)
-        .unwrap_or(&normalized_resolved);
+        .unwrap_or(normalized_resolved);
     let rendered = matched.to_string_lossy().replace('\\', "/");
     rendered.trim_start_matches("./").to_string()
 }
 
 /// 路径命中 glob：同时检查归一化后的相对路径与完整路径。
 pub(super) fn path_matches_glob(path: &Path, working_dir: &Path, globset: &GlobSet) -> bool {
-    let rel = path_for_matching(path, working_dir);
-    let full = normalize_lexical_path(&resolve_path(working_dir, path))
-        .to_string_lossy()
-        .replace('\\', "/");
-    globset.is_match(&rel) || globset.is_match(&full)
+    let normalized_resolved = normalize_lexical_path(&resolve_path(working_dir, path));
+    let rel = relative_match_key(&normalized_resolved, working_dir);
+    if globset.is_match(&rel) {
+        return true;
+    }
+    let full = normalized_resolved.to_string_lossy().replace('\\', "/");
+    globset.is_match(&full)
 }
 
 #[cfg(test)]
@@ -95,12 +109,16 @@ mod tests {
     #[test]
     fn extracts_plan_and_argument_paths_and_normalizes_for_matching() {
         let paths = extract_permission_paths(
-            &serde_json::json!({"path": "src/main.rs"}),
+            &serde_json::json!({"path": "src/main.rs", "cwd": "secrets"}),
             &[ResourceAccess::write_file(".env")],
         );
         assert_eq!(
             paths,
-            vec![PathBuf::from(".env"), PathBuf::from("src/main.rs")]
+            vec![
+                PathBuf::from(".env"),
+                PathBuf::from("secrets"),
+                PathBuf::from("src/main.rs"),
+            ]
         );
         assert_eq!(
             path_for_matching(Path::new("./src/../.env"), Path::new("/project")),

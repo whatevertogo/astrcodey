@@ -24,6 +24,23 @@ function toneClass(tone?: RenderTone): string {
   }
 }
 
+function progressBarToneClass(tone?: RenderTone): string {
+  switch (tone) {
+    case 'muted':
+      return 'bg-text-muted/60'
+    case 'accent':
+      return 'bg-accent-strong'
+    case 'success':
+      return 'bg-success'
+    case 'warning':
+      return 'bg-warning'
+    case 'error':
+      return 'bg-danger'
+    default:
+      return 'bg-accent-strong'
+  }
+}
+
 // ── Recursive RenderSpec viewer ───────────────────────────────────────────
 
 interface RenderSpecViewerProps {
@@ -109,22 +126,41 @@ function RenderSpecViewerInner({ spec, className }: RenderSpecViewerProps) {
       )
 
     case 'progress': {
-      const pct = spec.value != null ? Math.round(spec.value * 100) : undefined
+      const clampedValue =
+        spec.value != null && Number.isFinite(spec.value)
+          ? Math.min(1, Math.max(0, spec.value))
+          : undefined
+      const pct =
+        clampedValue != null ? Math.round(clampedValue * 100) : undefined
       return (
         <div className={cn('min-w-0 space-y-1 text-[13px]', className)}>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="min-w-0 wrap-break-word">{spec.label}</span>
+            <span
+              className={cn('min-w-0 wrap-break-word', toneClass(spec.tone))}
+            >
+              {spec.label}
+            </span>
             {spec.status && (
-              <span className="shrink-0 text-text-muted">{spec.status}</span>
+              <span
+                className={cn(
+                  'shrink-0',
+                  toneClass(spec.tone) || 'text-text-muted'
+                )}
+              >
+                {spec.status}
+              </span>
             )}
             {pct != null && (
               <span className="shrink-0 text-text-muted">{pct}%</span>
             )}
           </div>
-          {spec.value != null && (
+          {pct != null && (
             <div className="h-1.5 overflow-hidden rounded-full bg-surface-muted">
               <div
-                className="h-full rounded-full bg-accent-strong transition-[width] duration-300"
+                className={cn(
+                  'h-full rounded-full transition-[width] duration-300',
+                  progressBarToneClass(spec.tone)
+                )}
                 style={{ width: `${pct}%` }}
               />
             </div>

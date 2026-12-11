@@ -18,6 +18,7 @@ export interface ThinkingExtractionState extends ThinkingExtraction {
   pendingThinking: string
   thinkingRaw: string
   openTagText: string
+  closedThinkingBlocks: string[]
   thinkingSet: Set<string>
 }
 
@@ -27,6 +28,7 @@ function emptyThinkingState(): ThinkingExtractionState {
     visibleText: '',
     visibleRaw: '',
     thinkingBlocks: [],
+    closedThinkingBlocks: [],
     mode: 'visible',
     pendingVisible: '',
     pendingThinking: '',
@@ -42,6 +44,7 @@ function cloneThinkingState(
   return {
     ...state,
     thinkingBlocks: [...state.thinkingBlocks],
+    closedThinkingBlocks: [...state.closedThinkingBlocks],
     thinkingSet: new Set(state.thinkingSet),
   }
 }
@@ -76,7 +79,7 @@ function pushThinkingBlock(
   const normalized = content.trim()
   if (!normalized || state.thinkingSet.has(normalized)) return
   state.thinkingSet.add(normalized)
-  state.thinkingBlocks.push(normalized)
+  state.closedThinkingBlocks.push(normalized)
 }
 
 function appendVisibleChar(state: ThinkingExtractionState, char: string): void {
@@ -124,6 +127,7 @@ function appendThinkingText(
       state.pendingVisible = ''
       state.sourceText += text
       state.visibleText = currentVisibleText(state)
+      state.thinkingBlocks = currentThinkingBlocks(state)
       return state
     }
     if (ltIndex > 0) {
@@ -142,20 +146,40 @@ function appendThinkingText(
   }
   state.sourceText += text
   state.visibleText = currentVisibleText(state)
+  state.thinkingBlocks = currentThinkingBlocks(state)
   return state
 }
 
-function currentVisibleText(state: ThinkingExtractionState): string {
-  if (state.mode === 'thinking') {
-    return (
-      state.visibleRaw +
-      state.pendingVisible +
-      state.openTagText +
-      state.thinkingRaw +
-      state.pendingThinking
-    ).trim()
+function stripTrailingPartialTag(pending: string, tag: string): string {
+  if (pending.length < 2) return pending
+  const lower = pending.toLowerCase()
+  const maxLen = Math.min(lower.length, tag.length - 1)
+  for (let len = maxLen; len >= 2; len -= 1) {
+    if (tag.startsWith(lower.slice(lower.length - len))) {
+      return pending.slice(0, pending.length - len)
+    }
   }
-  return (state.visibleRaw + state.pendingVisible).trim()
+  return pending
+}
+
+function currentVisibleText(state: ThinkingExtractionState): string {
+  const pending =
+    state.mode === 'visible'
+      ? stripTrailingPartialTag(state.pendingVisible, OPEN_TAG)
+      : state.pendingVisible
+  return (state.visibleRaw + pending).trim()
+}
+
+function currentThinkingBlocks(state: ThinkingExtractionState): string[] {
+  if (state.mode !== 'thinking') return state.closedThinkingBlocks
+  const active = (
+    state.thinkingRaw +
+    stripTrailingPartialTag(state.pendingThinking, CLOSE_TAG)
+  ).trim()
+  if (!active || state.thinkingSet.has(active)) {
+    return state.closedThinkingBlocks
+  }
+  return [...state.closedThinkingBlocks, active]
 }
 
 export function updateThinkingExtractionState(

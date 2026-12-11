@@ -321,7 +321,10 @@ pub struct LifecycleHookInput {
     pub turn_step_count: Option<u32>,
 }
 
+const MAX_COMPOSITE_EFFECT_DEPTH: usize = 16;
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AskEffectData {
     prompt: String,
     #[serde(default)]
@@ -607,55 +610,70 @@ impl TryFrom<&HandlerResult> for ProviderRequestEffect {
     type Error = ExtensionError;
 
     fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
-        match result.effect {
-            HandlerEffect::Ok => Ok(Self::Allow),
-            HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_block(result)?,
-            }),
-            HandlerEffect::ReplaceMessages => Ok(Self::ReplaceMessages {
-                messages: decode_single_field!(result, "messages", messages: Vec<LlmMessage>)?,
-            }),
-            HandlerEffect::AppendMessages => Ok(Self::AppendMessages {
-                messages: decode_single_field!(result, "messages", messages: Vec<LlmMessage>)?,
-            }),
-            HandlerEffect::OverrideModel => {
-                let data: OverrideModelData = decode_effect_data(result, "override_model payload")?;
-                Ok(Self::OverrideModel {
-                    profile_name: data.profile_name,
-                    model_id: data.model_id,
-                })
-            },
-            HandlerEffect::ReplaceTools => Ok(Self::ReplaceTools {
-                tools: decode_single_field!(
-                    strict,
-                    result,
-                    "replace_tools payload",
-                    tools: Vec<ToolDefinition>
-                )?,
-            }),
-            HandlerEffect::OverrideMaxOutputTokens => Ok(Self::OverrideMaxOutputTokens {
+        decode_provider_request_effect(result, 0)
+    }
+}
+
+fn decode_provider_request_effect(
+    result: &HandlerResult,
+    depth: usize,
+) -> Result<ProviderRequestEffect, ExtensionError> {
+    match result.effect {
+        HandlerEffect::Ok => Ok(ProviderRequestEffect::Allow),
+        HandlerEffect::Block => Ok(ProviderRequestEffect::Block {
+            reason: decode_block(result)?,
+        }),
+        HandlerEffect::ReplaceMessages => Ok(ProviderRequestEffect::ReplaceMessages {
+            messages: decode_single_field!(result, "messages", messages: Vec<LlmMessage>)?,
+        }),
+        HandlerEffect::AppendMessages => Ok(ProviderRequestEffect::AppendMessages {
+            messages: decode_single_field!(result, "messages", messages: Vec<LlmMessage>)?,
+        }),
+        HandlerEffect::OverrideModel => {
+            let data: OverrideModelData = decode_effect_data(result, "override_model payload")?;
+            Ok(ProviderRequestEffect::OverrideModel {
+                profile_name: data.profile_name,
+                model_id: data.model_id,
+            })
+        },
+        HandlerEffect::ReplaceTools => Ok(ProviderRequestEffect::ReplaceTools {
+            tools: decode_single_field!(
+                strict,
+                result,
+                "replace_tools payload",
+                tools: Vec<ToolDefinition>
+            )?,
+        }),
+        HandlerEffect::OverrideMaxOutputTokens => {
+            Ok(ProviderRequestEffect::OverrideMaxOutputTokens {
                 max_output_tokens: decode_single_field!(
                     strict,
                     result,
                     "override_max_output_tokens payload",
                     max_output_tokens: usize
                 )?,
-            }),
-            HandlerEffect::Composite => {
-                let raw_effects = decode_single_field!(
-                    strict,
-                    result,
-                    "composite payload",
-                    effects: Vec<HandlerResult>
-                )?;
-                let effects = raw_effects
-                    .iter()
-                    .map(ProviderRequestEffect::try_from)
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Self::Composite(effects))
-            },
-            effect => Err(unexpected_effect("before_provider_request", effect)),
-        }
+            })
+        },
+        HandlerEffect::Composite => {
+            if depth >= MAX_COMPOSITE_EFFECT_DEPTH {
+                return Err(ExtensionError::Internal(format!(
+                    "composite provider_request effect exceeded maximum nesting depth \
+                     ({MAX_COMPOSITE_EFFECT_DEPTH})"
+                )));
+            }
+            let raw_effects = decode_single_field!(
+                strict,
+                result,
+                "composite payload",
+                effects: Vec<HandlerResult>
+            )?;
+            let effects = raw_effects
+                .iter()
+                .map(|item| decode_provider_request_effect(item, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ProviderRequestEffect::Composite(effects))
+        },
+        effect => Err(unexpected_effect("before_provider_request", effect)),
     }
 }
 
@@ -1175,5 +1193,26 @@ mod tests {
                 ..
             }) if model_id == "fallback"
         ));
+    }
+
+    #[test]
+    fn composite_provider_effect_caps_recursion_depth_and_ask_rejects_unknown_fields() {
+        let mut nested = HandlerResult::ok();
+        for _ in 0..MAX_COMPOSITE_EFFECT_DEPTH {
+            nested =
+                HandlerResult::effect(HandlerEffect::Composite, json!({ "effects": [nested] }));
+        }
+        assert!(ProviderRequestEffect::try_from(&nested).is_ok());
+
+        let too_deep =
+            HandlerResult::effect(HandlerEffect::Composite, json!({ "effects": [nested] }));
+        let err = ProviderRequestEffect::try_from(&too_deep).unwrap_err();
+        assert!(err.to_string().contains("maximum nesting depth"));
+
+        let ask_with_extra = HandlerResult::effect(
+            HandlerEffect::Ask,
+            json!({ "prompt": "confirm?", "rule_key": "k", "extra": true }),
+        );
+        assert!(PreToolUseResult::try_from(&ask_with_extra).is_err());
     }
 }

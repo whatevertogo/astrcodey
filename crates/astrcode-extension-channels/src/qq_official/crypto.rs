@@ -7,6 +7,41 @@ use super::protocol::QqOfficialError;
 
 const ED25519_SEED_LEN: usize = 32;
 const ED25519_SIGNATURE_LEN: usize = 64;
+const MAX_VALIDATION_TOKEN_LEN: usize = 128;
+const MAX_EVENT_TS_LEN: usize = 16;
+pub(crate) const WEBHOOK_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
+
+/// Strict charset check for QQ Official `op=13` `plain_token` challenges.
+///
+/// Rejecting JSON syntax characters (`{`, `}`, `"`, `:`, whitespace, etc.) prevents unauthenticated
+/// callers from turning `op=13` into an Ed25519 signing oracle for forged `op=0` webhook payloads.
+pub(crate) fn is_valid_validation_token(plain_token: &str) -> bool {
+    !plain_token.is_empty()
+        && plain_token.len() <= MAX_VALIDATION_TOKEN_LEN
+        && plain_token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+        })
+}
+
+/// Validate that a webhook timestamp header or `event_ts` is a bounded ASCII decimal integer.
+pub(crate) fn parse_webhook_timestamp(timestamp: &str) -> Option<u64> {
+    if timestamp.is_empty()
+        || timestamp.len() > MAX_EVENT_TS_LEN
+        || !timestamp.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    timestamp.parse::<u64>().ok()
+}
+
+/// Check that a webhook Unix-seconds timestamp falls within `tolerance_secs` of `now_secs`.
+pub(crate) fn is_fresh_webhook_timestamp(
+    timestamp: &str,
+    now_secs: u64,
+    tolerance_secs: u64,
+) -> bool {
+    parse_webhook_timestamp(timestamp).is_some_and(|ts| now_secs.abs_diff(ts) <= tolerance_secs)
+}
 
 pub(crate) fn build_ed25519_seed(secret: &str) -> Result<[u8; ED25519_SEED_LEN], QqOfficialError> {
     let bytes = secret.as_bytes();
@@ -27,12 +62,39 @@ pub(crate) fn sign_validation_challenge(
     event_ts: &str,
     plain_token: &str,
 ) -> Result<String, QqOfficialError> {
+    if parse_webhook_timestamp(event_ts).is_none() {
+        return Err(QqOfficialError::Crypto(
+            "invalid validation event_ts: expected numeric unix timestamp".to_owned(),
+        ));
+    }
+    if !is_valid_validation_token(plain_token) {
+        return Err(QqOfficialError::Crypto(
+            "invalid validation plain_token charset or length".to_owned(),
+        ));
+    }
+    sign_ed25519_payload(secret, event_ts, plain_token.as_bytes())
+}
+
+#[cfg(test)]
+pub(crate) fn sign_webhook_payload_for_test(
+    secret: &str,
+    timestamp: &str,
+    body: &[u8],
+) -> Result<String, QqOfficialError> {
+    sign_ed25519_payload(secret, timestamp, body)
+}
+
+fn sign_ed25519_payload(
+    secret: &str,
+    timestamp: &str,
+    body: &[u8],
+) -> Result<String, QqOfficialError> {
     let seed = build_ed25519_seed(secret)?;
     let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed)
         .map_err(|_| QqOfficialError::Crypto("invalid ed25519 signing seed".to_owned()))?;
-    let mut message = Vec::with_capacity(event_ts.len() + plain_token.len());
-    message.extend_from_slice(event_ts.as_bytes());
-    message.extend_from_slice(plain_token.as_bytes());
+    let mut message = Vec::with_capacity(timestamp.len() + body.len());
+    message.extend_from_slice(timestamp.as_bytes());
+    message.extend_from_slice(body);
     Ok(encode_lower_hex(key_pair.sign(&message).as_ref()))
 }
 
@@ -93,7 +155,9 @@ mod tests {
     use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 
     use super::{
-        build_ed25519_seed, hex_decode_exact, sign_validation_challenge, verify_webhook_signature,
+        WEBHOOK_TIMESTAMP_TOLERANCE_SECS, build_ed25519_seed, hex_decode_exact,
+        is_fresh_webhook_timestamp, is_valid_validation_token, sign_validation_challenge,
+        sign_webhook_payload_for_test, verify_webhook_signature,
     };
 
     #[test]
@@ -118,8 +182,7 @@ mod tests {
 
         let ts = "1700000100";
         let body = br#"{"op":0,"t":"C2C_MESSAGE_CREATE","d":{}}"#;
-        let body_sig =
-            sign_validation_challenge(short, ts, std::str::from_utf8(body).unwrap()).unwrap();
+        let body_sig = sign_webhook_payload_for_test(short, ts, body).unwrap();
         assert!(verify_webhook_signature(
             short,
             Some(ts),
@@ -153,6 +216,54 @@ mod tests {
             Some(ts),
             Some(&malleable_hex),
             body
+        ));
+    }
+
+    #[test]
+    fn qq_official_validation_rejects_oracle_payloads_and_checks_timestamp_freshness() {
+        let secret = "oracle-guard-secret";
+        // Forged op=0 JSON payload must never be signed by validation challenge.
+        assert!(
+            sign_validation_challenge(secret, "1700000000", r#"{"op":0,"t":"C2C_MESSAGE_CREATE"}"#)
+                .is_err()
+        );
+        // Empty, oversized, or whitespace tokens are rejected.
+        assert!(!is_valid_validation_token(""));
+        assert!(!is_valid_validation_token(&"a".repeat(129)));
+        assert!(!is_valid_validation_token("tok 123"));
+        assert!(is_valid_validation_token("ArqIhQ2g_123-abc+/="));
+        // Non-numeric or empty event_ts is rejected.
+        assert!(sign_validation_challenge(secret, "", "tok-1").is_err());
+        assert!(sign_validation_challenge(secret, "1700000000abc", "tok-1").is_err());
+        assert!(sign_validation_challenge(secret, "-1700000000", "tok-1").is_err());
+        assert!(sign_validation_challenge(secret, "12345678901234567", "tok-1").is_err());
+
+        // Timestamp freshness window.
+        let now = 1_750_000_000u64;
+        assert!(is_fresh_webhook_timestamp(
+            "1750000000",
+            now,
+            WEBHOOK_TIMESTAMP_TOLERANCE_SECS
+        ));
+        assert!(is_fresh_webhook_timestamp(
+            "1749999700",
+            now,
+            WEBHOOK_TIMESTAMP_TOLERANCE_SECS
+        ));
+        assert!(!is_fresh_webhook_timestamp(
+            "1749999699",
+            now,
+            WEBHOOK_TIMESTAMP_TOLERANCE_SECS
+        ));
+        assert!(!is_fresh_webhook_timestamp(
+            "1750000301",
+            now,
+            WEBHOOK_TIMESTAMP_TOLERANCE_SECS
+        ));
+        assert!(!is_fresh_webhook_timestamp(
+            "not-a-timestamp",
+            now,
+            WEBHOOK_TIMESTAMP_TOLERANCE_SECS
         ));
     }
 }

@@ -159,6 +159,12 @@
       var cfg = await astrcode.config.get();
       state.config = cfg;
       state.form = formFromConfig(cfg);
+      if (cfg && cfg.configError) {
+        state.feedback = {
+          kind: 'error',
+          message: '当前配置存在错误：' + cfg.configError,
+        };
+      }
     } catch (err) {
       state.feedback = {
         kind: 'error',
@@ -219,7 +225,10 @@
       var cfg = await astrcode.config.reload();
       state.config = cfg;
       state.form = formFromConfig(cfg);
-      state.feedback = { kind: 'success', message: '已从磁盘重载配置' };
+      state.feedback =
+        cfg && cfg.configError
+          ? { kind: 'error', message: '已重载配置，但存在错误：' + cfg.configError }
+          : { kind: 'success', message: '已从磁盘重载配置' };
     } catch (err) {
       state.feedback = {
         kind: 'error',

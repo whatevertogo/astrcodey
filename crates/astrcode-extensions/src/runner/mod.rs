@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, RwLock as StdRwLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -162,7 +162,7 @@ struct RuntimeRegistry {
 struct HostBindings {
     runtime_change_publisher: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// 会话原子操作能力（在 bind_session_ops() 调用前为 None）。
-    session_ops: Arc<StdRwLock<Option<Arc<dyn SessionOperations>>>>,
+    session_ops: Arc<parking_lot::RwLock<Option<Arc<dyn SessionOperations>>>>,
     /// 扩展 `start()` 阶段取得的进程级事件通道。
     startup_event_tx: Option<EventSender>,
     /// 进程内 SDK host 与磁盘扩展共同使用的能力路由。
@@ -202,7 +202,7 @@ impl ExtensionRunnerBuilder {
             },
             bindings: parking_lot::RwLock::new(HostBindings {
                 runtime_change_publisher: None,
-                session_ops: Arc::new(StdRwLock::new(None)),
+                session_ops: Arc::new(parking_lot::RwLock::new(None)),
                 startup_event_tx: None,
                 host_router,
             }),
@@ -372,6 +372,17 @@ pub(crate) enum SourceGenerationEntry {
     },
 }
 
+struct CandidateStartRequest<'a> {
+    extension: Arc<dyn Extension>,
+    manifest: ResolvedExtensionManifest,
+    origin: ExtensionOrigin,
+    config: serde_json::Value,
+    operation_gate: Arc<AsyncMutex<()>>,
+    operation_guard: OwnedMutexGuard<()>,
+    startup_working_dir: Option<&'a str>,
+    validate_config: bool,
+}
+
 struct PreparedSourceExtension {
     hosted: HostedExtension,
     operation_guard: OwnedMutexGuard<()>,
@@ -487,14 +498,38 @@ impl PreparedExtensionGeneration {
         let generation = index.generation;
         runner.registry.publication.lock().pending_generation = Some(generation);
         for hosted in &next {
-            hosted.public_http_dispatcher.bind(&index);
             hosted.supervisor.mark_ready(generation);
         }
         *active = next;
         for blocked in &mut self.blocked {
             blocked.generation = generation;
         }
-        *runner.registry.blocked.write() = std::mem::take(&mut self.blocked);
+        let next_blocked_ids = self
+            .blocked
+            .iter()
+            .map(|declaration| declaration.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let previous_blocked = std::mem::replace(
+            &mut *runner.registry.blocked.write(),
+            std::mem::take(&mut self.blocked),
+        );
+        {
+            let mut diagnostics = runner.diagnostics.write();
+            for stale_id in previous
+                .iter()
+                .map(|hosted| hosted.manifest.id())
+                .chain(previous_blocked.iter().map(|entry| entry.id.as_str()))
+            {
+                if !desired_ids.contains(stale_id)
+                    && !next_blocked_ids.contains(stale_id)
+                    && diagnostics
+                        .get(stale_id)
+                        .is_some_and(|entry| entry.load.status != ExtensionStageStatus::Failed)
+                {
+                    diagnostics.remove(stale_id);
+                }
+            }
+        }
         publish(generation);
         for hosted in active.iter() {
             hosted.generation_gate.activate();
@@ -503,6 +538,7 @@ impl PreparedExtensionGeneration {
         // callable.
         let previous_index = runner.registry.index.swap(Arc::clone(&index));
         for hosted in active.iter() {
+            hosted.public_http_dispatcher.bind(&index);
             hosted.service_dispatcher.bind(&index);
         }
         drop(previous_index);
@@ -555,22 +591,29 @@ impl PreparedExtensionGeneration {
 
 impl Drop for PreparedExtensionGeneration {
     fn drop(&mut self) {
-        let entries = std::mem::take(&mut self.entries);
-        for entry in entries {
-            let PreparedSourceEntry::Start(prepared) = entry else {
-                continue;
-            };
+        let prepared = std::mem::take(&mut self.entries)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                PreparedSourceEntry::Retain(_) => None,
+                PreparedSourceEntry::Start(prepared) => Some(*prepared),
+            })
+            .collect::<Vec<_>>();
+        for (prepared, dependent_gates) in prepare_rollback_order(prepared) {
             let PreparedSourceExtension {
                 hosted,
                 operation_guard,
-            } = *prepared;
-            self.runner.retirements.retire(
-                hosted,
-                StopReason::StartupFailed,
-                self.runner.operation_timeout,
-                operation_guard,
-                self.runner.host_router(),
-            );
+            } = prepared;
+            self.runner
+                .retirements
+                .retire_detached_after(retirement::DetachedRetirementRequest {
+                    hosted,
+                    reason: StopReason::StartupFailed,
+                    operation_timeout: self.runner.operation_timeout,
+                    operation_guard,
+                    cleanup_host_resources: self.runner.host_router(),
+                    dependent_gates,
+                    drain_supervisor: false,
+                });
         }
     }
 }
@@ -662,16 +705,16 @@ impl ExtensionRunner {
             hosted,
             operation_guard,
         } = match self
-            .start_candidate(
-                ext,
-                resolved_manifest,
-                ExtensionOrigin::Direct,
-                serde_json::Value::Null,
+            .start_candidate(CandidateStartRequest {
+                extension: ext,
+                manifest: resolved_manifest,
+                origin: ExtensionOrigin::Direct,
+                config: serde_json::Value::Null,
                 operation_gate,
                 operation_guard,
                 startup_working_dir,
-                true,
-            )
+                validate_config: true,
+            })
             .await
         {
             Ok(prepared) => prepared,
@@ -783,9 +826,14 @@ impl ExtensionRunner {
             let supervisor = lifecycle_handles
                 .as_ref()
                 .map(|(_, supervisor)| supervisor.clone());
-            if let Some(supervisor) = &supervisor {
-                supervisor.begin_draining().await?;
-            }
+            let drain_result = match &supervisor {
+                Some(supervisor) => Some(
+                    supervisor
+                        .begin_draining_within(self.operation_timeout.saturating_mul(2))
+                        .await,
+                ),
+                None => None,
+            };
             let lifecycle = self.coordination.registry.lock().await;
             let handles_are_current = self
                 .registry
@@ -802,6 +850,9 @@ impl ExtensionRunner {
                 })
                 .unwrap_or(lifecycle_handles.is_none());
             if handles_are_current {
+                if let Some(Err(error)) = drain_result {
+                    return Err(error);
+                }
                 break (operation_guard, supervisor, lifecycle);
             }
         };
@@ -886,7 +937,11 @@ impl ExtensionRunner {
         {
             let _lifecycle = self.coordination.registry.lock().await;
         }
-        errors.extend(self.retirements.drain().await);
+        let drain_timeout = self
+            .operation_timeout
+            .saturating_mul(3)
+            .max(Duration::from_secs(1));
+        errors.extend(self.retirements.drain(drain_timeout).await);
         let mut observers = std::mem::take(&mut *self.failure_observers.lock());
         observers.abort_all();
         while let Some(result) = observers.join_next().await {
@@ -902,9 +957,7 @@ impl ExtensionRunner {
             bindings.startup_event_tx = None;
             Arc::clone(&bindings.session_ops)
         };
-        *session_ops
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = None;
+        *session_ops.write() = None;
         errors
     }
 
@@ -1235,18 +1288,20 @@ impl ExtensionRunner {
         Ok(prepared_generation)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_candidate(
         &self,
-        extension: Arc<dyn Extension>,
-        manifest: ResolvedExtensionManifest,
-        origin: ExtensionOrigin,
-        config: serde_json::Value,
-        operation_gate: Arc<AsyncMutex<()>>,
-        operation_guard: OwnedMutexGuard<()>,
-        startup_working_dir: Option<&str>,
-        validate_config: bool,
+        request: CandidateStartRequest<'_>,
     ) -> Result<PreparedSourceExtension, Box<(ExtensionError, Option<RetirementTicket>)>> {
+        let CandidateStartRequest {
+            extension,
+            manifest,
+            origin,
+            config,
+            operation_gate,
+            operation_guard,
+            startup_working_dir,
+            validate_config,
+        } = request;
         let extension_id = manifest.id().to_owned();
         let capabilities = manifest.capabilities().to_vec();
         let tasks = suspended_extension_tasks(extension_id.clone());
@@ -1384,16 +1439,16 @@ impl ExtensionRunner {
         let operation_gate = Arc::new(AsyncMutex::new(()));
         let operation_guard = Arc::clone(&operation_gate).lock_owned().await;
         let prepared = match self
-            .start_candidate(
+            .start_candidate(CandidateStartRequest {
                 extension,
                 manifest,
-                ExtensionOrigin::Source { key, fingerprint },
+                origin: ExtensionOrigin::Source { key, fingerprint },
                 config,
                 operation_gate,
                 operation_guard,
                 startup_working_dir,
-                false,
-            )
+                validate_config: false,
+            })
             .await
         {
             Ok(prepared) => prepared,
@@ -1423,15 +1478,16 @@ impl ExtensionRunner {
     }
 
     async fn abort_prepared_source_extensions(&self, prepared: Vec<PreparedSourceExtension>) {
-        let retirements = prepared
+        let retirements = prepare_rollback_order(prepared)
             .into_iter()
-            .map(|prepared| {
-                self.retirements.retire(
+            .map(|(prepared, dependent_gates)| {
+                self.retirements.retire_after(
                     prepared.hosted,
                     StopReason::StartupFailed,
                     self.operation_timeout,
                     prepared.operation_guard,
                     self.host_router(),
+                    dependent_gates,
                 )
             })
             .collect::<Vec<_>>();
@@ -1464,12 +1520,12 @@ impl ExtensionRunner {
         let index = Arc::new(build_handler_index(extensions, generation));
         log_handler_dispatch_order(&index);
         for hosted in extensions {
-            hosted.public_http_dispatcher.bind(&index);
             hosted.supervisor.mark_ready(generation);
         }
         before_stable(generation);
         let previous_index = self.registry.index.swap(Arc::clone(&index));
         for hosted in extensions {
+            hosted.public_http_dispatcher.bind(&index);
             hosted.service_dispatcher.bind(&index);
         }
         drop(previous_index);
@@ -1484,13 +1540,11 @@ impl ExtensionRunner {
     /// 绑定会话原子操作能力。
     pub fn bind_session_ops(&self, ops: Arc<dyn SessionOperations>) {
         let session_ops = self.session_ops_ref();
-        *session_ops
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Some(ops);
+        *session_ops.write() = Some(ops);
     }
 
     /// 获取共享的 session_ops 引用。
-    fn session_ops_ref(&self) -> Arc<StdRwLock<Option<Arc<dyn SessionOperations>>>> {
+    fn session_ops_ref(&self) -> Arc<parking_lot::RwLock<Option<Arc<dyn SessionOperations>>>> {
         Arc::clone(&self.bindings.read().session_ops)
     }
 
@@ -1544,7 +1598,10 @@ impl ExtensionView {
         let draining = admission.admission.draining_token();
         let _admission = admission.admission.acquire().await?;
         let started = std::time::Instant::now();
-        let future = tokio::time::timeout(self.operation_timeout, future);
+        let future = tokio::time::timeout(
+            self.operation_timeout,
+            AssertUnwindSafe(future).catch_unwind(),
+        );
         tokio::pin!(future);
         let outcome = tokio::select! {
             biased;
@@ -1555,7 +1612,7 @@ impl ExtensionView {
             },
         };
         match outcome {
-            Ok(result) => {
+            Ok(Ok(result)) => {
                 self.record_hook_result(
                     extension_id,
                     hook_name,
@@ -1564,6 +1621,20 @@ impl ExtensionView {
                     false,
                 );
                 result
+            },
+            Ok(Err(_)) => {
+                cancellation.cancel();
+                let error = ExtensionError::Internal(format!(
+                    "extension {extension_id} hook `{hook_name}` panicked"
+                ));
+                self.record_hook_result(
+                    extension_id,
+                    hook_name,
+                    started.elapsed(),
+                    Some(error.to_string()),
+                    false,
+                );
+                Err(error)
             },
             Err(_) => {
                 cancellation.cancel();
@@ -2379,9 +2450,42 @@ impl RuntimeSnapshotProvider for ExtensionRunner {
 impl SessionOperationsProvider for ExtensionRunner {
     fn session_ops(&self) -> Option<Arc<dyn SessionOperations>> {
         let ops_ref = self.session_ops_ref();
-        let guard = ops_ref.read().unwrap_or_else(|e| e.into_inner());
-        guard.clone()
+        ops_ref.read().clone()
     }
+}
+
+fn prepare_rollback_order(
+    prepared: Vec<PreparedSourceExtension>,
+) -> Vec<(PreparedSourceExtension, Vec<Arc<AsyncMutex<()>>>)> {
+    let declarations = prepared
+        .iter()
+        .map(|entry| entry.hosted.manifest.service_declaration())
+        .collect::<Vec<_>>();
+    let plan = dependency::DependencyPlan::analyze(&declarations);
+    let gate_map = prepared
+        .iter()
+        .map(|entry| {
+            (
+                entry.hosted.manifest.id().to_owned(),
+                Arc::clone(&entry.hosted.operation_gate),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut ordered = prepared;
+    ordered.sort_by_key(|entry| {
+        std::cmp::Reverse(
+            plan.order
+                .iter()
+                .position(|id| id == entry.hosted.manifest.id()),
+        )
+    });
+    ordered
+        .into_iter()
+        .map(|entry| {
+            let dependent_gates = plan.dependent_gates(entry.hosted.manifest.id(), &gate_map);
+            (entry, dependent_gates)
+        })
+        .collect()
 }
 
 #[cfg(test)]

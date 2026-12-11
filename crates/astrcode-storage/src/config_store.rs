@@ -169,7 +169,7 @@ fn friendly_deser_error(msg: String, path: &Path) -> ConfigStoreError {
             .nth(1)
             .and_then(|field| {
                 let camel = to_camel_case(field);
-                if camel != field {
+                if !camel.is_empty() && camel != field {
                     Some(format!("，是否应为 `{camel}`？"))
                 } else {
                     None
@@ -193,7 +193,7 @@ fn to_camel_case(s: &str) -> String {
     let mut upper = false;
     for c in s.chars() {
         if c == '_' {
-            upper = true;
+            upper = !result.is_empty();
         } else if upper {
             result.push(c.to_ascii_uppercase());
             upper = false;
@@ -382,5 +382,15 @@ activeModel = "{active_model}"
         let saved = std::fs::read_to_string(&config_path).unwrap();
         assert!(!saved.contains("activeSmallProfile"));
         assert!(!saved.contains("activeSmallModel"));
+    }
+
+    #[test]
+    fn to_camel_case_handles_snake_case_and_leading_underscores() {
+        assert_eq!(to_camel_case("max_tokens"), "maxTokens");
+        assert_eq!(to_camel_case("_foo"), "foo");
+        assert_eq!(to_camel_case("__foo_bar"), "fooBar");
+        assert_eq!(to_camel_case("foo__bar_baz"), "fooBarBaz");
+        assert_eq!(to_camel_case("alreadyCamel"), "alreadyCamel");
+        assert_eq!(to_camel_case("___"), "");
     }
 }

@@ -82,8 +82,8 @@ impl EvalReport {
         }
     }
 
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
     }
 
     pub fn swe_bench_predictions_jsonl(&self) -> Result<String, serde_json::Error> {
@@ -130,7 +130,14 @@ impl EvalReport {
             "|------|--------|----------|-------|-------------|-----------------|--------|\n",
         );
         for r in &self.results {
-            let result_str = if r.passed { "✅ Pass" } else { "❌ Fail" };
+            let skipped_count = r.verdicts.iter().filter(|v| v.is_skipped()).count();
+            let result_str = if !r.passed {
+                "❌ Fail".to_string()
+            } else if skipped_count > 0 {
+                format!("✅ Pass ({skipped_count} skipped)")
+            } else {
+                "✅ Pass".to_string()
+            };
             let tools: usize = r.metrics.tool_calls.values().sum();
             md.push_str(&format!(
                 "| {} | {} | {:.1}s | {} | {} | {}/{} | {} |\n",
@@ -154,7 +161,31 @@ impl EvalReport {
                     md.push_str(&format!("Error: {err}\n\n"));
                 }
                 for (i, v) in r.verdicts.iter().enumerate() {
-                    if let Verdict::Fail { reason } = v {
+                    match v {
+                        Verdict::Fail { reason } => {
+                            md.push_str(&format!("- Judge {}: {reason}\n", i + 1));
+                        },
+                        Verdict::Skipped { reason } => {
+                            md.push_str(&format!("- Judge {} (skipped): {reason}\n", i + 1));
+                        },
+                        Verdict::Pass => {},
+                    }
+                }
+                md.push('\n');
+            }
+        }
+        // Skipped judge details for passing cases
+        let skipped_cases: Vec<_> = self
+            .results
+            .iter()
+            .filter(|r| r.passed && r.verdicts.iter().any(Verdict::is_skipped))
+            .collect();
+        if !skipped_cases.is_empty() {
+            md.push_str("\n## Skipped Judges\n\n");
+            for r in skipped_cases {
+                md.push_str(&format!("### {}\n\n", r.case_id));
+                for (i, v) in r.verdicts.iter().enumerate() {
+                    if let Verdict::Skipped { reason } = v {
                         md.push_str(&format!("- Judge {}: {reason}\n", i + 1));
                     }
                 }
@@ -167,5 +198,39 @@ impl EvalReport {
     /// 全部通过返回 true。
     pub fn all_passed(&self) -> bool {
         self.summary.failed == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_renders_skipped_judges_and_serializes_json_fallibly() {
+        let report = EvalReport::from_results(vec![EvalResult {
+            case_id: "remote-case".to_string(),
+            session_id: "sess-1".to_string(),
+            passed: true,
+            verdicts: vec![
+                Verdict::Pass,
+                Verdict::Skipped {
+                    reason: "event_log judge skipped: metrics not populated".to_string(),
+                },
+            ],
+            metrics: Metrics::default(),
+            duration_ms: 1200,
+            swe_bench_prediction: None,
+            error: None,
+        }]);
+
+        assert!(report.all_passed());
+        let md = report.to_markdown();
+        assert!(md.contains("✅ Pass (1 skipped)"));
+        assert!(md.contains("## Skipped Judges"));
+        assert!(md.contains("metrics not populated"));
+        assert!(!md.contains("## Failures"));
+
+        let json = report.to_json().unwrap();
+        assert!(json.contains("\"result\": \"skipped\""));
     }
 }

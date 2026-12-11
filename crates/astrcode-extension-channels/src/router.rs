@@ -219,18 +219,20 @@ impl Default for OriginConcurrency {
 }
 
 impl OriginConcurrency {
+    fn get_or_create_lane(&self, umo: &str) -> Arc<OriginLane> {
+        let mut lanes = self.lanes.lock();
+        if let Some(existing) = lanes.get(umo).and_then(Weak::upgrade) {
+            existing
+        } else {
+            lanes.retain(|_, weak| weak.strong_count() > 0);
+            let created = Arc::new(OriginLane::new());
+            lanes.insert(umo.to_owned(), Arc::downgrade(&created));
+            created
+        }
+    }
+
     fn acquire_lane(&self, umo: &str) -> Option<(Arc<OriginLane>, OwnedSemaphorePermit)> {
-        let lane = {
-            let mut lanes = self.lanes.lock();
-            if let Some(existing) = lanes.get(umo).and_then(Weak::upgrade) {
-                existing
-            } else {
-                lanes.retain(|_, weak| weak.strong_count() > 0);
-                let created = Arc::new(OriginLane::new());
-                lanes.insert(umo.to_owned(), Arc::downgrade(&created));
-                created
-            }
-        };
+        let lane = self.get_or_create_lane(umo);
         let queue_permit = Arc::clone(&lane.queue_permits).try_acquire_owned().ok()?;
         Some((lane, queue_permit))
     }
@@ -278,6 +280,8 @@ impl ChannelRouter {
         umo: &str,
         dispose_session: bool,
     ) -> Result<Option<String>, ExtensionError> {
+        let lane = self.concurrency.get_or_create_lane(umo);
+        let _turn_guard = lane.turn_lock.lock().await;
         let Some(session_id) = self.sessions.remove(account_scope, umo, None) else {
             return Ok(None);
         };
@@ -612,7 +616,15 @@ impl ChannelRouter {
             Ok(HostSubmitTurnOutput::Backgrounded { task_id, .. }) => {
                 format!("AstrCode task started in background: {task_id}")
             },
-            Err(error) => format!("AstrCode failed to handle the message: {error}"),
+            Err(error) => {
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    umo = %target.origin.umo(),
+                    error = %error,
+                    "channel turn execution failed"
+                );
+                "AstrCode failed to handle the message. Please try again later.".to_owned()
+            },
         })
     }
 

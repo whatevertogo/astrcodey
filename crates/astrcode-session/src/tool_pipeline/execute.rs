@@ -16,7 +16,7 @@ use tokio::{sync::oneshot, task::JoinSet};
 
 use super::{ToolCalls, events::finish_tool_call};
 use crate::{
-    permission::APPROVAL_TIMEOUT_SECS,
+    permission::{APPROVAL_TIMEOUT_SECS, RequirementMemoryDecision},
     tool_exec::execute_tool_call,
     tool_types::{
         ExecutableToolInvocation, PreparedToolApproval, PreparedToolDisposition,
@@ -182,13 +182,15 @@ impl ToolCalls {
             TurnError::Aborted => "turn aborted before tool completion".to_string(),
             other => format!("tool orchestration failed before completion: {other}"),
         };
+        let cancelled = matches!(error, TurnError::Aborted);
         for call in batch {
             if !uncommitted_calls.contains(&call.call_id) {
                 continue;
             }
-            let outcome = match error {
-                TurnError::Aborted => ToolExecutionOutcome::cancelled(message.clone(), None),
-                _ => ToolExecutionOutcome::failed(message.clone()),
+            let outcome = if cancelled {
+                ToolExecutionOutcome::cancelled(message.clone(), None)
+            } else {
+                ToolExecutionOutcome::failed(message.clone())
             };
             if let Err(commit_error) = finish_tool_call(publisher, &call.call_id, outcome).await {
                 tracing::warn!(
@@ -199,6 +201,13 @@ impl ToolCalls {
                 continue;
             }
             uncommitted_calls.remove(&call.call_id);
+            if !matches!(
+                call.disposition,
+                PreparedToolDisposition::ReuseSameStep { .. }
+            ) {
+                self.emit_post_tool_use_failure(call, cancelled, &message)
+                    .await;
+            }
         }
     }
 
@@ -216,15 +225,16 @@ impl ToolCalls {
         } in approvals
         {
             // 同批次前置调用可能刚刚记录了 AllowAlways / DenyAlways，需在弹窗前复查记忆。
-            if let Some(key) = rule_key.as_deref() {
-                if self.turn.shared.approval_history.is_denied_always(key) {
-                    return Ok(ToolExecutionOutcome::failed(format!(
-                        "Denied by session approval memory ({key})"
-                    )));
-                }
-                if self.turn.shared.approval_history.is_allowed_always(key) {
-                    continue;
-                }
+            match self.turn.shared.approval_history.resolve_requirement(
+                rule_key.as_deref(),
+                self.turn.shared.approval_mode,
+                None,
+            ) {
+                RequirementMemoryDecision::Deny { reason } => {
+                    return Ok(ToolExecutionOutcome::failed(reason));
+                },
+                RequirementMemoryDecision::Allow => continue,
+                RequirementMemoryDecision::Ask => {},
             }
 
             let (tx, rx) = oneshot::channel();
@@ -330,7 +340,16 @@ impl ToolCalls {
                 detail: detail.map(str::to_owned),
             })
             .await;
-        if !cleanup {
+        if cleanup {
+            if let Err(error) = durable {
+                tracing::warn!(
+                    call_id = %call.call_id,
+                    tool = %call.name,
+                    %error,
+                    "failed to persist ToolApprovalResolved during cleanup"
+                );
+            }
+        } else {
             durable?;
         }
         let metadata = serde_json::json!({
@@ -395,7 +414,7 @@ impl ToolCalls {
         if batch.is_empty() {
             return Ok(());
         }
-        let max_parallel = self.max_parallel_tool_calls();
+        let max_parallel = self.max_parallel_tool_calls().max(1);
         let mut pending = std::mem::take(batch).into_iter();
         let mut join_set = JoinSet::new();
 

@@ -316,3 +316,58 @@ fn stored_event_flat_codec_preserves_wire_keys_and_round_trips() {
         assert_eq!(serde_json::from_str::<StoredEvent>(&json).unwrap(), *stored);
     }
 }
+
+#[test]
+fn stored_event_rejects_unknown_top_level_fields() {
+    let stored = StoredEvent::new(
+        1,
+        DurableEvent::session(SessionId::from("s1"), DurableEventPayload::TurnStarted),
+    );
+    let mut record = serde_json::to_value(&stored).unwrap();
+    record["unexpected_field"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<StoredEvent>(record).is_err());
+}
+
+#[test]
+fn event_round_trips_session_forked_input_token_anchor() {
+    let anchor = ContextTokenAnchor {
+        context_tokens: 180_000,
+        model_context_window: 200_000,
+        covered_message_count: 3,
+    };
+    let stored = StoredEvent::new(
+        5,
+        DurableEvent::session(
+            SessionId::from("fork-event"),
+            DurableEventPayload::SessionForked {
+                source_session_id: SessionId::from("source"),
+                source_cursor: "4".into(),
+                first_user_message: Some("hello".into()),
+                messages: Vec::new(),
+                input_token_anchor: Some(anchor),
+            },
+        ),
+    );
+    let event = Event::from(stored);
+    let json = serde_json::to_value(&event).unwrap();
+    assert!(json["payload"].get("input_token_anchor").is_none());
+    assert_eq!(json["input_token_anchor"]["context_tokens"], 180_000);
+
+    let decoded: Event = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, event);
+
+    let mut misplaced = serde_json::to_value(Event::from(StoredEvent::new(
+        6,
+        DurableEvent::session(
+            SessionId::from("fork-event"),
+            DurableEventPayload::TurnStarted,
+        ),
+    )))
+    .unwrap();
+    misplaced["input_token_anchor"] = serde_json::json!({
+        "context_tokens": 1,
+        "model_context_window": 200_000,
+        "covered_message_count": 0,
+    });
+    assert!(serde_json::from_value::<Event>(misplaced).is_err());
+}

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import * as api from '../../services/api'
 import type { WorkspaceTreeEntryDto } from '../../services/generated'
 import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
@@ -35,22 +35,48 @@ export function PathBreadcrumb({
   const [entries, setEntries] = useState<WorkspaceTreeEntryDto[]>([])
   const [loading, setLoading] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
 
-  useDismissOnOutsideClick(menuRef, openDir != null, () => setOpenDir(null))
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      requestSeqRef.current += 1
+    }
+  }, [])
+
+  const closeMenu = useCallback(() => {
+    requestSeqRef.current += 1
+    setOpenDir(null)
+    setLoading(false)
+  }, [])
+
+  useDismissOnOutsideClick(menuRef, openDir != null, closeMenu)
 
   const openDirectoryMenu = (dirPath: string) => {
     if (openDir === dirPath) {
-      setOpenDir(null)
+      closeMenu()
       return
     }
+    const seq = ++requestSeqRef.current
     setOpenDir(dirPath)
     setLoading(true)
     setEntries([])
     api
       .getWorkspaceTree(sessionId, { path: dirPath || undefined, depth: 1 })
-      .then((res) => setEntries(res.entries))
-      .catch(() => setEntries([]))
-      .finally(() => setLoading(false))
+      .then((res) => {
+        if (!mountedRef.current || requestSeqRef.current !== seq) return
+        setEntries(res.entries)
+      })
+      .catch(() => {
+        if (!mountedRef.current || requestSeqRef.current !== seq) return
+        setEntries([])
+      })
+      .finally(() => {
+        if (!mountedRef.current || requestSeqRef.current !== seq) return
+        setLoading(false)
+      })
   }
 
   return (
@@ -156,7 +182,7 @@ export function PathBreadcrumb({
                   if (entry.kind === 'directory') {
                     openDirectoryMenu(entry.path)
                   } else {
-                    setOpenDir(null)
+                    closeMenu()
                     onSelectFile(entry.path)
                   }
                 }}

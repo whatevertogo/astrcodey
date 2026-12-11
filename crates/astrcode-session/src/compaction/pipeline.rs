@@ -31,6 +31,13 @@ use crate::{
     projection_context::context_snapshot, session::Session,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreTokensHint {
+    pub source_seq: u64,
+    pub watermark: Option<usize>,
+    pub tokens: usize,
+}
+
 pub(crate) struct CompactionPipeline<'a> {
     pub session: &'a Session,
     pub llm: Arc<dyn LlmProvider>,
@@ -45,8 +52,8 @@ pub(crate) struct CompactionPipeline<'a> {
     pub keep_recent_turns_override: Option<usize>,
     pub use_llm: bool,
     /// `compact_gate` 阶段若已向 provider 请求过 pre-compact token 数，透传复用避免重复 HTTP
-    /// 调用。
-    pub pre_tokens_hint: Option<usize>,
+    /// 调用；仅在 `(source_seq, watermark)` 未变化时复用。
+    pub pre_tokens_hint: Option<PreTokensHint>,
 }
 
 #[derive(Debug)]
@@ -226,20 +233,18 @@ impl CompactionPipeline<'_> {
         // 若 session 已有 sticky micro-compact watermark，只对 compact 前缀（不超过 `keep_start`）
         // 应用同一确定性剪枝：既最大化 provider KV cache 命中，又确保 `retained_messages` 保持
         // `source_snapshot` 精确后缀以通过 `persist_compaction` 校验。
-        let pruned_messages = self
-            .session
-            .runtime()
-            .micro_compact_watermark()
+        let active_watermark = self.session.runtime().micro_compact_watermark();
+        let clamped_watermark = active_watermark
             .map(|watermark| watermark.min(keep_start))
-            .filter(|&clamped| clamped > 0)
-            .map(|clamped| {
-                astrcode_context::compaction::prune_tool_results_before(
-                    source_snapshot.messages(),
-                    clamped,
-                    &astrcode_context::compaction::ToolResultPrunePolicy::default(),
-                )
-                .messages
-            });
+            .filter(|&clamped| clamped > 0);
+        let pruned_messages = clamped_watermark.map(|clamped| {
+            astrcode_context::compaction::prune_tool_results_before(
+                source_snapshot.messages(),
+                clamped,
+                &astrcode_context::compaction::ToolResultPrunePolicy::default(),
+            )
+            .messages
+        });
         let source_messages: Vec<LlmMessage> = pruned_messages
             .as_deref()
             .unwrap_or(source_snapshot.messages())
@@ -257,7 +262,7 @@ impl CompactionPipeline<'_> {
                 keep_recent_turns,
                 |compact_request| {
                     request_compact_summary(
-                        Some(self.session.clone()),
+                        self.session.clone(),
                         Arc::clone(&self.llm),
                         compact_request,
                         Arc::clone(&self.tools),
@@ -296,15 +301,39 @@ impl CompactionPipeline<'_> {
             contributions.retained_context,
             self.context_settings,
         );
-        // 若 PreCompact 未改动消息数且上游已测得 provider pre_tokens，直接复用避免二次 HTTP 调用。
-        let reusable_pre_tokens = (source_snapshot.messages().len()
-            == self.pre_hook_messages.len())
-        .then_some(self.pre_tokens_hint)
-        .flatten();
+        // 仅当 `(source_seq, watermark)` 与上游 `compact_gate` 测量基线完全一致时才复用
+        // pre_tokens，避免 `PreCompact` 改动事件或水位变化后沿用过期计数。
+        let reusable_pre_tokens = self
+            .pre_tokens_hint
+            .filter(|hint| {
+                hint.source_seq == source_snapshot.source_seq && hint.watermark == active_watermark
+            })
+            .map(|hint| hint.tokens);
+        let pre_compact_messages = if reusable_pre_tokens.is_some() {
+            None
+        } else {
+            Some(match active_watermark.filter(|&w| w > 0) {
+                Some(watermark) if clamped_watermark == Some(watermark) => match pruned_messages {
+                    Some(pruned) => source_snapshot.request_messages(pruned),
+                    None => source_snapshot.own_request_messages(),
+                },
+                Some(watermark) => {
+                    let pruned = astrcode_context::compaction::prune_tool_results_before(
+                        source_snapshot.messages(),
+                        watermark,
+                        &astrcode_context::compaction::ToolResultPrunePolicy::default(),
+                    )
+                    .messages;
+                    source_snapshot.request_messages(pruned)
+                },
+                None => source_snapshot.own_request_messages(),
+            })
+        };
         self.update_compaction_token_counts(
             &source_snapshot,
             &mut compaction,
             reusable_pre_tokens,
+            pre_compact_messages,
             cancellation,
         )
         .await;
@@ -352,6 +381,7 @@ impl CompactionPipeline<'_> {
         snapshot: &ContextSnapshot,
         compaction: &mut CompactResult,
         reusable_pre_tokens: Option<usize>,
+        pre_compact_messages: Option<Vec<Arc<LlmMessage>>>,
         cancellation: &CancellationToken,
     ) {
         let model_selection = self.hook_call.model();
@@ -365,11 +395,13 @@ impl CompactionPipeline<'_> {
             match reusable_pre_tokens {
                 Some(tokens) => Some(tokens),
                 None => {
+                    let messages =
+                        pre_compact_messages.unwrap_or_else(|| snapshot.own_request_messages());
                     try_provider_input_tokens(
                         self.session,
                         model_selection,
                         &self.llm,
-                        snapshot.own_request_messages(),
+                        messages,
                         &self.tools,
                         "compact_pre_tokens",
                         cancellation,
@@ -514,27 +546,17 @@ async fn dispatch_post_compact(
         .await
 }
 
-async fn request_compact_summary(
-    session: Option<Session>,
-    llm: Arc<dyn LlmProvider>,
-    compact_request: CompactLlmRequest,
+fn build_compact_llm_request(
+    messages: Vec<Arc<LlmMessage>>,
+    durable_prefix_len: Option<usize>,
+    supports_native_deferred_tools: bool,
     tools: Arc<[ToolDefinition]>,
     deferred_catalog: Arc<[ToolDefinition]>,
     max_output_tokens: usize,
-    cancellation: CancellationToken,
-) -> Result<String, CompactError> {
-    let messages: Vec<Arc<LlmMessage>> =
-        compact_request.messages.into_iter().map(Arc::new).collect();
-    let messages = match session {
-        Some(session) => session
-            .hydrate_messages_for_provider(messages)
-            .await
-            .map_err(|error| CompactError::Llm(LlmError::transport(error.to_string())))?,
-        None => messages,
-    };
-    let (tools, deferred_tools, cache_policy) = match compact_request.durable_prefix_len {
+) -> LlmRequest {
+    let (tools, deferred_tools, cache_policy) = match durable_prefix_len {
         Some(durable_prefix_len) => {
-            let (eager, deferred) = if llm.supports_native_deferred_tools() {
+            let (eager, deferred) = if supports_native_deferred_tools {
                 split_native_deferred_tools(&tools, &deferred_catalog, &messages)
             } else {
                 (tools, Arc::from([]))
@@ -552,10 +574,35 @@ async fn request_compact_summary(
             llm::LlmCachePolicy::FullConversation,
         ),
     };
-    let request = LlmRequest::new(messages, tools)
+    LlmRequest::new(messages, tools)
         .with_deferred_tools(deferred_tools)
         .with_max_output_tokens(max_output_tokens)
-        .with_cache_policy(cache_policy);
+        .with_cache_policy(cache_policy)
+}
+
+async fn request_compact_summary(
+    session: Session,
+    llm: Arc<dyn LlmProvider>,
+    compact_request: CompactLlmRequest,
+    tools: Arc<[ToolDefinition]>,
+    deferred_catalog: Arc<[ToolDefinition]>,
+    max_output_tokens: usize,
+    cancellation: CancellationToken,
+) -> Result<String, CompactError> {
+    let messages: Vec<Arc<LlmMessage>> =
+        compact_request.messages.into_iter().map(Arc::new).collect();
+    let messages = session
+        .hydrate_messages_for_provider(messages)
+        .await
+        .map_err(|error| CompactError::Llm(LlmError::transport(error.to_string())))?;
+    let request = build_compact_llm_request(
+        messages,
+        compact_request.durable_prefix_len,
+        llm.supports_native_deferred_tools(),
+        tools,
+        deferred_catalog,
+        max_output_tokens,
+    );
     let rx = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {

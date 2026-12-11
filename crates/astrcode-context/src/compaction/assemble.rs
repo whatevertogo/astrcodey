@@ -84,10 +84,10 @@ pub(super) fn compact_summary_message_text(
 pub(super) fn parse_compact_summary_message(content: &str) -> Option<CompactSummaryEnvelope> {
     let trimmed = content.trim();
     let body = trimmed
-        .strip_prefix(COMPACT_SUMMARY_MARKER)
-        .and_then(|value| value.trim().strip_suffix(COMPACT_SUMMARY_END))
-        .map(str::trim)
-        .unwrap_or(trimmed);
+        .strip_prefix(COMPACT_SUMMARY_MARKER)?
+        .trim()
+        .strip_suffix(COMPACT_SUMMARY_END)?
+        .trim();
     let body = strip_compact_preamble(body);
     let body = strip_compact_extension_instructions(body);
     let body = strip_compact_transcript_hint(body);
@@ -190,15 +190,113 @@ fn redact_route_sensitive_tokens(content: &str) -> String {
 }
 
 fn redact_route_token(token: &str) -> String {
-    let trimmed =
-        token.trim_matches(|ch: char| matches!(ch, '`' | '"' | '\'' | ',' | ';' | ')' | ']' | '}'));
-    if trimmed.starts_with("root-agent:") || trimmed.starts_with("agent-") {
-        token.replace(trimmed, "<agent-id>")
-    } else if trimmed.starts_with("subrun-") {
-        token.replace(trimmed, "<subrun-id>")
-    } else if trimmed.starts_with("session-") {
-        token.replace(trimmed, "<session-id>")
+    let lead_trimmed = token.trim_start_matches(['(', '[', '{', '\'', '"', '`']);
+    let prefix_len = token.len() - lead_trimmed.len();
+    let core = lead_trimmed.trim_end_matches([')', ']', '}', '\'', '"', '`', ',', ';', '.', ':']);
+    let suffix_start = prefix_len + core.len();
+
+    let replacement = if let Some(rest) = core.strip_prefix("root-agent:") {
+        (!rest.is_empty()).then_some("<agent-id>")
+    } else if let Some(rest) = core.strip_prefix("agent-") {
+        looks_like_runtime_id(rest).then_some("<agent-id>")
+    } else if let Some(rest) = core.strip_prefix("subrun-") {
+        looks_like_runtime_id(rest).then_some("<subrun-id>")
+    } else if let Some(rest) = core.strip_prefix("session-") {
+        looks_like_runtime_id(rest).then_some("<session-id>")
     } else {
-        token.to_string()
+        None
+    };
+
+    match replacement {
+        Some(placeholder) => format!(
+            "{}{}{}",
+            &token[..prefix_len],
+            placeholder,
+            &token[suffix_start..]
+        ),
+        None => token.to_string(),
+    }
+}
+
+/// 仅将带数字或足够长十六进制/UUID 形态的后缀视作运行时路由 ID，避免误伤 `agent-based` /
+/// `session-level` 等普通英文复合词。
+fn looks_like_runtime_id(suffix: &str) -> bool {
+    if suffix.is_empty()
+        || !suffix
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':'))
+    {
+        return false;
+    }
+    if suffix.bytes().any(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let hex_chars = suffix
+        .bytes()
+        .filter(|byte| byte.is_ascii_hexdigit())
+        .count();
+    hex_chars >= 8
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_compact_summary_message_requires_explicit_tags() {
+        assert_eq!(parse_compact_summary_message("ordinary user message"), None);
+        assert_eq!(
+            parse_compact_summary_message("Summary:\nnot wrapped in compact tags"),
+            None
+        );
+        assert_eq!(
+            parse_compact_summary_message("<compact_summary>\nunclosed body"),
+            None
+        );
+        assert_eq!(
+            parse_compact_summary_message("<compact_summary>\n   \n</compact_summary>"),
+            None
+        );
+
+        let wrapped = compact_summary_message_text(
+            "1. Primary Request and Intent:\n   keep context",
+            &CompactSummaryRenderOptions::default(),
+        );
+        assert_eq!(
+            parse_compact_summary_message(&wrapped)
+                .expect("valid compact summary")
+                .summary,
+            "1. Primary Request and Intent:\n   keep context"
+        );
+    }
+
+    #[test]
+    fn redact_route_token_preserves_delimiters_and_english_compounds() {
+        assert_eq!(redact_route_token("(agent-42)"), "(<agent-id>)");
+        assert_eq!(
+            redact_route_token("[\"session-123\","),
+            "[\"<session-id>\","
+        );
+        assert_eq!(redact_route_token("`subrun-9a`"), "`<subrun-id>`");
+        assert_eq!(redact_route_token("{session-deadbeef}"), "{<session-id>}");
+        assert_eq!(redact_route_token("(root-agent:main)."), "(<agent-id>).");
+        // Only the exact trimmed span is replaced, never globally via `.replace()`.
+        assert_eq!(redact_route_token("(\"agent-123\")"), "(\"<agent-id>\")");
+
+        // Normal English compounds must not be corrupted.
+        for word in [
+            "agent-based",
+            "(agent-based)",
+            "session-level",
+            "session-wide,",
+            "session-cafe",
+            "subrun-mode",
+            "root-agent:",
+        ] {
+            assert_eq!(redact_route_token(word), word, "must not redact {word:?}");
+        }
     }
 }

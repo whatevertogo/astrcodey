@@ -237,7 +237,7 @@ export class PendingQueueFlusher<S extends StoreStateSlice = AppState> {
           }
           break
         } finally {
-          if (compactCommand) {
+          if (compactCommand && this.deps.get().activeSessionId === sessionId) {
             this.deps.set({ compactSubmitting: false } as Partial<S>)
           }
         }

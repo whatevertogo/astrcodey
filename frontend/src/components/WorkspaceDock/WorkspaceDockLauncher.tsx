@@ -173,7 +173,11 @@ export function WorkspaceDockLauncher({
               setSelectedFileIndex(
                 (prev) => (prev - 1 + files.length) % files.length
               )
-            } else if (event.key === 'Enter' && sessionId) {
+            } else if (
+              event.key === 'Enter' &&
+              !event.nativeEvent.isComposing &&
+              sessionId
+            ) {
               const target = files[selectedFileIndex]
               if (target) {
                 event.preventDefault()

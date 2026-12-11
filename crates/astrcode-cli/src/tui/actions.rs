@@ -185,7 +185,7 @@ pub(crate) async fn handle_key_event(
                     return ActionOutcome::default();
                 },
                 KeyCode::Esc => {
-                    state.composer.insert_char(' ');
+                    state.composer.dismiss_mention();
                     return ActionOutcome::default();
                 },
                 _ => {},
@@ -311,7 +311,10 @@ pub(crate) async fn handle_key_event(
         {
             state.modal = Some(ActiveModal::Help);
         },
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::ALT)
+                && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
             state.composer.insert_char(ch);
             state.sync_slash_popup();
         },
@@ -485,7 +488,7 @@ async fn handle_modal_key(
             };
 
             if let Some(decision) = direct_decision {
-                if let Some(sid) = ensure_session(state, commands).await {
+                if let Some(sid) = state.active_session_id.as_deref().map(SessionId::from) {
                     match commands
                         .resolve_tool_approval(&sid, &approval.call_id, decision)
                         .await
@@ -505,6 +508,8 @@ async fn handle_modal_key(
                         },
                         Err(err) => state.show_error(err.to_string()),
                     }
+                } else {
+                    state.show_error("No active session for pending approval");
                 }
                 close = true;
             }
@@ -667,6 +672,8 @@ async fn handle_modal_key(
 
     if !close && state.modal.is_none() {
         state.modal = Some(modal);
+    } else if close {
+        state.promote_pending_approval();
     }
     outcome
 }

@@ -83,8 +83,33 @@ function collectThemeTokens(): Record<string, string> {
 }
 
 function buildWorkbenchEntryUrl(extensionId: string, entry: string): string {
-  const cleanEntry = entry.replace(/^\/+/, '')
-  if (!cleanEntry || cleanEntry.includes('..') || cleanEntry.includes('\\')) {
+  const cleanEntry = entry.trim().replace(/^\/+/, '')
+  if (!cleanEntry || cleanEntry.includes('?') || cleanEntry.includes('#')) {
+    return ''
+  }
+  let current = cleanEntry
+  for (let i = 0; i < 2; i += 1) {
+    if (
+      current.includes('..') ||
+      current.includes('\\') ||
+      current.includes('\0') ||
+      /%(?:2e|2f|5c|00)/i.test(current)
+    ) {
+      return ''
+    }
+    try {
+      const decoded = decodeURIComponent(current)
+      if (decoded === current) break
+      current = decoded
+    } catch {
+      return ''
+    }
+  }
+  if (
+    current.includes('..') ||
+    current.includes('\\') ||
+    current.includes('\0')
+  ) {
     return ''
   }
   return api.resolveApiUrl(
@@ -210,6 +235,14 @@ function WebviewWorkbenchView({
     () => buildWorkbenchEntryUrl(extensionId, entry),
     [extensionId, entry]
   )
+  const expectedOrigin = useMemo(() => {
+    if (!iframeSrc || typeof window === 'undefined') return null
+    try {
+      return new URL(iframeSrc, window.location.origin).origin
+    } catch {
+      return null
+    }
+  }, [iframeSrc])
 
   const postThemeToFrame = useCallback(() => {
     const win = iframeRef.current?.contentWindow
@@ -236,6 +269,12 @@ function WebviewWorkbenchView({
     const handleMessage = (event: MessageEvent) => {
       const iframeWindow = iframeRef.current?.contentWindow
       if (!iframeWindow || event.source !== iframeWindow) return
+      if (
+        event.origin !== 'null' &&
+        (!expectedOrigin || event.origin !== expectedOrigin)
+      ) {
+        return
+      }
 
       const data = event.data as
         | {
@@ -258,11 +297,12 @@ function WebviewWorkbenchView({
         const requestId = data.id
         const action = data.action ?? ''
         const payload = data.payload ?? {}
+        const sourceWindow = iframeWindow
+        const targetOrigin = event.origin === 'null' ? '*' : event.origin
 
         const reply = (ok: boolean, resultOrError: unknown) => {
-          const targetWindow = iframeRef.current?.contentWindow
-          if (!targetWindow) return
-          targetWindow.postMessage(
+          if (iframeRef.current?.contentWindow !== sourceWindow) return
+          sourceWindow.postMessage(
             ok
               ? {
                   __astrcodeBridge: 1,
@@ -278,7 +318,7 @@ function WebviewWorkbenchView({
                   ok: false,
                   error: errorMessage(resultOrError),
                 },
-            '*'
+            targetOrigin
           )
         }
 
@@ -295,10 +335,10 @@ function WebviewWorkbenchView({
               const rawPath =
                 typeof payload.path === 'string' ? payload.path : ''
               const activeSessionId = useAppStore.getState().activeSessionId
-              const pathWithSession =
-                activeSessionId && rawPath && !rawPath.includes('sessionId=')
-                  ? `${rawPath}${rawPath.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(activeSessionId)}`
-                  : rawPath
+              const pathWithSession = api.appendExtensionSessionId(
+                rawPath,
+                activeSessionId
+              )
               return api.requestExtensionHttp(
                 extensionId,
                 rawMethod as BridgeHttpMethod,
@@ -320,11 +360,10 @@ function WebviewWorkbenchView({
               await refreshExtensionData().catch(() => {})
               return res
             }
-            case 'config.reload': {
-              await api.reloadConfig()
-              await refreshExtensionData().catch(() => {})
-              return api.getExtensionConfig(extensionId)
-            }
+            case 'config.reload':
+              throw new Error(
+                'config.reload is not permitted from sandboxed extension workbenches'
+              )
             case 'host.getContext': {
               const store = useAppStore.getState()
               const recentWorkingDirs: string[] = []
@@ -409,6 +448,7 @@ function WebviewWorkbenchView({
       window.removeEventListener('message', handleMessage)
     }
   }, [
+    expectedOrigin,
     extensionId,
     onOpenPlugins,
     onOpenSession,

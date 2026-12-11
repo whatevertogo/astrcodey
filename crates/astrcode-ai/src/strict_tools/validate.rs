@@ -6,7 +6,8 @@ use astrcode_core::{llm::LlmError, tool::ToolDefinition, types::serialized_json_
 use serde_json::{Map, Value};
 
 use super::traverse::{
-    PathPart, SchemaPath, is_object_schema_object, is_union_schema, visit_child_schemas,
+    PathPart, SchemaPath, any_child_schema, is_object_schema_object, is_union_schema,
+    visit_child_schemas,
 };
 
 const OPENAI_MAX_OBJECT_PROPERTIES: usize = 5_000;
@@ -239,9 +240,11 @@ fn schema_literal_chars(value: &Value) -> usize {
 pub(super) struct AnthropicSchemaStats {
     pub(super) optional_parameters: usize,
     pub(super) union_parameters: usize,
+    pub(super) has_ref: bool,
 }
 
-const ANTHROPIC_FORBIDDEN_KEYWORDS: &[&str] = &[
+/// Anthropic strict 模式不支持、但可在第一方内置工具编译期安全剥离的纯校验约束关键字。
+pub(super) const ANTHROPIC_ELIDABLE_VALIDATION_KEYWORDS: &[&str] = &[
     "minimum",
     "maximum",
     "exclusiveMinimum",
@@ -251,6 +254,9 @@ const ANTHROPIC_FORBIDDEN_KEYWORDS: &[&str] = &[
     "maxLength",
     "maxItems",
     "uniqueItems",
+];
+
+const ANTHROPIC_STRUCTURAL_FORBIDDEN_KEYWORDS: &[&str] = &[
     "contains",
     "minContains",
     "maxContains",
@@ -281,16 +287,14 @@ pub(super) fn collect_anthropic_schema_stats_single(
         ));
     }
     let mut path = SchemaPath::new("$");
-    let mut has_ref = false;
     validate_anthropic_schema(
         tool,
         &tool.parameters,
         &tool.parameters,
         &mut path,
         &mut stats,
-        &mut has_ref,
     )?;
-    if has_ref {
+    if stats.has_ref {
         detect_recursive_refs(tool, &tool.parameters)?;
     }
     Ok(stats)
@@ -302,7 +306,6 @@ fn validate_anthropic_schema<'a>(
     schema: &'a Value,
     path: &mut SchemaPath<'a>,
     stats: &mut AnthropicSchemaStats,
-    has_ref: &mut bool,
 ) -> Result<(), LlmError> {
     let Some(object) = schema.as_object() else {
         return Err(schema_error(
@@ -322,7 +325,14 @@ fn validate_anthropic_schema<'a>(
         tool,
         object,
         path,
-        ANTHROPIC_FORBIDDEN_KEYWORDS,
+        ANTHROPIC_ELIDABLE_VALIDATION_KEYWORDS,
+        "Anthropic",
+    )?;
+    validate_forbidden_keywords(
+        tool,
+        object,
+        path,
+        ANTHROPIC_STRUCTURAL_FORBIDDEN_KEYWORDS,
         "Anthropic",
     )?;
 
@@ -365,9 +375,11 @@ fn validate_anthropic_schema<'a>(
         }
     }
 
-    if object
-        .get("allOf")
-        .is_some_and(|all_of| contains_keyword(all_of, "$ref"))
+    if let Some(Value::Array(branches)) = object.get("allOf")
+        && (object.contains_key("$ref")
+            || branches
+                .iter()
+                .any(|branch| schema_contains_keyword(branch, "$ref")))
     {
         return Err(schema_error(
             tool,
@@ -377,15 +389,15 @@ fn validate_anthropic_schema<'a>(
         ));
     }
     if validate_node_local_ref(tool, root, object, path, "Anthropic")? {
-        *has_ref = true;
+        stats.has_ref = true;
     }
 
     visit_child_schemas(object, path, |child, child_path| {
-        validate_anthropic_schema(tool, root, child, child_path, stats, has_ref)
+        validate_anthropic_schema(tool, root, child, child_path, stats)
     })
 }
 
-fn is_anthropic_union_parameter(root: &Value, schema: &Value) -> bool {
+pub(super) fn is_anthropic_union_parameter(root: &Value, schema: &Value) -> bool {
     if is_union_schema(schema) {
         return true;
     }
@@ -745,17 +757,12 @@ fn is_tool_parameters_object(schema: &Value) -> bool {
         .is_some_and(|object| object.get("type").and_then(Value::as_str) == Some("object"))
 }
 
-fn contains_keyword(value: &Value, keyword: &str) -> bool {
-    match value {
-        Value::Object(object) => {
-            object.contains_key(keyword)
-                || object
-                    .values()
-                    .any(|child| contains_keyword(child, keyword))
-        },
-        Value::Array(values) => values.iter().any(|child| contains_keyword(child, keyword)),
-        _ => false,
-    }
+fn schema_contains_keyword(schema: &Value, keyword: &str) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    object.contains_key(keyword)
+        || any_child_schema(object, |child| schema_contains_keyword(child, keyword))
 }
 
 fn schema_error(
@@ -1049,6 +1056,45 @@ mod tests {
                     }),
                 ),
                 None,
+            ),
+            (
+                StrictToolProvider::Anthropic,
+                tool(
+                    "allOfWithPropertyNamedDollarRef",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "allOf": [{
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "$ref": {"type": "string"}
+                            }
+                        }]
+                    }),
+                ),
+                None,
+            ),
+            (
+                StrictToolProvider::Anthropic,
+                tool(
+                    "allOfWithActualRef",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "allOf": [{
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "target": {"$ref": "#/$defs/leaf"}
+                            }
+                        }],
+                        "$defs": {
+                            "leaf": {"type": "string"}
+                        }
+                    }),
+                ),
+                Some("`allOf` combined with `$ref`"),
             ),
         ];
 

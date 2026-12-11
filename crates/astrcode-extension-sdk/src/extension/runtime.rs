@@ -7,7 +7,6 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use serde::de::IntoDeserializer;
 use tokio::{
     sync::{Notify, oneshot, watch},
     task::AbortHandle,
@@ -55,12 +54,10 @@ impl ExtensionConfig {
     /// let cfg: MyConfig = ctx.config().deserialize()?;
     /// ```
     pub fn deserialize<T: serde::de::DeserializeOwned>(&self) -> Result<T, ExtensionConfigError> {
-        serde_path_to_error::deserialize(self.value.clone().into_deserializer()).map_err(|error| {
-            ExtensionConfigError {
-                extension_id: self.extension_id.to_string(),
-                path: error.path().to_string(),
-                source: error.into_inner(),
-            }
+        serde_path_to_error::deserialize(&self.value).map_err(|error| ExtensionConfigError {
+            extension_id: self.extension_id.to_string(),
+            path: error.path().to_string(),
+            source: error.into_inner(),
         })
     }
 

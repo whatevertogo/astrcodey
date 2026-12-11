@@ -7,7 +7,10 @@ use astrcode_context::prompt_engine::discover_nested_rule_files;
 use astrcode_core::{
     event::DurableEventPayload,
     hooks::{HookInput, PostToolUsePayload, PostToolUseResult},
-    tool::read_image::ReadToolInlinePayload,
+    tool::{
+        access::{FileOperation, ResourceAccess},
+        read_image::ReadToolInlinePayload,
+    },
     types::ToolCallId,
 };
 
@@ -66,8 +69,10 @@ impl ToolCalls {
             &call.disposition,
             PreparedToolDisposition::ReuseSameStep { .. }
         );
-        self.validate_discovered_tools(call, &mut outcome);
-        self.apply_post_tool_use(call, &mut outcome).await?;
+        if !is_reuse {
+            self.validate_discovered_tools(call, &mut outcome);
+            self.apply_post_tool_use(call, &mut outcome).await?;
+        }
 
         if !is_reuse && let ToolExecutionOutcome::Completed(result) = &mut outcome {
             crate::session_blobs::externalize_image_tool_result(&self.session, result).await?;
@@ -86,11 +91,15 @@ impl ToolCalls {
                 .record_step_call(&call.name, &call.tool_input);
         }
 
-        let discovered_tools = match &mut outcome {
-            ToolExecutionOutcome::Completed(result) => {
-                std::mem::take(&mut result.discovered_tool_names)
-            },
-            _ => Vec::new(),
+        let discovered_tools = if is_reuse {
+            Vec::new()
+        } else {
+            match &mut outcome {
+                ToolExecutionOutcome::Completed(result) => {
+                    std::mem::take(&mut result.discovered_tool_names)
+                },
+                _ => Vec::new(),
+            }
         };
         let failure_hook_meta = if is_reuse {
             None
@@ -103,39 +112,52 @@ impl ToolCalls {
         };
         finish_tool_call(publisher, &call.call_id, outcome).await?;
         uncommitted_calls.remove(&call.call_id);
-        let newly_activated = state.activate_deferred_tools(discovered_tools);
+
+        // 先 durable 落盘再修改内存 `TurnState`，避免落盘失败后状态漂移。
+        let newly_activated = state.plan_deferred_tool_activations(&discovered_tools);
         if !newly_activated.is_empty() {
             publisher
                 .durable(DurableEventPayload::DeferredToolsActivated {
                     call_id: Some(ToolCallId::from(call.call_id.as_str())),
-                    tool_names: newly_activated,
+                    tool_names: newly_activated.clone(),
                 })
                 .await?;
+            state.activate_deferred_tools(newly_activated);
         }
 
         if let Some((cancelled, message)) = failure_hook_meta {
-            let metadata = serde_json::json!({
-                "callId": call.call_id,
-                "toolName": call.name,
-                "outcome": if cancelled { "cancelled" } else { "failed" },
-                "error": message,
-            });
-            let ctx = if cancelled {
-                self.turn
-                    .shared
-                    .cleanup_lifecycle_ctx_with_metadata(metadata)
-            } else {
-                self.turn.shared.lifecycle_ctx_with_metadata(metadata)
-            };
-            crate::turn_context::emit_lifecycle_best_effort(
-                self.extension_runner.as_ref(),
-                astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
-                ctx,
-            )
-            .await;
+            self.emit_post_tool_use_failure(call, cancelled, &message)
+                .await;
         }
 
         Ok(())
+    }
+
+    pub(super) async fn emit_post_tool_use_failure(
+        &self,
+        call: &PreparedToolInvocation,
+        cancelled: bool,
+        message: &str,
+    ) {
+        let metadata = serde_json::json!({
+            "callId": call.call_id,
+            "toolName": call.name,
+            "outcome": if cancelled { "cancelled" } else { "failed" },
+            "error": message,
+        });
+        let ctx = if cancelled {
+            self.turn
+                .shared
+                .cleanup_lifecycle_ctx_with_metadata(metadata)
+        } else {
+            self.turn.shared.lifecycle_ctx_with_metadata(metadata)
+        };
+        crate::turn_context::emit_lifecycle_best_effort(
+            self.extension_runner.as_ref(),
+            astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
+            ctx,
+        )
+        .await;
     }
 
     async fn apply_post_tool_use(
@@ -246,20 +268,12 @@ impl ToolCalls {
         {
             return;
         }
-        let touched_paths: Vec<PathBuf> = extract_touched_file_paths(&call.name, &call.tool_input)
-            .into_iter()
-            .filter(|path| {
-                path.is_absolute()
-                    || path.parent().is_some_and(|parent| {
-                        !parent.as_os_str().is_empty() && parent != std::path::Path::new(".")
-                    })
-            })
-            .collect();
+        let touched_paths = extract_planned_file_paths(call.plan.resources());
         if touched_paths.is_empty() {
             return;
         }
         let working_dir = PathBuf::from(&self.turn.shared.working_dir);
-        let discovered = tokio::task::spawn_blocking(move || {
+        let discovered = match tokio::task::spawn_blocking(move || {
             let mut rules = Vec::new();
             for rel in touched_paths {
                 rules.extend(discover_nested_rule_files(&working_dir, &rel));
@@ -267,7 +281,18 @@ impl ToolCalls {
             rules
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(rules) => rules,
+            Err(error) => {
+                tracing::warn!(
+                    call_id = %call.call_id,
+                    tool = %call.name,
+                    %error,
+                    "nested rule discovery task failed"
+                );
+                return;
+            },
+        };
 
         let mut appended = String::new();
         for rule in discovered {
@@ -289,72 +314,84 @@ impl ToolCalls {
     }
 }
 
-fn extract_touched_file_paths(tool_name: &str, input: &serde_json::Value) -> Vec<PathBuf> {
-    match tool_name {
-        "read" | "edit" | "write" => input
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .into_iter()
-            .collect(),
-        "patch" => input
-            .get("patch")
-            .and_then(serde_json::Value::as_str)
-            .map(extract_unified_diff_target_paths)
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
-fn extract_unified_diff_target_paths(patch: &str) -> Vec<PathBuf> {
+fn extract_planned_file_paths(resources: &[ResourceAccess]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
     let mut paths = Vec::new();
-    for line in patch.lines() {
-        let raw = if let Some(rest) = line.strip_prefix("+++ ") {
-            rest
-        } else if let Some(rest) = line.strip_prefix("--- ") {
-            rest
-        } else {
-            continue;
-        };
-        let path = raw.split('\t').next().unwrap_or(raw).trim();
-        let path = path
-            .strip_prefix("a/")
-            .or_else(|| path.strip_prefix("b/"))
-            .unwrap_or(path);
-        if path.is_empty() || path == "/dev/null" {
-            continue;
+    for access in resources {
+        if let ResourceAccess::File {
+            path, operation, ..
+        } = access
+        {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                continue;
+            }
+            let candidate = PathBuf::from(trimmed);
+            let may_be_nested = candidate.is_absolute()
+                || matches!(operation, FileOperation::Search)
+                || candidate.parent().is_some_and(|parent| {
+                    !parent.as_os_str().is_empty() && parent != std::path::Path::new(".")
+                });
+            if may_be_nested && seen.insert(candidate.clone()) {
+                paths.push(candidate);
+            }
         }
-        paths.push(PathBuf::from(path));
     }
     paths
 }
 
 #[cfg(test)]
 mod tests {
+    use astrcode_core::tool::{
+        ToolDefinition, ToolOrigin, ToolPromptMetadata, access::HostResource,
+    };
+
     use super::*;
+    use crate::{deferred_tools::ToolSnapshot, turn_stages::TurnState};
 
     #[test]
-    fn extract_touched_file_paths_handles_read_edit_write_and_patch() {
+    fn extract_planned_file_paths_deduplicates_and_filters_non_nested_entries() {
+        let resources = vec![
+            ResourceAccess::read_file("crates/a/lib.rs"),
+            ResourceAccess::write_file("crates/a/lib.rs"),
+            ResourceAccess::search_file("sub", true),
+            ResourceAccess::search_file(".", true),
+            ResourceAccess::read_file("README.md"),
+            ResourceAccess::host(HostResource::Process),
+            ResourceAccess::Opaque,
+        ];
+
         assert_eq!(
-            extract_touched_file_paths("read", &serde_json::json!({ "path": "crates/a/lib.rs" })),
-            vec![PathBuf::from("crates/a/lib.rs")]
+            extract_planned_file_paths(&resources),
+            vec![PathBuf::from("crates/a/lib.rs"), PathBuf::from("sub")]
         );
-        assert_eq!(
-            extract_touched_file_paths(
-                "patch",
-                &serde_json::json!({
-                    "patch": "--- a/crates/a/lib.rs\n+++ b/crates/a/lib.rs\n@@ -1 +1 @@\n-x\n+y\n"
-                })
-            ),
-            vec![
-                PathBuf::from("crates/a/lib.rs"),
-                PathBuf::from("crates/a/lib.rs"),
-            ]
-        );
-        assert!(
-            extract_touched_file_paths("shell", &serde_json::json!({ "command": "ls" })).is_empty()
-        );
+    }
+
+    #[test]
+    fn planning_deferred_activations_does_not_mutate_turn_state_before_commit() {
+        let deferred = ToolSnapshot {
+            definition: ToolDefinition {
+                name: "mcp__demo__query".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+                strict: false,
+                origin: ToolOrigin::Extension,
+            },
+            prompt_metadata: Some(ToolPromptMetadata::default().deferred_discovery_group("mcp")),
+        };
+        let mut state = TurnState::new(vec![deferred], None, &[]);
+        assert!(state.visible_tools_shared().is_empty());
+
+        let planned = state.plan_deferred_tool_activations(&[
+            "mcp__demo__query".into(),
+            "mcp__demo__query".into(),
+        ]);
+        assert_eq!(planned, vec!["mcp__demo__query"]);
+        // Planning alone must not mutate TurnState until durable persistence succeeds.
+        assert!(state.visible_tools_shared().is_empty());
+
+        let activated = state.activate_deferred_tools(planned);
+        assert_eq!(activated, vec!["mcp__demo__query"]);
+        assert_eq!(state.visible_tools_shared().len(), 1);
     }
 }

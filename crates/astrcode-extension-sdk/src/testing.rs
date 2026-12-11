@@ -39,9 +39,9 @@ use crate::{
 
 struct CallContextBuilder {
     extension_id: String,
-    session_id: Option<SessionId>,
+    session_available: bool,
+    workspace_available: bool,
     turn_id: Option<String>,
-    working_dir: Option<PathBuf>,
     global_store_dir: Option<PathBuf>,
     session_store_dir: Option<PathBuf>,
     grants: Vec<ExtensionCapability>,
@@ -54,9 +54,9 @@ impl CallContextBuilder {
     fn new(extension_id: impl Into<String>) -> Self {
         Self {
             extension_id: extension_id.into(),
-            session_id: None,
+            session_available: false,
+            workspace_available: false,
             turn_id: None,
-            working_dir: None,
             global_store_dir: None,
             session_store_dir: None,
             grants: Vec::new(),
@@ -68,18 +68,18 @@ impl CallContextBuilder {
 
     fn session(
         mut self,
-        session_id: impl Into<String>,
-        working_dir: impl Into<PathBuf>,
+        _session_id: impl Into<String>,
+        _working_dir: impl Into<PathBuf>,
         session_store_dir: Option<PathBuf>,
     ) -> Self {
-        self.session_id = Some(SessionId::new(session_id));
-        self.working_dir = Some(working_dir.into());
+        self.session_available = true;
+        self.workspace_available = true;
         self.session_store_dir = session_store_dir;
         self
     }
 
-    fn workspace(mut self, working_dir: impl Into<PathBuf>) -> Self {
-        self.working_dir = Some(working_dir.into());
+    fn workspace(mut self, _working_dir: impl Into<PathBuf>) -> Self {
+        self.workspace_available = true;
         self
     }
 
@@ -116,16 +116,14 @@ impl CallContextBuilder {
     }
 
     fn build(self) -> ExtensionCallContext {
-        let session_available = self.session_id.is_some();
-        let workspace_available = self.working_dir.is_some();
         let host = self.host.unwrap_or_else(|| {
             extension_host(
                 Arc::new(UnavailableHost),
                 HostScope::new(
                     self.grants,
                     std::iter::empty::<HostOperation>(),
-                    session_available,
-                    workspace_available,
+                    self.session_available,
+                    self.workspace_available,
                 ),
             )
         });
@@ -140,6 +138,91 @@ impl CallContextBuilder {
             host,
             self.events.unwrap_or_default(),
             self.cancellation,
+        )
+    }
+}
+
+struct SessionScopeBuilder {
+    call: CallContextBuilder,
+    session_id: SessionId,
+    working_dir: PathBuf,
+}
+
+impl SessionScopeBuilder {
+    fn new(extension_id: impl Into<String>) -> Self {
+        Self {
+            call: CallContextBuilder::new(extension_id).session("test-session", ".", None),
+            session_id: SessionId::new("test-session"),
+            working_dir: PathBuf::from("."),
+        }
+    }
+
+    fn session(
+        mut self,
+        session_id: impl Into<String>,
+        working_dir: impl Into<PathBuf>,
+        session_store_dir: Option<PathBuf>,
+    ) -> Self {
+        self.session_id = SessionId::new(session_id);
+        self.working_dir = working_dir.into();
+        self.call = self.call.session("", "", session_store_dir);
+        self
+    }
+
+    fn workspace(mut self, working_dir: impl Into<PathBuf>) -> Self {
+        self.working_dir = working_dir.into();
+        self.call = self.call.workspace("");
+        self
+    }
+
+    fn turn_id(mut self, turn_id: impl Into<String>) -> Self {
+        self.call = self.call.turn_id(turn_id);
+        self
+    }
+
+    fn global_store_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.call = self.call.global_store_dir(path);
+        self
+    }
+
+    fn capability(mut self, capability: ExtensionCapability) -> Self {
+        self.call = self.call.capability(capability);
+        self
+    }
+
+    fn host(mut self, host: ExtensionHost) -> Self {
+        self.call = self.call.host(host);
+        self
+    }
+
+    fn events(mut self, events: CustomEventEmitter) -> Self {
+        self.call = self.call.events(events);
+        self
+    }
+
+    fn cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.call = self.call.cancellation(cancellation);
+        self
+    }
+
+    fn build_parts(
+        self,
+    ) -> (
+        ExtensionCallContext,
+        SessionId,
+        PathBuf,
+        Option<String>,
+        Option<PathBuf>,
+    ) {
+        let turn_id = self.call.turn_id.clone();
+        let session_store_dir = self.call.session_store_dir.clone();
+        let call = self.call.build();
+        (
+            call,
+            self.session_id,
+            self.working_dir,
+            turn_id,
+            session_store_dir,
         )
     }
 }
@@ -195,7 +278,7 @@ macro_rules! call_context_builder_methods {
 /// Like the production command dispatcher, it requires a session and workspace. The default
 /// fixture uses deterministic values and has no capability or host backend.
 pub struct CommandContextBuilder {
-    call: CallContextBuilder,
+    call: SessionScopeBuilder,
     command_name: String,
     argument: String,
     model: ModelSelection,
@@ -204,7 +287,7 @@ pub struct CommandContextBuilder {
 impl CommandContextBuilder {
     pub fn new(extension_id: impl Into<String>, command_name: impl Into<String>) -> Self {
         Self {
-            call: CallContextBuilder::new(extension_id).session("test-session", ".", None),
+            call: SessionScopeBuilder::new(extension_id),
             command_name: command_name.into(),
             argument: String::new(),
             model: ModelSelection::simple("test-model"),
@@ -224,10 +307,7 @@ impl CommandContextBuilder {
     }
 
     pub fn build(self) -> CommandContext {
-        let session_id = self.call.session_id.clone().unwrap();
-        let working_dir = self.call.working_dir.clone().unwrap();
-        let turn_id = self.call.turn_id.clone();
-        let call = self.call.build();
+        let (call, session_id, working_dir, turn_id, _) = self.call.build_parts();
         CommandContext::from_runtime(
             SessionCallContext::from_runtime(call, session_id, turn_id),
             working_dir,
@@ -285,14 +365,14 @@ impl HttpContextBuilder {
 /// Common call facts default to a deterministic session and workspace because every runtime hook
 /// is session/workspace scoped. Each terminal `build_*` method requires the hook-specific input.
 pub struct HookContextBuilder {
-    call: CallContextBuilder,
+    call: SessionScopeBuilder,
     model: ModelSelection,
 }
 
 impl HookContextBuilder {
     pub fn new(extension_id: impl Into<String>) -> Self {
         Self {
-            call: CallContextBuilder::new(extension_id).session("test-session", ".", None),
+            call: SessionScopeBuilder::new(extension_id),
             model: ModelSelection::simple("test-model"),
         }
     }
@@ -441,11 +521,7 @@ impl HookContextBuilder {
     }
 
     fn into_parts(self) -> (ExtensionCallContext, RuntimeHookCallContext) {
-        let session_store_dir = self.call.session_store_dir.clone();
-        let session_id = self.call.session_id.clone().unwrap();
-        let working_dir = self.call.working_dir.clone().unwrap();
-        let turn_id = self.call.turn_id.clone();
-        let call = self.call.build();
+        let (call, session_id, working_dir, turn_id, session_store_dir) = self.call.build_parts();
         let mut runtime_call = RuntimeHookCallContext::new(
             session_id.to_string(),
             working_dir,
@@ -462,10 +538,11 @@ impl HookContextBuilder {
 
 /// Builder for a host-attributed [`ToolContext`] used only by extension tests.
 ///
-/// It starts without a session, workspace, capability grant, event sink, or host backend. Tests
-/// must opt into every fact relevant to the behavior they exercise.
+/// Like the production tool dispatcher, it defaults to a deterministic session and workspace
+/// (`"test-session"` and `"."`) with no capability grant, event sink, or host backend. Tests
+/// override the session/workspace or opt into capabilities and backends as needed.
 pub struct ToolContextBuilder {
-    call: CallContextBuilder,
+    call: SessionScopeBuilder,
     tool_name: String,
     call_id: Option<String>,
     arguments: Value,
@@ -476,7 +553,7 @@ pub struct ToolContextBuilder {
 impl ToolContextBuilder {
     pub fn new(extension_id: impl Into<String>, tool_name: impl Into<String>) -> Self {
         Self {
-            call: CallContextBuilder::new(extension_id).session("test-session", ".", None),
+            call: SessionScopeBuilder::new(extension_id),
             tool_name: tool_name.into(),
             call_id: None,
             arguments: Value::Null,
@@ -513,10 +590,7 @@ impl ToolContextBuilder {
     }
 
     pub fn build(self) -> ToolContext {
-        let session_id = self.call.session_id.clone().unwrap();
-        let working_dir = self.call.working_dir.clone().unwrap();
-        let turn_id = self.call.turn_id.clone();
-        let call = self.call.build();
+        let (call, session_id, working_dir, turn_id, _) = self.call.build_parts();
         ToolContext::from_runtime(
             SessionCallContext::from_runtime(call, session_id, turn_id),
             working_dir,

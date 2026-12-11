@@ -45,8 +45,42 @@ pub fn analyze_unified_diff_paths(
     let lines = patch.lines().collect::<Vec<_>>();
     let mut paths = Vec::new();
     let mut index = 0usize;
+    let mut hunk_remaining: Option<(usize, usize)> = None;
     while index < lines.len() {
         let line = lines[index];
+        if let Some((mut old_rem, mut new_rem)) = hunk_remaining {
+            if line.starts_with('\\') {
+                index += 1;
+                continue;
+            }
+            if line.starts_with('-') && old_rem > 0 {
+                old_rem -= 1;
+                hunk_remaining = (old_rem > 0 || new_rem > 0).then_some((old_rem, new_rem));
+                index += 1;
+                continue;
+            }
+            if line.starts_with('+') && new_rem > 0 {
+                new_rem -= 1;
+                hunk_remaining = (old_rem > 0 || new_rem > 0).then_some((old_rem, new_rem));
+                index += 1;
+                continue;
+            }
+            if (line.starts_with(' ') || line.is_empty()) && old_rem > 0 && new_rem > 0 {
+                old_rem -= 1;
+                new_rem -= 1;
+                hunk_remaining = (old_rem > 0 || new_rem > 0).then_some((old_rem, new_rem));
+                index += 1;
+                continue;
+            }
+            hunk_remaining = None;
+        }
+        if !paths.is_empty()
+            && let Some((old_count, new_count)) = parse_hunk_counts(line)
+        {
+            hunk_remaining = (old_count > 0 || new_count > 0).then_some((old_count, new_count));
+            index += 1;
+            continue;
+        }
         if is_patch_metadata(line) || line.is_empty() || line.starts_with('#') {
             index += 1;
             continue;
@@ -109,6 +143,32 @@ pub fn normalize_unified_diff_path(value: &str) -> Result<String, WorkspacePatch
         .to_owned())
 }
 
+fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@")?;
+    let close = rest.find("@@")?;
+    let body = rest[..close].trim();
+    let mut ranges = body.split_whitespace();
+    let old_range = ranges.next()?.strip_prefix('-')?;
+    let new_range = ranges.next()?.strip_prefix('+')?;
+    Some((
+        parse_hunk_range_count(old_range)?,
+        parse_hunk_range_count(new_range)?,
+    ))
+}
+
+fn parse_hunk_range_count(range: &str) -> Option<usize> {
+    match range.split_once(',') {
+        Some((start, count)) => {
+            let _: usize = start.parse().ok()?;
+            count.parse().ok()
+        },
+        None => {
+            let _: usize = range.parse().ok()?;
+            Some(1)
+        },
+    }
+}
+
 pub fn is_patch_metadata(line: &str) -> bool {
     [
         "diff ",
@@ -155,5 +215,37 @@ mod tests {
         );
         assert!(analyze_unified_diff_paths("--- a/file\n").is_err());
         assert!(analyze_unified_diff_paths("\n").is_err());
+    }
+
+    #[test]
+    fn deleted_double_dash_lines_inside_hunk_are_not_misread_as_file_headers() {
+        let patch = concat!(
+            "--- a/query.sql\n",
+            "+++ b/query.sql\n",
+            "@@ -1,3 +1,3 @@ SELECT 1\n",
+            " SELECT 1;\n",
+            "--- old SQL comment\n",
+            "--- --flag value\n",
+            "+++ ++added plus\n",
+            "+-- new SQL comment\n",
+            "--- a/cli.sh\n",
+            "+++ b/cli.sh\n",
+            "@@ -1,2 +1,1 @@\n",
+            "--- --verbose\n",
+            " echo ok\n",
+        );
+        assert_eq!(
+            analyze_unified_diff_paths(patch).expect("deleted -- lines inside hunks"),
+            vec![
+                WorkspacePatchPaths {
+                    old_path: Some("query.sql".into()),
+                    new_path: Some("query.sql".into()),
+                },
+                WorkspacePatchPaths {
+                    old_path: Some("cli.sh".into()),
+                    new_path: Some("cli.sh".into()),
+                },
+            ]
+        );
     }
 }

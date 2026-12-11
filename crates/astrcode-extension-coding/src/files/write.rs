@@ -9,6 +9,7 @@ use astrcode_extension_sdk::{
 use serde::Deserialize;
 
 use super::text_change_metadata;
+use crate::invalid_input;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +40,7 @@ impl ToolHandler for WriteHandler {
         let args = WritePlanArgs::deserialize(context.raw_arguments()).map_err(|error| {
             ExtensionError::invalid_input(format!("invalid write arguments: {error}"), None)
         })?;
+        validate_path(args.path)?;
         Ok(ToolPlan::new([ResourceAccess::write_file(resolve_path(
             context.working_dir(),
             Path::new(args.path),
@@ -47,6 +49,7 @@ impl ToolHandler for WriteHandler {
 
     async fn execute(&self, context: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
         let args: WriteArgs = context.arguments()?;
+        validate_path(&args.path)?;
         let output = context
             .host()
             .workspace()?
@@ -73,6 +76,16 @@ impl ToolHandler for WriteHandler {
         metadata.insert("created".into(), serde_json::json!(created));
         Ok(ToolResult::success(content).with_metadata(metadata).into())
     }
+}
+
+fn validate_path(path: &str) -> Result<(), ExtensionError> {
+    if path.trim().is_empty() {
+        return Err(invalid_input(
+            "path cannot be empty",
+            "provide a target file path",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn definition() -> ToolDefinition {

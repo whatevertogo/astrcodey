@@ -54,6 +54,7 @@ impl ExtensionHttpGroup {
         request: ExtensionHttpDispatchRequest,
         context: &InvokeContext,
     ) -> Result<ExtensionHttpResponse, ErrorPayload> {
+        let extension_id = context.require_extension_id()?;
         let dispatcher = context
             .public_http_dispatcher
             .as_ref()
@@ -62,7 +63,7 @@ impl ExtensionHttpGroup {
         let request = ExtensionHttpRequest::from(request);
         tokio::time::timeout(
             HOST_INVOKE_TIMEOUT,
-            dispatcher.dispatch_public_http(&context.extension_id, request),
+            dispatcher.dispatch_public_http(extension_id, request),
         )
         .await
         .map_err(|_| ErrorPayload::new(WireErrorCode::Timeout, "public HTTP dispatch timed out"))?

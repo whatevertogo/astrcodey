@@ -6,7 +6,7 @@
 //! 3. Zero-vector graceful fallback (`None`).
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs::File,
     future::Future,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -477,10 +477,62 @@ impl EmbeddingBackend for ApiEmbeddingBackend {
 
 // ─── Route B: Pure-Rust Local Static Model (`potion-multilingual-128M`) ──
 
-pub(crate) struct LocalPotionBackend {
-    model_id: String,
+struct LocalPotionInner {
     weights: PotionQuantizedWeights,
     tokenizer: CsrRadixTokenizer,
+}
+
+impl LocalPotionInner {
+    fn embed_sync_with_buf(
+        &self,
+        text: &str,
+        row_buf: &mut [u8],
+    ) -> Result<Vec<f32>, EmbeddingError> {
+        let token_ids = self.tokenizer.encode(text);
+        let dims = self.weights.dims;
+        if token_ids.is_empty() {
+            return Ok(vec![0.0_f32; dims]);
+        }
+        let mut acc = vec![0.0_f32; dims];
+        let mut total_w = 0.0_f32;
+        for tid in token_ids {
+            if (tid as usize) >= self.weights.vocab_size {
+                continue;
+            }
+            // Rare pieces (lower log-prob / higher unigram surprise) receive higher static weight.
+            let score = self.tokenizer.token_score(tid);
+            let weight = ((-score).clamp(0.5, 16.0) as f32).sqrt();
+            self.weights
+                .accumulate_row_with_buf(tid as usize, weight, row_buf, &mut acc)?;
+            total_w += weight;
+        }
+        if total_w > 0.0 {
+            for v in &mut acc {
+                *v /= total_w;
+            }
+        }
+        Ok(l2_normalize(acc))
+    }
+
+    fn embed_sync(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        let mut row_buf = vec![0_u8; 4 + self.weights.dims];
+        self.embed_sync_with_buf(text, &mut row_buf)
+    }
+
+    fn embed_batch_sync(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        let mut row_buf = vec![0_u8; 4 + self.weights.dims];
+        let mut out = Vec::with_capacity(texts.len());
+        for text in texts {
+            out.push(self.embed_sync_with_buf(text, &mut row_buf)?);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) struct LocalPotionBackend {
+    model_id: String,
+    dims: usize,
+    inner: Arc<LocalPotionInner>,
 }
 
 impl LocalPotionBackend {
@@ -518,42 +570,18 @@ impl LocalPotionBackend {
 
         let weights = PotionQuantizedWeights::open(&weights_cache)?;
         let tokenizer = CsrRadixTokenizer::open(&tok_cache)?;
-        let model_id = format!(
-            "local:potion-i8-v{}-d{}",
-            POTION_CACHE_VERSION, weights.dims
-        );
+        let dims = weights.dims;
+        let model_id = format!("local:potion-i8-v{POTION_CACHE_VERSION}-d{dims}");
         Ok(Self {
             model_id,
-            weights,
-            tokenizer,
+            dims,
+            inner: Arc::new(LocalPotionInner { weights, tokenizer }),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn embed_sync(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
-        let token_ids = self.tokenizer.encode(text);
-        if token_ids.is_empty() {
-            return Ok(vec![0.0_f32; self.weights.dims]);
-        }
-        let dims = self.weights.dims;
-        let mut acc = vec![0.0_f32; dims];
-        let mut total_w = 0.0_f32;
-        for tid in token_ids {
-            if (tid as usize) >= self.weights.vocab_size {
-                continue;
-            }
-            // Rare pieces (lower log-prob / higher unigram surprise) receive higher static weight.
-            let score = self.tokenizer.token_score(tid);
-            let weight = ((-score).clamp(0.5, 16.0) as f32).sqrt();
-            self.weights
-                .accumulate_row(tid as usize, weight, &mut acc)?;
-            total_w += weight;
-        }
-        if total_w > 0.0 {
-            for v in &mut acc {
-                *v /= total_w;
-            }
-        }
-        Ok(l2_normalize(acc))
+        self.inner.embed_sync(text)
     }
 }
 
@@ -567,31 +595,35 @@ impl EmbeddingBackend for LocalPotionBackend {
     }
 
     fn dims(&self) -> usize {
-        self.weights.dims
+        self.dims
     }
 
     fn embed_query<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Vec<f32>, EmbeddingError>> {
-        Box::pin(async move { self.embed_sync(text) })
+        let inner = Arc::clone(&self.inner);
+        let owned = text.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || inner.embed_sync(&owned))
+                .await
+                .map_err(|e| EmbeddingError::InvalidAsset(e.to_string()))?
+        })
     }
 
     fn embed_passages<'a>(
         &'a self,
         texts: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
+        let inner = Arc::clone(&self.inner);
+        let owned = texts.to_vec();
         Box::pin(async move {
-            let mut out = Vec::with_capacity(texts.len());
-            for text in texts {
-                out.push(self.embed_sync(text)?);
-            }
-            Ok(out)
+            tokio::task::spawn_blocking(move || inner.embed_batch_sync(&owned))
+                .await
+                .map_err(|e| EmbeddingError::InvalidAsset(e.to_string()))?
         })
     }
 }
 
-/// Downloads `model.safetensors` and `tokenizer.json` with incremental progress updates,
-/// compiles them into compact v2 caches (`potion-i8.cache` + `potion-tok.cache`), and removes
-/// the bulky raw source files once caches verify cleanly.
-pub(crate) async fn download_and_build_potion_assets_with_progress(
+/// Downloads raw `tokenizer.json` and `model.safetensors` with incremental progress updates.
+pub(crate) async fn download_potion_raw_files(
     base_url: &str,
     target_dir: &Path,
     hub: &EmbeddingHub,
@@ -630,35 +662,37 @@ pub(crate) async fn download_and_build_potion_assets_with_progress(
     if control.is_cancelled() {
         return Err(EmbeddingError::Unavailable("download cancelled".into()));
     }
+    Ok((raw_tok, raw_sf))
+}
 
-    hub.set_download_state(LocalModelDownloadState {
-        status: "building_caches".to_owned(),
-        downloaded_bytes: 0,
-        total_bytes: None,
-        percent: Some(95),
-        message: "正在流式 int8 量化权重并编译 CSR Radix Trie 分词缓存...".to_owned(),
-    });
-
+/// Compiles downloaded raw `tokenizer.json` and `model.safetensors` into compact v2 caches,
+/// checking cancellation cleanly and removing bulky source files after verification.
+/// Caller must release the active backend handle before invoking so Windows renames succeed.
+pub(crate) fn build_potion_caches_sync(
+    raw_tok: &Path,
+    raw_sf: &Path,
+    target_dir: &Path,
+    control: &DownloadControl,
+) -> Result<(PathBuf, PathBuf), EmbeddingError> {
+    if control.is_cancelled() {
+        return Err(EmbeddingError::Unavailable("download cancelled".into()));
+    }
     let tok_cache = target_dir.join(POTION_TOKENIZER_CACHE);
     let weights_cache = target_dir.join(POTION_WEIGHTS_CACHE);
-    let raw_tok_c = raw_tok.clone();
-    let raw_sf_c = raw_sf.clone();
-    let tok_cache_c = tok_cache.clone();
-    let weights_cache_c = weights_cache.clone();
 
-    tokio::task::spawn_blocking(move || -> Result<(), EmbeddingError> {
-        build_csr_tokenizer_from_json(&raw_tok_c, &tok_cache_c)?;
-        build_quantized_weights_from_safetensors(&raw_sf_c, &weights_cache_c)?;
-        // Verify before discarding large source files.
-        let _ = CsrRadixTokenizer::open(&tok_cache_c)?;
-        let _ = PotionQuantizedWeights::open(&weights_cache_c)?;
-        let _ = std::fs::remove_file(&raw_tok_c);
-        let _ = std::fs::remove_file(&raw_sf_c);
-        Ok(())
-    })
-    .await
-    .map_err(|e| EmbeddingError::InvalidAsset(e.to_string()))??;
-
+    build_csr_tokenizer_from_json(raw_tok, &tok_cache)?;
+    if control.is_cancelled() {
+        return Err(EmbeddingError::Unavailable("download cancelled".into()));
+    }
+    build_quantized_weights_from_safetensors_cancellable(raw_sf, &weights_cache, Some(control))?;
+    if control.is_cancelled() {
+        return Err(EmbeddingError::Unavailable("download cancelled".into()));
+    }
+    // Verify before discarding large source files.
+    let _ = CsrRadixTokenizer::open(&tok_cache)?;
+    let _ = PotionQuantizedWeights::open(&weights_cache)?;
+    let _ = std::fs::remove_file(raw_tok);
+    let _ = std::fs::remove_file(raw_sf);
     Ok((weights_cache, tok_cache))
 }
 
@@ -755,117 +789,86 @@ async fn download_file_with_progress(
 
 // ─── Quantized Weights (`potion-i8.cache` v2) ───────────────────────────
 
-/// Cross-platform read-only weight backing:
-/// - Unix: `PROT_READ | MAP_PRIVATE` + `MADV_RANDOM` zero-dirty-page mmap.
-/// - Non-Unix (Windows): demand-paged fixed-size LRU block cache with zero `unsafe`.
-enum WeightStorage {
-    #[cfg(unix)]
-    Mmap(UnixReadOnlyMmap),
-    #[cfg(not(unix))]
-    Paged(PagedFileReader),
-}
-
-#[cfg(unix)]
-struct UnixReadOnlyMmap {
-    ptr: *mut libc::c_void,
-    len: usize,
-}
-
-// SAFETY: Mapping is immutable (`PROT_READ | MAP_PRIVATE`) and outlives any slice borrowed from
-// `&self`.
-#[cfg(unix)]
-unsafe impl Send for UnixReadOnlyMmap {}
-#[cfg(unix)]
-unsafe impl Sync for UnixReadOnlyMmap {}
-
-#[cfg(unix)]
-impl UnixReadOnlyMmap {
-    fn open(path: &Path) -> Result<Self, EmbeddingError> {
-        use std::os::unix::io::AsRawFd;
-        let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        if len < 64 {
-            return Err(EmbeddingError::InvalidAsset(
-                "weights cache too small".into(),
-            ));
-        }
-        // SAFETY: Valid read-only fd and non-zero length; mapping is unmapped in Drop.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(EmbeddingError::Io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: `ptr..ptr+len` is the active mapping just created above.
-        unsafe {
-            let _ = libc::madvise(ptr, len, libc::MADV_RANDOM);
-        }
-        Ok(Self { ptr, len })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: Read-only mapping valid for `self.len` bytes until Drop.
-        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for UnixReadOnlyMmap {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` come directly from `libc::mmap`.
-        unsafe {
-            let _ = libc::munmap(self.ptr, self.len);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-struct PagedFileReader {
-    file: Mutex<File>,
-    file_len: u64,
-    cache: Mutex<LruPageCache>,
-}
-
-#[cfg(not(unix))]
+const POTION_HEADER_LEN: u64 = 64;
 const PAGE_SIZE: u64 = 64 * 1024;
-#[cfg(not(unix))]
-const MAX_CACHED_PAGES: usize = 256; // 16 MiB cap on Windows
+const MAX_CACHED_PAGES: usize = 256; // 16 MiB cap
 
-#[cfg(not(unix))]
-struct LruPageCache {
-    pages: std::collections::HashMap<u64, Arc<Vec<u8>>>,
-    order: VecDeque<u64>,
+/// Zero-`unsafe` cross-platform positional read using `pread` (`FileExt::read_at`) on Unix
+/// and `FileExt::seek_read` on Windows against a single open file descriptor.
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), EmbeddingError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let cur_off = offset
+            .checked_add(filled as u64)
+            .ok_or_else(|| EmbeddingError::InvalidAsset("file read offset overflow".into()))?;
+        #[cfg(unix)]
+        let res = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(&mut buf[filled..], cur_off)
+        };
+        #[cfg(windows)]
+        let res = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(&mut buf[filled..], cur_off)
+        };
+        match res {
+            Ok(0) => {
+                return Err(EmbeddingError::InvalidAsset(
+                    "unexpected EOF reading weights cache".into(),
+                ));
+            },
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(EmbeddingError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
-#[cfg(not(unix))]
+struct LruPageEntry {
+    data: Arc<Vec<u8>>,
+    tick: u64,
+}
+
+struct InFlightPage {
+    done: Mutex<Option<Result<Arc<Vec<u8>>, String>>>,
+    condvar: Condvar,
+}
+
+struct PageCacheState {
+    pages: HashMap<u64, LruPageEntry>,
+    in_flight: HashMap<u64, Arc<InFlightPage>>,
+    clock: u64,
+    max_pages: usize,
+}
+
+/// Zero-`unsafe` cross-platform demand-paged weight reader with true LRU eviction and
+/// single-flight page load deduplication.
+struct PagedFileReader {
+    file: File,
+    file_len: u64,
+    state: Mutex<PageCacheState>,
+}
+
 impl PagedFileReader {
-    fn open(path: &Path) -> Result<Self, EmbeddingError> {
-        let file = File::open(path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < 64 {
-            return Err(EmbeddingError::InvalidAsset(
-                "weights cache too small".into(),
-            ));
-        }
-        Ok(Self {
-            file: Mutex::new(file),
+    fn from_file(file: File, file_len: u64, max_pages: usize) -> Self {
+        Self {
+            file,
             file_len,
-            cache: Mutex::new(LruPageCache {
-                pages: std::collections::HashMap::new(),
-                order: VecDeque::new(),
+            state: Mutex::new(PageCacheState {
+                pages: HashMap::new(),
+                in_flight: HashMap::new(),
+                clock: 0,
+                max_pages: max_pages.max(1),
             }),
-        })
+        }
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), EmbeddingError> {
-        if offset + (buf.len() as u64) > self.file_len {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| EmbeddingError::InvalidAsset("weight read offset overflow".into()))?;
+        if end > self.file_len {
             return Err(EmbeddingError::InvalidAsset(
                 "weight read out of bounds".into(),
             ));
@@ -877,6 +880,11 @@ impl PagedFileReader {
             let in_page = (cur_off % PAGE_SIZE) as usize;
             let page = self.get_page(page_idx)?;
             let avail = page.len().saturating_sub(in_page);
+            if avail == 0 {
+                return Err(EmbeddingError::InvalidAsset(
+                    "weight page shorter than expected".into(),
+                ));
+            }
             let take = avail.min(buf.len() - pos);
             buf[pos..pos + take].copy_from_slice(&page[in_page..in_page + take]);
             pos += take;
@@ -885,59 +893,127 @@ impl PagedFileReader {
     }
 
     fn get_page(&self, page_idx: u64) -> Result<Arc<Vec<u8>>, EmbeddingError> {
-        if let Some(hit) = self.cache.lock().pages.get(&page_idx).cloned() {
-            return Ok(hit);
+        let flight = {
+            let mut state = self.state.lock();
+            let next_tick = state.clock.wrapping_add(1);
+            if let Some(entry) = state.pages.get_mut(&page_idx) {
+                entry.tick = next_tick;
+                let data = Arc::clone(&entry.data);
+                state.clock = next_tick;
+                return Ok(data);
+            }
+            if let Some(existing) = state.in_flight.get(&page_idx).cloned() {
+                drop(state);
+                let mut done = existing.done.lock();
+                while done.is_none() {
+                    existing.condvar.wait(&mut done);
+                }
+                return match done.as_ref() {
+                    Some(Ok(page)) => Ok(Arc::clone(page)),
+                    Some(Err(msg)) => Err(EmbeddingError::InvalidAsset(msg.clone())),
+                    None => Err(EmbeddingError::InvalidAsset(
+                        "in-flight page completed without result".into(),
+                    )),
+                };
+            }
+            let created = Arc::new(InFlightPage {
+                done: Mutex::new(None),
+                condvar: Condvar::new(),
+            });
+            state.in_flight.insert(page_idx, Arc::clone(&created));
+            created
+        };
+
+        let read_result = (|| -> Result<Arc<Vec<u8>>, EmbeddingError> {
+            let start = page_idx
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| EmbeddingError::InvalidAsset("page index overflow".into()))?;
+            if start >= self.file_len {
+                return Err(EmbeddingError::InvalidAsset("page out of bounds".into()));
+            }
+            let to_read = (self.file_len - start).min(PAGE_SIZE) as usize;
+            let mut data = vec![0_u8; to_read];
+            read_exact_at_file(&self.file, start, &mut data)?;
+            Ok(Arc::new(data))
+        })();
+
+        // Lock ordering invariant: never hold `self.state` and `flight.done` simultaneously.
+        match read_result {
+            Ok(page) => {
+                {
+                    let mut state = self.state.lock();
+                    state.in_flight.remove(&page_idx);
+                    if !state.pages.contains_key(&page_idx)
+                        && state.pages.len() >= state.max_pages
+                        && let Some(evict_key) = state
+                            .pages
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.tick)
+                            .map(|(&k, _)| k)
+                    {
+                        state.pages.remove(&evict_key);
+                    }
+                    state.clock = state.clock.wrapping_add(1);
+                    let tick = state.clock;
+                    state.pages.insert(
+                        page_idx,
+                        LruPageEntry {
+                            data: Arc::clone(&page),
+                            tick,
+                        },
+                    );
+                }
+                let mut done = flight.done.lock();
+                *done = Some(Ok(Arc::clone(&page)));
+                flight.condvar.notify_all();
+                Ok(page)
+            },
+            Err(err) => {
+                self.state.lock().in_flight.remove(&page_idx);
+                let mut done = flight.done.lock();
+                *done = Some(Err(err.to_string()));
+                flight.condvar.notify_all();
+                Err(err)
+            },
         }
-        let start = page_idx * PAGE_SIZE;
-        let to_read = (self.file_len - start).min(PAGE_SIZE) as usize;
-        let mut data = vec![0_u8; to_read];
-        {
-            let mut f = self.file.lock();
-            f.seek(SeekFrom::Start(start))?;
-            f.read_exact(&mut data)?;
-        }
-        let page = Arc::new(data);
-        let mut cache = self.cache.lock();
-        if cache.pages.len() >= MAX_CACHED_PAGES
-            && let Some(evict) = cache.order.pop_front()
-        {
-            cache.pages.remove(&evict);
-        }
-        cache.pages.insert(page_idx, Arc::clone(&page));
-        cache.order.push_back(page_idx);
-        Ok(page)
     }
 }
 
 pub(crate) struct PotionQuantizedWeights {
     pub vocab_size: usize,
     pub dims: usize,
-    storage: WeightStorage,
+    reader: PagedFileReader,
 }
 
 impl PotionQuantizedWeights {
     pub(crate) fn open(path: &Path) -> Result<Self, EmbeddingError> {
-        let mut header = [0_u8; 64];
-        {
-            let mut f = File::open(path)?;
-            f.read_exact(&mut header)?;
+        // Open a single fd and verify header, exact file length, and sampled SHA-256 on it.
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < POTION_HEADER_LEN {
+            return Err(EmbeddingError::InvalidAsset(
+                "weights cache too small".into(),
+            ));
         }
+        let mut header = [0_u8; 64];
+        read_exact_at_file(&file, 0, &mut header)?;
+
         if &header[0..8] != POTION_WEIGHTS_MAGIC {
             return Err(EmbeddingError::InvalidAsset(
                 "invalid potion weights magic".into(),
             ));
         }
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap_or([0; 4]));
+        let version = read_u32_le(&header, 8)?;
         if version != POTION_CACHE_VERSION {
             return Err(EmbeddingError::InvalidAsset(format!(
                 "unsupported potion weights cache version {version} (expected \
                  {POTION_CACHE_VERSION})"
             )));
         }
-        let vocab_size = u32::from_le_bytes(header[12..16].try_into().unwrap_or([0; 4])) as usize;
-        let dims = u32::from_le_bytes(header[16..20].try_into().unwrap_or([0; 4])) as usize;
+        let vocab_size = read_u32_le(&header, 12)? as usize;
+        let dims = read_u32_le(&header, 16)? as usize;
         let expected_sha = &header[24..56];
-        let payload_len = u64::from_le_bytes(header[56..64].try_into().unwrap_or([0; 8]));
+        let payload_len = read_u64_le(&header, 56)?;
 
         let row_bytes = 4_u64
             .checked_add(dims as u64)
@@ -945,61 +1021,52 @@ impl PotionQuantizedWeights {
         let expected_payload = row_bytes
             .checked_mul(vocab_size as u64)
             .ok_or_else(|| EmbeddingError::InvalidAsset("vocab overflow".into()))?;
-        if payload_len != expected_payload || dims == 0 || vocab_size == 0 {
+        let expected_file_len = POTION_HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or_else(|| EmbeddingError::InvalidAsset("weights file length overflow".into()))?;
+        if payload_len != expected_payload
+            || dims == 0
+            || vocab_size == 0
+            || file_len != expected_file_len
+        {
             return Err(EmbeddingError::InvalidAsset(
-                "potion weights header dimensions mismatch".into(),
+                "potion weights header dimensions or file length mismatch".into(),
             ));
         }
 
-        let actual_sha = sampled_sha256_file(path, 64, payload_len)?;
+        let actual_sha = sampled_sha256_fd(&file, POTION_HEADER_LEN, payload_len)?;
         if actual_sha.as_slice() != expected_sha {
             return Err(EmbeddingError::InvalidAsset(
                 "potion weights cache failed sampled SHA-256 verification".into(),
             ));
         }
 
-        #[cfg(unix)]
-        let storage = WeightStorage::Mmap(UnixReadOnlyMmap::open(path)?);
-        #[cfg(not(unix))]
-        let storage = WeightStorage::Paged(PagedFileReader::open(path)?);
-
+        let reader = PagedFileReader::from_file(file, file_len, MAX_CACHED_PAGES);
         Ok(Self {
             vocab_size,
             dims,
-            storage,
+            reader,
         })
     }
 
-    pub(crate) fn accumulate_row(
+    pub(crate) fn accumulate_row_with_buf(
         &self,
         row_idx: usize,
         weight: f32,
+        row_buf: &mut [u8],
         dst: &mut [f32],
     ) -> Result<(), EmbeddingError> {
         let row_bytes = 4 + self.dims;
-        let offset = 64 + row_idx * row_bytes;
-        match &self.storage {
-            #[cfg(unix)]
-            WeightStorage::Mmap(m) => {
-                let slice = m.as_slice();
-                if offset + row_bytes > slice.len() {
-                    return Err(EmbeddingError::InvalidAsset("row out of range".into()));
-                }
-                let row = &slice[offset..offset + row_bytes];
-                let scale = f32::from_le_bytes([row[0], row[1], row[2], row[3]]) * weight;
-                for (d, &q) in dst.iter_mut().zip(&row[4..]) {
-                    *d += f32::from(q as i8) * scale;
-                }
-            },
-            #[cfg(not(unix))]
-            WeightStorage::Paged(p) => {
-                let mut row = vec![0_u8; row_bytes];
-                p.read_exact_at(offset as u64, &mut row)?;
-                let scale = f32::from_le_bytes([row[0], row[1], row[2], row[3]]) * weight;
-                for (d, &q) in dst.iter_mut().zip(&row[4..]) {
-                    *d += f32::from(q as i8) * scale;
-                }
-            },
+        if row_idx >= self.vocab_size || row_buf.len() != row_bytes || dst.len() != self.dims {
+            return Err(EmbeddingError::InvalidAsset("row out of range".into()));
+        }
+        let offset = POTION_HEADER_LEN
+            .checked_add((row_idx as u64).saturating_mul(row_bytes as u64))
+            .ok_or_else(|| EmbeddingError::InvalidAsset("row offset overflow".into()))?;
+        self.reader.read_exact_at(offset, row_buf)?;
+        let scale = f32::from_le_bytes([row_buf[0], row_buf[1], row_buf[2], row_buf[3]]) * weight;
+        for (d, &q) in dst.iter_mut().zip(&row_buf[4..]) {
+            *d += f32::from(q as i8) * scale;
         }
         Ok(())
     }
@@ -1009,6 +1076,14 @@ impl PotionQuantizedWeights {
 pub(crate) fn build_quantized_weights_from_safetensors(
     safetensors_path: &Path,
     output_cache_path: &Path,
+) -> Result<(), EmbeddingError> {
+    build_quantized_weights_from_safetensors_cancellable(safetensors_path, output_cache_path, None)
+}
+
+fn build_quantized_weights_from_safetensors_cancellable(
+    safetensors_path: &Path,
+    output_cache_path: &Path,
+    control: Option<&DownloadControl>,
 ) -> Result<(), EmbeddingError> {
     let mut file = BufReader::new(File::open(safetensors_path)?);
     let mut len_buf = [0_u8; 8];
@@ -1071,7 +1146,12 @@ pub(crate) fn build_quantized_weights_from_safetensors(
     let mut row_f32 = vec![0.0_f32; dims];
     let mut row_i8 = vec![0_u8; dims];
 
-    for _ in 0..vocab_size {
+    for row_idx in 0..vocab_size {
+        if row_idx.is_multiple_of(1024) && control.is_some_and(DownloadControl::is_cancelled) {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(EmbeddingError::Unavailable("download cancelled".into()));
+        }
         file.read_exact(&mut row_raw)?;
         let mut max_abs = 0.0_f32;
         for (i, &chunk) in row_raw.as_chunks::<4>().0.iter().enumerate() {
@@ -1111,6 +1191,10 @@ pub(crate) fn build_quantized_weights_from_safetensors(
     patch_file.flush()?;
     drop(patch_file);
 
+    if control.is_some_and(DownloadControl::is_cancelled) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(EmbeddingError::Unavailable("download cancelled".into()));
+    }
     std::fs::rename(&tmp_path, output_cache_path)?;
     Ok(())
 }
@@ -1173,17 +1257,17 @@ impl CsrRadixTokenizer {
                 "invalid potion tokenizer magic".into(),
             ));
         }
-        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap_or([0; 4]));
+        let version = read_u32_le(&raw, 8)?;
         if version != POTION_CACHE_VERSION {
             return Err(EmbeddingError::InvalidAsset(format!(
                 "unsupported tokenizer cache version {version} (expected {POTION_CACHE_VERSION})"
             )));
         }
-        let unk_id = u32::from_le_bytes(raw[12..16].try_into().unwrap_or([0; 4]));
-        let flags = u32::from_le_bytes(raw[16..20].try_into().unwrap_or([0; 4]));
+        let unk_id = read_u32_le(&raw, 12)?;
+        let flags = read_u32_le(&raw, 16)?;
         let byte_fallback = (flags & 1) != 0;
         let expected_sha = &raw[24..56];
-        let payload_len = u64::from_le_bytes(raw[56..64].try_into().unwrap_or([0; 8]));
+        let payload_len = read_u64_le(&raw, 56)?;
         let expected_payload = raw
             .len()
             .checked_sub(64)
@@ -1232,15 +1316,11 @@ impl CsrRadixTokenizer {
         require_bytes(cursor, node_count, CSR_NODE_BYTES, "truncated CSR nodes")?;
         let mut nodes = Vec::with_capacity(node_count);
         for _ in 0..node_count {
-            let child_start =
-                u32::from_le_bytes(raw[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
-            let child_count =
-                u16::from_le_bytes(raw[cursor + 4..cursor + 6].try_into().unwrap_or([0; 2]));
-            let slen = u16::from_le_bytes(raw[cursor + 6..cursor + 8].try_into().unwrap_or([0; 2]));
-            let soff =
-                u32::from_le_bytes(raw[cursor + 8..cursor + 12].try_into().unwrap_or([0; 4]));
-            let tid =
-                u32::from_le_bytes(raw[cursor + 12..cursor + 16].try_into().unwrap_or([0; 4]));
+            let child_start = read_u32_le(&raw, cursor)?;
+            let child_count = read_u16_le(&raw, cursor + 4)?;
+            let slen = read_u16_le(&raw, cursor + 6)?;
+            let soff = read_u32_le(&raw, cursor + 8)?;
+            let tid = read_u32_le(&raw, cursor + 12)?;
             cursor += CSR_NODE_BYTES;
             nodes.push(CsrNode {
                 child_start,
@@ -1268,7 +1348,12 @@ impl CsrRadixTokenizer {
         require_bytes(cursor, vocab_size, 8, "truncated score table")?;
         let mut scores = Vec::with_capacity(vocab_size);
         for _ in 0..vocab_size {
-            let f = f64::from_le_bytes(raw[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+            let f = read_f64_le(&raw, cursor)?;
+            if !f.is_finite() {
+                return Err(EmbeddingError::InvalidAsset(
+                    "tokenizer cache contains non-finite token score".into(),
+                ));
+            }
             cursor += 8;
             scores.push(f);
         }
@@ -1650,14 +1735,18 @@ pub(crate) fn build_csr_tokenizer_from_json(
 
     for &old_idx in &bfs_order {
         let node = &trie[old_idx];
-        let child_start = edge_bytes.len() as u32;
-        let child_count = node.children.len() as u16;
+        let child_start = u32::try_from(edge_bytes.len())
+            .map_err(|_| EmbeddingError::InvalidAsset("CSR edge table exceeds u32".into()))?;
+        let child_count = u16::try_from(node.children.len())
+            .map_err(|_| EmbeddingError::InvalidAsset("CSR child count exceeds u16".into()))?;
         for (&b, &child_old) in &node.children {
             edge_bytes.push(b);
             edge_targets.push(old_to_new[child_old]);
         }
-        let suffix_offset = suffix_pool.len() as u32;
-        let suffix_len = node.suffix.len() as u16;
+        let suffix_offset = u32::try_from(suffix_pool.len())
+            .map_err(|_| EmbeddingError::InvalidAsset("CSR suffix pool exceeds u32".into()))?;
+        let suffix_len = u16::try_from(node.suffix.len())
+            .map_err(|_| EmbeddingError::InvalidAsset("CSR node suffix exceeds u16".into()))?;
         suffix_pool.extend_from_slice(&node.suffix);
 
         csr_nodes.push(CsrNode {
@@ -1872,35 +1961,73 @@ fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
         .collect()
 }
 
-/// Samples head, middle, and tail 4 KiB windows of a payload for fast integrity checks.
-fn sampled_sha256_file(
-    path: &Path,
+fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, EmbeddingError> {
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| EmbeddingError::InvalidAsset("truncated u16 in cache".into()))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, EmbeddingError> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| EmbeddingError::InvalidAsset("truncated u32 in cache".into()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, EmbeddingError> {
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| EmbeddingError::InvalidAsset("truncated u64 in cache".into()))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_f64_le(bytes: &[u8], offset: usize) -> Result<f64, EmbeddingError> {
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| EmbeddingError::InvalidAsset("truncated f64 in cache".into()))?;
+    Ok(f64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+/// Samples head, middle, and tail 4 KiB windows of an already-open fd for fast integrity checks.
+fn sampled_sha256_fd(
+    file: &File,
     start_offset: u64,
     payload_len: u64,
 ) -> Result<[u8; 32], EmbeddingError> {
-    let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
-    let sample =
-        |f: &mut File, off: u64, len: usize, h: &mut Sha256| -> Result<(), EmbeddingError> {
-            let mut buf = vec![0_u8; len];
-            f.seek(SeekFrom::Start(off))?;
-            f.read_exact(&mut buf)?;
-            h.update(&buf);
-            Ok(())
-        };
+    let sample = |off: u64, len: usize, h: &mut Sha256| -> Result<(), EmbeddingError> {
+        let mut buf = vec![0_u8; len];
+        read_exact_at_file(file, off, &mut buf)?;
+        h.update(&buf);
+        Ok(())
+    };
     if payload_len <= (SAMPLE_BYTES * 3) as u64 {
-        sample(&mut f, start_offset, payload_len as usize, &mut hasher)?;
+        sample(start_offset, payload_len as usize, &mut hasher)?;
     } else {
         let mid = start_offset + (payload_len / 2) - (SAMPLE_BYTES as u64 / 2);
         let tail = start_offset + payload_len - (SAMPLE_BYTES as u64);
-        sample(&mut f, start_offset, SAMPLE_BYTES, &mut hasher)?;
-        sample(&mut f, mid, SAMPLE_BYTES, &mut hasher)?;
-        sample(&mut f, tail, SAMPLE_BYTES, &mut hasher)?;
+        sample(start_offset, SAMPLE_BYTES, &mut hasher)?;
+        sample(mid, SAMPLE_BYTES, &mut hasher)?;
+        sample(tail, SAMPLE_BYTES, &mut hasher)?;
     }
     let digest = hasher.finalize();
     let mut out = [0_u8; 32];
     out.copy_from_slice(&digest);
     Ok(out)
+}
+
+fn sampled_sha256_file(
+    path: &Path,
+    start_offset: u64,
+    payload_len: u64,
+) -> Result<[u8; 32], EmbeddingError> {
+    let file = File::open(path)?;
+    sampled_sha256_fd(&file, start_offset, payload_len)
 }
 
 fn sampled_sha256_slice(payload: &[u8]) -> [u8; 32] {
@@ -1988,10 +2115,123 @@ mod tests {
 
         // Corrupting a byte inside cached weights must fail SHA-256 verification.
         let cache_path = dir.path().join(POTION_WEIGHTS_CACHE);
-        let mut corrupted = std::fs::read(&cache_path).unwrap();
+        let original = std::fs::read(&cache_path).unwrap();
+        let mut with_trailing = original.clone();
+        with_trailing.push(0xAA);
+        std::fs::write(&cache_path, &with_trailing).unwrap();
+        assert!(
+            PotionQuantizedWeights::open(&cache_path).is_err(),
+            "trailing bytes must fail exact length validation"
+        );
+
+        let mut corrupted = original;
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
         std::fs::write(&cache_path, corrupted).unwrap();
         assert!(PotionQuantizedWeights::open(&cache_path).is_err());
+    }
+
+    #[test]
+    fn paged_file_reader_cross_page_reads_and_evicts_true_lru() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pages.bin");
+        let total_len = (PAGE_SIZE as usize) * 3;
+        let data: Vec<u8> = (0..total_len)
+            .map(|i| ((i / (PAGE_SIZE as usize)) as u8).wrapping_mul(31) ^ ((i % 251) as u8))
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let reader = PagedFileReader::from_file(file, total_len as u64, 2);
+
+        // Cross-page read spanning page 0 and page 1.
+        let cross_off = PAGE_SIZE - 16;
+        let mut buf = vec![0_u8; 32];
+        reader.read_exact_at(cross_off, &mut buf).unwrap();
+        assert_eq!(
+            &buf[..],
+            &data[cross_off as usize..(cross_off as usize) + 32]
+        );
+
+        // Touch page 0 so page 1 becomes LRU, then load page 2.
+        let mut head = [0_u8; 8];
+        reader.read_exact_at(12, &mut head).unwrap();
+        assert_eq!(&head[..], &data[12..20]);
+
+        let page2_off = PAGE_SIZE * 2 + 100;
+        let mut tail = [0_u8; 16];
+        reader.read_exact_at(page2_off, &mut tail).unwrap();
+        assert_eq!(
+            &tail[..],
+            &data[page2_off as usize..(page2_off as usize) + 16]
+        );
+
+        {
+            let state = reader.state.lock();
+            assert_eq!(state.pages.len(), 2);
+            assert!(
+                state.pages.contains_key(&0),
+                "recently-touched page 0 must stay"
+            );
+            assert!(
+                state.pages.contains_key(&2),
+                "newly-loaded page 2 must stay"
+            );
+            assert!(!state.pages.contains_key(&1), "LRU page 1 must be evicted");
+        }
+
+        // Out-of-bounds read must fail cleanly.
+        let mut oob = [0_u8; 4];
+        assert!(
+            reader
+                .read_exact_at(total_len as u64 - 2, &mut oob)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn csr_tokenizer_handles_byte_fallback_and_rejects_non_finite_scores() {
+        let dir = TempDir::new().unwrap();
+        let tok_json = dir.path().join("tokenizer.json");
+        let tok_cache = dir.path().join(POTION_TOKENIZER_CACHE);
+
+        std::fs::write(
+            &tok_json,
+            r#"{
+                "added_tokens": [{"id": 0, "content": "<unk>", "special": true}],
+                "model": {
+                    "type": "Unigram",
+                    "unk_id": 0,
+                    "byte_fallback": true,
+                    "vocab": [
+                        ["<unk>", 0.0],
+                        ["\u2581", -1.0],
+                        ["<0x41>", -2.0],
+                        ["<0x42>", -2.0]
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        build_csr_tokenizer_from_json(&tok_json, &tok_cache).unwrap();
+        let tok = CsrRadixTokenizer::open(&tok_cache).unwrap();
+        let ids = tok.encode("AB");
+        assert_eq!(ids, vec![1, 2, 3]);
+
+        // Overwriting a score with NaN (and recomputing sampled SHA-256) must still be rejected.
+        let mut raw = std::fs::read(&tok_cache).unwrap();
+        // Locate score[0] (0.0_f64) right before byte_token_ids (256 * 4 bytes) and added_tokens.
+        // Instead, construct a minimal payload by replacing the 8 bytes of score[1] (-1.0_f64).
+        let target = (-1.0_f64).to_le_bytes();
+        let pos = raw[64..].windows(8).position(|w| w == target).unwrap() + 64;
+        raw[pos..pos + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+        let new_sha = sampled_sha256_slice(&raw[64..]);
+        raw[24..56].copy_from_slice(&new_sha);
+        std::fs::write(&tok_cache, &raw).unwrap();
+        assert!(
+            CsrRadixTokenizer::open(&tok_cache).is_err(),
+            "non-finite score must be rejected on cache load"
+        );
     }
 }

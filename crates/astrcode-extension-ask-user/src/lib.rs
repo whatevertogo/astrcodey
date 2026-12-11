@@ -1,10 +1,7 @@
 mod model;
 mod registry;
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest},
@@ -23,7 +20,7 @@ use serde_json::json;
 use crate::{
     model::{
         ASK_USER_TOOL_NAME, AnswerRequest, AskUserInput, PendingQuestion, tool_definition,
-        validate_input,
+        unix_time_millis_after, validate_input,
     },
     registry::{PendingRegistry, Resolution, ResolveError},
 };
@@ -55,7 +52,7 @@ impl Extension for AskUserExtension {
     fn manifest(&self) -> ExtensionManifest {
         manifest(EXTENSION_ID)
             .version(env!("CARGO_PKG_VERSION"))
-            .description("Interactive askUser extension")
+            .description(env!("CARGO_PKG_DESCRIPTION"))
             .requires_transport(TransportFeature::AuthenticatedHttp)
             .capability(ExtensionCapability::AuthenticatedHttp)
             .capability(ExtensionCapability::EmitCustomEvents)
@@ -70,6 +67,7 @@ impl Extension for AskUserExtension {
             Arc::new(AskUserToolHandler {
                 registry: Arc::clone(&self.registry),
                 timeout: self.timeout,
+                auto_select_delay: AUTO_SELECT_DELAY,
             }),
         );
         for declaration in registry::custom_event_declarations() {
@@ -123,11 +121,14 @@ impl Extension for AskUserExtension {
 struct AskUserToolHandler {
     registry: Arc<PendingRegistry>,
     timeout: Duration,
+    auto_select_delay: Duration,
 }
 
 #[async_trait::async_trait]
 impl ToolHandler for AskUserToolHandler {
-    async fn plan(&self, _context: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+    async fn plan(&self, context: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+        let input: AskUserInput = context.arguments()?;
+        validate_input(&input).map_err(|error| ExtensionError::invalid_input(error, None))?;
         Ok(ToolPlan::host(HostResource::Event))
     }
 
@@ -144,41 +145,66 @@ impl ToolHandler for AskUserToolHandler {
         let call_id = context.require_call_id()?.to_owned();
         let session_id = context.session_id().to_string();
         let events = context.events().clone();
-        let auto_select_at = if input
+        let has_auto_select = input
             .questions
             .iter()
-            .all(|question| question.options.iter().any(|option| option.recommended))
-        {
-            auto_select_deadline_millis()
-        } else {
-            None
-        };
+            .all(|question| question.options.iter().any(|option| option.recommended));
+        let auto_select_at = has_auto_select
+            .then(|| unix_time_millis_after(self.auto_select_delay))
+            .flatten();
         let pending =
             PendingQuestion::new(session_id.clone(), call_id.clone(), input, auto_select_at);
         let (mut receiver, mut guard) = self.registry.register(pending.clone(), events)?;
 
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let auto_select_deadline = tokio::time::Instant::now() + AUTO_SELECT_DELAY;
-        let auto_select = tokio::time::sleep_until(auto_select_deadline);
+        let auto_select_deadline =
+            auto_select_at.map(|_| tokio::time::Instant::now() + self.auto_select_delay);
+        let auto_select = async move {
+            match auto_select_deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let timeout_sleep = tokio::time::sleep_until(deadline);
+        let cancellation = context.cancellation().clone();
+        let cancelled = cancellation.cancelled();
         tokio::pin!(auto_select);
         tokio::pin!(timeout_sleep);
-        // 无推荐选项时禁用自动选择分支，仅等待用户响应或总超时。
-        let mut auto_select_enabled = true;
+        tokio::pin!(cancelled);
+        let mut auto_select_enabled = auto_select_at.is_some();
         let resolution = loop {
             tokio::select! {
                 biased;
                 received = &mut receiver => break received.map_err(|_| {
                     ExtensionError::Internal("askUser resolution channel closed".into())
                 })?,
+                () = &mut cancelled => {
+                    match self.registry.cancel(&session_id, &call_id) {
+                        Ok(()) | Err(ResolveError::AlreadyResolved) => {
+                            break receiver.await.map_err(|_| {
+                                ExtensionError::Internal(
+                                    "askUser cancellation resolution channel closed".into(),
+                                )
+                            })?;
+                        },
+                        // Shutdown removes the entry from both `pending` and `resolved` before
+                        // sending `SessionShutdown`/`ExtensionShutdown` on `receiver`.
+                        Err(ResolveError::NotFound) => {
+                            break drain_or_error(receiver, ResolveError::NotFound).await?;
+                        },
+                        Err(error) => return Err(resolve_error_to_extension(error)),
+                    }
+                },
                 () = &mut auto_select, if auto_select_enabled => {
                     match self.registry.auto_select_recommended(&session_id, &call_id) {
-                        // AlreadyResolved:用户答案与自动选择竞态,resolve() 先从
-                        // pending 移除再 send,答案已在 receiver 里,照常收取。
+                        // AlreadyResolved: user answer raced ahead of auto-select; drain receiver.
                         Ok(()) | Err(ResolveError::AlreadyResolved) => {
                             break receiver.await.map_err(|_| {
                                 ExtensionError::Internal("askUser auto-select resolution channel closed".into())
                             })?;
+                        },
+                        Err(ResolveError::NotFound) => {
+                            break drain_or_error(receiver, ResolveError::NotFound).await?;
                         },
                         Err(ResolveError::NoRecommended) => auto_select_enabled = false,
                         Err(error) => return Err(resolve_error_to_extension(error)),
@@ -186,12 +212,16 @@ impl ToolHandler for AskUserToolHandler {
                 },
                 () = &mut timeout_sleep => {
                     match self.registry.timeout(&session_id, &call_id) {
-                        Ok(()) | Err(ResolveError::AlreadyResolved) => {},
+                        Ok(()) | Err(ResolveError::AlreadyResolved) => {
+                            break receiver.await.map_err(|_| {
+                                ExtensionError::Internal("askUser timeout resolution channel closed".into())
+                            })?;
+                        },
+                        Err(ResolveError::NotFound) => {
+                            break drain_or_error(receiver, ResolveError::NotFound).await?;
+                        },
                         Err(error) => return Err(resolve_error_to_extension(error)),
                     }
-                    break receiver.await.map_err(|_| {
-                        ExtensionError::Internal("askUser timeout resolution channel closed".into())
-                    })?;
                 },
             }
         };
@@ -199,6 +229,15 @@ impl ToolHandler for AskUserToolHandler {
 
         Ok(resolution_result(&pending, resolution).into())
     }
+}
+
+async fn drain_or_error(
+    receiver: tokio::sync::oneshot::Receiver<Resolution>,
+    fallback_error: ResolveError,
+) -> Result<Resolution, ExtensionError> {
+    receiver
+        .await
+        .map_err(|_| resolve_error_to_extension(fallback_error))
 }
 
 fn resolution_result(pending: &PendingQuestion, resolution: Resolution) -> ToolResult {
@@ -226,16 +265,6 @@ fn resolution_result(pending: &PendingQuestion, resolution: Resolution) -> ToolR
             ToolResult::error("askUser extension stopped while waiting for user")
         },
     }
-}
-
-fn auto_select_deadline_millis() -> Option<u64> {
-    SystemTime::now()
-        .checked_add(AUTO_SELECT_DELAY)?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_millis()
-        .try_into()
-        .ok()
 }
 
 struct AskUserSessionShutdown {
@@ -703,6 +732,7 @@ mod tests {
             AskUserToolHandler {
                 registry: tool_registry,
                 timeout: Duration::from_secs(1),
+                auto_select_delay: AUTO_SELECT_DELAY,
             }
             .execute(context)
             .await
@@ -797,5 +827,129 @@ mod tests {
         let result = tool_task.await.unwrap().unwrap();
         assert!(!result.is_error);
         assert!(result.content.contains("\"Which approach?\":\"A\""));
+    }
+
+    #[tokio::test]
+    async fn execute_resolves_promptly_on_cooperative_cancellation() {
+        let registry = Arc::new(PendingRegistry::default());
+        let events: Arc<dyn CustomEventSink> = Arc::new(RecordingEvents::default());
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let context = ToolContextBuilder::new(EXTENSION_ID, ASK_USER_TOOL_NAME)
+            .session("session-cancel", ".", None)
+            .call_id("call-cancel")
+            .arguments(json!({ "questions": pending("session-cancel", "call-cancel").questions }))
+            .events(event_emitter(events))
+            .cancellation(cancellation.clone())
+            .build();
+        let tool_registry = Arc::clone(&registry);
+        let tool_task = tokio::spawn(async move {
+            AskUserToolHandler {
+                registry: tool_registry,
+                timeout: Duration::from_secs(30),
+                auto_select_delay: Duration::from_secs(15),
+            }
+            .execute(context)
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while registry.list("session-cancel").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        cancellation.cancel();
+        let output = tokio::time::timeout(Duration::from_secs(1), tool_task)
+            .await
+            .expect("cooperative cancellation must unblock execute promptly")
+            .unwrap()
+            .unwrap();
+        let ToolExecutionResult::Completed(result) = output else {
+            panic!("expected completed tool result");
+        };
+        assert!(result.is_error);
+        assert!(result.content.contains("Turn cancelled"));
+        assert!(registry.list("session-cancel").is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_disables_auto_select_when_no_recommended_option_exists() {
+        let registry = Arc::new(PendingRegistry::default());
+        let events: Arc<dyn CustomEventSink> = Arc::new(RecordingEvents::default());
+        let no_recommended_questions = json!([{
+            "question": "Pick one?",
+            "header": "Pick",
+            "options": [
+                { "label": "A", "description": "First" },
+                { "label": "B", "description": "Second" }
+            ],
+            "multiSelect": false
+        }]);
+        let context = ToolContextBuilder::new(EXTENSION_ID, ASK_USER_TOOL_NAME)
+            .session("session-no-rec", ".", None)
+            .call_id("call-no-rec")
+            .arguments(json!({ "questions": no_recommended_questions }))
+            .events(event_emitter(events))
+            .build();
+        let tool_registry = Arc::clone(&registry);
+        let tool_task = tokio::spawn(async move {
+            AskUserToolHandler {
+                registry: tool_registry,
+                timeout: Duration::from_millis(180),
+                auto_select_delay: Duration::from_millis(20),
+            }
+            .execute(context)
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while registry.list("session-no-rec").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Wait well past `auto_select_delay`: question must still be pending and have
+        // `auto_select_at == None`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let listed = registry.list("session-no-rec");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].auto_select_at, None);
+
+        // Letting total timeout expire yields TimedOut (never AutoAnswered).
+        let output = tokio::time::timeout(Duration::from_secs(1), tool_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ToolExecutionResult::Completed(result) = output else {
+            panic!("expected completed tool result");
+        };
+        assert!(result.is_error);
+        assert!(result.content.contains("Timed out"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_race_drains_shutdown_resolution_on_not_found() {
+        let registry = Arc::new(PendingRegistry::default());
+        let events = event_emitter(Arc::new(RecordingEvents::default()));
+        let (receiver, mut guard) = registry
+            .register(pending("session-race", "call-race"), events)
+            .unwrap();
+
+        registry.shutdown_session("session-race");
+        // Concurrent timer/cancel observes NotFound because shutdown cleared both maps.
+        assert_eq!(
+            registry.timeout("session-race", "call-race"),
+            Err(ResolveError::NotFound)
+        );
+        let resolution = drain_or_error(receiver, ResolveError::NotFound)
+            .await
+            .expect("must drain SessionShutdown from receiver");
+        assert_eq!(resolution, Resolution::SessionShutdown);
+        guard.disarm();
     }
 }

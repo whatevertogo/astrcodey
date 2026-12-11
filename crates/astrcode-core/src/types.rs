@@ -212,8 +212,11 @@ pub fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
 }
 
 /// Collapse whitespace into single spaces and truncate to at most `max_chars` Unicode scalar
-/// values.
+/// values (including the trailing `…` when truncated).
 pub fn inline_preview(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut preview = String::with_capacity(max_chars.min(text.len()));
     let mut count = 0usize;
     let mut pending_space = false;
@@ -229,6 +232,7 @@ pub fn inline_preview(text: &str, max_chars: usize) -> String {
         started = true;
         if pending_space {
             if count == max_chars {
+                preview.pop();
                 preview.push('…');
                 return preview;
             }
@@ -237,6 +241,7 @@ pub fn inline_preview(text: &str, max_chars: usize) -> String {
             pending_space = false;
         }
         if count == max_chars {
+            preview.pop();
             preview.push('…');
             return preview;
         }
@@ -288,13 +293,27 @@ mod tests {
 
     #[test]
     fn inline_preview_collapses_whitespace_and_truncates_by_chars() {
-        assert_eq!(inline_preview("  hello\n\tworld  ", 20), "hello world");
-        assert_eq!(inline_preview("hello  界bc", 7), "hello 界…");
-        assert_eq!(inline_preview("hello   \n\t ", 5), "hello");
-        assert_eq!(inline_preview("hello world", 5), "hello…");
-        assert_eq!(inline_preview("hello world", 6), "hello …");
-        assert_eq!(inline_preview("   ", 0), "");
-        assert_eq!(inline_preview("a", 0), "…");
+        let cases = [
+            ("  hello\n\tworld  ", 20, "hello world"),
+            ("hello  界bc", 7, "hello …"),
+            ("hello  界bc", 8, "hello 界…"),
+            ("hello   \n\t ", 5, "hello"),
+            ("hello world", 5, "hell…"),
+            ("hello world", 6, "hello…"),
+            ("   ", 0, ""),
+            ("a", 0, ""),
+            ("a", 1, "a"),
+            ("ab", 1, "…"),
+            ("a b", 1, "…"),
+        ];
+        for (input, max_chars, expected) in cases {
+            let preview = inline_preview(input, max_chars);
+            assert_eq!(preview, expected, "input={input:?} max_chars={max_chars}");
+            assert!(
+                preview.chars().count() <= max_chars,
+                "preview {preview:?} exceeded max_chars={max_chars}"
+            );
+        }
     }
 
     #[test]

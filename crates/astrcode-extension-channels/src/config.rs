@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::EXTENSION_ID;
+use crate::{EXTENSION_ID, status::sanitize_url_for_display};
 
 const DEFAULT_INSTANCE_ID: &str = "default";
 const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
@@ -681,16 +681,66 @@ struct UpdateQqOfficialChannelPatch {
     chunk_delay_ms: Option<u64>,
 }
 
+fn recover_channels_config_for_view(raw: &Value) -> (ChannelsConfig, Option<String>) {
+    if raw.is_null() {
+        return (ChannelsConfig::default(), None);
+    }
+    match ChannelsConfig::deserialize(raw) {
+        Ok(parsed) => (parsed, None),
+        Err(error) => {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                error = %error,
+                "channels config failed validation while building config view; recovering valid sections"
+            );
+            let mut recovered = ChannelsConfig::default();
+            if let Some(obj) = raw.as_object() {
+                if let Some(section) = obj.get("telegram") {
+                    match TelegramChannelConfig::deserialize(section) {
+                        Ok(cfg) => recovered.telegram = cfg,
+                        Err(sec_err) => tracing::warn!(
+                            extension_id = EXTENSION_ID,
+                            section = "telegram",
+                            error = %sec_err,
+                            "telegram config section invalid in config view"
+                        ),
+                    }
+                }
+                if let Some(section) = obj.get("qq") {
+                    match QqChannelConfig::deserialize(section) {
+                        Ok(cfg) => recovered.qq = cfg,
+                        Err(sec_err) => tracing::warn!(
+                            extension_id = EXTENSION_ID,
+                            section = "qq",
+                            error = %sec_err,
+                            "qq config section invalid in config view"
+                        ),
+                    }
+                }
+                if let Some(section) = obj.get("qqOfficial") {
+                    match QqOfficialChannelConfig::deserialize(section) {
+                        Ok(cfg) => recovered.qq_official = cfg,
+                        Err(sec_err) => tracing::warn!(
+                            extension_id = EXTENSION_ID,
+                            section = "qqOfficial",
+                            error = %sec_err,
+                            "qqOfficial config section invalid in config view"
+                        ),
+                    }
+                }
+            }
+            (recovered, Some(error.to_string()))
+        },
+    }
+}
+
 pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
-    let mut parsed = if raw.is_null() {
-        ChannelsConfig::default()
-    } else {
-        ChannelsConfig::deserialize(raw).unwrap_or_default()
-    };
+    let (mut parsed, config_error) = recover_channels_config_for_view(raw);
     parsed.qq.instance_id = non_empty_or(&parsed.qq.instance_id, DEFAULT_INSTANCE_ID);
     parsed.qq.listen_host = non_empty_or(&parsed.qq.listen_host, DEFAULT_LISTEN_HOST);
     parsed.qq.ws_path = non_empty_or(&parsed.qq.ws_path, DEFAULT_WS_PATH);
-    parsed.qq.ws_url = non_empty_trimmed(parsed.qq.ws_url.as_deref());
+    parsed.qq.ws_url =
+        non_empty_trimmed(parsed.qq.ws_url.as_deref()).map(|url| sanitize_url_for_display(&url));
 
     parsed.qq_official.instance_id =
         non_empty_or(&parsed.qq_official.instance_id, DEFAULT_INSTANCE_ID);
@@ -708,6 +758,9 @@ pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
         _ => Map::new(),
     };
     root.insert("enabled".to_owned(), Value::Bool(enabled));
+    if let Some(error) = config_error {
+        root.insert("configError".to_owned(), Value::String(error));
+    }
 
     if let Some(Value::Object(telegram)) = root.get_mut("telegram") {
         redact_secret_in_object(telegram, "botToken", "botTokenEnv", "hasBotToken", None);
@@ -824,7 +877,17 @@ fn apply_qq_patch(
     apply_trimmed_string_field(section, "instanceId", req.instance_id.as_deref());
     apply_trimmed_string_field(section, "listenHost", req.listen_host.as_deref());
     apply_trimmed_string_field(section, "wsPath", req.ws_path.as_deref());
-    apply_optional_string_field(section, "wsUrl", req.ws_url.as_deref());
+    let preserve_redacted_ws_url = req.ws_url.as_deref().is_some_and(|incoming| {
+        let trimmed = incoming.trim();
+        !trimmed.is_empty()
+            && section
+                .get("wsUrl")
+                .and_then(Value::as_str)
+                .is_some_and(|existing| sanitize_url_for_display(existing) == trimmed)
+    });
+    if !preserve_redacted_ws_url {
+        apply_optional_string_field(section, "wsUrl", req.ws_url.as_deref());
+    }
     apply_secret_pair(
         section,
         "accessToken",
@@ -949,5 +1012,60 @@ mod tests {
         let err = apply_config_update(&mut raw, &json!({ "qq": { "mode": "bogus" } }), false)
             .unwrap_err();
         assert!(matches!(err, ExtensionError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn config_view_reports_corruption_preserves_valid_sections_and_scrubs_ws_url() {
+        let raw = json!({
+            "telegram": { "enabled": true, "botToken": "tg-secret" },
+            "qq": {
+                "mode": "forwardWs",
+                "wsUrl": "ws://user:pass@127.0.0.1:3001/ws?access_token=tok123",
+                "unknownCorruptField": 42
+            },
+            "qqOfficial": { "appId": "1020001", "clientSecret": "qq-secret" }
+        });
+        let view = config_view(&raw, true);
+        assert!(
+            view.get("configError").and_then(Value::as_str).is_some(),
+            "corrupt config must surface configError instead of silently defaulting"
+        );
+        // Valid sibling sections must survive recovery.
+        assert_eq!(view["telegram"]["enabled"], true);
+        assert_eq!(view["telegram"]["hasBotToken"], true);
+        assert_eq!(view["qqOfficial"]["appId"], "1020001");
+
+        // Valid config with secret query param in wsUrl scrubs it in view and preserves on
+        // unchanged save.
+        let mut clean = json!({
+            "qq": {
+                "enabled": false,
+                "mode": "forwardWs",
+                "wsUrl": "ws://user:pass@127.0.0.1:3001/ws?access_token=tok123"
+            }
+        });
+        let clean_view = config_view(&clean, true);
+        assert!(clean_view.get("configError").is_none());
+        let displayed = clean_view["qq"]["wsUrl"].as_str().unwrap();
+        assert!(
+            !displayed.contains("tok123"),
+            "wsUrl token leaked: {displayed}"
+        );
+        assert!(
+            !displayed.contains("pass"),
+            "wsUrl password leaked: {displayed}"
+        );
+
+        apply_config_update(
+            &mut clean,
+            &json!({ "qq": { "wsUrl": displayed, "chunkDelayMs": 800 } }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            clean["qq"]["wsUrl"],
+            "ws://user:pass@127.0.0.1:3001/ws?access_token=tok123"
+        );
+        assert_eq!(clean["qq"]["chunkDelayMs"], 800);
     }
 }

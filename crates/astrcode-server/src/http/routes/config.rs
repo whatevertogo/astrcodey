@@ -4,8 +4,8 @@ use astrcode_core::{
     config::{
         Config, ModelConfig, ModelOptionsConfig, Profile, ProviderAuthScheme, ProviderCapabilities,
         ProviderSpec, ProviderWireFormat, builtin_provider_catalog,
-        default_supports_prompt_cache_key, profile_has_resolvable_api_key, resolve_model_limits,
-        resolve_thinking_capability,
+        default_supports_prompt_cache_key, profile_has_resolvable_api_key_with_runtime,
+        resolve_model_limits, resolve_thinking_capability,
     },
     llm::thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping, validate_thinking},
     permission::ApprovalMode,
@@ -45,7 +45,7 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
             wire_format: p.wire_format.into(),
             auth_scheme: p.auth_scheme.into(),
             base_url: p.base_url.clone(),
-            has_api_key: profile_has_resolvable_api_key(p),
+            has_api_key: profile_has_resolvable_api_key_with_runtime(p, &raw.runtime),
             api_key_hint: safe_api_key_hint(p.api_key.as_deref()),
             capabilities: ProfileCapabilitiesDto {
                 prompt_cache_key: p.capabilities.supports_prompt_cache_key.unwrap_or_else(|| {
@@ -441,7 +441,11 @@ fn safe_api_key_hint(raw: Option<&str>) -> Option<String> {
         let var = var.trim();
         return (!var.is_empty()).then(|| format!("env:{var}"));
     }
-    if trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+    // Only echo bare ALL_CAPS values when they resolve to a live environment variable;
+    // unset ALL_CAPS strings are treated as plaintext keys by `astrcode-core` and must not leak.
+    if trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        && std::env::var(trimmed).is_ok_and(|value| !value.trim().is_empty())
+    {
         return Some(format!("env:{trimmed}"));
     }
     None

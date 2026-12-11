@@ -137,7 +137,7 @@ const ZH_STOP_CHARS: &[char] = &[
     '也', '都', '很', '会', '要', '把', '被', '让', '给', '到', '说', '去', '来', '做', '吗', '呢',
     '吧', '啊', '哦', '嗯', '呀', '哈', '哇', '么', '个', '一', '下', '上', '中', '里', '对', '于',
     '与', '或', '而', '且', '但', '如', '果', '为', '什', '怎', '请', '帮', '能', '可', '以', '用',
-    '过', '着', '之', '其', '所', '得', '地', '把', '想', '看', '问',
+    '过', '着', '之', '其', '所', '得', '地', '想', '看', '问',
 ];
 
 const SHORT_TECH_ALLOWLIST: &[&str] = &[
@@ -271,8 +271,8 @@ pub(crate) fn tokenize_bm25(text: &str, drop_stopwords: bool) -> Vec<String> {
             }
             return;
         }
-        // Emit non-stop 2-char windows and full short phrase (<= 4 chars) for BM25 DF/IDF.
-        if chars.len() <= 4 {
+        // Emit full 3-4 char phrase (2-char runs are emitted once by `windows(2)` below).
+        if (3..=4).contains(&chars.len()) {
             let all_stop = chars.iter().all(|c| is_zh_stop_char(*c));
             if !drop_stopwords || !all_stop {
                 out.push(chars.iter().collect());
@@ -549,13 +549,19 @@ pub(crate) fn detect_temporal_intent(query: &str) -> TemporalIntent {
 /// Strips common channel/timestamp prefixes before running retrieval.
 pub(crate) fn preprocess_recall_query(raw: &str) -> String {
     let mut s = raw.trim();
-    // Strip leading bracketed timestamp like `[2026-12-05 12:00]` or `[user:123]`.
+    // Strip leading bracketed metadata prefixes like `[2026-12-05 12:00]` or `[user:123]`,
+    // while preserving user tags such as `[TODO]` or `[RFC]`.
     while s.starts_with('[') {
         if let Some(end) = s.find(']')
             && end < 48
         {
-            s = s[end + 1..].trim_start();
-            continue;
+            let inner = &s[1..end];
+            let looks_like_meta =
+                inner.contains(':') || inner.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+            if looks_like_meta {
+                s = s[end + 1..].trim_start();
+                continue;
+            }
         }
         break;
     }
@@ -746,6 +752,40 @@ mod tests {
         assert_eq!(
             detect_temporal_intent("上周讨论的架构方案"),
             TemporalIntent::RecentWindow { days: 14 }
+        );
+    }
+
+    #[test]
+    fn two_char_han_bigram_is_not_double_counted_and_code_brackets_are_preserved() {
+        let two_char = tokenize_bm25("咖啡", true);
+        assert_eq!(two_char, vec!["咖啡".to_owned()]);
+
+        let four_char = tokenize_bm25("美式咖啡", true);
+        assert_eq!(
+            four_char,
+            vec![
+                "美式咖啡".to_owned(),
+                "美式".to_owned(),
+                "式咖".to_owned(),
+                "咖啡".to_owned(),
+            ]
+        );
+
+        assert_eq!(
+            preprocess_recall_query("[TODO] fix auth race"),
+            "[TODO] fix auth race"
+        );
+        assert_eq!(
+            preprocess_recall_query("[RFC] memory architecture"),
+            "[RFC] memory architecture"
+        );
+        assert_eq!(
+            preprocess_recall_query("[2026-12-05 12:00] hello world"),
+            "hello world"
+        );
+        assert_eq!(
+            preprocess_recall_query("[meta:qq] hello world"),
+            "hello world"
         );
     }
 }

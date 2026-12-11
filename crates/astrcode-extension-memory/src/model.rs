@@ -21,7 +21,8 @@ pub(crate) fn validate_namespace(ns: &str) -> Result<NamespaceKind, String> {
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+        .any(|c| c == '\0' || c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+        || trimmed.contains("..")
     {
         return Err(format!("invalid characters in namespace '{trimmed}'"));
     }
@@ -30,23 +31,30 @@ pub(crate) fn validate_namespace(ns: &str) -> Result<NamespaceKind, String> {
     }
     if let Some(rest) = trimmed.strip_prefix("person:")
         && !rest.is_empty()
+        && rest != "."
     {
         return Ok(NamespaceKind::Person);
     }
     if let Some(rest) = trimmed.strip_prefix("group:")
         && !rest.is_empty()
+        && rest != "."
     {
         return Ok(NamespaceKind::Group);
     }
     if let Some(rest) = trimmed.strip_prefix("project:")
         && !rest.is_empty()
+        && rest != "."
+        && !rest.contains(':')
     {
         return Ok(NamespaceKind::Project);
     }
     if let Some(rest) = trimmed.strip_prefix("custom:")
-        && rest.contains(':')
-        && !rest.starts_with(':')
-        && !rest.ends_with(':')
+        && let Some((ext, name)) = rest.split_once(':')
+        && !ext.is_empty()
+        && !name.is_empty()
+        && ext != "."
+        && name != "."
+        && !name.ends_with(':')
     {
         return Ok(NamespaceKind::Custom);
     }
@@ -228,6 +236,20 @@ impl MemoryDomain {
         }
     }
 
+    pub(crate) fn parse_stored(s: &str) -> Option<Self> {
+        match s {
+            "health" => Some(Self::Health),
+            "constraint" => Some(Self::Constraint),
+            "identity" => Some(Self::Identity),
+            "preference" => Some(Self::Preference),
+            "relationship" => Some(Self::Relationship),
+            "project_ctx" => Some(Self::ProjectCtx),
+            "decision" => Some(Self::Decision),
+            "general" => Some(Self::General),
+            _ => None,
+        }
+    }
+
     /// Safety domains are never clustered with ordinary preferences and never decay.
     pub(crate) const fn is_safety_domain(self) -> bool {
         matches!(self, Self::Health | Self::Constraint)
@@ -253,12 +275,13 @@ impl MemorySource {
         }
     }
 
-    pub(crate) fn parse(s: &str) -> Self {
+    pub(crate) fn parse_stored(s: &str) -> Option<Self> {
         match s {
-            "manual" => Self::Manual,
-            "explicit_chat" => Self::ExplicitChat,
-            "service" => Self::Service,
-            _ => Self::Consolidated,
+            "manual" => Some(Self::Manual),
+            "explicit_chat" => Some(Self::ExplicitChat),
+            "consolidated" => Some(Self::Consolidated),
+            "service" => Some(Self::Service),
+            _ => None,
         }
     }
 
@@ -364,8 +387,7 @@ pub(crate) struct MemoryRecord {
     pub entities: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeType {
     Person,
     Pet,
@@ -412,8 +434,7 @@ impl NodeType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EdgeKind {
     Explicit,
     Anchor,
@@ -715,5 +736,38 @@ mod tests {
             AccessOp::Read,
             &policy
         ));
+    }
+
+    #[test]
+    fn validate_namespace_rejects_traversal_separators_and_nul() {
+        for bad in [
+            "group:..",
+            "group:.",
+            "group:a:..:b",
+            "group:foo/bar",
+            "group:foo\\bar",
+            "group:foo\0bar",
+            "group:has space",
+            "project:..",
+            "project:.",
+            "project:C:repo",
+            "custom:..:room",
+            "custom:ext:..",
+            "custom:ext:.",
+            "custom:ext:a/b",
+        ] {
+            assert!(
+                validate_namespace(bad).is_err(),
+                "expected validate_namespace to reject '{bad}'"
+            );
+        }
+        assert_eq!(
+            validate_namespace("group:qq_12345").unwrap(),
+            NamespaceKind::Group
+        );
+        assert_eq!(
+            validate_namespace("project:abcdef0123456789").unwrap(),
+            NamespaceKind::Project
+        );
     }
 }

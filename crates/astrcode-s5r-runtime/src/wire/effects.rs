@@ -71,6 +71,7 @@ pub struct HandlerResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CustomEventReasonData {
     #[serde(default)]
     reason: Option<String>,
@@ -113,7 +114,7 @@ impl TryFrom<&HandlerResult> for CustomEventDisposition {
     type Error = ExtensionError;
 
     fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
-        let decode_reason = || -> Result<String, ExtensionError> {
+        let decode_reason = |default_reason: &str| -> Result<String, ExtensionError> {
             let reason = if result.data.is_null() {
                 None
             } else {
@@ -127,12 +128,16 @@ impl TryFrom<&HandlerResult> for CustomEventDisposition {
                     })?
                     .reason
             };
-            Ok(reason.unwrap_or_else(|| "custom event handler requested redelivery".to_owned()))
+            Ok(reason.unwrap_or_else(|| default_reason.to_owned()))
         };
         match result.effect {
             HandlerEffect::CustomEventAck => Ok(Self::Ack),
-            HandlerEffect::CustomEventRetry => Ok(Self::retry(decode_reason()?)),
-            HandlerEffect::CustomEventDeadLetter => Ok(Self::dead_letter(decode_reason()?)),
+            HandlerEffect::CustomEventRetry => Ok(Self::retry(decode_reason(
+                "custom event handler requested redelivery",
+            )?)),
+            HandlerEffect::CustomEventDeadLetter => Ok(Self::dead_letter(decode_reason(
+                "custom event handler requested dead-lettering",
+            )?)),
             effect => Err(ExtensionError::Internal(format!(
                 "unexpected {effect:?} effect from custom event handler"
             ))),
@@ -197,5 +202,31 @@ mod tests {
         let dead_letter = HandlerResult::from(CustomEventDisposition::dead_letter("permanent"));
         assert_eq!(dead_letter.effect, HandlerEffect::CustomEventDeadLetter);
         assert_eq!(dead_letter.data["reason"], "permanent");
+
+        let default_retry = CustomEventDisposition::try_from(&HandlerResult::effect(
+            HandlerEffect::CustomEventRetry,
+            Value::Null,
+        ))
+        .unwrap();
+        assert_eq!(
+            default_retry,
+            CustomEventDisposition::retry("custom event handler requested redelivery")
+        );
+
+        let default_dead_letter = CustomEventDisposition::try_from(&HandlerResult::effect(
+            HandlerEffect::CustomEventDeadLetter,
+            Value::Null,
+        ))
+        .unwrap();
+        assert_eq!(
+            default_dead_letter,
+            CustomEventDisposition::dead_letter("custom event handler requested dead-lettering")
+        );
+
+        let extra_field = HandlerResult::effect(
+            HandlerEffect::CustomEventDeadLetter,
+            serde_json::json!({ "reason": "bad", "extra": 1 }),
+        );
+        assert!(CustomEventDisposition::try_from(&extra_field).is_err());
     }
 }

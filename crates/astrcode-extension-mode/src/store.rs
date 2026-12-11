@@ -1,6 +1,10 @@
 //! Mode state and plan artifact persistence.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use astrcode_extension_sdk::hostpaths;
 use serde::{Deserialize, Serialize};
@@ -68,6 +72,68 @@ pub(crate) fn plan_dir_from_base(base: &Path) -> PathBuf {
     base.join("plan")
 }
 
+/// Session-scoped in-memory cache for mode state to avoid re-reading `mode-state.json` on every
+/// `PreToolUse` check. All writes go through `ModeStateCache` so disk and cache stay consistent.
+#[derive(Default)]
+pub(crate) struct ModeStateCache {
+    entries: Mutex<HashMap<PathBuf, ModeState>>,
+}
+
+impl ModeStateCache {
+    pub(crate) async fn get_or_load(&self, mode_root: &Path) -> Result<ModeState, String> {
+        if let Some(cached) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(mode_root)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let loaded = load_mode_state(mode_root).await?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(mode_root.to_path_buf()).or_insert(loaded);
+        Ok(entry.clone())
+    }
+
+    pub(crate) async fn update<R, F>(&self, mode_root: &Path, update: F) -> Result<R, String>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut ModeState) -> Result<(bool, R), String> + Send + 'static,
+    {
+        let (latest_state, output) = update_mode_state_snapshot(mode_root, update).await?;
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(mode_root.to_path_buf(), latest_state);
+        Ok(output)
+    }
+
+    pub(crate) async fn acknowledge(
+        &self,
+        mode_root: &Path,
+        contribution_id: &str,
+    ) -> Result<(), String> {
+        if let Some(updated) = acknowledge_mode_transition(mode_root, contribution_id).await? {
+            self.entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(mode_root.to_path_buf(), updated);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evict(&self, mode_root: &Path) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(mode_root);
+    }
+}
+
 pub(crate) async fn load_mode_state(root: &Path) -> Result<ModeState, String> {
     Ok(hostpaths::read_json_state_async(root.join(MODE_STATE_FILE))
         .await
@@ -75,7 +141,7 @@ pub(crate) async fn load_mode_state(root: &Path) -> Result<ModeState, String> {
         .unwrap_or_else(ModeState::initial))
 }
 
-pub(crate) async fn update_mode_state<R, F>(root: &Path, update: F) -> Result<R, String>
+async fn update_mode_state_snapshot<R, F>(root: &Path, update: F) -> Result<(ModeState, R), String>
 where
     R: Send + 'static,
     F: FnOnce(&mut ModeState) -> Result<(bool, R), String> + Send + 'static,
@@ -85,8 +151,11 @@ where
         move |state: Option<ModeState>| {
             let mut state = state.unwrap_or_else(ModeState::initial);
             match update(&mut state) {
-                Ok((true, output)) => Ok((Some(state), Ok(output))),
-                Ok((false, output)) => Ok((None, Ok(output))),
+                Ok((true, output)) => {
+                    let snapshot = state.clone();
+                    Ok((Some(state), Ok((snapshot, output))))
+                },
+                Ok((false, output)) => Ok((None, Ok((state, output)))),
                 Err(error) => Ok((None, Err(error))),
             }
         },
@@ -98,18 +167,19 @@ where
 pub(crate) async fn acknowledge_mode_transition(
     root: &Path,
     contribution_id: &str,
-) -> Result<(), String> {
+) -> Result<Option<ModeState>, String> {
     let contribution_id = contribution_id.to_owned();
     hostpaths::update_json_state_async(
         root.join(MODE_STATE_FILE),
         move |state: Option<ModeState>| {
             let Some(mut state) = state else {
-                return Ok((None, ()));
+                return Ok((None, None));
             };
             if !state.acknowledge_transition(&contribution_id) {
-                return Ok((None, ()));
+                return Ok((None, None));
             }
-            Ok((Some(state), ()))
+            let snapshot = state.clone();
+            Ok((Some(state), Some(snapshot)))
         },
     )
     .await
@@ -118,6 +188,13 @@ pub(crate) async fn acknowledge_mode_transition(
 
 fn plan_file_path(plan_dir: &Path) -> PathBuf {
     plan_dir.join(PLAN_FILE)
+}
+
+pub(crate) async fn load_plan_async(plan_dir: &Path) -> Result<Option<String>, String> {
+    let plan_dir = plan_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || load_plan(&plan_dir))
+        .await
+        .map_err(|error| format!("plan read task failed: {error}"))?
 }
 
 pub(crate) fn load_plan(plan_dir: &Path) -> Result<Option<String>, String> {

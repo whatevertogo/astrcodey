@@ -243,9 +243,7 @@ impl SessionEventSink {
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,
     ) -> Result<StoredEventReceipt, SessionEventPublishError> {
-        self.lane(&event.session_id, journal)?
-            .commit(DurableCommit::Create, event)
-            .await
+        self.lane(&event.session_id, journal)?.create(event).await
     }
 
     pub(crate) async fn append(
@@ -254,7 +252,7 @@ impl SessionEventSink {
         event: DurableEvent,
     ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.lane(&event.session_id, journal)?
-            .commit(DurableCommit::Append, event)
+            .commit(BatchableDurableCommit::Append, event)
             .await
     }
 
@@ -265,7 +263,7 @@ impl SessionEventSink {
         event: DurableEvent,
     ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.lane(&event.session_id, journal)?
-            .commit(DurableCommit::AppendAndSync, event)
+            .commit(BatchableDurableCommit::AppendAndSync, event)
             .await
     }
 
@@ -344,10 +342,16 @@ impl SessionEventSink {
         result
     }
 
+    /// 在会话完成清理后移除 `inactive_sessions` 墓碑，防止已删或短期子会话导致内存无限增长。
+    pub fn evict_inactive(&self, session_id: &SessionId) {
+        self.state.lock().inactive_sessions.remove(session_id);
+    }
+
     pub async fn shutdown(&self) {
         let lanes = {
             let mut state = self.state.lock();
             state.closed = true;
+            state.inactive_sessions.clear();
             state
                 .lanes
                 .drain()
@@ -363,8 +367,12 @@ impl SessionEventSink {
 }
 
 enum PublishCommand {
+    Create {
+        event: DurableEvent,
+        reply: oneshot::Sender<Result<StoredEventReceipt, SessionEventPublishError>>,
+    },
     Durable {
-        kind: DurableCommit,
+        kind: BatchableDurableCommit,
         event: DurableEvent,
         reply: oneshot::Sender<Result<StoredEventReceipt, SessionEventPublishError>>,
     },
@@ -382,8 +390,7 @@ enum PublishCommand {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DurableCommit {
-    Create,
+enum BatchableDurableCommit {
     Append,
     AppendAndSync,
 }
@@ -421,9 +428,17 @@ impl SessionEventLane {
             .map_err(|_| SessionEventPublishError::Closed)?
     }
 
+    async fn create(
+        &self,
+        event: DurableEvent,
+    ) -> Result<StoredEventReceipt, SessionEventPublishError> {
+        self.request(|reply| PublishCommand::Create { event, reply })
+            .await
+    }
+
     async fn commit(
         &self,
-        kind: DurableCommit,
+        kind: BatchableDurableCommit,
         event: DurableEvent,
     ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.request(|reply| PublishCommand::Durable { kind, event, reply })
@@ -486,17 +501,15 @@ async fn run_lane(
             },
         };
         match command {
+            PublishCommand::Create { event, reply } => {
+                let result = journal
+                    .create_session(event)
+                    .await
+                    .map_err(SessionEventPublishError::from)
+                    .map(|stored| publish_durable(observer.as_ref(), "session.create", stored));
+                let _ = reply.send(result);
+            },
             PublishCommand::Durable { kind, event, reply } => {
-                if matches!(kind, DurableCommit::Create) {
-                    let result = journal
-                        .create_session(event)
-                        .await
-                        .map_err(SessionEventPublishError::from)
-                        .map(|stored| publish_durable(observer.as_ref(), kind, stored));
-                    let _ = reply.send(result);
-                    continue;
-                }
-
                 let mut events = vec![event];
                 let mut replies = vec![reply];
                 while events.len() < MAX_DURABLE_BATCH_SIZE {
@@ -520,9 +533,10 @@ async fn run_lane(
                 let batch_len = events.len();
                 let commit_started = std::time::Instant::now();
                 let result = match kind {
-                    DurableCommit::Append => journal.append_events(events).await,
-                    DurableCommit::AppendAndSync => journal.append_events_and_sync(events).await,
-                    DurableCommit::Create => unreachable!("create commits are handled above"),
+                    BatchableDurableCommit::Append => journal.append_events(events).await,
+                    BatchableDurableCommit::AppendAndSync => {
+                        journal.append_events_and_sync(events).await
+                    },
                 };
                 tracing::debug!(
                     target: "astrcode::perf",
@@ -546,7 +560,8 @@ async fn run_lane(
                     }) {
                     Ok(stored_events) => {
                         for (stored, reply) in stored_events.into_iter().zip(replies) {
-                            let receipt = publish_durable(observer.as_ref(), kind, stored);
+                            let receipt =
+                                publish_durable(observer.as_ref(), "session.append_event", stored);
                             let _ = reply.send(Ok(receipt));
                         }
                     },
@@ -613,14 +628,14 @@ async fn retry_uncertain_sync(
         .await
         .map_err(SessionEventPublishError::from)?;
     for stored in confirmed {
-        let _ = publish_durable(observer, DurableCommit::AppendAndSync, stored);
+        let _ = publish_durable(observer, "session.append_event", stored);
     }
     Ok(())
 }
 
 fn publish_durable(
     observer: &dyn SessionEventObserver,
-    kind: DurableCommit,
+    capture_name: &'static str,
     stored: StoredEvent,
 ) -> StoredEventReceipt {
     let receipt = StoredEventReceipt {
@@ -628,10 +643,6 @@ fn publish_durable(
         id: stored.id.clone(),
     };
     let event = Event::from(stored);
-    let capture_name = match kind {
-        DurableCommit::Create => "session.create",
-        DurableCommit::Append | DurableCommit::AppendAndSync => "session.append_event",
-    };
     perf_snapshot::capture_event(capture_name, &event);
     observer.publish(Arc::new(event));
     receipt
@@ -1031,7 +1042,7 @@ mod tests {
             let (reply, received) = oneshot::channel();
             commands
                 .send(PublishCommand::Durable {
-                    kind: DurableCommit::Append,
+                    kind: BatchableDurableCommit::Append,
                     event: DurableEvent::session(session_id.clone(), payload),
                     reply,
                 })
@@ -1049,7 +1060,7 @@ mod tests {
         let (third_reply, third_received) = oneshot::channel();
         commands
             .send(PublishCommand::Durable {
-                kind: DurableCommit::Append,
+                kind: BatchableDurableCommit::Append,
                 event: DurableEvent::session(session_id.clone(), DurableEventPayload::TurnStarted),
                 reply: third_reply,
             })
@@ -1212,5 +1223,20 @@ mod tests {
                 ..
             })) if event_type == "pending"
         ));
+    }
+
+    #[tokio::test]
+    async fn evict_inactive_clears_released_session_tombstone() {
+        let session_id = SessionId::new("ephemeral-child");
+        let journal = Arc::new(ControlledJournal::new());
+        journal.gate_next.store(false, Ordering::Release);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let sink = SessionEventSink::new(ChannelObserver::new(events_tx));
+
+        sink.release(journal.as_ref(), &session_id).await.unwrap();
+        assert!(sink.state.lock().inactive_sessions.contains(&session_id));
+
+        sink.evict_inactive(&session_id);
+        assert!(!sink.state.lock().inactive_sessions.contains(&session_id));
     }
 }

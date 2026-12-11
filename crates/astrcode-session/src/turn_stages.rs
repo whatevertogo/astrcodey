@@ -18,7 +18,8 @@ use astrcode_session_projection::ActiveStepView;
 
 use crate::{
     deferred_tools::{
-        ToolSnapshot, activate_deferred_tools, deferred_tool_definitions, provider_visible_tools,
+        ToolSnapshot, activate_deferred_tools, deferred_tool_definitions,
+        plan_deferred_tool_activations, provider_visible_tools,
     },
     tool_deduplicator::ToolCallDeduplicator,
     tool_types::StreamedToolCall,
@@ -256,6 +257,17 @@ impl TurnState {
     /// 逐工具 schema 序列化是估算里最贵的部分;可见集在一个 step 内不变。
     pub(crate) fn tools_token_estimate(&self) -> usize {
         self.tools_token_estimate
+    }
+
+    pub(crate) fn plan_deferred_tool_activations(
+        &self,
+        discovered_tools: &[String],
+    ) -> Vec<String> {
+        plan_deferred_tool_activations(
+            &self.active_deferred_tools,
+            &self.all_tools,
+            discovered_tools,
+        )
     }
 
     pub(crate) fn activate_deferred_tools(&mut self, discovered_tools: Vec<String>) -> Vec<String> {

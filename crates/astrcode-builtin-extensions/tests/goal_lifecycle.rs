@@ -164,6 +164,12 @@ async fn registered_handlers_deliver_continuation_and_budget_wrap_up_on_demand()
         ExtensionCommandResult::Display { content, is_error: true, .. }
             if content.contains("usage: /goal budget")
     ));
+    // Repeated prefix must not be stripped by trim_start_matches.
+    assert!(matches!(
+        slash.execute(command("budget budget 150")).await.unwrap(),
+        ExtensionCommandResult::Display { content, is_error: true, .. }
+            if content.contains("usage: /goal budget")
+    ));
     assert!(matches!(
         slash.execute(command("budget 150")).await.unwrap(),
         ExtensionCommandResult::StartTurn { instructions }
@@ -287,6 +293,27 @@ async fn update_goal_pause_and_resume_through_handlers() {
         .0;
     assert!(report.content.contains("Status: paused"));
     assert!(report.content.contains("Tokens: 30/100 (70 remaining)"));
+    // GoalReport metadata must expose public summary fields and never leak internal persistence
+    // state.
+    let goal_json = &report.metadata["goalReport"]["goal"];
+    assert_eq!(goal_json["objective"], "Finish work");
+    assert_eq!(goal_json["status"], "paused");
+    for internal_field in [
+        "schemaVersion",
+        "revision",
+        "tokenUsageBaseline",
+        "accumulatedTokens",
+        "tokensUsedAtStop",
+        "continuationPromptPending",
+        "continuationTurnId",
+        "budgetLimitPromptPending",
+        "budgetLimitTurnId",
+    ] {
+        assert!(
+            goal_json.get(internal_field).is_none(),
+            "GoalReport leaked internal GoalState field `{internal_field}`: {goal_json}"
+        );
+    }
 
     let resumed = slash
         .execute(

@@ -105,6 +105,15 @@ impl ModelContextValidationState {
         apply_provider_event(event, &mut self.system_prompt, &mut self.messages);
         Ok(())
     }
+
+    pub(crate) fn tail_unanswered_call_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        tail_unanswered_tool_call_pairs_by(&self.messages, |message| message.message.as_ref())
+            .map(|(call_id, _)| call_id)
+    }
+
+    pub(crate) fn tail_coalesces_tool_call(&self) -> bool {
+        sequenced_tail_coalesces_tool_call(&self.messages)
+    }
 }
 
 pub(crate) fn validate_rewrite_fingerprint(
@@ -328,7 +337,7 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
                 raw_arguments: Some(arguments.clone()),
             };
             match messages.last_mut() {
-                Some(last) if last.message.role == LlmRole::Assistant => {
+                Some(last) if last.message.role == LlmRole::Assistant && last.origin.is_none() => {
                     Arc::make_mut(&mut last.message).content.push(tool_call);
                     last.updated_seq = event_seq;
                 },
@@ -386,7 +395,9 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
                         });
                     }
                 }
-                entry.updated_seq = event_seq;
+                // Invariant: preserve the original ToolResult updated_seq so TranscriptRewritten
+                // cannot pull an older Tool message past compaction without its paired Assistant
+                // ToolCall.
             }
         },
         DurableEventPayload::TranscriptRewritten {
@@ -512,6 +523,10 @@ impl SessionModelContext {
             .map(|(call_id, _)| call_id)
     }
 
+    pub(crate) fn tail_coalesces_tool_call(&self) -> bool {
+        sequenced_tail_coalesces_tool_call(&self.messages)
+    }
+
     pub(crate) fn requested_tool_calls(
         &self,
         call_ids: &HashSet<ToolCallId>,
@@ -550,54 +565,86 @@ impl SessionModelContext {
     }
 
     fn tail_tool_call_window(&self) -> Option<(&[LlmContent], &[SequencedLlmMessage])> {
-        // 合法的未结算尾窗要求最后一条非 Tool 消息之后全部是 Tool 结果，因此只需定位末尾第一个非
-        // Tool 消息。
-        let last_non_tool_index = self
-            .messages
-            .iter()
-            .rposition(|message| message.message.role != LlmRole::Tool)?;
-        let candidate = &self.messages[last_non_tool_index].message;
-        let has_tool_call = candidate.role == LlmRole::Assistant
-            && candidate
-                .content
-                .iter()
-                .any(|content| matches!(content, LlmContent::ToolCall { .. }));
-        if !has_tool_call {
-            return None;
-        }
-        Some((
-            candidate.content.as_slice(),
-            &self.messages[last_non_tool_index + 1..],
-        ))
+        tail_tool_call_window_by(&self.messages, |message| message.message.as_ref())
     }
 
     fn tail_unanswered_tool_call_pairs(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        let (assistant_content, answered) = match self.tail_tool_call_window() {
-            Some((assistant_content, tail_tools)) => {
-                let answered: HashSet<&str> = tail_tools
-                    .iter()
-                    .flat_map(|message| &message.message.content)
-                    .filter_map(|content| match content {
-                        LlmContent::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                (assistant_content, answered)
-            },
-            None => (&[][..], HashSet::new()),
-        };
-        let mut seen = HashSet::new();
-        assistant_content
-            .iter()
-            .filter_map(move |content| match content {
-                LlmContent::ToolCall { call_id, name, .. }
-                    if !answered.contains(call_id.as_str()) && seen.insert(call_id.as_str()) =>
-                {
-                    Some((call_id.as_str(), name.as_str()))
-                },
-                _ => None,
-            })
+        tail_unanswered_tool_call_pairs_by(&self.messages, |message| message.message.as_ref())
     }
+}
+
+pub(crate) fn transcript_tail_unanswered_call_ids(
+    messages: &[TranscriptMessage],
+) -> impl Iterator<Item = &str> + '_ {
+    tail_unanswered_tool_call_pairs_by(messages, |message| &message.message)
+        .map(|(call_id, _)| call_id)
+}
+
+pub(crate) fn transcript_tail_coalesces_tool_call(messages: &[TranscriptMessage]) -> bool {
+    messages
+        .last()
+        .is_some_and(|last| last.message.role == LlmRole::Assistant && last.origin.is_none())
+}
+
+fn sequenced_tail_coalesces_tool_call(messages: &[SequencedLlmMessage]) -> bool {
+    messages
+        .last()
+        .is_some_and(|last| last.message.role == LlmRole::Assistant && last.origin.is_none())
+}
+
+fn tail_tool_call_window_by<T>(
+    messages: &[T],
+    as_llm: impl Fn(&T) -> &LlmMessage,
+) -> Option<(&[LlmContent], &[T])> {
+    // 合法的未结算尾窗要求最后一条非 Tool 消息之后全部是 Tool 结果，因此只需定位末尾第一个非
+    // Tool 消息。
+    let last_non_tool_index = messages
+        .iter()
+        .rposition(|message| as_llm(message).role != LlmRole::Tool)?;
+    let candidate = as_llm(&messages[last_non_tool_index]);
+    let has_tool_call = candidate.role == LlmRole::Assistant
+        && candidate
+            .content
+            .iter()
+            .any(|content| matches!(content, LlmContent::ToolCall { .. }));
+    if !has_tool_call {
+        return None;
+    }
+    Some((
+        candidate.content.as_slice(),
+        &messages[last_non_tool_index + 1..],
+    ))
+}
+
+fn tail_unanswered_tool_call_pairs_by<'a, T>(
+    messages: &'a [T],
+    as_llm: impl Fn(&T) -> &LlmMessage,
+) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    let (assistant_content, answered) = match tail_tool_call_window_by(messages, &as_llm) {
+        Some((assistant_content, tail_tools)) => {
+            let answered: HashSet<&str> = tail_tools
+                .iter()
+                .flat_map(|message| &as_llm(message).content)
+                .filter_map(|content| match content {
+                    LlmContent::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (assistant_content, answered)
+        },
+        None => (&[][..], HashSet::new()),
+    };
+    let mut seen = HashSet::new();
+    assistant_content
+        .iter()
+        .filter_map(move |content| match content {
+            LlmContent::ToolCall { call_id, name, .. }
+                if !answered.contains(call_id.as_str()) && seen.insert(call_id.as_str()) =>
+            {
+                Some((call_id.as_str(), name.as_str()))
+            },
+            _ => None,
+        })
 }
 
 #[cfg(test)]
@@ -890,5 +937,260 @@ mod tests {
             origin: None,
         });
         assert!(ctx.tail_unanswered_tool_calls().is_empty());
+    }
+
+    #[test]
+    fn deferred_tools_activated_preserves_updated_seq_across_transcript_rewrite() {
+        use astrcode_core::{
+            compaction::CompactStrategy,
+            event::{CompactionDetails, ToolCallOutcome, TranscriptRewriteReason},
+            llm::{LlmContent, LlmMessage, LlmRole, TranscriptMessage},
+            tool::ToolResult,
+            types::ToolCallId,
+        };
+
+        let session_id = SessionId::new("deferred-tools-seq");
+        let mut system_prompt = Arc::new(SessionSystemPrompt {
+            text: "system".into(),
+            extra: None,
+            fingerprint: "fp".into(),
+            source: SystemPromptSource::Native,
+        });
+        let mut ctx = SessionModelContext::default();
+        let stored = |seq, payload| {
+            StoredEvent::new(seq, DurableEvent::session(session_id.clone(), payload))
+        };
+
+        apply_event(
+            &stored(
+                1,
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "c1".into(),
+                    call_id: ToolCallId::new("c1"),
+                    tool_name: "tool_search".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        apply_event(
+            &stored(
+                2,
+                DurableEventPayload::ToolCallSettled {
+                    call_id: ToolCallId::new("c1"),
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success("found"),
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        apply_event(
+            &stored(
+                3,
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: "after compaction anchor".into(),
+                    attachments: vec![],
+                    accepted_seq: None,
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        apply_event(
+            &stored(
+                4,
+                DurableEventPayload::DeferredToolsActivated {
+                    call_id: Some(ToolCallId::new("c1")),
+                    tool_names: vec!["mcp__tool".into()],
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+
+        assert_eq!(ctx.messages[1].message.role, LlmRole::Tool);
+        assert_eq!(
+            ctx.messages[1].updated_seq, 2,
+            "DeferredToolsActivated must preserve the ToolResult's original updated_seq"
+        );
+        assert!(ctx.messages[1].message.content.iter().any(|content| {
+            matches!(
+                content,
+                LlmContent::ToolReference { tool_name } if tool_name == "mcp__tool"
+            )
+        }));
+
+        apply_event(
+            &stored(
+                5,
+                DurableEventPayload::TranscriptRewritten {
+                    source_seq: 2,
+                    source_fingerprint: "fp".into(),
+                    messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+                    reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                        trigger: "manual".into(),
+                        pre_tokens: 100,
+                        post_tokens: 10,
+                        summary: "summary".into(),
+                        transcript_path: None,
+                        strategy: CompactStrategy::Manual {
+                            keep_recent_turns: None,
+                        },
+                    }),
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+
+        let roles: Vec<LlmRole> = ctx
+            .messages
+            .iter()
+            .map(|entry| entry.message.role)
+            .collect();
+        assert_eq!(roles, vec![LlmRole::User, LlmRole::User]);
+        assert_eq!(
+            ctx.messages[1].message.joined_display_text("\n"),
+            "after compaction anchor"
+        );
+    }
+
+    #[test]
+    fn tool_call_requested_does_not_coalesce_into_failed_or_cancelled_assistant_message() {
+        use astrcode_core::{
+            event::AssistantAttemptOutcome,
+            llm::{LlmContent, LlmRole, TranscriptMessageOrigin},
+            types::ToolCallId,
+        };
+
+        let session_id = SessionId::new("tool-call-origin-guard");
+        let mut system_prompt = Arc::new(SessionSystemPrompt {
+            text: "system".into(),
+            extra: None,
+            fingerprint: "fp".into(),
+            source: SystemPromptSource::Native,
+        });
+        let mut ctx = SessionModelContext::default();
+        let stored = |seq, payload| {
+            StoredEvent::new(seq, DurableEvent::session(session_id.clone(), payload))
+        };
+
+        apply_event(
+            &stored(
+                1,
+                DurableEventPayload::AssistantMessage {
+                    message_id: new_message_id(),
+                    text: "partial before failure".into(),
+                    reasoning_content: None,
+                    thinking_blocks: Vec::new(),
+                    outcome: AssistantAttemptOutcome::Failed {
+                        error: "stream reset".into(),
+                    },
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        apply_event(
+            &stored(
+                2,
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "c1".into(),
+                    call_id: ToolCallId::new("c1"),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        assert_eq!(ctx.messages.len(), 2);
+        assert_eq!(
+            ctx.messages[0].origin,
+            Some(TranscriptMessageOrigin::AssistantFailed)
+        );
+        assert!(
+            !ctx.messages[0]
+                .message
+                .content
+                .iter()
+                .any(|c| matches!(c, LlmContent::ToolCall { .. }))
+        );
+        assert_eq!(ctx.messages[1].message.role, LlmRole::Assistant);
+        assert_eq!(ctx.messages[1].origin, None);
+        assert!(matches!(
+            ctx.messages[1].message.content.as_slice(),
+            [LlmContent::ToolCall { call_id, .. }] if call_id == "c1"
+        ));
+
+        apply_event(
+            &stored(
+                3,
+                DurableEventPayload::AssistantMessage {
+                    message_id: new_message_id(),
+                    text: "cancelled partial".into(),
+                    reasoning_content: None,
+                    thinking_blocks: Vec::new(),
+                    outcome: AssistantAttemptOutcome::Cancelled,
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        apply_event(
+            &stored(
+                4,
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "c2".into(),
+                    call_id: ToolCallId::new("c2"),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        assert_eq!(ctx.messages.len(), 4);
+        assert_eq!(
+            ctx.messages[2].origin,
+            Some(TranscriptMessageOrigin::AssistantCancelled)
+        );
+        assert_eq!(ctx.messages[3].origin, None);
+
+        // Completed assistant message (`origin == None`) still coalesces subsequent
+        // ToolCallRequested.
+        apply_event(
+            &stored(
+                5,
+                DurableEventPayload::AssistantMessage {
+                    message_id: new_message_id(),
+                    text: "calling tool".into(),
+                    reasoning_content: None,
+                    thinking_blocks: Vec::new(),
+                    outcome: AssistantAttemptOutcome::Completed,
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        apply_event(
+            &stored(
+                6,
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "c3".into(),
+                    call_id: ToolCallId::new("c3"),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            &mut system_prompt,
+            &mut ctx,
+        );
+        assert_eq!(ctx.messages.len(), 5);
+        assert_eq!(ctx.messages[4].origin, None);
+        assert_eq!(ctx.messages[4].message.content.len(), 2);
     }
 }

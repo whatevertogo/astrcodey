@@ -38,13 +38,19 @@ pub(in crate::http) const MAX_PAGE_ITEMS: usize = 100;
 pub(in crate::http) const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::http) struct TimelineCursor {
+pub(crate) struct ConfirmedSessionHead {
+    pub(crate) confirmed_seq: u64,
+    pub(crate) session_created_ns: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimelineCursor {
     encoded: String,
     position: TimelinePosition,
 }
 
 impl TimelineCursor {
-    pub(in crate::http) fn parse(value: String) -> Result<Self, ConversationTimelineError> {
+    pub(crate) fn parse(value: String) -> Result<Self, ConversationTimelineError> {
         let position = decode_cursor(&value)?;
         Ok(Self {
             encoded: value,
@@ -52,34 +58,34 @@ impl TimelineCursor {
         })
     }
 
-    pub(in crate::http) fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         self.encoded
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(in crate::http) struct PageBudget {
-    pub(in crate::http) max_items: usize,
-    pub(in crate::http) max_bytes: usize,
+pub(crate) struct PageBudget {
+    pub(crate) max_items: usize,
+    pub(crate) max_bytes: usize,
 }
 
-pub(in crate::http) struct ConversationTimelinePage<T = ConversationBlockDto> {
-    pub(in crate::http) items: Vec<T>,
-    pub(in crate::http) older_cursor: Option<TimelineCursor>,
-    pub(in crate::http) has_older: bool,
+pub(crate) struct ConversationTimelinePage<T = ConversationBlockDto> {
+    pub(crate) items: Vec<T>,
+    pub(crate) older_cursor: Option<TimelineCursor>,
+    pub(crate) has_older: bool,
 }
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
-pub(in crate::http) enum TimelineBlockJson {
+pub(crate) enum TimelineBlockJson {
     Raw(Box<serde_json::value::RawValue>),
     Parsed(ConversationBlockDto),
 }
 
-pub(in crate::http) type ConversationTimelineRawPage = ConversationTimelinePage<TimelineBlockJson>;
+pub(crate) type ConversationTimelineRawPage = ConversationTimelinePage<TimelineBlockJson>;
 
 #[derive(Debug, thiserror::Error)]
-pub(in crate::http) enum ConversationTimelineError {
+pub(crate) enum ConversationTimelineError {
     #[error("invalid conversation timeline cursor")]
     InvalidCursor,
     #[error("tool settlement has no declaration in conversation history")]
@@ -91,23 +97,38 @@ pub(in crate::http) enum ConversationTimelineError {
 }
 
 #[async_trait::async_trait]
-pub(in crate::http) trait ConversationTimelineReader: Send + Sync {
+pub(crate) trait ConversationTimelineReader: Send + Sync {
+    async fn page_before_at_head(
+        &self,
+        session_id: &SessionId,
+        head: Option<&ConfirmedSessionHead>,
+        before: Option<&TimelineCursor>,
+        budget: PageBudget,
+    ) -> Result<ConversationTimelinePage, ConversationTimelineError>;
+
+    #[cfg(test)]
     async fn page_before(
         &self,
         session_id: &SessionId,
         before: Option<&TimelineCursor>,
         budget: PageBudget,
-    ) -> Result<ConversationTimelinePage, ConversationTimelineError>;
+    ) -> Result<ConversationTimelinePage, ConversationTimelineError> {
+        self.page_before_at_head(session_id, None, before, budget)
+            .await
+    }
 
     /// 返回可直接序列化的 timeline 块页；无需二次装饰的历史页可复用预序列化 JSON
     /// 避免反序列化再序列化往返。
-    async fn page_before_raw(
+    async fn page_before_raw_at_head(
         &self,
         session_id: &SessionId,
+        head: Option<&ConfirmedSessionHead>,
         before: Option<&TimelineCursor>,
         budget: PageBudget,
     ) -> Result<ConversationTimelineRawPage, ConversationTimelineError> {
-        let page = self.page_before(session_id, before, budget).await?;
+        let page = self
+            .page_before_at_head(session_id, head, before, budget)
+            .await?;
         Ok(ConversationTimelineRawPage {
             items: page
                 .items
@@ -135,12 +156,14 @@ impl EventLogConversationTimeline {
 
 #[async_trait::async_trait]
 impl ConversationTimelineReader for EventLogConversationTimeline {
-    async fn page_before(
+    async fn page_before_at_head(
         &self,
         session_id: &SessionId,
+        head: Option<&ConfirmedSessionHead>,
         before: Option<&TimelineCursor>,
         budget: PageBudget,
     ) -> Result<ConversationTimelinePage, ConversationTimelineError> {
+        let max_seq = head.map(|h| h.confirmed_seq);
         if let Some(TimelineCursor {
             position:
                 TimelinePosition::ForkItem {
@@ -150,12 +173,24 @@ impl ConversationTimelineReader for EventLogConversationTimeline {
             ..
         }) = before
         {
+            if max_seq.is_some_and(|limit| *event_seq > limit) {
+                return Err(ConversationTimelineError::InvalidCursor);
+            }
             return self
-                .fork_page_before(session_id, *event_seq, *item_index, budget)
+                .fork_page_before(session_id, max_seq, *event_seq, *item_index, budget)
                 .await;
         }
 
-        let mut before_seq = before.map(|cursor| cursor.position.event_seq());
+        let head_upper_bound = max_seq.and_then(|seq| seq.checked_add(1));
+        let mut before_seq = match (
+            before.map(|cursor| cursor.position.event_seq()),
+            head_upper_bound,
+        ) {
+            (Some(cursor_seq), Some(limit)) => Some(cursor_seq.min(limit)),
+            (Some(cursor_seq), None) => Some(cursor_seq),
+            (None, Some(limit)) => Some(limit),
+            (None, None) => None,
+        };
         let mut entries = Vec::new();
         let mut earliest_scanned_seq = None;
         let mut scanned_chunks = 0usize;
@@ -199,8 +234,14 @@ impl ConversationTimelineReader for EventLogConversationTimeline {
         if let Some(after_seq) =
             before.and_then(|cursor| cursor.position.event_seq().checked_sub(1))
         {
-            self.join_tool_settlements_after(session_id, after_seq, &mut entries, budget.max_items)
-                .await?;
+            self.join_tool_settlements_after(
+                session_id,
+                after_seq,
+                max_seq,
+                &mut entries,
+                budget.max_items,
+            )
+            .await?;
         }
         let (items, _, dropped_items) = bounded_suffix(entries, budget);
         let fallback_older_position = has_unscanned_events
@@ -223,6 +264,7 @@ impl EventLogConversationTimeline {
     async fn fork_page_before(
         &self,
         session_id: &SessionId,
+        max_seq: Option<u64>,
         event_seq: u64,
         item_index: usize,
         budget: PageBudget,
@@ -262,8 +304,14 @@ impl EventLogConversationTimeline {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.join_tool_settlements_after(session_id, event_seq, &mut entries, budget.max_items)
-            .await?;
+        self.join_tool_settlements_after(
+            session_id,
+            event_seq,
+            max_seq,
+            &mut entries,
+            budget.max_items,
+        )
+        .await?;
         let (items, _, dropped_items) = bounded_suffix(entries, budget);
         Ok(finalize_timeline_page(
             session_id,
@@ -280,6 +328,7 @@ impl EventLogConversationTimeline {
         &self,
         session_id: &SessionId,
         after_seq: u64,
+        max_seq: Option<u64>,
         entries: &mut [TimelineEntry],
         max_items: usize,
     ) -> Result<(), ConversationTimelineError> {
@@ -305,6 +354,7 @@ impl EventLogConversationTimeline {
             .tool_settlements_after(session_id, after_seq, pending)
             .await?
             .into_iter()
+            .filter(|event| max_seq.is_none_or(|limit| event.seq <= limit))
             .filter_map(|event| match event.event.payload {
                 DurableEventPayload::ToolCallSettled {
                     call_id,
@@ -324,6 +374,7 @@ impl EventLogConversationTimeline {
 struct TimelineEntry<T = ConversationBlockDto> {
     position: TimelinePosition,
     block: T,
+    is_user: bool,
     encoded_bytes: usize,
     raw_attachments: Option<Vec<MessageAttachment>>,
 }
@@ -335,9 +386,11 @@ impl TimelineEntry {
         raw_attachments: Option<Vec<MessageAttachment>>,
     ) -> Result<Self, serde_json::Error> {
         let encoded_bytes = encoded_entry_bytes(&block, raw_attachments.as_deref())?;
+        let is_user = matches!(block, ConversationBlockDto::User { .. });
         Ok(Self {
             position,
             block,
+            is_user,
             encoded_bytes,
             raw_attachments,
         })
@@ -493,17 +546,12 @@ fn fork_user_attachments_by_id(
 }
 
 trait TimelineBlock {
-    fn is_user(&self) -> bool;
     fn user_attachments_mut(
         &mut self,
     ) -> Option<&mut Vec<astrcode_protocol::http::PromptAttachmentDto>>;
 }
 
 impl TimelineBlock for ConversationBlockDto {
-    fn is_user(&self) -> bool {
-        matches!(self, Self::User { .. })
-    }
-
     fn user_attachments_mut(
         &mut self,
     ) -> Option<&mut Vec<astrcode_protocol::http::PromptAttachmentDto>> {
@@ -515,20 +563,6 @@ impl TimelineBlock for ConversationBlockDto {
 }
 
 impl TimelineBlock for TimelineBlockJson {
-    fn is_user(&self) -> bool {
-        match self {
-            Self::Parsed(dto) => dto.is_user(),
-            Self::Raw(raw) => {
-                #[derive(serde::Deserialize)]
-                struct BlockKindOnly<'a> {
-                    kind: &'a str,
-                }
-                serde_json::from_str::<BlockKindOnly<'_>>(raw.get())
-                    .is_ok_and(|tag| tag.kind == "user")
-            },
-        }
-    }
-
     fn user_attachments_mut(
         &mut self,
     ) -> Option<&mut Vec<astrcode_protocol::http::PromptAttachmentDto>> {
@@ -551,7 +585,7 @@ async fn finalize_timeline_page<T: TimelineBlock>(
         .then(|| {
             entries
                 .iter()
-                .position(|entry| entry.block.is_user())
+                .position(|entry| entry.is_user)
                 .filter(|index| *index > 0)
         })
         .flatten();
@@ -684,15 +718,24 @@ fn decode_cursor(cursor: &str) -> Result<TimelinePosition, ConversationTimelineE
         .ok_or(ConversationTimelineError::InvalidCursor)?
         .split(':');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("e"), Some(seq), None, None) => u64::from_str_radix(seq, 16)
-            .map(TimelinePosition::Event)
-            .map_err(|_| ConversationTimelineError::InvalidCursor),
-        (Some("f"), Some(event_seq), Some(item_index), None) => Ok(TimelinePosition::ForkItem {
-            event_seq: u64::from_str_radix(event_seq, 16)
-                .map_err(|_| ConversationTimelineError::InvalidCursor)?,
-            item_index: usize::from_str_radix(item_index, 16)
-                .map_err(|_| ConversationTimelineError::InvalidCursor)?,
-        }),
+        (Some("e"), Some(seq), None, None) => {
+            let seq = u64::from_str_radix(seq, 16)
+                .map_err(|_| ConversationTimelineError::InvalidCursor)?;
+            i64::try_from(seq).map_err(|_| ConversationTimelineError::InvalidCursor)?;
+            Ok(TimelinePosition::Event(seq))
+        },
+        (Some("f"), Some(event_seq), Some(item_index), None) => {
+            let event_seq = u64::from_str_radix(event_seq, 16)
+                .map_err(|_| ConversationTimelineError::InvalidCursor)?;
+            let item_index = usize::from_str_radix(item_index, 16)
+                .map_err(|_| ConversationTimelineError::InvalidCursor)?;
+            i64::try_from(event_seq).map_err(|_| ConversationTimelineError::InvalidCursor)?;
+            i64::try_from(item_index).map_err(|_| ConversationTimelineError::InvalidCursor)?;
+            Ok(TimelinePosition::ForkItem {
+                event_seq,
+                item_index,
+            })
+        },
         _ => Err(ConversationTimelineError::InvalidCursor),
     }
 }

@@ -137,14 +137,20 @@ fn find_opening_tag(content: &str, tag: &str) -> Option<(usize, usize)> {
 
 fn find_closing_tag(content: &str, tag: &str) -> Option<(usize, usize)> {
     let lower = content.to_ascii_lowercase();
-    let needle = format!("</{tag}");
-    let start = lower.find(&needle)?;
-    let after = lower[start + needle.len()..].chars().next();
-    if after.is_some_and(|ch| ch != '>' && !ch.is_ascii_whitespace()) {
-        return None;
+    let needle = format!("</{}", tag.to_ascii_lowercase());
+    let mut search_end = lower.len();
+    while let Some(tag_start) = lower[..search_end].rfind(&needle) {
+        let after_name = tag_start + needle.len();
+        let rest = &lower[after_name..];
+        if let Some(rel_end) = rest.find('>') {
+            let between = &rest[..rel_end];
+            if between.bytes().all(|byte| byte.is_ascii_whitespace()) {
+                return Some((tag_start, after_name + rel_end + 1));
+            }
+        }
+        search_end = tag_start;
     }
-    let end = lower[start..].find('>')? + start + 1;
-    Some((start, end))
+    None
 }
 
 fn strip_markdown_code_fence(content: &str) -> String {
@@ -206,4 +212,52 @@ fn is_summary_preamble_line(line: &str) -> bool {
         || normalized.eq_ignore_ascii_case("here is the summary")
         || normalized.eq_ignore_ascii_case("compact summary")
         || normalized.eq_ignore_ascii_case("here's the summary")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_summary_body(extra_detail: &str) -> String {
+        format!(
+            "1. Primary Request and Intent:\n   {extra_detail}\n\n2. Key Technical Concepts:\n   \
+             - XML tags\n\n3. Files and Code Sections:\n   - parse.rs\n\n4. Errors and fixes:\n   \
+             - fixed parser\n\n5. Problem Solving:\n   - verified edge cases\n\n6. All user \
+             messages:\n   - fix parser\n\n7. Pending Tasks:\n   - (none)\n\n8. Current Work:\n   \
+             - testing\n\n9. Optional Next Step:\n   - (none)"
+        )
+    }
+
+    #[test]
+    fn find_closing_tag_skips_false_prefix_matches_and_quoted_closing_tags() {
+        let with_false_prefix = format!(
+            "<summary>\n{}\n</summary_old>\n</summary>",
+            full_summary_body("handle </summary_old> tag")
+        );
+        let parsed = parse_compact_output(&with_false_prefix).expect("should skip </summary_old>");
+        assert!(parsed.summary.contains("handle </summary_old> tag"));
+        assert!(parsed.summary.contains("9. Optional Next Step:"));
+
+        let with_trailing_false_prefix = format!(
+            "<summary>\n{}\n</summary>\n</summary_old>",
+            full_summary_body("trailing false prefix")
+        );
+        let parsed = parse_compact_output(&with_trailing_false_prefix)
+            .expect("should scan past trailing </summary_old>");
+        assert!(parsed.summary.contains("trailing false prefix"));
+        assert!(parsed.summary.contains("9. Optional Next Step:"));
+
+        let with_quoted_close = format!(
+            "<summary>\n{}\n</summary>",
+            full_summary_body("in parse.rs, locate the outer `</summary>` tag reliably")
+        );
+        let parsed = parse_compact_output(&with_quoted_close)
+            .expect("quoted </summary> inside prose must not truncate");
+        assert!(
+            parsed
+                .summary
+                .contains("in parse.rs, locate the outer `</summary>` tag reliably")
+        );
+        assert!(parsed.summary.contains("9. Optional Next Step:"));
+    }
 }

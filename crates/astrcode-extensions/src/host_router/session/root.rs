@@ -23,13 +23,14 @@ use astrcode_storage::SessionReader;
 use super::{
     SessionGroup, configure_model_output, create_session_output, map_configure_model_target,
     map_tool_selection, reject_wait_for_result_on_peer_thread, required_session_ops,
-    required_session_ops_arc, session_state_output, storage_read_error, submit_turn_output,
+    required_session_ops_arc, session_state_output, storage_call, submit_turn_output,
 };
-use crate::host_router::{InvokeContext, acknowledgement, wire_payload};
+use crate::host_router::{InvokeContext, acknowledgement, run_blocking_io, wire_payload};
 
 impl SessionGroup {
     async fn owned_root_call<T, Output, Fut>(
         &self,
+        operation: HostOperation,
         target_session_id: &str,
         ctx: &InvokeContext,
         call: impl FnOnce(Arc<dyn SessionOperations>, SessionAccessPair) -> Fut,
@@ -41,7 +42,7 @@ impl SessionGroup {
         let reader = self.session_reader()?;
         let ops = required_session_ops_arc(ctx)?;
         let extension_id = ctx.require_extension_id()?;
-        authorize_owned_root(&reader, target_session_id, extension_id).await?;
+        authorize_owned_root(operation, &reader, target_session_id, extension_id).await?;
         let access = SessionAccessPair::same(target_session_id);
         let result = call(ops, access).await.map_err(wire_payload)?;
         Ok(map_output(result))
@@ -49,6 +50,7 @@ impl SessionGroup {
 
     pub(super) async fn submit_root_turn(
         &self,
+        operation: HostOperation,
         wire_request: HostRootSubmitTurnRequest,
         ctx: &InvokeContext,
     ) -> Result<HostSubmitTurnOutput, ErrorPayload> {
@@ -57,6 +59,7 @@ impl SessionGroup {
         let user_prompt = wire_request.user_prompt;
         let wait_for_result = wire_request.wait_for_result;
         self.owned_root_call(
+            operation,
             &target_session_id,
             ctx,
             move |ops, access| async move {
@@ -71,10 +74,12 @@ impl SessionGroup {
 
     pub(super) async fn root_session_state(
         &self,
+        operation: HostOperation,
         request: HostSessionTargetRequest,
         ctx: &InvokeContext,
     ) -> Result<HostSessionStateOutput, ErrorPayload> {
         self.owned_root_call(
+            operation,
             &request.target_session_id,
             ctx,
             |ops, access| async move { ops.session_state(access.as_access()).await },
@@ -85,10 +90,12 @@ impl SessionGroup {
 
     pub(super) async fn dispose_root_session(
         &self,
+        operation: HostOperation,
         request: HostSessionTargetRequest,
         ctx: &InvokeContext,
     ) -> Result<Acknowledgement, ErrorPayload> {
         self.owned_root_call(
+            operation,
             &request.target_session_id,
             ctx,
             |ops, access| async move { ops.recycle_session(access.as_access()).await },
@@ -105,24 +112,25 @@ impl SessionGroup {
     /// 带 `source_extension` 归属,后续 submit/state/dispose 走既有授权。
     pub(super) async fn fork_root_session(
         &self,
+        operation: HostOperation,
         request: HostForkRootSessionRequest,
         ctx: &InvokeContext,
     ) -> Result<HostCreateSessionOutput, ErrorPayload> {
-        let reader = self.session_reader()?;
         let ops = required_session_ops(ctx)?;
         let extension_id = ctx.require_extension_id()?.to_owned();
-        let owned_root = authorize_owned_root(&reader, &request.source_session_id, &extension_id)
-            .await
-            .is_ok();
         let context_session = ctx
             .session_id
             .as_deref()
             .is_some_and(|session_id| session_id == request.source_session_id);
-        if !owned_root && !context_session {
-            return Err(ErrorPayload::new(
-                WireErrorCode::PermissionDenied,
-                "fork source must be an owned top-level session or the current session",
-            ));
+        if !context_session {
+            let reader = self.session_reader()?;
+            authorize_owned_root(
+                operation,
+                &reader,
+                &request.source_session_id,
+                &extension_id,
+            )
+            .await?;
         }
         let handle = ops
             .fork_session(ForkSessionRequest {
@@ -137,11 +145,13 @@ impl SessionGroup {
 
     pub(super) async fn configure_root_session_model(
         &self,
+        operation: HostOperation,
         request: HostConfigureSessionModelRequest,
         ctx: &InvokeContext,
     ) -> Result<HostConfigureSessionModelOutput, ErrorPayload> {
         let target = map_configure_model_target(&request)?;
         self.owned_root_call(
+            operation,
             &request.target_session_id,
             ctx,
             move |ops, access| async move {
@@ -161,7 +171,10 @@ pub(super) async fn create_root_session(
 ) -> Result<HostCreateSessionOutput, ErrorPayload> {
     let ops = required_session_ops(ctx)?;
     let (working_dir, explicit) = match request.working_dir {
-        Some(dir) => (canonicalize_existing_dir(&dir)?, true),
+        Some(dir) => (
+            run_blocking_io(move || canonicalize_existing_dir(&dir)).await?,
+            true,
+        ),
         None => (ctx.require_working_dir(operation)?.to_owned(), false),
     };
     let request = CoreCreateRootSessionRequest {
@@ -207,15 +220,17 @@ fn canonicalize_existing_dir(dir: &str) -> Result<String, ErrorPayload> {
 }
 
 async fn authorize_owned_root(
+    operation: HostOperation,
     reader: &Arc<dyn SessionReader>,
     target_session_id: &str,
     extension_id: &str,
 ) -> Result<(), ErrorPayload> {
     let session_id = astrcode_core::types::SessionId::new(target_session_id);
-    let model = reader
-        .session_read_model_active_or_recycled(&session_id)
-        .await
-        .map_err(storage_read_error)?;
+    let model = storage_call(
+        operation,
+        reader.session_read_model_active_or_recycled(&session_id),
+    )
+    .await?;
     if model.identity.parent.is_none()
         && model.identity.source_extension.as_deref() == Some(extension_id)
     {

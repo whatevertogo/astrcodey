@@ -22,6 +22,7 @@ use super::{
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 16 * 1024;
 const MAX_WORKSPACE_CHANGES_FILES: usize = 500;
 const MAX_WORKSPACE_DIFF_TOTAL_BYTES: usize = MAX_WORKSPACE_FILE_BYTES;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
@@ -143,6 +144,46 @@ pub(super) async fn file_diff(
     session_file_diff_fallback(root, session_id, clean_rel, event_store).await
 }
 
+async fn read_stdout_bounded<R>(mut stdout: R, max_bytes: usize) -> Result<Vec<u8>, GitCommandError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        let n = stdout.read(&mut buf).await.map_err(GitCommandError::Io)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(GitCommandError::OutputTooLarge);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+async fn read_stderr_capped<R>(mut stderr: R, max_bytes: usize) -> Result<Vec<u8>, GitCommandError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4 * 1024];
+    loop {
+        let n = stderr.read(&mut buf).await.map_err(GitCommandError::Io)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&buf[..n.min(remaining)]);
+        }
+    }
+}
+
 async fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitCommandError> {
     let mut cmd = Command::new("git");
     cmd.args(args)
@@ -158,27 +199,47 @@ async fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitCommandError>
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| GitCommandError::Timeout)?
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                GitCommandError::NotInstalled
-            } else {
-                GitCommandError::Io(err)
-            }
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            GitCommandError::NotInstalled
+        } else {
+            GitCommandError::Io(err)
+        }
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GitCommandError::Io(std::io::Error::other("git stdout pipe unavailable")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| GitCommandError::Io(std::io::Error::other("git stderr pipe unavailable")))?;
+
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(GIT_TIMEOUT, async {
+        let (stdout_bytes, stderr_bytes) = match tokio::try_join!(
+            read_stdout_bounded(stdout, MAX_GIT_OUTPUT_BYTES),
+            read_stderr_capped(stderr, MAX_GIT_STDERR_BYTES),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(err);
+            },
+        };
+        let status = child.wait().await.map_err(GitCommandError::Io)?;
+        Ok((status, stdout_bytes, stderr_bytes))
+    })
+    .await
+    .map_err(|_| GitCommandError::Timeout)??;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(GitCommandError::NonZero {
-            code: output.status.code(),
+            code: status.code(),
             stderr: utf8_prefix(&stderr, 256).to_owned(),
         });
     }
-    if output.stdout.len() > MAX_GIT_OUTPUT_BYTES {
-        return Err(GitCommandError::OutputTooLarge);
-    }
-    Ok(output.stdout)
+    Ok(stdout_bytes)
 }
 
 /// Detect whether `root` lives inside a Git work tree and return its repo-relative directory
@@ -188,7 +249,13 @@ async fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitCommandError>
 /// failures such as timeouts propagate as typed [`WorkspaceError`] instead of silently falling
 /// back.
 async fn detect_git_repo_prefix(root: &Path) -> Result<Option<String>, WorkspaceError> {
-    if !root.ancestors().any(|dir| dir.join(".git").exists()) {
+    let root_owned = root.to_path_buf();
+    let has_git_marker = tokio::task::spawn_blocking(move || {
+        root_owned.ancestors().any(|dir| dir.join(".git").exists())
+    })
+    .await
+    .map_err(|err| WorkspaceError::Internal(err.to_string()))?;
+    if !has_git_marker {
         return Ok(None);
     }
     match run_git(root, &["rev-parse", "--is-inside-work-tree"]).await {
@@ -256,9 +323,17 @@ async fn git_changes(
     }
 
     let numstat_args: &[&str] = if has_git_head(root).await? {
-        &["diff", "--numstat", "--relative", "HEAD", "--", "."]
+        &["diff", "--numstat", "-z", "--relative", "HEAD", "--", "."]
     } else {
-        &["diff", "--numstat", "--relative", "--cached", "--", "."]
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--relative",
+            "--cached",
+            "--",
+            ".",
+        ]
     };
     let numstat_bytes = run_git(root, numstat_args).await?;
     let stats = parse_numstat(&numstat_bytes);
@@ -324,10 +399,13 @@ async fn read_head_blob(root: &Path, spec: &str) -> Result<HeadBlob, WorkspaceEr
         Err(GitCommandError::NonZero { .. }) => return Ok(HeadBlob::Absent),
         Err(err) => return Err(err.into()),
     };
-    let size = String::from_utf8_lossy(&size_bytes)
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
+    let size_text = String::from_utf8_lossy(&size_bytes);
+    let size = size_text.trim().parse::<u64>().map_err(|error| {
+        WorkspaceError::Internal(format!(
+            "invalid git blob size for `{spec}` ({:?}): {error}",
+            size_text.trim()
+        ))
+    })?;
     if size > MAX_WORKSPACE_FILE_BYTES as u64 {
         return Ok(HeadBlob::TooLarge);
     }
@@ -504,10 +582,21 @@ fn parse_porcelain_z(raw: &[u8]) -> Vec<PorcelainEntry> {
         let (status, old_path) = if x == '?' && y == '?' {
             (WorkspaceChangeStatus::Untracked, None)
         } else if x == 'R' || y == 'R' {
-            let orig = iter
-                .next()
-                .map(|b| String::from_utf8_lossy(b).replace('\\', "/"));
+            let orig = iter.next().map(|b| {
+                String::from_utf8_lossy(b)
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_owned()
+            });
             (WorkspaceChangeStatus::Renamed, orig)
+        } else if x == 'C' || y == 'C' {
+            let orig = iter.next().map(|b| {
+                String::from_utf8_lossy(b)
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_owned()
+            });
+            (WorkspaceChangeStatus::Added, orig)
         } else if x == 'D' || y == 'D' {
             (WorkspaceChangeStatus::Deleted, None)
         } else if x == 'A' || y == 'A' {
@@ -526,21 +615,99 @@ fn parse_porcelain_z(raw: &[u8]) -> Vec<PorcelainEntry> {
     entries
 }
 
+fn parse_numstat_counts(ins: &str, del: &str, path: &str) -> Option<(usize, usize, bool)> {
+    if ins == "-" || del == "-" {
+        return Some((0, 0, true));
+    }
+    match (ins.parse::<usize>(), del.parse::<usize>()) {
+        (Ok(insertions), Ok(deletions)) => Some((insertions, deletions, false)),
+        _ => {
+            tracing::warn!(%ins, %del, %path, "ignoring malformed git numstat counts");
+            None
+        },
+    }
+}
+
+fn collapse_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push(ch);
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out.trim_start_matches('/')
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+fn normalize_numstat_rename_path(path: &str) -> String {
+    let normalized = if let (Some(open), Some(close)) = (path.find('{'), path.rfind('}'))
+        && open < close
+        && let Some((_, new_part)) = path[open + 1..close].split_once(" => ")
+    {
+        format!("{}{}{}", &path[..open], new_part, &path[close + 1..]).replace('\\', "/")
+    } else if let Some((_, new_path)) = path.split_once(" => ") {
+        new_path.replace('\\', "/")
+    } else {
+        path.replace('\\', "/")
+    };
+    collapse_slashes(&normalized)
+}
+
 fn parse_numstat(raw: &[u8]) -> HashMap<String, (usize, usize, bool)> {
     let mut map = HashMap::new();
+    if raw.contains(&0) {
+        let mut iter = raw.split(|&b| b == 0);
+        while let Some(chunk) = iter.next() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(chunk);
+            let mut parts = text.splitn(3, '\t');
+            let (Some(ins), Some(del), Some(path_field)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let raw_path = if path_field.is_empty() {
+                // `git diff --numstat -z` encodes renames/copies as
+                // `<ins>\t<del>\t\0<old>\0<new>\0`.
+                let _old = iter.next();
+                let Some(new_bytes) = iter.next() else {
+                    continue;
+                };
+                String::from_utf8_lossy(new_bytes).into_owned()
+            } else {
+                path_field.to_owned()
+            };
+            let normalized = collapse_slashes(&raw_path.replace('\\', "/"));
+            if !normalized.is_empty()
+                && let Some(counts) = parse_numstat_counts(ins, del, &normalized)
+            {
+                map.insert(normalized, counts);
+            }
+        }
+        return map;
+    }
+
     let text = String::from_utf8_lossy(raw);
     for line in text.lines() {
         let mut parts = line.splitn(3, '\t');
         let (Some(ins), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        let normalized = path.replace('\\', "/");
-        if ins == "-" || del == "-" {
-            map.insert(normalized, (0, 0, true));
-        } else {
-            let insertions = ins.parse::<usize>().unwrap_or(0);
-            let deletions = del.parse::<usize>().unwrap_or(0);
-            map.insert(normalized, (insertions, deletions, false));
+        let normalized = normalize_numstat_rename_path(path);
+        if !normalized.is_empty()
+            && let Some(counts) = parse_numstat_counts(ins, del, &normalized)
+        {
+            map.insert(normalized, counts);
         }
     }
     map
@@ -600,6 +767,10 @@ fn compute_unified_diff(rel_path: &str, original: &str, modified: &str) -> (Stri
     (unified, insertions, deletions)
 }
 
+fn is_mutating_file_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "write" | "edit" | "patch")
+}
+
 async fn session_changes_fallback(
     root: &Path,
     session_id: &SessionId,
@@ -621,12 +792,14 @@ async fn session_changes_fallback(
                 tool_names.insert(call_id.to_string(), tool_name.clone());
             },
             DurableEventPayload::ToolCallSettled {
-                call_id, result, ..
+                call_id,
+                outcome,
+                result,
             } => {
                 let Some(tool_name) = tool_names.get(&call_id.to_string()) else {
                     continue;
                 };
-                if !matches!(tool_name.as_str(), "write" | "edit" | "patch") || result.is_error {
+                if !is_mutating_file_tool(tool_name) || outcome.settled_call_failed(result) {
                     continue;
                 }
                 let Some(raw_path) = result
@@ -646,16 +819,19 @@ async fn session_changes_fallback(
                     .get("created")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                // Tool metadata omits line counts when a tool does not emit diff stats.
                 let insertions = result
                     .metadata
                     .get("insertions")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 let deletions = result
                     .metadata
                     .get("deletions")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 let entry = by_path
                     .entry(rel_path.clone())
                     .or_insert(WorkspaceFileChange {
@@ -705,35 +881,60 @@ async fn session_file_diff_fallback(
         .await
         .map_err(|err| WorkspaceError::Internal(err.to_string()))?;
 
+    let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut latest_diff = String::new();
     let mut insertions = 0usize;
     let mut deletions = 0usize;
     let mut created = false;
 
     for stored in events {
-        if let DurableEventPayload::ToolCallSettled { result, .. } = &stored.payload {
-            let Some(raw_path) = result.metadata.get("path").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if relative_to_root_if_possible(root, raw_path) != rel_path {
-                continue;
-            }
-            if let Some(diff_text) = result.metadata.get("diff").and_then(|v| v.as_str()) {
-                latest_diff = diff_text.to_owned();
-            }
-            insertions = result
-                .metadata
-                .get("insertions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(insertions as u64) as usize;
-            deletions = result
-                .metadata
-                .get("deletions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(deletions as u64) as usize;
-            if result.metadata.get("created").and_then(|v| v.as_bool()) == Some(true) {
-                created = true;
-            }
+        match &stored.payload {
+            DurableEventPayload::ToolCallRequested {
+                call_id, tool_name, ..
+            } => {
+                tool_names.insert(call_id.to_string(), tool_name.clone());
+            },
+            DurableEventPayload::ToolCallSettled {
+                call_id,
+                outcome,
+                result,
+            } => {
+                let Some(tool_name) = tool_names.get(&call_id.to_string()) else {
+                    continue;
+                };
+                if !is_mutating_file_tool(tool_name) || outcome.settled_call_failed(result) {
+                    continue;
+                }
+                let Some(raw_path) = result.metadata.get("path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if relative_to_root_if_possible(root, raw_path) != rel_path {
+                    continue;
+                }
+                if let Some(diff_text) = result.metadata.get("diff").and_then(|v| v.as_str()) {
+                    latest_diff = diff_text.to_owned();
+                }
+                if let Some(count) = result
+                    .metadata
+                    .get("insertions")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    insertions = count;
+                }
+                if let Some(count) = result
+                    .metadata
+                    .get("deletions")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    deletions = count;
+                }
+                if result.metadata.get("created").and_then(|v| v.as_bool()) == Some(true) {
+                    created = true;
+                }
+            },
+            _ => {},
         }
     }
 
@@ -775,4 +976,167 @@ fn relative_to_root_if_possible(root: &Path, raw: &str) -> String {
         return normalize_rel_display(stripped);
     }
     raw.replace('\\', "/").trim_start_matches("./").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_core::{
+        event::{DurableEvent, ToolCallOutcome},
+        tool::ToolResult,
+        types::ToolCallId,
+    };
+    use astrcode_storage::in_memory::InMemoryEventStore;
+
+    use super::*;
+
+    #[test]
+    fn parse_porcelain_z_consumes_copied_and_renamed_origin_paths() {
+        let raw = b"C  src/copied.rs\0src/orig.rs\0R  src/renamed.rs\0src/old.rs\0M  src/next.rs\0?? src/new.rs\0";
+        let entries = parse_porcelain_z(raw);
+        assert_eq!(entries.len(), 4);
+
+        assert_eq!(entries[0].path, "src/copied.rs");
+        assert_eq!(entries[0].old_path.as_deref(), Some("src/orig.rs"));
+        assert_eq!(entries[0].status, WorkspaceChangeStatus::Added);
+
+        assert_eq!(entries[1].path, "src/renamed.rs");
+        assert_eq!(entries[1].old_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(entries[1].status, WorkspaceChangeStatus::Renamed);
+
+        assert_eq!(entries[2].path, "src/next.rs");
+        assert_eq!(entries[2].old_path, None);
+        assert_eq!(entries[2].status, WorkspaceChangeStatus::Modified);
+
+        assert_eq!(entries[3].path, "src/new.rs");
+        assert_eq!(entries[3].status, WorkspaceChangeStatus::Untracked);
+    }
+
+    #[test]
+    fn parse_numstat_handles_z_and_text_renames_and_skips_malformed_counts() {
+        let z_raw = b"10\t2\tsrc/main.rs\x004\t1\t\x00src/old.rs\x00src/new.rs\x00-\t-\tassets/logo.png\x00bad\t1\tsrc/corrupt.rs\x00";
+        let z_stats = parse_numstat(z_raw);
+        assert_eq!(z_stats.get("src/main.rs"), Some(&(10, 2, false)));
+        assert_eq!(z_stats.get("src/new.rs"), Some(&(4, 1, false)));
+        assert_eq!(z_stats.get("assets/logo.png"), Some(&(0, 0, true)));
+        assert!(!z_stats.contains_key("src/corrupt.rs"));
+
+        let text_raw = concat!(
+            "3\t1\told.rs => new.rs\n",
+            "5\t2\tsrc/{old => new}/lib.rs\n",
+            "2\t0\tsrc/{ => sub}/mod.rs\n",
+            "0\t4\tsrc/{old => }/flat.rs\n",
+            "1\t1\t{old => }/root.rs\n",
+            "NaN\t2\tbad.rs\n",
+        );
+        let text_stats = parse_numstat(text_raw.as_bytes());
+        assert_eq!(text_stats.get("new.rs"), Some(&(3, 1, false)));
+        assert_eq!(text_stats.get("src/new/lib.rs"), Some(&(5, 2, false)));
+        assert_eq!(text_stats.get("src/sub/mod.rs"), Some(&(2, 0, false)));
+        assert_eq!(text_stats.get("src/flat.rs"), Some(&(0, 4, false)));
+        assert_eq!(text_stats.get("root.rs"), Some(&(1, 1, false)));
+        assert!(!text_stats.contains_key("bad.rs"));
+    }
+
+    #[tokio::test]
+    async fn read_stdout_bounded_rejects_oversized_stream() {
+        let payload = vec![b'x'; 256];
+        let ok = read_stdout_bounded(std::io::Cursor::new(payload.clone()), 256)
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 256);
+
+        let err = read_stdout_bounded(std::io::Cursor::new(payload), 128)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GitCommandError::OutputTooLarge));
+    }
+
+    #[tokio::test]
+    async fn session_file_diff_fallback_filters_non_mutating_and_failed_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("note.txt"), "updated\n").unwrap();
+
+        let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+        let session_id = SessionId::from("diff-fallback-session");
+        store
+            .create_session(crate::test_support::session_started_event_for_test(
+                session_id.clone(),
+                root.to_string_lossy(),
+                "mock",
+            ))
+            .await
+            .unwrap();
+
+        let calls = [
+            (
+                "call-edit-ok",
+                "edit",
+                ToolCallOutcome::Completed,
+                ToolResult::success("edited").with_metadata(BTreeMap::from([
+                    ("path".into(), serde_json::json!("note.txt")),
+                    ("diff".into(), serde_json::json!("+updated\n")),
+                    ("insertions".into(), serde_json::json!(3)),
+                    ("deletions".into(), serde_json::json!(1)),
+                ])),
+            ),
+            (
+                "call-read",
+                "read",
+                ToolCallOutcome::Completed,
+                ToolResult::success("read").with_metadata(BTreeMap::from([
+                    ("path".into(), serde_json::json!("note.txt")),
+                    ("diff".into(), serde_json::json!("non-mutating-pollution")),
+                    ("insertions".into(), serde_json::json!(99)),
+                    ("deletions".into(), serde_json::json!(99)),
+                    ("created".into(), serde_json::json!(true)),
+                ])),
+            ),
+            (
+                "call-edit-fail",
+                "edit",
+                ToolCallOutcome::Failed,
+                ToolResult::error("failed").with_metadata(BTreeMap::from([
+                    ("path".into(), serde_json::json!("note.txt")),
+                    ("diff".into(), serde_json::json!("failed-edit-pollution")),
+                    ("insertions".into(), serde_json::json!(77)),
+                    ("deletions".into(), serde_json::json!(77)),
+                    ("created".into(), serde_json::json!(true)),
+                ])),
+            ),
+        ];
+
+        for (call_id, tool_name, outcome, result) in calls {
+            store
+                .append_events(vec![
+                    DurableEvent::session(
+                        session_id.clone(),
+                        DurableEventPayload::ToolCallRequested {
+                            provider_call_id: call_id.into(),
+                            call_id: ToolCallId::new(call_id),
+                            tool_name: tool_name.into(),
+                            arguments: "{}".into(),
+                        },
+                    ),
+                    DurableEvent::session(
+                        session_id.clone(),
+                        DurableEventPayload::ToolCallSettled {
+                            call_id: ToolCallId::new(call_id),
+                            outcome,
+                            result,
+                        },
+                    ),
+                ])
+                .await
+                .unwrap();
+        }
+
+        let diff = session_file_diff_fallback(root, &session_id, "note.txt", &store)
+            .await
+            .unwrap();
+        assert_eq!(diff.unified_diff, "+updated\n");
+        assert_eq!(diff.insertions, 3);
+        assert_eq!(diff.deletions, 1);
+        assert_eq!(diff.status, WorkspaceChangeStatus::Modified);
+    }
 }

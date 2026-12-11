@@ -1,6 +1,7 @@
 //! Repository 门面实现:[`SessionStore`](consumer 状态、checkpoint、生命周期、compact 快照)。
 
 use std::{
+    ffi::OsStr,
     io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,6 +15,7 @@ use uuid::Uuid;
 use super::{
     FileSystemSessionRepository,
     consumer_state::{event_consumer_state_path, read_event_consumer_state},
+    dir_scan::is_subagent_dir,
     validate_storage_session_id,
 };
 use crate::{
@@ -214,7 +216,11 @@ impl SessionStore for FileSystemSessionRepository {
         let subagents_dir = extension_dir.and_then(|p| p.parent()); // subagents/
 
         if let (Some(extension_dir), Some(subagents_dir)) = (extension_dir, subagents_dir)
-            && subagents_dir.file_name().is_some_and(|n| n == "subagents")
+            && is_subagent_dir(&dir, &self.projects_base)
+            && subagents_dir.file_name() == Some(OsStr::new("subagents"))
+            && extension_dir
+                .file_name()
+                .is_some_and(|name| name != OsStr::new(".recycled"))
         {
             let extension_name = extension_dir
                 .file_name()
@@ -237,11 +243,14 @@ impl SessionStore for FileSystemSessionRepository {
             })
             .await?;
             let index = Arc::clone(&self.index);
-            let _ = spawn_blocking_storage("session index recycle", move || {
-                let _ = index.move_subtree(&dir, &dest, true);
-                Ok(())
+            let updated = spawn_blocking_storage("session index recycle", move || {
+                Ok(index.move_subtree(&dir, &dest, true))
             })
-            .await;
+            .await
+            .unwrap_or(0);
+            if updated == 0 {
+                self.catalog_sync.write().invalidate_all();
+            }
             return Ok(());
         }
 
@@ -266,17 +275,25 @@ impl SessionStore for FileSystemSessionRepository {
 
         // 结构：subagents/.recycled/{extension}/{session_id}
         // 还原到：subagents/{extension}/{session_id}
+        if recycled_path.file_name() != Some(OsStr::new(session_id.as_str())) {
+            return Err(StorageError::InvalidId("unexpected recycled path".into()));
+        }
         let extension_dir = recycled_path
             .parent() // .recycled/{extension}/
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
         let extension_name = extension_dir
             .file_name()
+            .filter(|name| *name != OsStr::new(".recycled"))
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
         let recycled_root = extension_dir
             .parent() // .recycled/
+            .filter(|dir| dir.file_name() == Some(OsStr::new(".recycled")))
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
         let subagents_dir = recycled_root
             .parent() // subagents/
+            .filter(|dir| {
+                dir.file_name() == Some(OsStr::new("subagents")) && dir.parent().is_some()
+            })
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
 
         let dest_parent = subagents_dir.join(extension_name);

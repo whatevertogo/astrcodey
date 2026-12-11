@@ -8,6 +8,7 @@ use std::{
 use astrcode_extension_sdk::extension::ExtensionError;
 use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 const CHANNEL_SESSIONS_FILE: &str = "channel-sessions.json";
 const LEGACY_TELEGRAM_SESSIONS_FILE: &str = "telegram-sessions.json";
@@ -60,6 +61,9 @@ pub(crate) struct ChannelSessionBinding {
 
 pub(crate) struct SessionStore {
     state: ParkingMutex<ChannelSessionsState>,
+    // Serializes snapshot + disk write in `persist_account` so concurrent origins under the same
+    // account cannot overwrite newer bindings out of order. Lock order: `persist_lock` -> `state`.
+    persist_lock: AsyncMutex<()>,
     sessions_path: Option<PathBuf>,
 }
 
@@ -68,6 +72,7 @@ impl SessionStore {
         let Some(dir) = data_dir else {
             return Ok(Self {
                 state: ParkingMutex::new(ChannelSessionsState::default()),
+                persist_lock: AsyncMutex::new(()),
                 sessions_path: None,
             });
         };
@@ -85,6 +90,7 @@ impl SessionStore {
 
         Ok(Self {
             state: ParkingMutex::new(state),
+            persist_lock: AsyncMutex::new(()),
             sessions_path: Some(sessions_path),
         })
     }
@@ -196,6 +202,7 @@ impl SessionStore {
             return Ok(());
         };
         let path = path.clone();
+        let _persist_guard = self.persist_lock.lock().await;
         let sessions = self
             .state
             .lock()

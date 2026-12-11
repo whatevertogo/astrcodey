@@ -175,6 +175,37 @@ pub(super) fn visit_child_schemas<'a>(
     Ok(())
 }
 
+pub(super) fn any_child_schema(
+    schema: &Map<String, Value>,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> bool {
+    if let Some(Value::Object(properties)) = schema.get("properties")
+        && properties.values().any(&mut predicate)
+    {
+        return true;
+    }
+    if let Some(items) = schema.get("items")
+        && predicate(items)
+    {
+        return true;
+    }
+    for keyword in CHILD_SCHEMA_KEYWORDS {
+        if let Some(Value::Array(children)) = schema.get(keyword)
+            && children.iter().any(&mut predicate)
+        {
+            return true;
+        }
+    }
+    for keyword in DEFINITION_KEYWORDS {
+        if let Some(Value::Object(definitions)) = schema.get(keyword)
+            && definitions.values().any(&mut predicate)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn is_object_schema_object(object: &Map<String, Value>) -> bool {
     object.contains_key("properties")
         || match object.get("type") {

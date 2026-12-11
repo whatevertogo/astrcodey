@@ -66,6 +66,10 @@ impl ChildSessionTracker {
         self.active_children.contains(&event.session_id)
     }
 
+    pub(super) fn active_child_ids(&self) -> Vec<SessionId> {
+        self.active_children.iter().cloned().collect()
+    }
+
     pub(super) fn project_event(&mut self, event: &Event) -> Option<ConversationDeltaDto> {
         if !self.active_children.contains(&event.session_id) {
             return None;

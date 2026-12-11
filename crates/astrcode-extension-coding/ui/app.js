@@ -55,6 +55,12 @@
       var cfg = await astrcode.config.get();
       state.config = cfg;
       syncFormFromConfig(cfg);
+      if (cfg && cfg.configError) {
+        state.feedback = {
+          kind: 'error',
+          message: '当前配置存在错误：' + cfg.configError,
+        };
+      }
     } catch (err) {
       state.feedback = {
         kind: 'error',
@@ -115,7 +121,10 @@
       var cfg = await astrcode.config.reload();
       state.config = cfg;
       syncFormFromConfig(cfg);
-      state.feedback = { kind: 'success', message: '已从磁盘重载配置' };
+      state.feedback =
+        cfg && cfg.configError
+          ? { kind: 'error', message: '已重载配置，但存在错误：' + cfg.configError }
+          : { kind: 'success', message: '已从磁盘重载配置' };
     } catch (err) {
       state.feedback = {
         kind: 'error',
@@ -150,7 +159,7 @@
           ),
           el('p', {
             className: 'astr-subtitle',
-            text: '此界面由 astrcode-coding 插件独立托管，配置内置文件与终端编码工具（read / write / edit / patch / glob / grep / shell）的运行参数。',
+            text: '此界面由 astrcode-coding 插件独立托管，配置内置文件与终端编码工具（read / read_tool_result / write / edit / patch / glob / grep / shell / shell_poll / shell_session）的运行参数。',
           })
         ),
         el(
@@ -189,7 +198,7 @@
           el('div', {
             className: 'astr-panel-hint',
             text:
-              '当 shell 工具调用未显式指定超时时间时使用的默认截止时间（1–' +
+              '当 shell / shell_session 工具调用未显式指定超时时间时使用的默认截止时间（1–' +
               max +
               ' 秒）；留空表示不设默认超时。',
           }),

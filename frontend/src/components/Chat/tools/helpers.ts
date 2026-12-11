@@ -115,7 +115,19 @@ export function previewText(
 
 export function countLines(text: string): number {
   if (!text) return 0
-  return text.split(/\r\n|\r|\n/).length
+  let count = 1
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code === 10) {
+      count += 1
+    } else if (code === 13) {
+      count += 1
+      if (index + 1 < text.length && text.charCodeAt(index + 1) === 10) {
+        index += 1
+      }
+    }
+  }
+  return count
 }
 
 export function toolArgs(block: ToolCall): JsonRecord {
@@ -144,12 +156,7 @@ export function changesLabel(meta: JsonRecord): string {
   }
   const oldBytes = numberValue(meta, 'oldBytes')
   const newBytes = numberValue(meta, 'newBytes')
-  if (newBytes != null) {
-    return oldBytes != null
-      ? `${formatBytes(oldBytes)} -> ${formatBytes(newBytes)}`
-      : formatBytes(newBytes)
-  }
-  return ''
+  return byteChangeLabel(oldBytes, newBytes)
 }
 
 export function paginationLabel(meta: JsonRecord): string {

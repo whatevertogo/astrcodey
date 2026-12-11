@@ -19,9 +19,13 @@ function notifyThemeListeners(
 }
 
 export function getStoredTheme(): ThemePreference {
-  const stored = localStorage.getItem(STORAGE_KEY)
-  if (stored === 'light' || stored === 'dark' || stored === 'system') {
-    return stored
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY)
+    if (stored === 'light' || stored === 'dark' || stored === 'system') {
+      return stored
+    }
+  } catch {
+    // Ignore storage errors (e.g. private mode or restricted iframe/webview).
   }
   return 'system'
 }
@@ -50,7 +54,11 @@ export function applyTheme(preference: ThemePreference): ResolvedTheme {
 }
 
 export function setTheme(preference: ThemePreference): ResolvedTheme {
-  localStorage.setItem(STORAGE_KEY, preference)
+  try {
+    localStorage.setItem(STORAGE_KEY, preference)
+  } catch {
+    // Ignore storage errors (e.g. quota exceeded or restricted storage).
+  }
   const resolved = applyTheme(preference)
   notifyThemeListeners(preference, resolved)
   return resolved

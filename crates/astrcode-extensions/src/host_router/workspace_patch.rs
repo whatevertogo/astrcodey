@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
-use astrcode_core::tool::FileObservationStore;
+use astrcode_core::tool::{FileObservationStore, access::ResourceAccess};
 use astrcode_extension_sdk::{
     host::{
         HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest, HostWorkspacePatchChange,
@@ -13,9 +13,10 @@ use astrcode_extension_sdk::{
 };
 
 use super::workspace::{
-    enforce_content_limit, ensure_observation_current, read_bounded_utf8_file,
-    reject_sensitive_path, reject_symlink_target, remember_observation, resolve_existing_path,
-    resolve_write_target, validate_create_target_without_mutating,
+    WorkspaceAccessGuard, enforce_content_limit, ensure_observation_current, is_sensitive_path,
+    project_canonical_target, read_bounded_utf8_file, reject_sensitive_path, reject_symlink_target,
+    remember_observation, resolve_existing_path, resolve_write_target,
+    validate_create_target_without_mutating,
 };
 
 #[derive(Debug)]
@@ -75,12 +76,16 @@ enum StagedPatchOperation {
     Delete,
 }
 
+struct HunkHeader {
+    old_start: usize,
+    old_count: usize,
+    new_count: usize,
+}
+
 pub(super) fn apply_patch_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceApplyPatchRequest,
-    capability: &'static str,
     observations: Option<&Arc<dyn FileObservationStore>>,
-    allow_sensitive_paths: bool,
 ) -> Result<HostWorkspaceApplyPatchOutput, ErrorPayload> {
     let patches = parse_patch(&request.patch).map_err(invalid_patch)?;
     // 两阶段提交：先在内存中校验并演算全部文件；只要任一文件校验失败，则零落盘返回明细。
@@ -89,14 +94,7 @@ pub(super) fn apply_patch_with_access(
     let mut any_validation_failed = false;
 
     for patch in &patches {
-        let result = stage_file_patch(
-            root,
-            capability,
-            patch,
-            observations,
-            allow_sensitive_paths,
-            &mut seen_targets,
-        );
+        let result = stage_file_patch(guard, patch, observations, &mut seen_targets);
         if result.is_err() {
             any_validation_failed = true;
         }
@@ -124,7 +122,7 @@ pub(super) fn apply_patch_with_access(
     let changes = staged
         .into_iter()
         .map(|entry| match entry {
-            Ok(staged_patch) => commit_staged_patch(root, capability, staged_patch, observations),
+            Ok(staged_patch) => commit_staged_patch(guard, staged_patch, observations),
             Err(failure) => failure,
         })
         .collect();
@@ -188,57 +186,114 @@ fn parse_hunks(lines: &[&str], index: &mut usize) -> Result<Vec<Hunk>, String> {
             *index += 1;
             continue;
         }
-        let old_start = parse_hunk_header(line)?;
+        let header = parse_hunk_header(line)?;
         *index += 1;
         let mut hunk_lines = Vec::new();
-        while *index < lines.len()
-            && !lines[*index].starts_with("@@")
-            && !lines[*index].starts_with("--- ")
-            && !lines[*index].starts_with("diff ")
-        {
+        let mut old_remaining = header.old_count;
+        let mut new_remaining = header.new_count;
+        while *index < lines.len() && (old_remaining > 0 || new_remaining > 0) {
             let line = lines[*index];
-            match line.chars().next() {
-                Some(' ') => hunk_lines.push(HunkLine::Context(line[1..].to_owned())),
-                Some('+') => hunk_lines.push(HunkLine::Add(line[1..].to_owned())),
-                Some('-') => hunk_lines.push(HunkLine::Delete(line[1..].to_owned())),
-                Some('\\') => {},
-                _ => hunk_lines.push(HunkLine::Context(line.to_owned())),
+            if line.starts_with('\\') {
+                // `\ No newline at end of file` metadata does not consume old/new counts.
+                *index += 1;
+                continue;
             }
+            if let Some(rest) = line.strip_prefix('-')
+                && old_remaining > 0
+            {
+                old_remaining -= 1;
+                hunk_lines.push(HunkLine::Delete(rest.to_owned()));
+                *index += 1;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('+')
+                && new_remaining > 0
+            {
+                new_remaining -= 1;
+                hunk_lines.push(HunkLine::Add(rest.to_owned()));
+                *index += 1;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(' ')
+                && old_remaining > 0
+                && new_remaining > 0
+            {
+                old_remaining -= 1;
+                new_remaining -= 1;
+                hunk_lines.push(HunkLine::Context(rest.to_owned()));
+                *index += 1;
+                continue;
+            }
+            if line.is_empty() && old_remaining > 0 && new_remaining > 0 {
+                old_remaining -= 1;
+                new_remaining -= 1;
+                hunk_lines.push(HunkLine::Context(String::new()));
+                *index += 1;
+                continue;
+            }
+            break;
+        }
+        if old_remaining > 0 || new_remaining > 0 {
+            return Err(format!(
+                "hunk around line {} ended early: expected {old_remaining} more old line(s) and \
+                 {new_remaining} more new line(s)",
+                header.old_start
+            ));
+        }
+        while *index < lines.len() && lines[*index].starts_with('\\') {
             *index += 1;
         }
         hunks.push(Hunk {
-            old_start,
+            old_start: header.old_start,
             lines: hunk_lines,
         });
     }
     Ok(hunks)
 }
 
-fn parse_hunk_header(header: &str) -> Result<usize, String> {
-    let body = header
+fn parse_hunk_header(header: &str) -> Result<HunkHeader, String> {
+    let rest = header
         .strip_prefix("@@")
-        .and_then(|header| header.rsplit_once("@@"))
-        .map(|(body, _)| body.trim())
         .ok_or_else(|| format!("invalid hunk header: {header}"))?;
-    let old = body
-        .split_whitespace()
+    let close = rest
+        .find("@@")
+        .ok_or_else(|| format!("invalid hunk header: {header}"))?;
+    let body = rest[..close].trim();
+    let mut ranges = body.split_whitespace();
+    let old_range = ranges
         .next()
         .and_then(|range| range.strip_prefix('-'))
         .ok_or_else(|| format!("invalid hunk header: {header}"))?;
-    old.split(',')
+    let new_range = ranges
         .next()
-        .and_then(|start| start.parse().ok())
-        .ok_or_else(|| format!("invalid old range in hunk header: {header}"))
+        .and_then(|range| range.strip_prefix('+'))
+        .ok_or_else(|| format!("invalid hunk header: {header}"))?;
+    let (old_start, old_count) = parse_hunk_range(old_range)
+        .ok_or_else(|| format!("invalid old range in hunk header: {header}"))?;
+    let (_, new_count) = parse_hunk_range(new_range)
+        .ok_or_else(|| format!("invalid new range in hunk header: {header}"))?;
+    Ok(HunkHeader {
+        old_start,
+        old_count,
+        new_count,
+    })
+}
+
+fn parse_hunk_range(range: &str) -> Option<(usize, usize)> {
+    match range.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((range.parse().ok()?, 1)),
+    }
 }
 
 fn stage_file_patch(
-    root: &str,
-    capability: &'static str,
+    guard: &WorkspaceAccessGuard,
     patch: &FilePatch,
     observations: Option<&Arc<dyn FileObservationStore>>,
-    allow_sensitive_paths: bool,
     seen_targets: &mut HashSet<PathBuf>,
 ) -> Result<StagedFilePatch, HostWorkspacePatchChange> {
+    let root = guard.root();
+    let capability = guard.capability();
     let Some(label) = patch.new_path.as_ref().or(patch.old_path.as_ref()) else {
         return Err(failed(
             HostWorkspacePatchChangeKind::Updated,
@@ -258,7 +313,8 @@ fn stage_file_patch(
     {
         return Err(failed(kind, label, "rename patches are not supported"));
     }
-    if !allow_sensitive_paths && let Err(error) = reject_sensitive_path(label) {
+    let allow_sensitive_canonical = guard.allow_sensitive_paths() && is_sensitive_path(label);
+    if !allow_sensitive_canonical && let Err(error) = reject_sensitive_path(label) {
         return Err(failed(kind, label, &error.message));
     }
 
@@ -275,11 +331,24 @@ fn stage_file_patch(
             Err(error) => return Err(failed(kind, label, &error.message)),
         }
     } else {
-        match validate_create_target_without_mutating(root, label, capability) {
+        if let Err(error) = validate_create_target_without_mutating(root, label, capability) {
+            return Err(failed(kind, label, &error.message));
+        }
+        match project_canonical_target(root, label, capability) {
             Ok(path) => path,
             Err(error) => return Err(failed(kind, label, &error.message)),
         }
     };
+    if let Err(error) = reject_symlink_target(&path, capability) {
+        return Err(failed(kind, label, &error.message));
+    }
+    if let Err(error) =
+        guard.enforce_canonical_access(label, &path, allow_sensitive_canonical, |candidate| {
+            ResourceAccess::read_write_file(candidate)
+        })
+    {
+        return Err(failed(kind, label, &error.message));
+    }
     if !seen_targets.insert(path.clone()) {
         return Err(failed(
             kind,
@@ -348,17 +417,19 @@ fn stage_file_patch(
 }
 
 fn commit_staged_patch(
-    root: &str,
-    capability: &'static str,
+    guard: &WorkspaceAccessGuard,
     staged: StagedFilePatch,
     observations: Option<&Arc<dyn FileObservationStore>>,
 ) -> HostWorkspacePatchChange {
+    let root = guard.root();
+    let capability = guard.capability();
     let StagedFilePatch {
         kind,
         label,
         target_path,
         operation,
     } = staged;
+    let allow_sensitive_canonical = guard.allow_sensitive_paths() && is_sensitive_path(&label);
 
     match operation {
         StagedPatchOperation::Delete => {
@@ -386,6 +457,14 @@ fn commit_staged_patch(
                 target_path
             };
             if let Err(error) = reject_symlink_target(&write_path, capability) {
+                return failed(kind, &label, &error.message);
+            }
+            if let Err(error) = guard.enforce_canonical_access(
+                &label,
+                &write_path,
+                allow_sensitive_canonical,
+                |candidate| ResourceAccess::read_write_file(candidate),
+            ) {
                 return failed(kind, &label, &error.message);
             }
             if let Err(error) = write_file_atomic_bytes(&write_path, content.as_bytes()) {
@@ -586,9 +665,14 @@ const fn kind_name(kind: HostWorkspacePatchChangeKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use astrcode_extension_sdk::host::HostOperation;
     use tempfile::tempdir;
 
     use super::*;
+
+    fn test_guard(root: &str) -> WorkspaceAccessGuard {
+        WorkspaceAccessGuard::new(HostOperation::WorkspaceApplyPatch, root.into(), None, false)
+    }
 
     #[test]
     fn applies_create_update_and_delete_when_all_files_validate() {
@@ -605,7 +689,7 @@ mod tests {
         std::fs::write(workspace.path().join("drifted.txt"), &drifted).expect("seed drifted");
 
         let output = apply_patch_with_access(
-            root,
+            &test_guard(root),
             HostWorkspaceApplyPatchRequest {
                 patch: concat!(
                     "--- /dev/null\n+++ b/nested/new.txt \tgenerated\n@@ -0,0 +1 @@\n+new\n",
@@ -616,9 +700,7 @@ mod tests {
                 )
                 .into(),
             },
-            "workspace patch",
             None,
-            false,
         )
         .expect("parse patch");
 
@@ -649,7 +731,7 @@ mod tests {
         std::fs::write(workspace.path().join("existing.txt"), "keep\n").expect("seed existing");
 
         let output = apply_patch_with_access(
-            root,
+            &test_guard(root),
             HostWorkspaceApplyPatchRequest {
                 patch: concat!(
                     "--- /dev/null\n+++ b/nested/new.txt \tgenerated\n@@ -0,0 +1 @@\n+new\n",
@@ -659,9 +741,7 @@ mod tests {
                 )
                 .into(),
             },
-            "workspace patch",
             None,
-            false,
         )
         .expect("parse patch");
 
@@ -699,13 +779,11 @@ mod tests {
         let link = link.to_str().expect("utf-8 link");
 
         let output = apply_patch_with_access(
-            workspace.path().to_str().expect("utf-8 workspace"),
+            &test_guard(workspace.path().to_str().expect("utf-8 workspace")),
             HostWorkspaceApplyPatchRequest {
                 patch: format!("--- {link}\n+++ /dev/null\n@@ -1 +0,0 @@\n-keep\n"),
             },
-            "workspace patch",
             None,
-            false,
         )
         .expect("parse patch");
 
@@ -714,6 +792,53 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target).expect("target remains"),
             "keep\n"
+        );
+    }
+
+    #[test]
+    fn parse_hunks_handles_literal_diff_header_markers_inside_hunk() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().to_str().expect("utf-8 root");
+        std::fs::write(
+            workspace.path().join("query.sql"),
+            "-- keep\n-- old comment\nSELECT 1;\n",
+        )
+        .expect("seed sql");
+        std::fs::write(workspace.path().join("second.txt"), "before\n").expect("seed second");
+
+        let patch = concat!(
+            "--- a/query.sql\n",
+            "+++ b/query.sql\n",
+            "@@ -1,3 +1,3 @@\n",
+            " -- keep\n",
+            "--- old comment\n",
+            "+++ new header\n",
+            " SELECT 1;\n",
+            "--- a/second.txt\n",
+            "+++ b/second.txt\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+
+        let output = apply_patch_with_access(
+            &test_guard(root),
+            HostWorkspaceApplyPatchRequest {
+                patch: patch.into(),
+            },
+            None,
+        )
+        .expect("parse multi-file patch with literal ---/+++ hunk lines");
+
+        assert_eq!(output.changes.len(), 2);
+        assert!(output.changes.iter().all(|change| change.applied));
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("query.sql")).expect("read sql"),
+            "-- keep\n++ new header\nSELECT 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("second.txt")).expect("read second"),
+            "after\n"
         );
     }
 }

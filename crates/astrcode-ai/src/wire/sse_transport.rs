@@ -1,12 +1,12 @@
 //! Shared SSE streaming transport driver for wire implementations.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use astrcode_core::llm::{LlmError, LlmEvent};
 use tokio::sync::mpsc;
 
 use crate::{
-    common::{HttpPostRequest, consume_sse_lines, ensure_header},
+    common::{
+        HttpPostRequest, StreamAttemptError, StreamReplaySafety, consume_sse_lines, ensure_header,
+    },
     retry::RetryPolicy,
 };
 
@@ -18,7 +18,7 @@ pub(crate) trait SseStreamHandler {
         has_data_line: &mut bool,
     ) -> bool;
 
-    fn has_started_tool_call(&self) -> bool;
+    fn is_replay_safe(&self) -> bool;
 
     fn finish(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>);
 }
@@ -37,8 +37,6 @@ where
     H: SseStreamHandler,
 {
     ensure_header(&mut headers, "Accept", "text/event-stream");
-    let stream_started = AtomicBool::new(false);
-    let stream_replay_safe = AtomicBool::new(true);
 
     HttpPostRequest {
         client,
@@ -47,9 +45,9 @@ where
         body,
         retry,
     }
-    .run(&stream_started, &stream_replay_safe, &tx, |response| {
+    .run(&tx, |response| {
         let handler = make_handler();
-        parse_sse_response(response, handler, &tx, &stream_started, &stream_replay_safe)
+        parse_sse_response(response, handler, &tx)
     })
     .await
 }
@@ -58,25 +56,29 @@ pub(crate) async fn parse_sse_response<H: SseStreamHandler>(
     response: reqwest::Response,
     mut handler: H,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-    stream_started: &AtomicBool,
-    stream_replay_safe: &AtomicBool,
-) -> Result<(), LlmError> {
+) -> Result<(), StreamAttemptError> {
     let mut has_data_line = false;
+    let mut replay_safety = StreamReplaySafety::Replayable;
     let completed = consume_sse_lines(response, tx, |line| {
-        stream_started.store(true, Ordering::SeqCst);
         let keep_reading = handler.on_line(line, tx, &mut has_data_line);
-        if handler.has_started_tool_call() {
-            stream_replay_safe.store(false, Ordering::SeqCst);
+        if !handler.is_replay_safe() {
+            replay_safety = StreamReplaySafety::NotReplayable;
         }
         keep_reading
     })
-    .await?;
+    .await
+    .map_err(|error| StreamAttemptError {
+        error,
+        replay_safety,
+    })?;
 
     // 接收端关闭或回调主动停止 → 不再补发收尾事件。
     let Some(summary) = completed else {
         return Ok(());
     };
-    summary.require_data_lines(has_data_line)?;
+    summary
+        .require_data_lines(has_data_line)
+        .map_err(StreamAttemptError::not_replayable)?;
     if !tx.is_closed() {
         handler.finish(tx);
     }
@@ -89,7 +91,7 @@ pub(crate) async fn parse_sse_from_mock_server<H: SseStreamHandler>(
     handler: H,
 ) -> (Result<(), LlmError>, mpsc::UnboundedReceiver<LlmEvent>) {
     let server = crate::common::ScriptedLlmServer::spawn(vec![body]).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let response = client
         .post(server.base_url())
         .body("{}")
@@ -97,10 +99,9 @@ pub(crate) async fn parse_sse_from_mock_server<H: SseStreamHandler>(
         .await
         .unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
-    let stream_started = AtomicBool::new(false);
-    let stream_replay_safe = AtomicBool::new(true);
-    let result =
-        parse_sse_response(response, handler, &tx, &stream_started, &stream_replay_safe).await;
+    let result = parse_sse_response(response, handler, &tx)
+        .await
+        .map_err(|err| err.error);
     server.assert_consumed();
     (result, rx)
 }

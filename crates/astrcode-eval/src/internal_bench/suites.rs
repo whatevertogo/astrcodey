@@ -911,15 +911,21 @@ pub(crate) async fn run_session_corpus_on_fixture(
         BenchScale::Standard => budgets::limit(budgets::CORPUS_COLD_STANDARD),
         BenchScale::Full => budgets::limit(budgets::CORPUS_COLD_FULL),
     };
-    let cold_reconcile = measure_async(cold_attempts, 0.55, |_| {
-        let root = storage_root.clone();
-        async move {
-            remove_sqlite_index_files(&root)?;
-            let repo = FileSystemSessionRepository::with_storage_root(root.clone());
+    let cold_reconcile = {
+        let count = cold_attempts.max(1);
+        let mut samples = TimingAccumulator::with_capacity(count);
+        for _ in 0..count {
+            remove_sqlite_index_files(&storage_root)?;
+            let repo = FileSystemSessionRepository::with_storage_root(storage_root.clone());
+
+            let cpu_before = process_cpu_ms();
+            let started = Instant::now();
             let catalog = repo
                 .query_session_catalog(&SessionQuery::default())
                 .await
                 .map_err(|e| storage_err("cold catalog reconcile", e))?;
+            samples.record(started, cpu_before);
+
             if catalog.total_count != session_count
                 || catalog.corrupt_log_count != 0
                 || catalog.unsupported_log_count != 0
@@ -930,7 +936,7 @@ pub(crate) async fn run_session_corpus_on_fixture(
                     catalog.total_count, catalog.corrupt_log_count, catalog.unsupported_log_count
                 )));
             }
-            let index_len = std::fs::metadata(sqlite_index_path(&root))
+            let index_len = std::fs::metadata(sqlite_index_path(&storage_root))
                 .map(|m| m.len())
                 .unwrap_or(0);
             if index_len == 0 {
@@ -938,10 +944,9 @@ pub(crate) async fn run_session_corpus_on_fixture(
                     "invariant failed: SQLite session index not materialized on disk".into(),
                 ));
             }
-            Ok(())
         }
-    })
-    .await?;
+        samples.finish(0.55)
+    };
     recorder.record_timing(
         list_case,
         "cold_catalog_reconcile",
@@ -1679,24 +1684,23 @@ async fn measure_artifact_spill(
     let mut last_artifact_id = String::new();
     let mut samples = TimingAccumulator::with_capacity(count);
     for attempt in 0..count {
+        let input = ToolResultArtifactInput {
+            call_id: format!("{tag}_{attempt}"),
+            tool_name: "shell".to_owned(),
+            content: payload.to_owned(),
+        };
         let cpu_before = process_cpu_ms();
         let started = Instant::now();
         let written = repo
-            .write_tool_result_artifact(
-                sid,
-                ToolResultArtifactInput {
-                    call_id: format!("{tag}_{attempt}"),
-                    tool_name: "shell".to_owned(),
-                    content: payload.to_owned(),
-                },
-            )
+            .write_tool_result_artifact(sid, input)
             .await
             .map_err(|e| storage_err(&format!("write {tag} artifact"), e))?;
-        for offset in [
+        let mut slice_lengths = [0usize; 3];
+        for (slot, offset) in slice_lengths.iter_mut().zip([
             0,
             written.bytes / 2,
             written.bytes.saturating_sub(HOST_TOOL_RESULT_MAX_BYTES),
-        ] {
+        ]) {
             let slice = repo
                 .read_tool_result_artifact(
                     sid,
@@ -1706,14 +1710,16 @@ async fn measure_artifact_spill(
                 )
                 .await
                 .map_err(|e| storage_err(&format!("read {tag} slice"), e))?;
-            if slice.content.is_empty() || slice.content.len() > HOST_TOOL_RESULT_MAX_BYTES {
+            *slot = slice.content.len();
+        }
+        samples.record(started, cpu_before);
+        for slice_len in slice_lengths {
+            if slice_len == 0 || slice_len > HOST_TOOL_RESULT_MAX_BYTES {
                 return Err(EvalError::Other(format!(
-                    "invariant failed: {tag} slice length {}",
-                    slice.content.len()
+                    "invariant failed: {tag} slice length {slice_len}"
                 )));
             }
         }
-        samples.record(started, cpu_before);
         last_artifact_id = written.artifact_id;
     }
     Ok((samples.finish(0.30), last_artifact_id))
@@ -1822,35 +1828,48 @@ const BLOB_IO_FORK_COPY_CASE: BenchmarkCase = BenchmarkCase {
 async fn measure_blob_roundtrip(
     repo: &FileSystemSessionRepository,
     sid: &SessionId,
-    bytes: &[u8],
+    seed_base: u32,
+    byte_len: usize,
     attempts: usize,
 ) -> Result<TimingSample, EvalError> {
-    measure_async(attempts, 0.35, |_| async move {
+    let count = attempts.max(1);
+    let mut samples = TimingAccumulator::with_capacity(count);
+    for attempt in 0..count {
+        // Generate a unique payload and pre-allocate both owned inputs outside the timer so every
+        // attempt times a real first write, a dedup hit, and a SHA-256-verified read without
+        // charging payload cloning or verification comparison to blob I/O.
+        let payload = xorshift32_bytes(seed_base.wrapping_add(attempt as u32), byte_len);
+        let first_input = payload.clone();
+        let dedup_input = payload.clone();
+
+        let cpu_before = process_cpu_ms();
+        let started = Instant::now();
         let first = repo
-            .write_session_blob(sid, bytes.to_vec())
+            .write_session_blob(sid, first_input)
             .await
             .map_err(|e| storage_err("write session blob", e))?;
         let dedup = repo
-            .write_session_blob(sid, bytes.to_vec())
+            .write_session_blob(sid, dedup_input)
             .await
             .map_err(|e| storage_err("dedup write session blob", e))?;
-        if first.blob_id != dedup.blob_id || first.byte_len != bytes.len() as u64 {
-            return Err(EvalError::Other(
-                "invariant failed: content-addressed blob deduplication mismatch".into(),
-            ));
-        }
         let read_back = repo
             .read_session_blob(sid, &first.blob_id)
             .await
             .map_err(|e| storage_err("read session blob", e))?;
-        if read_back != bytes {
+        samples.record(started, cpu_before);
+
+        if first.blob_id != dedup.blob_id || first.byte_len != byte_len as u64 {
+            return Err(EvalError::Other(
+                "invariant failed: content-addressed blob deduplication mismatch".into(),
+            ));
+        }
+        if read_back != payload {
             return Err(EvalError::Other(
                 "invariant failed: session blob round-trip payload mismatch".into(),
             ));
         }
-        Ok(())
-    })
-    .await
+    }
+    Ok(samples.finish(0.35))
 }
 
 pub(crate) async fn run_blob_io(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
@@ -1866,8 +1885,8 @@ pub(crate) async fn run_blob_io(recorder: &mut BenchRecorder) -> Result<(), Eval
         .await
         .map_err(|e| storage_err("create blob source session", e))?;
 
-    let blob_1mib = xorshift32_bytes(0x1111_2222, ONE_MIB);
-    let sample_1mib = measure_blob_roundtrip(&repo, &source_sid, &blob_1mib, ATTEMPTS).await?;
+    let sample_1mib =
+        measure_blob_roundtrip(&repo, &source_sid, 0x1111_2222, ONE_MIB, ATTEMPTS).await?;
     recorder.record_timing(
         BLOB_IO_1MIB_CASE,
         "write_dedup_read",
@@ -1875,8 +1894,8 @@ pub(crate) async fn run_blob_io(recorder: &mut BenchRecorder) -> Result<(), Eval
         Some(budgets::limit(budgets::BLOB_ROUNDTRIP_1MIB)),
     );
 
-    let blob_4mib = xorshift32_bytes(0x3333_4444, FOUR_MIB);
-    let sample_4mib = measure_blob_roundtrip(&repo, &source_sid, &blob_4mib, ATTEMPTS).await?;
+    let sample_4mib =
+        measure_blob_roundtrip(&repo, &source_sid, 0x3333_4444, FOUR_MIB, ATTEMPTS).await?;
     recorder.record_timing(
         BLOB_IO_4MIB_CASE,
         "write_dedup_read",
@@ -1894,20 +1913,24 @@ pub(crate) async fn run_blob_io(recorder: &mut BenchRecorder) -> Result<(), Eval
         fork_blob_ids.push(blob_ref.blob_id);
     }
 
-    let fork_copy_sample = measure_async(3, 0.45, |attempt| {
-        let repo = &repo;
-        let source_sid = source_sid.clone();
-        let ids = fork_blob_ids.clone();
-        async move {
+    let fork_copy_sample = {
+        const FORK_ATTEMPTS: usize = 3;
+        let mut samples = TimingAccumulator::with_capacity(FORK_ATTEMPTS);
+        for attempt in 0..FORK_ATTEMPTS {
             let target_sid = SessionId::new(format!("bench-blob-fork-{attempt}"));
             repo.create_session(session_started_event(&target_sid, "/bench/blobs", None))
                 .await
                 .map_err(|e| storage_err("create blob fork target", e))?;
-            repo.copy_session_blobs(&source_sid, &target_sid, &ids)
+
+            let cpu_before = process_cpu_ms();
+            let started = Instant::now();
+            repo.copy_session_blobs(&source_sid, &target_sid, &fork_blob_ids)
                 .await
                 .map_err(|e| storage_err("copy session blobs", e))?;
+            samples.record(started, cpu_before);
+
             let verified = repo
-                .read_session_blob(&target_sid, &ids[FORK_BLOBS - 1])
+                .read_session_blob(&target_sid, &fork_blob_ids[FORK_BLOBS - 1])
                 .await
                 .map_err(|e| storage_err("verify copied blob", e))?;
             if verified.len() != ONE_MIB {
@@ -1915,10 +1938,9 @@ pub(crate) async fn run_blob_io(recorder: &mut BenchRecorder) -> Result<(), Eval
                     "invariant failed: copied blob length mismatch".into(),
                 ));
             }
-            Ok(())
         }
-    })
-    .await?;
+        samples.finish(0.45)
+    };
     recorder.record_timing(
         BLOB_IO_FORK_COPY_CASE,
         "copy_session_blobs",

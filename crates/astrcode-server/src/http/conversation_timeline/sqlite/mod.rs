@@ -24,11 +24,12 @@ use parking_lot::Mutex;
 
 #[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
 use self::db::FILE_NAME;
-use self::db::{ConfirmedSessionHead, DbOpError, QueryPageResult, SqliteTimelineDb};
+use self::db::{DbOpError, QueryPageResult, SqliteTimelineDb};
 use super::{
-    ConversationTimelineError, ConversationTimelinePage, ConversationTimelineRawPage,
-    ConversationTimelineReader, EVENT_CHUNK, EventLogConversationTimeline, PageBudget,
-    TimelineBlock, TimelineCursor, TimelineEntry, finalize_timeline_page,
+    ConfirmedSessionHead, ConversationTimelineError, ConversationTimelinePage,
+    ConversationTimelineRawPage, ConversationTimelineReader, EVENT_CHUNK,
+    EventLogConversationTimeline, PageBudget, TimelineBlock, TimelineCursor, TimelineEntry,
+    finalize_timeline_page,
 };
 
 /// 基于 SQLite WAL 的物化 [`ConversationTimelineReader`] 实现。
@@ -96,14 +97,18 @@ impl SqliteConversationTimeline {
         lane
     }
 
-    async fn load_confirmed_head(
+    async fn resolve_confirmed_head(
         &self,
         session_id: &SessionId,
+        pinned_head: Option<&ConfirmedSessionHead>,
     ) -> Result<ConfirmedSessionHead, StorageError> {
         // 严格只消费 <= confirmed_watermark：存在未决 durability 错误时立即拒绝投影。
         self.events
             .ensure_no_uncertain_durability(session_id)
             .await?;
+        if let Some(head) = pinned_head {
+            return Ok(head.clone());
+        }
         let model = match self.events.session_read_model(session_id).await {
             Ok(model) => model,
             Err(StorageError::NotFound(missing)) => {
@@ -155,44 +160,49 @@ impl SqliteConversationTimeline {
                 .await,
             )),
             Ok(Ok(QueryPageResult::NeedsResync)) => Ok(PageHit::NeedsSync),
+            Ok(Ok(QueryPageResult::AheadOfHead)) => Ok(PageHit::Unavailable),
             Ok(Ok(QueryPageResult::InvalidCursor)) => Err(ConversationTimelineError::InvalidCursor),
             Ok(Err(error)) => match error.into_timeline_error() {
                 Some(timeline_error) => Err(timeline_error),
                 None => Ok(PageHit::Unavailable),
             },
-            Err(_) => Ok(PageHit::Unavailable),
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "conversation timeline query task failed");
+                Ok(PageHit::Unavailable)
+            },
         }
     }
 
     async fn load_or_sync<P, Q, QFut, Fb, FbFut>(
         &self,
         session_id: &SessionId,
+        pinned_head: Option<&ConfirmedSessionHead>,
         mut try_query: Q,
         fallback: Fb,
     ) -> Result<P, ConversationTimelineError>
     where
         Q: FnMut(ConfirmedSessionHead) -> QFut,
         QFut: std::future::Future<Output = Result<PageHit<P>, ConversationTimelineError>>,
-        Fb: FnOnce() -> FbFut,
+        Fb: FnOnce(ConfirmedSessionHead) -> FbFut,
         FbFut: std::future::Future<Output = Result<P, ConversationTimelineError>>,
     {
-        let head = self.load_confirmed_head(session_id).await?;
+        let head = self.resolve_confirmed_head(session_id, pinned_head).await?;
 
         // 稳态快速路径：单次 spawn_blocking 内经只读 WAL 连接校验水印并读页，不获取 sync_lane。
         match try_query(head.clone()).await? {
             PageHit::Ready(page) => return Ok(page),
-            PageHit::Unavailable => return fallback().await,
+            PageHit::Unavailable => return fallback(head).await,
             PageHit::NeedsSync => {},
         }
 
         // 冷会话或有新确认事件：按 session 串行追平后再读页。
         if !self.sync_session(session_id, &head).await? {
-            return fallback().await;
+            return fallback(head).await;
         }
 
-        match try_query(head).await? {
+        match try_query(head.clone()).await? {
             PageHit::Ready(page) => Ok(page),
-            PageHit::NeedsSync | PageHit::Unavailable => fallback().await,
+            PageHit::NeedsSync | PageHit::Unavailable => fallback(head).await,
         }
     }
 
@@ -218,12 +228,20 @@ impl SqliteConversationTimeline {
                         None => Ok(false),
                     };
                 },
-                Err(_) => return Ok(false),
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "conversation timeline session_state task failed"
+                    );
+                    return Ok(false);
+                },
             };
 
         let mut next_cursor: Option<u64> = match existing {
             Some(state) if state.matches_head(head) => return Ok(true),
             Some(state) if state.can_increment_to(head) => Some(state.projected_seq),
+            Some(state) if state.is_ahead_of(head) => return Ok(false),
             _ => None,
         };
 
@@ -267,7 +285,14 @@ impl SqliteConversationTimeline {
                         None => Ok(false),
                     };
                 },
-                Err(_) => return Ok(false),
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "conversation timeline apply_event_chunk task failed"
+                    );
+                    return Ok(false);
+                },
             };
 
             let Some(last_seq) = applied.or(chunk_last_seq) else {
@@ -303,51 +328,74 @@ enum PageHit<T> {
 
 #[async_trait::async_trait]
 impl ConversationTimelineReader for SqliteConversationTimeline {
-    async fn page_before(
+    async fn page_before_at_head(
         &self,
         session_id: &SessionId,
+        head: Option<&ConfirmedSessionHead>,
         before: Option<&TimelineCursor>,
         budget: PageBudget,
     ) -> Result<ConversationTimelinePage, ConversationTimelineError> {
         let before_pos = before.map(|cursor| cursor.position);
         self.load_or_sync(
             session_id,
-            |head| {
-                self.try_query_current(session_id, head, move |db, sid, head| {
+            head,
+            |resolved_head| {
+                self.try_query_current(session_id, resolved_head, move |db, sid, head| {
                     db.query_page_if_current(sid, head, before_pos, budget)
                 })
             },
-            || self.fallback.page_before(session_id, before, budget),
+            |resolved_head| async move {
+                self.fallback
+                    .page_before_at_head(session_id, Some(&resolved_head), before, budget)
+                    .await
+            },
         )
         .await
     }
 
-    async fn page_before_raw(
+    async fn page_before_raw_at_head(
         &self,
         session_id: &SessionId,
+        head: Option<&ConfirmedSessionHead>,
         before: Option<&TimelineCursor>,
         budget: PageBudget,
     ) -> Result<ConversationTimelineRawPage, ConversationTimelineError> {
         let before_pos = before.map(|cursor| cursor.position);
         self.load_or_sync(
             session_id,
-            |head| {
-                self.try_query_current(session_id, head, move |db, sid, head| {
+            head,
+            |resolved_head| {
+                self.try_query_current(session_id, resolved_head, move |db, sid, head| {
                     db.query_raw_page_if_current(sid, head, before_pos, budget)
                 })
             },
-            || self.fallback.page_before_raw(session_id, before, budget),
+            |resolved_head| async move {
+                self.fallback
+                    .page_before_raw_at_head(session_id, Some(&resolved_head), before, budget)
+                    .await
+            },
         )
         .await
     }
 
     async fn invalidate_session(&self, session_id: &SessionId) {
-        self.sync_lanes.lock().remove(session_id);
+        // Serialize invalidation through the same per-session sync lane as `sync_session` so
+        // an in-flight sync cannot repopulate rows after `delete_session`.
+        let lane = self.sync_lane(session_id);
+        let permit = lane.lock().await;
         let db = Arc::clone(&self.db);
         let sid = session_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
             db.delete_session(&sid);
         })
-        .await;
+        .await
+        {
+            tracing::warn!(%session_id, %error, "conversation timeline invalidate_session task failed");
+        }
+        drop(permit);
+        drop(lane);
+        self.sync_lanes
+            .lock()
+            .retain(|_, weak| weak.strong_count() > 0);
     }
 }

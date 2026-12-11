@@ -415,7 +415,7 @@ export function ProviderDetailPane({
 
             <div className="grid grid-cols-1 gap-3 border-t border-border pt-3 sm:grid-cols-3">
               {CAPABILITY_TOGGLES.map(({ key, label }) => (
-                <label
+                <div
                   key={key}
                   className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2"
                 >
@@ -436,7 +436,7 @@ export function ProviderDetailPane({
                       })
                     }
                   />
-                </label>
+                </div>
               ))}
             </div>
 
@@ -474,6 +474,7 @@ export function ProviderDetailPane({
 
         <div className="border-t border-border pt-5">
           <ProviderModelsPanel
+            providerKey={draft.key}
             savedProfileName={draft.originalName}
             models={draft.models}
             savedModelsById={savedModelsById}

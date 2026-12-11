@@ -10,6 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 use astrcode_core::types::{SessionId, TurnId};
 use astrcode_session::{Session, TurnFinalization, TurnShutdownHandle};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 struct TurnEntry {
     turn_id: TurnId,
@@ -34,13 +35,23 @@ pub(crate) struct TurnReservation {
 #[derive(Default)]
 pub struct TurnRegistry {
     entries: Mutex<HashMap<SessionId, TurnEntry>>,
+    state_changed: Notify,
 }
 
 impl TurnRegistry {
     pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            state_changed: Notify::new(),
         }
+    }
+
+    pub(crate) fn notified_change(&self) -> tokio::sync::futures::Notified<'_> {
+        self.state_changed.notified()
+    }
+
+    pub(crate) fn notify_state_changed(&self) {
+        self.state_changed.notify_waiters();
     }
 
     /// 在任何 session I/O 前预留 turn ownership。
@@ -60,6 +71,8 @@ impl TurnRegistry {
                 state: TurnEntryState::Reserved,
             },
         );
+        drop(entries);
+        self.state_changed.notify_waiters();
         Some(TurnReservation {
             registry: Arc::clone(self),
             session_id,
@@ -70,15 +83,21 @@ impl TurnRegistry {
 
     /// 仅在 turn_id 匹配时移除。
     pub(crate) fn remove_if_matches(&self, session_id: &SessionId, turn_id: &TurnId) -> Option<()> {
-        let mut entries = self.entries.lock();
-        if entries
-            .get(session_id)
-            .is_some_and(|entry| &entry.turn_id == turn_id)
-        {
-            entries.remove(session_id).map(|_| ())
-        } else {
-            None
+        let removed = {
+            let mut entries = self.entries.lock();
+            if entries
+                .get(session_id)
+                .is_some_and(|entry| &entry.turn_id == turn_id)
+            {
+                entries.remove(session_id).map(|_| ())
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
+            self.state_changed.notify_waiters();
         }
+        removed
     }
 
     /// 请求活跃 turn 协作式 shutdown，不移除 registry。
@@ -197,7 +216,9 @@ impl TurnReservation {
             shutdown_handle,
             session,
         };
+        drop(entries);
         self.armed = false;
+        self.registry.state_changed.notify_waiters();
         true
     }
 }

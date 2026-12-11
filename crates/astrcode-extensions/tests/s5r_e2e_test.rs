@@ -183,14 +183,11 @@ fn mock_router() -> Arc<astrcode_extensions::HostRouter> {
     ))
 }
 
-async fn load_s5r(router: Arc<astrcode_extensions::HostRouter>) -> Arc<S5rExtension> {
+async fn load_s5r(
+    router: Arc<astrcode_extensions::HostRouter>,
+) -> (tempfile::TempDir, Arc<S5rExtension>) {
     let guest = ensure_guest_built();
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let ext_dir = std::env::temp_dir().join(format!("astrcode-s5r-e2e-{suffix}"));
-    fs::create_dir_all(&ext_dir).unwrap();
+    let ext_dir = tempfile::tempdir().unwrap();
     let manifest: ExtensionPackageManifest = serde_json::from_value(serde_json::json!({
         "extension_id": "s5r-guest-demo",
         "protocol": { "s5r": "3.0" },
@@ -198,30 +195,55 @@ async fn load_s5r(router: Arc<astrcode_extensions::HostRouter>) -> Arc<S5rExtens
     }))
     .unwrap();
     fs::write(
-        ext_dir.join("extension.json"),
+        ext_dir.path().join("extension.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
     )
     .unwrap();
-    S5rExtension::load(&ext_dir, &manifest, router)
+    let extension = S5rExtension::load(ext_dir.path(), &manifest, router)
         .await
-        .expect("load s5r extension")
+        .expect("load s5r extension");
+    (ext_dir, extension)
 }
 
 async fn register_s5r(
     runner: &Arc<ExtensionRunner>,
     router: Arc<astrcode_extensions::HostRouter>,
-) -> Arc<S5rExtension> {
+) -> (tempfile::TempDir, Arc<S5rExtension>) {
     runner.bind_host_router(Arc::clone(&router));
-    let extension = load_s5r(router).await;
+    let (ext_dir, extension) = load_s5r(router).await;
     runner.register(extension.clone()).await.unwrap();
-    extension
+    (ext_dir, extension)
 }
 
-async fn runner_with_s5r(router: Arc<astrcode_extensions::HostRouter>) -> Arc<ExtensionRunner> {
-    let extension = load_s5r(Arc::clone(&router)).await;
-    extension_runner_with_extensions(Duration::from_secs(5), Some(router), vec![extension])
-        .await
-        .expect("assemble s5r runner")
+async fn runner_with_s5r(
+    router: Arc<astrcode_extensions::HostRouter>,
+) -> (tempfile::TempDir, Arc<ExtensionRunner>) {
+    let (ext_dir, extension) = load_s5r(Arc::clone(&router)).await;
+    let runner =
+        extension_runner_with_extensions(Duration::from_secs(5), Some(router), vec![extension])
+            .await
+            .expect("assemble s5r runner");
+    (ext_dir, runner)
+}
+
+fn find_python_command() -> &'static str {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for candidate in candidates {
+        if std::process::Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return candidate;
+        }
+    }
+    candidates[0]
 }
 
 async fn runner_tool(
@@ -272,6 +294,7 @@ fn full_host_test_lease(working_dir: &str) -> ResourceLease {
     ];
     resources.extend(
         [
+            HostResource::Storage,
             HostResource::Process,
             HostResource::ToolResultArtifact,
             HostResource::Session,
@@ -305,7 +328,7 @@ fn pre_tool_use_ctx(tool_name: &str, tool_input: serde_json::Value) -> RuntimePr
 
 #[tokio::test]
 async fn s5r_manifest_registers_tools_hooks_and_capabilities() {
-    let ext = load_s5r(minimal_router()).await;
+    let (_ext_dir, ext) = load_s5r(minimal_router()).await;
     let manifest = ext.manifest();
     assert_eq!(manifest.id(), "s5r-guest-demo");
     assert!(manifest.capabilities().iter().any(|c| {
@@ -348,7 +371,7 @@ async fn s5r_manifest_registers_tools_hooks_and_capabilities() {
 
 #[tokio::test]
 async fn s5r_http_route_dispatches_through_worker_handler() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
 
     let result = runner
         .dispatch_public_http_route(
@@ -401,7 +424,7 @@ async fn s5r_host_client_dispatches_to_another_extensions_public_route() {
         },
         runner.clone(),
     );
-    register_s5r(&runner, router).await;
+    let (_ext_dir, _ext) = register_s5r(&runner, router).await;
     let tool = runner_tool(&runner, "dispatch_public_http", "/tmp").await;
     let result = tool
         .execute(serde_json::json!({}), &core_tool_ctx("/tmp"))
@@ -418,7 +441,7 @@ async fn s5r_host_client_dispatches_to_another_extensions_public_route() {
 #[tokio::test]
 async fn s5r_health_is_unavailable_until_runner_activation() {
     let router = minimal_router();
-    let ext = load_s5r(Arc::clone(&router)).await;
+    let (_ext_dir, ext) = load_s5r(Arc::clone(&router)).await;
     assert!(
         ext.health().await.is_err(),
         "initialized worker must not become callable before registration"
@@ -435,7 +458,7 @@ async fn s5r_health_is_unavailable_until_runner_activation() {
 
 #[tokio::test]
 async fn s5r_ping_tool_returns_pong() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
     let tool = runner_tool(&runner, "ping", "/tmp").await;
     let result = tool
         .execute(serde_json::json!({}), &core_tool_ctx("/tmp"))
@@ -459,7 +482,7 @@ async fn s5r_ping_tool_returns_pong() {
 
 #[tokio::test]
 async fn s5r_ask_llm_via_host_invoke() {
-    let runner = runner_with_s5r(mock_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(mock_router()).await;
     let tool = runner_tool(&runner, "ask_llm", "/tmp").await;
     let result = tool
         .execute(
@@ -482,7 +505,7 @@ async fn s5r_parallel_tools_keep_request_scoped_workspace_contexts() {
     fs::write(workspace_a.join("probe.txt"), "workspace-a").unwrap();
     fs::write(workspace_b.join("probe.txt"), "workspace-b").unwrap();
 
-    let runner = runner_with_s5r(mock_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(mock_router()).await;
 
     let workspace_a = workspace_a.to_string_lossy().into_owned();
     let workspace_b = workspace_b.to_string_lossy().into_owned();
@@ -505,7 +528,7 @@ async fn s5r_parallel_tools_keep_request_scoped_workspace_contexts() {
 
 #[tokio::test]
 async fn s5r_session_inspect_via_typed_host_client() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
     let tool = runner_tool(&runner, "inspect_sessions", "/tmp").await;
     let result = tool
         .execute(serde_json::json!({}), &core_tool_ctx("/tmp"))
@@ -517,7 +540,7 @@ async fn s5r_session_inspect_via_typed_host_client() {
 
 #[tokio::test]
 async fn s5r_session_state_roundtrips_via_typed_host_client() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
     let tool = runner_tool(&runner, "session_state_roundtrip", "/tmp").await;
     let store = tempfile::tempdir().unwrap();
     let mut capabilities = ToolCapabilities::default();
@@ -539,7 +562,7 @@ async fn s5r_session_state_roundtrips_via_typed_host_client() {
 
 #[tokio::test]
 async fn s5r_pre_tool_use_blocks_and_emits_event() {
-    let runner = runner_with_s5r(mock_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(mock_router()).await;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = HookInput::new(
@@ -596,7 +619,7 @@ async fn s5r_pre_tool_use_blocks_and_emits_event() {
 
 #[tokio::test]
 async fn s5r_demo_command() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
     let runtime =
         RuntimeHookCallContext::new("e2e-session", "/tmp", ModelSelection::simple("test"), None);
     let resolved = runner
@@ -723,7 +746,7 @@ async fn s5r_worker_shutdown_hook_runs_before_process_exit() {
 
 #[tokio::test]
 async fn s5r_tool_execution_policy_times_out_the_whole_remote_call() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
     let tool = runner_tool(&runner, "timeout_probe", "/tmp").await;
 
     let result = tool
@@ -747,7 +770,7 @@ async fn s5r_tool_execution_policy_times_out_the_whole_remote_call() {
 #[tokio::test]
 async fn s5r_cancel_on_stop_during_slow_tool() {
     let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(5)));
-    let ext = register_s5r(&runner, minimal_router()).await;
+    let (_ext_dir, ext) = register_s5r(&runner, minimal_router()).await;
     let tool = runner_tool(&runner, "slow", "/tmp").await;
 
     let slow_task = tokio::spawn(async move {
@@ -901,9 +924,10 @@ async fn service_calls_cross_native_and_two_real_worker_processes() {
         .unwrap()
         .parent()
         .unwrap();
+    let python = find_python_command();
     let manifest: ExtensionPackageManifest = serde_json::from_value(serde_json::json!({
         "extension_id":"python-guest", "protocol":{"s5r":"3.0"},
-        "command":["python3", repo.join("crates/astrcode-extensions/tests/s5r-service-guest.py")],
+        "command":[python, repo.join("crates/astrcode-extensions/tests/s5r-service-guest.py")],
         "env":{"PYTHONPATH":repo.join("sdks/python/src")}
     }))
     .unwrap();
@@ -1106,7 +1130,7 @@ async fn service_source_disable_crash_and_recovery_preserve_dependency_state() {
 
 #[tokio::test]
 async fn s5r_config_view_and_update_round_trip_through_worker() {
-    let runner = runner_with_s5r(minimal_router()).await;
+    let (_ext_dir, runner) = runner_with_s5r(minimal_router()).await;
     let ext = runner
         .loaded_extension("s5r-guest-demo")
         .await

@@ -19,7 +19,7 @@ use astrcode_extension_sdk::{
         ExtensionManifest, ExtensionStartContext, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 const EXTENSION_ID: &str = "astrcode-coding";
@@ -60,15 +60,6 @@ struct CodingConfig {
     shell_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CodingConfigView {
-    enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    shell_timeout_secs: Option<u64>,
-    max_shell_timeout_secs: u64,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateCodingConfigPatch {
@@ -99,13 +90,33 @@ fn validate_shell_timeout(timeout: u64) -> Result<(), ExtensionError> {
 }
 
 fn build_config_view(raw: &Value, enabled: bool) -> Value {
-    let config = CodingConfig::deserialize(raw).unwrap_or_default();
-    let view = CodingConfigView {
-        enabled,
-        shell_timeout_secs: config.shell_timeout_secs,
-        max_shell_timeout_secs: MAX_SHELL_TIMEOUT_SECS,
+    let (shell_timeout_secs, config_error) = if raw.is_null() {
+        (None, None)
+    } else {
+        match CodingConfig::deserialize(raw) {
+            Ok(config) => {
+                let err = config
+                    .shell_timeout_secs
+                    .and_then(|timeout| validate_shell_timeout(timeout).err())
+                    .map(|error| error.to_string());
+                (config.shell_timeout_secs, err)
+            },
+            Err(error) => (None, Some(format!("invalid coding config: {error}"))),
+        }
     };
-    serde_json::to_value(view).unwrap_or_else(|_| Value::Object(Map::new()))
+    let mut map = Map::new();
+    map.insert("enabled".to_owned(), Value::Bool(enabled));
+    if let Some(timeout) = shell_timeout_secs {
+        map.insert("shellTimeoutSecs".to_owned(), Value::from(timeout));
+    }
+    map.insert(
+        "maxShellTimeoutSecs".to_owned(),
+        Value::from(MAX_SHELL_TIMEOUT_SECS),
+    );
+    if let Some(error) = config_error {
+        map.insert("configError".to_owned(), Value::String(error));
+    }
+    Value::Object(map)
 }
 
 fn apply_config_patch(
@@ -330,7 +341,25 @@ mod tests {
         let view = build_config_view(&raw, true);
         assert_eq!(view["enabled"], true);
         assert!(view.get("shellTimeoutSecs").is_none());
+        assert!(view.get("configError").is_none());
         assert_eq!(view["maxShellTimeoutSecs"], MAX_SHELL_TIMEOUT_SECS);
+
+        let corrupt_view =
+            build_config_view(&serde_json::json!({ "shellTimeoutSecs": "bad" }), true);
+        assert!(
+            corrupt_view
+                .get("configError")
+                .and_then(Value::as_str)
+                .is_some_and(|msg| msg.contains("invalid coding config"))
+        );
+        let zero_timeout_view =
+            build_config_view(&serde_json::json!({ "shellTimeoutSecs": 0 }), true);
+        assert!(
+            zero_timeout_view
+                .get("configError")
+                .and_then(Value::as_str)
+                .is_some_and(|msg| msg.contains("shellTimeoutSecs"))
+        );
 
         let update = apply_config_patch(
             &mut raw,

@@ -19,3 +19,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio-util = { workspace = true }

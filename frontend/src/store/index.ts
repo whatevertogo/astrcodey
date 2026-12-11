@@ -52,6 +52,9 @@ let pendingAskUserPoller: PendingAskUserPoller | null = null
 let pendingQueueFlusher: PendingQueueFlusher | null = null
 let webDaemonLease: ActiveDaemonLease | null = null
 let desktopDaemonEventUnlisten: (() => void) | null = null
+let initServerPromise: Promise<void> | null = null
+let serverInitialized = false
+const injectingPendingIds = new Set<string>()
 
 const DAEMON_RECONNECTED_EVENT = 'astrcode://daemon-reconnected'
 
@@ -181,91 +184,112 @@ export const useAppStore = create<AppState>((set, get) => {
     projectFolderOrder: [],
 
     initServer: async () => {
-      let isDesktopHost = false
-      if (shouldExpectTauriHost()) {
-        set({ connectionStatus: 'connecting', connectionError: null })
+      if (serverInitialized && get().connectionStatus === 'connected') {
+        return
+      }
+      if (initServerPromise) {
+        return initServerPromise
+      }
 
-        const bridge = await resolveHostBridge()
-        isDesktopHost = bridge.isDesktopHost
+      const runInit = async () => {
+        let isDesktopHost = false
+        if (shouldExpectTauriHost()) {
+          set({ connectionStatus: 'connecting', connectionError: null })
 
-        if (bridge.isDesktopHost) {
-          try {
-            const { listen } = await import('@tauri-apps/api/event')
-            const unlisten = await listen<{ port: number }>(
-              DAEMON_RECONNECTED_EVENT,
-              (event) => {
-                const port = event.payload?.port
-                if (!Number.isInteger(port) || port <= 0) {
-                  return
-                }
-                api.setServerPort(port)
-                set({
-                  serverPort: port,
-                  connectionStatus: 'connected',
-                  connectionError: null,
-                })
-                if (!pendingAskUserPoller) {
-                  pendingAskUserPoller = new PendingAskUserPoller({
-                    readState: get,
-                    refresh: () => void get().refreshPendingAskUserQuestions(),
-                    scheduler: pendingAskUserPollScheduler,
-                  })
-                  pendingAskUserPoller.start()
-                }
-                void get().refreshExtensionData()
-                void get().refreshPendingAskUserQuestions()
-                void get().refreshSessions()
-                const activeSessionId = get().activeSessionId
-                if (activeSessionId) {
-                  void get().switchSession(activeSessionId)
-                }
+          const bridge = await resolveHostBridge()
+          isDesktopHost = bridge.isDesktopHost
+
+          if (bridge.isDesktopHost) {
+            if (!desktopDaemonEventUnlisten) {
+              try {
+                const { listen } = await import('@tauri-apps/api/event')
+                const unlisten = await listen<{ port: number }>(
+                  DAEMON_RECONNECTED_EVENT,
+                  (event) => {
+                    const port = event.payload?.port
+                    if (!Number.isInteger(port) || port <= 0) {
+                      return
+                    }
+                    api.setServerPort(port)
+                    serverInitialized = true
+                    set({
+                      serverPort: port,
+                      connectionStatus: 'connected',
+                      connectionError: null,
+                    })
+                    if (!pendingAskUserPoller) {
+                      pendingAskUserPoller = new PendingAskUserPoller({
+                        readState: get,
+                        refresh: () =>
+                          void get().refreshPendingAskUserQuestions(),
+                        scheduler: pendingAskUserPollScheduler,
+                      })
+                      pendingAskUserPoller.start()
+                    }
+                    void get().refreshExtensionData()
+                    void get().refreshPendingAskUserQuestions()
+                    void get().refreshSessions()
+                    const activeSessionId = get().activeSessionId
+                    if (activeSessionId) {
+                      void get().switchSession(activeSessionId)
+                    }
+                  }
+                )
+                desktopDaemonEventUnlisten = unlisten
+              } catch (err) {
+                console.warn(
+                  'Failed to register daemon reconnect listener:',
+                  err
+                )
               }
-            )
-            desktopDaemonEventUnlisten?.()
-            desktopDaemonEventUnlisten = unlisten
-          } catch (err) {
-            console.warn('Failed to register daemon reconnect listener:', err)
-          }
+            }
 
-          try {
-            const { invoke } = await import('@tauri-apps/api/core')
-            const result = await withTimeout(
-              invoke<{ port: number }>('start_server'),
-              15_000,
-              '连接或启动 AstrCode 后台服务超时，请检查后台服务日志后重试'
-            )
-            api.setServerPort(result.port)
-            set({ serverPort: result.port })
-          } catch (err) {
-            set({
-              connectionStatus: 'error',
-              connectionError: errorMessage(err),
-            })
-            return
+            try {
+              const { invoke } = await import('@tauri-apps/api/core')
+              const result = await withTimeout(
+                invoke<{ port: number }>('start_server'),
+                15_000,
+                '连接或启动 AstrCode 后台服务超时，请检查后台服务日志后重试'
+              )
+              api.setServerPort(result.port)
+              set({ serverPort: result.port })
+            } catch (err) {
+              set({
+                connectionStatus: 'error',
+                connectionError: errorMessage(err),
+              })
+              return
+            }
+          } else {
+            api.initBaseUrl()
           }
         } else {
           api.initBaseUrl()
         }
-      } else {
-        api.initBaseUrl()
+
+        webDaemonLease?.stop()
+        webDaemonLease = isDesktopHost
+          ? null
+          : startWebDaemonLease(api.getBaseUrl())
+
+        serverInitialized = true
+        set({ connectionStatus: 'connected', connectionError: null })
+        pendingAskUserPoller?.stop()
+        pendingAskUserPoller = new PendingAskUserPoller({
+          readState: get,
+          refresh: () => void get().refreshPendingAskUserQuestions(),
+          scheduler: pendingAskUserPollScheduler,
+        })
+        pendingAskUserPoller.start()
+        void get().refreshExtensionData()
+        const pendingRefresh = get().refreshPendingAskUserQuestions()
+        await Promise.all([get().refreshSessions(), pendingRefresh])
       }
 
-      webDaemonLease?.stop()
-      webDaemonLease = isDesktopHost
-        ? null
-        : startWebDaemonLease(api.getBaseUrl())
-
-      set({ connectionStatus: 'connected', connectionError: null })
-      pendingAskUserPoller?.stop()
-      pendingAskUserPoller = new PendingAskUserPoller({
-        readState: get,
-        refresh: () => void get().refreshPendingAskUserQuestions(),
-        scheduler: pendingAskUserPollScheduler,
+      initServerPromise = runInit().finally(() => {
+        initServerPromise = null
       })
-      pendingAskUserPoller.start()
-      void get().refreshExtensionData()
-      const pendingRefresh = get().refreshPendingAskUserQuestions()
-      await Promise.all([get().refreshSessions(), pendingRefresh])
+      return initServerPromise
     },
 
     refreshSessions: async () => {
@@ -293,9 +317,19 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     createSession: async (workingDir: string) => {
-      const response = await api.createSession(workingDir)
-      await get().refreshSessions()
-      await get().switchSession(response.sessionId)
+      try {
+        const response = await api.createSession(workingDir)
+        await get().refreshSessions()
+        await get().switchSession(response.sessionId)
+        return true
+      } catch (err) {
+        console.error('Failed to create session:', err)
+        set({
+          transientHint:
+            err instanceof Error ? err.message : '创建会话失败，请重试',
+        })
+        return false
+      }
     },
 
     deleteSession: async (sessionId: string) => {
@@ -303,6 +337,11 @@ export const useAppStore = create<AppState>((set, get) => {
         await api.deleteSession(sessionId)
       } catch (err) {
         console.error('Failed to delete session:', err)
+        set({
+          transientHint:
+            err instanceof Error ? err.message : '删除会话失败，请重试',
+        })
+        return
       }
       const state = get()
       useWorkspaceStore.getState().disposeSessionWorkspace(sessionId)
@@ -334,12 +373,29 @@ export const useAppStore = create<AppState>((set, get) => {
         await api.deleteProject(workingDir)
       } catch (err) {
         console.error('Failed to delete project:', err)
+        set({
+          transientHint:
+            err instanceof Error ? err.message : '删除项目失败，请重试',
+        })
+        return
       }
       const state = get()
+      const workspaceStore = useWorkspaceStore.getState()
+      const deletedSessions = state.sessions.filter(
+        (s) => s.workingDir === workingDir
+      )
+      for (const session of deletedSessions) {
+        workspaceStore.disposeSessionWorkspace(session.sessionId)
+      }
       const activeSession = state.sessions.find(
         (s) => s.sessionId === state.activeSessionId
       )
-      if (activeSession && activeSession.workingDir === workingDir) {
+      if (
+        state.activeSessionId &&
+        (activeSession?.workingDir === workingDir ||
+          state.workingDir === workingDir)
+      ) {
+        workspaceStore.disposeSessionWorkspace(state.activeSessionId)
         teardownActiveSession()
       }
       await Promise.all([
@@ -581,7 +637,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    refreshExtensionData: async () => {
+    refreshExtensionData: async (options?: { rethrow?: boolean }) => {
       try {
         const extensions = await api.listExtensions()
         const askUser = extensions.find(
@@ -603,6 +659,9 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ extensions, askUserExtensionAvailable })
       } catch (err) {
         console.error('Failed to refresh extensions:', err)
+        if (options?.rethrow) {
+          throw err
+        }
         set({
           transientHint:
             err instanceof Error ? err.message : '刷新扩展数据失败',
@@ -615,17 +674,11 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!activeSessionId) return false
 
       try {
-        const response = await api.executeExtensionCommand(
+        await api.executeExtensionCommand(
           activeSessionId,
           command,
           argumentsText
         )
-        if (
-          (response.kind === 'handled' || response.kind === 'display') &&
-          get().activeSessionId !== response.sessionId
-        ) {
-          return true
-        }
         // Display 类扩展命令由 SSE ExtensionCommandResult → appendBlock 展示，勿重复写入。
         return true
       } catch (err) {
@@ -734,7 +787,7 @@ export const useAppStore = create<AppState>((set, get) => {
         })
         return false
       } finally {
-        if (compactCommand) {
+        if (compactCommand && get().activeSessionId === activeSessionId) {
           set({ compactSubmitting: false })
         }
       }
@@ -748,9 +801,11 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     injectPendingMessage: async (id: string) => {
+      if (injectingPendingIds.has(id)) return
       const state = get()
+      const sessionId = state.activeSessionId
       const message = state.pendingMessages.find((item) => item.id === id)
-      if (!message || !state.activeSessionId) return
+      if (!message || !sessionId) return
 
       if (!canInjectMidTurn(state.control, state.compactSubmitting)) {
         set({
@@ -759,23 +814,36 @@ export const useAppStore = create<AppState>((set, get) => {
         return
       }
 
+      injectingPendingIds.add(id)
       try {
         const wire = await Promise.all(
           message.attachments.map(attachmentToWire)
         )
-        await api.injectMessage(state.activeSessionId, message.text, wire)
+        if (
+          get().activeSessionId !== sessionId ||
+          !get().pendingMessages.some((item) => item.id === id)
+        ) {
+          return
+        }
+        await api.injectMessage(sessionId, message.text, wire)
         revokeAttachmentPreviews(message.attachments)
-        set((current) => ({
-          pendingMessages: current.pendingMessages.filter(
-            (item) => item.id !== id
-          ),
-        }))
+        if (get().activeSessionId === sessionId) {
+          set((current) => ({
+            pendingMessages: current.pendingMessages.filter(
+              (item) => item.id !== id
+            ),
+          }))
+        }
       } catch (err) {
         console.error('injectMessage failed:', err)
-        set({
-          transientHint:
-            err instanceof Error ? err.message : 'Inject 失败，请重试',
-        })
+        if (get().activeSessionId === sessionId) {
+          set({
+            transientHint:
+              err instanceof Error ? err.message : 'Inject 失败，请重试',
+          })
+        }
+      } finally {
+        injectingPendingIds.delete(id)
       }
     },
 
@@ -836,7 +904,7 @@ export const useAppStore = create<AppState>((set, get) => {
           revokeAttachmentPreviews(message.attachments)
         }
       } finally {
-        if (compactCommand) {
+        if (compactCommand && get().activeSessionId === sessionId) {
           set({ compactSubmitting: false })
         }
       }

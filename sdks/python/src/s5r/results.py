@@ -7,7 +7,7 @@ Mirrors `astrcode_extension_sdk::wire::effects` and
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 
 class HandlerEffect:
@@ -53,6 +53,7 @@ class HostResource:
     EVENT = "event"
     EXTENSION_HTTP = "extension_http"
     EXTENSION_SERVICE = "extension_service"
+    STORAGE = "storage"
 
 
 @dataclass(frozen=True)
@@ -127,7 +128,17 @@ class HandlerResult:
         return value
 
 
-def tool_text(content: str, is_error: bool = False) -> HandlerResult:
-    return HandlerResult.of(
-        HandlerEffect.TOOL_OUTCOME, {"content": content, "is_error": is_error}
-    )
+def tool_text(
+    content: str,
+    is_error: bool = False,
+    metadata: Mapping[str, Any] | None = None,
+) -> HandlerResult:
+    data: dict[str, Any] = {"content": content, "is_error": is_error}
+    if metadata is not None:
+        if not isinstance(metadata, Mapping) or any(
+            not isinstance(key, str) for key in metadata
+        ):
+            raise TypeError("tool_text metadata must be a mapping with string keys")
+        if metadata:
+            data["metadata"] = dict(metadata)
+    return HandlerResult.of(HandlerEffect.TOOL_OUTCOME, data)

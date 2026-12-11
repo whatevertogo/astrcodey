@@ -18,6 +18,7 @@ from .errors import FrameError
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 MAX_FRAME_HEADER_BYTES = 32
+_WINDOWS_WRITE_QUEUE_CAPACITY = 256
 
 
 def encode_frame(payload: bytes) -> bytes:
@@ -171,7 +172,7 @@ class _ThreadedBinaryStdioTransport:
         ] = queue.Queue()
         self._write_q: queue.Queue[
             tuple[bytes, asyncio.AbstractEventLoop, asyncio.Future[None]] | None
-        ] = queue.Queue()
+        ] = queue.Queue(maxsize=_WINDOWS_WRITE_QUEUE_CAPACITY)
         self._reader_thread = threading.Thread(
             target=self._reader_loop, name="s5r-win-stdin", daemon=True
         )
@@ -254,11 +255,32 @@ class _ThreadedBinaryStdioTransport:
         frame = encode_frame(payload)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[None] = loop.create_future()
-        self._write_q.put((frame, loop, fut))
+        item = (frame, loop, fut)
+        try:
+            self._write_q.put_nowait(item)
+        except queue.Full:
+            await asyncio.to_thread(self._write_q.put, item)
         await fut
 
     async def aclose(self) -> None:
         if not self._closed:
             self._closed = True
             self._read_req_q.put(None)
-            self._write_q.put(None)
+            try:
+                self._write_q.put_nowait(None)
+            except queue.Full:
+                try:
+                    dropped = self._write_q.get_nowait()
+                    if dropped is not None:
+                        _, loop, fut = dropped
+                        loop.call_soon_threadsafe(
+                            _set_exception_if_open,
+                            fut,
+                            BrokenPipeError("stdio transport closed"),
+                        )
+                except queue.Empty:
+                    pass
+                try:
+                    self._write_q.put_nowait(None)
+                except queue.Full:
+                    pass

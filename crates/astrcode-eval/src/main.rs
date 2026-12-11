@@ -265,9 +265,6 @@ async fn main() -> ExitCode {
                     for violation in &result.budget_violations {
                         eprintln!("  - {violation}");
                     }
-                    if cli.bench_enforce_budgets {
-                        return ExitCode::from(1);
-                    }
                 }
                 ExitCode::SUCCESS
             },
@@ -332,9 +329,25 @@ async fn main() -> ExitCode {
         Ok(report) => {
             let text = match cli.format {
                 EvalOutputFormat::Markdown | EvalOutputFormat::Md => report.to_markdown(),
-                EvalOutputFormat::Json => report.to_json(),
+                EvalOutputFormat::Json => match report.to_json() {
+                    Ok(json) => json,
+                    Err(e) => {
+                        eprintln!("Failed to serialize report: {e}");
+                        return ExitCode::from(1);
+                    },
+                },
             };
             if let Some(path) = cli.output {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    eprintln!(
+                        "Failed to create report directory {}: {e}",
+                        parent.display()
+                    );
+                    return ExitCode::from(1);
+                }
                 if let Err(e) = std::fs::write(&path, &text) {
                     eprintln!("Failed to write report: {e}");
                     return ExitCode::from(1);

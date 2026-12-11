@@ -1,10 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::extension::ExtensionError;
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const EXTENSION_INVOCATION_CAPACITY: u32 = 1_024;
@@ -25,72 +22,88 @@ pub(super) struct SupervisorSnapshot {
     pub(super) state: SupervisorState,
 }
 
-#[derive(Clone)]
-pub(super) struct ExtensionAdmission {
+struct SupervisorInner {
     extension_id: Arc<str>,
+    state: parking_lot::Mutex<SupervisorSnapshot>,
     permits: Arc<Semaphore>,
     draining: CancellationToken,
-    snapshot: watch::Receiver<SupervisorSnapshot>,
+}
+
+#[derive(Clone)]
+pub(super) struct ExtensionAdmission {
+    inner: Arc<SupervisorInner>,
 }
 
 impl ExtensionAdmission {
     pub(super) async fn acquire(&self) -> Result<OwnedSemaphorePermit, ExtensionError> {
-        if self.draining.is_cancelled() {
+        if self.inner.draining.is_cancelled() {
             return Err(self.draining_error());
         }
 
         let permit = tokio::select! {
             biased;
-            () = self.draining.cancelled() => return Err(self.draining_error()),
-            permit = Arc::clone(&self.permits).acquire_owned() => {
+            () = self.inner.draining.cancelled() => return Err(self.draining_error()),
+            permit = Arc::clone(&self.inner.permits).acquire_owned() => {
                 permit.map_err(|_| self.draining_error())?
             },
         };
-        if self.draining.is_cancelled() {
+        if self.inner.draining.is_cancelled() {
             drop(permit);
             return Err(self.draining_error());
         }
         tracing::trace!(
-            extension_id = %self.extension_id,
-            available_permits = self.permits.available_permits(),
+            extension_id = %self.inner.extension_id,
+            available_permits = self.inner.permits.available_permits(),
             "extension invocation admitted"
         );
         Ok(permit)
     }
 
     pub(super) fn snapshot(&self) -> SupervisorSnapshot {
-        self.snapshot.borrow().clone()
+        self.inner.state.lock().clone()
     }
 
     pub(super) fn draining_token(&self) -> CancellationToken {
-        self.draining.clone()
+        self.inner.draining.clone()
     }
 
     pub(super) fn draining_error(&self) -> ExtensionError {
         ExtensionError::Draining {
-            extension_id: self.extension_id.to_string(),
+            extension_id: self.inner.extension_id.to_string(),
         }
     }
 }
 
 #[derive(Clone)]
 pub(super) struct ExtensionSupervisorControl {
-    admission: ExtensionAdmission,
-    commands: mpsc::UnboundedSender<SupervisorCommand>,
+    inner: Arc<SupervisorInner>,
 }
 
 impl ExtensionSupervisorControl {
     pub(super) fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.admission.permits, &other.admission.permits)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    pub(super) fn mark_draining(&self) -> Result<(), ExtensionError> {
+        let mut state = self.inner.state.lock();
+        match state.state {
+            SupervisorState::Initializing | SupervisorState::Ready => {
+                state.state = SupervisorState::Draining;
+                self.inner.draining.cancel();
+                Ok(())
+            },
+            SupervisorState::Draining => {
+                self.inner.draining.cancel();
+                Ok(())
+            },
+            SupervisorState::Failed(_) | SupervisorState::Stopped => Err(self.unavailable_error()),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn begin_draining(&self) -> Result<(), ExtensionError> {
-        let (completed, completion) = oneshot::channel();
-        self.commands
-            .send(SupervisorCommand::BeginDraining { completed })
-            .map_err(|_| self.unavailable_error())?;
-        completion.await.map_err(|_| self.unavailable_error())??;
-        let permits = Arc::clone(&self.admission.permits)
+        self.mark_draining()?;
+        let permits = Arc::clone(&self.inner.permits)
             .acquire_many_owned(EXTENSION_INVOCATION_CAPACITY)
             .await
             .map_err(|_| self.unavailable_error())?;
@@ -98,170 +111,94 @@ impl ExtensionSupervisorControl {
         Ok(())
     }
 
+    pub(super) async fn begin_draining_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), ExtensionError> {
+        self.mark_draining()?;
+        let permits = tokio::time::timeout(
+            timeout,
+            Arc::clone(&self.inner.permits).acquire_many_owned(EXTENSION_INVOCATION_CAPACITY),
+        )
+        .await
+        .map_err(|_| {
+            ExtensionError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+        })?
+        .map_err(|_| self.unavailable_error())?;
+        drop(permits);
+        Ok(())
+    }
+
     fn unavailable_error(&self) -> ExtensionError {
         ExtensionError::Internal(format!(
             "extension {} supervisor is unavailable",
-            self.admission.extension_id
+            self.inner.extension_id
         ))
     }
 }
 
 pub(super) struct ExtensionSupervisor {
-    control: ExtensionSupervisorControl,
-    task: Option<JoinHandle<()>>,
+    inner: Arc<SupervisorInner>,
 }
 
 impl ExtensionSupervisor {
     pub(super) fn spawn(extension_id: String) -> Self {
-        let permits = Arc::new(Semaphore::new(EXTENSION_INVOCATION_CAPACITY as usize));
-        let draining = CancellationToken::new();
-        let initial = SupervisorSnapshot {
-            extension_id: extension_id.clone(),
-            generation: 0,
-            state: SupervisorState::Initializing,
-        };
-        let (snapshot_tx, snapshot) = watch::channel(initial.clone());
-        let (commands, receiver) = mpsc::unbounded_channel();
-        let admission = ExtensionAdmission {
-            extension_id: Arc::from(extension_id),
-            permits: Arc::clone(&permits),
-            draining: draining.clone(),
-            snapshot,
-        };
-        let task = tokio::spawn(run_supervisor(
-            receiver,
-            snapshot_tx,
-            initial,
-            permits,
-            draining,
-        ));
-        Self {
-            control: ExtensionSupervisorControl {
-                admission,
-                commands,
-            },
-            task: Some(task),
-        }
+        let inner = Arc::new(SupervisorInner {
+            extension_id: Arc::from(extension_id.as_str()),
+            state: parking_lot::Mutex::new(SupervisorSnapshot {
+                extension_id,
+                generation: 0,
+                state: SupervisorState::Initializing,
+            }),
+            permits: Arc::new(Semaphore::new(EXTENSION_INVOCATION_CAPACITY as usize)),
+            draining: CancellationToken::new(),
+        });
+        Self { inner }
     }
 
     pub(super) fn control(&self) -> ExtensionSupervisorControl {
-        self.control.clone()
+        ExtensionSupervisorControl {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub(super) fn admission(&self) -> ExtensionAdmission {
-        self.control.admission.clone()
+        ExtensionAdmission {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub(super) fn mark_ready(&self, generation: u64) {
-        let _ = self
-            .control
-            .commands
-            .send(SupervisorCommand::MarkReady { generation });
+        let mut state = self.inner.state.lock();
+        if matches!(
+            state.state,
+            SupervisorState::Initializing | SupervisorState::Ready
+        ) {
+            state.generation = generation;
+            state.state = SupervisorState::Ready;
+        }
     }
 
-    pub(super) async fn finish(mut self, failure: Option<String>) {
-        let (completed, completion) = oneshot::channel();
-        let _ = self
-            .control
-            .commands
-            .send(SupervisorCommand::Finish { failure, completed });
-        let timed_out = tokio::time::timeout(Duration::from_secs(2), completion)
-            .await
-            .is_err();
-        if let Some(mut task) = self.task.take() {
-            if timed_out {
-                tracing::warn!(
-                    "extension supervisor did not acknowledge finish within timeout; aborting"
-                );
-                task.abort();
-                let _ = task.await;
-            } else {
-                match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
-                    Ok(Ok(())) => {},
-                    Ok(Err(error)) if !error.is_cancelled() => {
-                        tracing::warn!(%error, "extension supervisor task failed");
-                    },
-                    Ok(Err(_)) => {},
-                    Err(_) => {
-                        tracing::warn!(
-                            "extension supervisor task did not exit after finish ack; aborting"
-                        );
-                        task.abort();
-                        let _ = task.await;
-                    },
-                }
-            }
-        }
+    pub(super) fn finish(self, failure: Option<String>) {
+        let mut state = self.inner.state.lock();
+        self.inner.draining.cancel();
+        self.inner.permits.close();
+        state.state = failure
+            .map(SupervisorState::Failed)
+            .unwrap_or(SupervisorState::Stopped);
     }
 }
 
 impl Drop for ExtensionSupervisor {
     fn drop(&mut self) {
-        self.control.admission.draining.cancel();
-        self.control.admission.permits.close();
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
-enum SupervisorCommand {
-    MarkReady {
-        generation: u64,
-    },
-    BeginDraining {
-        completed: oneshot::Sender<Result<(), ExtensionError>>,
-    },
-    Finish {
-        failure: Option<String>,
-        completed: oneshot::Sender<()>,
-    },
-}
-
-#[tracing::instrument(
-    name = "extension.lifecycle",
-    skip(commands, snapshots, permits, draining, snapshot),
-    fields(extension_id = %snapshot.extension_id, generation = snapshot.generation)
-)]
-async fn run_supervisor(
-    mut commands: mpsc::UnboundedReceiver<SupervisorCommand>,
-    snapshots: watch::Sender<SupervisorSnapshot>,
-    mut snapshot: SupervisorSnapshot,
-    permits: Arc<Semaphore>,
-    draining: CancellationToken,
-) {
-    loop {
-        let Some(command) = commands.recv().await else {
-            break;
-        };
-        match command {
-            SupervisorCommand::MarkReady { generation } => {
-                if matches!(
-                    snapshot.state,
-                    SupervisorState::Initializing | SupervisorState::Ready
-                ) {
-                    snapshot.generation = generation;
-                    snapshot.state = SupervisorState::Ready;
-                    snapshots.send_replace(snapshot.clone());
-                }
-            },
-            SupervisorCommand::BeginDraining { completed } => {
-                if !matches!(snapshot.state, SupervisorState::Draining) {
-                    snapshot.state = SupervisorState::Draining;
-                    snapshots.send_replace(snapshot.clone());
-                    draining.cancel();
-                }
-                let _ = completed.send(Ok(()));
-            },
-            SupervisorCommand::Finish { failure, completed } => {
-                permits.close();
-                snapshot.state = failure
-                    .map(SupervisorState::Failed)
-                    .unwrap_or(SupervisorState::Stopped);
-                snapshots.send_replace(snapshot.clone());
-                let _ = completed.send(());
-                break;
-            },
+        let mut state = self.inner.state.lock();
+        self.inner.draining.cancel();
+        self.inner.permits.close();
+        if !matches!(
+            state.state,
+            SupervisorState::Failed(_) | SupervisorState::Stopped
+        ) {
+            state.state = SupervisorState::Stopped;
         }
     }
 }
@@ -274,9 +211,9 @@ mod tests {
     async fn draining_rejects_queued_and_stale_generation_invocations() {
         let supervisor = ExtensionSupervisor::spawn("test.extension".into());
         supervisor.mark_ready(7);
-        tokio::task::yield_now().await;
         let admission = supervisor.admission();
         assert_eq!(admission.snapshot().generation, 7);
+        assert_eq!(admission.snapshot().state, SupervisorState::Ready);
 
         let held = admission.acquire().await.unwrap();
         let control = supervisor.control();
@@ -296,7 +233,46 @@ mod tests {
         ));
         assert_eq!(admission.snapshot().state, SupervisorState::Draining);
 
-        supervisor.finish(None).await;
+        supervisor.finish(None);
         assert_eq!(admission.snapshot().state, SupervisorState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn mark_ready_is_synchronously_visible_and_finish_rejects_draining() {
+        let supervisor = ExtensionSupervisor::spawn("sync.extension".into());
+        let admission = supervisor.admission();
+        let control = supervisor.control();
+        assert_eq!(admission.snapshot().state, SupervisorState::Initializing);
+
+        supervisor.mark_ready(42);
+        // No yield: synchronous lock updates visibility immediately.
+        assert_eq!(admission.snapshot().generation, 42);
+        assert_eq!(admission.snapshot().state, SupervisorState::Ready);
+
+        let held = admission.acquire().await.unwrap();
+        let timed_out = control
+            .begin_draining_within(Duration::from_millis(15))
+            .await
+            .expect_err("held invocation permit must trigger bounded drain timeout");
+        assert!(matches!(timed_out, ExtensionError::Timeout(_)));
+        drop(held);
+
+        control
+            .begin_draining_within(Duration::from_secs(1))
+            .await
+            .expect("drain succeeds once permit is released");
+
+        supervisor.finish(Some("boom".into()));
+        assert_eq!(
+            admission.snapshot().state,
+            SupervisorState::Failed("boom".into())
+        );
+        assert!(control.mark_draining().is_err());
+        assert!(
+            control
+                .begin_draining_within(Duration::from_millis(10))
+                .await
+                .is_err()
+        );
     }
 }

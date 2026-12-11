@@ -15,7 +15,7 @@ use super::{
     assemble::{
         collapse_compaction_whitespace, parse_compact_summary_message, sanitize_compact_summary,
     },
-    is_synthetic_context_message,
+    is_compact_summary_message, is_synthetic_context_message,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(crate) fn first_compressible_index<M: Borrow<LlmMessage>>(messages: &[M]) ->
 /// 零分配判断前缀中是否已包含上一轮 `<compact_summary>`。
 pub(crate) fn has_previous_summary(messages: &[LlmMessage]) -> bool {
     messages.iter().rev().any(|message| {
-        message.role == LlmRole::User
+        is_compact_summary_message(message)
             && message
                 .content
                 .iter()
@@ -125,7 +125,7 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
 /// 找到最近一次 compact summary，用于 incremental compact。
 fn latest_previous_summary(messages: &[LlmMessage]) -> Option<String> {
     messages.iter().rev().find_map(|message| {
-        if message.role != LlmRole::User {
+        if !is_compact_summary_message(message) {
             return None;
         }
         message
@@ -206,5 +206,42 @@ mod tests {
             visible_message_text(&prepared.messages[0]),
             "tool read result (call-img):\n[image]"
         );
+    }
+
+    #[test]
+    fn ordinary_user_messages_stay_in_fresh_compact_mode() {
+        let messages = vec![
+            LlmMessage::user("please fix the bug in auth.rs"),
+            LlmMessage::assistant("looking into auth.rs"),
+            LlmMessage::user("also check session-level tests"),
+        ];
+
+        assert!(!has_previous_summary(&messages));
+        let prepared = prepare_compact_input(&messages);
+        assert_eq!(prepared.prompt_mode, CompactPromptMode::Fresh);
+        assert_eq!(prepared.messages.len(), 3);
+    }
+
+    #[test]
+    fn real_compact_summary_activates_incremental_compact_mode() {
+        let prior = crate::compaction::assemble::compact_summary_message_text(
+            "1. Primary Request and Intent:\n   earlier work",
+            &crate::CompactSummaryRenderOptions::default(),
+        );
+        let messages = vec![
+            LlmMessage::user(prior),
+            LlmMessage::user("follow-up task"),
+            LlmMessage::assistant("working on follow-up"),
+        ];
+
+        assert!(has_previous_summary(&messages));
+        let prepared = prepare_compact_input(&messages);
+        assert_eq!(
+            prepared.prompt_mode,
+            CompactPromptMode::Incremental {
+                previous_summary: "1. Primary Request and Intent:\n   earlier work".to_owned(),
+            }
+        );
+        assert_eq!(prepared.messages.len(), 2);
     }
 }

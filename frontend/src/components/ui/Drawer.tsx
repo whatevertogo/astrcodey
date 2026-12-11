@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { cn } from '../../lib/utils'
 import { IconButton } from './IconButton'
 
@@ -45,7 +46,7 @@ export function Drawer({
     return null
   }
 
-  return (
+  const drawerContent = (
     <div
       className="fixed inset-0 z-[10000] flex justify-end bg-overlay-backdrop backdrop-blur-[6px]"
       role="presentation"
@@ -96,4 +97,8 @@ export function Drawer({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined'
+    ? createPortal(drawerContent, document.body)
+    : drawerContent
 }

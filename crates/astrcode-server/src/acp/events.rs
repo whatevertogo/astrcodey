@@ -608,45 +608,65 @@ pub(super) fn pending_tool_call_fields(
     fields
 }
 
+fn tool_name_tokens(tool_name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in tool_name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 fn infer_tool_kind(tool_name: &str) -> ToolKind {
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
-        "switchmode" | "switch_mode" => ToolKind::SwitchMode,
-        "todowrite" | "todo_write" | "upsertsessionplan" | "upsert_session_plan" => ToolKind::Think,
-        name if name.contains("read") || name == "list_dir" || name == "ls" => ToolKind::Read,
-        name if name.contains("delete") || name.contains("remove") => ToolKind::Delete,
-        name if name.contains("move") || name.contains("rename") => ToolKind::Move,
-        name if name.contains("edit")
-            || name.contains("write")
-            || name.contains("patch")
-            || name.contains("replace") =>
-        {
-            ToolKind::Edit
+        "switchmode" | "switch_mode" => return ToolKind::SwitchMode,
+        "todowrite" | "todo_write" | "upsertsessionplan" | "upsert_session_plan" => {
+            return ToolKind::Think;
         },
-        name if name.contains("grep")
-            || name.contains("glob")
-            || name.contains("search")
-            || name.contains("find")
-            || name.starts_with("lsp_") =>
-        {
-            ToolKind::Search
-        },
-        name if name.contains("shell")
-            || name.contains("bash")
-            || name.contains("exec")
-            || name.contains("process")
-            || name.contains("command") =>
-        {
-            ToolKind::Execute
-        },
-        name if name.contains("fetch")
-            || name.contains("web_")
-            || name.contains("http")
-            || name.contains("url") =>
-        {
-            ToolKind::Fetch
-        },
-        _ => ToolKind::Other,
+        "list_dir" | "ls" => return ToolKind::Read,
+        _ => {},
+    }
+
+    let tokens = tool_name_tokens(tool_name);
+    let has = |candidates: &[&str]| {
+        tokens
+            .iter()
+            .any(|token| candidates.iter().any(|candidate| token == candidate))
+    };
+
+    if has(&["read"]) {
+        ToolKind::Read
+    } else if has(&["delete", "remove", "rm"]) {
+        ToolKind::Delete
+    } else if has(&["move", "rename", "mv"]) {
+        ToolKind::Move
+    } else if has(&["edit", "write", "patch", "replace"]) {
+        ToolKind::Edit
+    } else if has(&["grep", "glob", "search", "find"]) || tokens.first().is_some_and(|t| t == "lsp")
+    {
+        ToolKind::Search
+    } else if has(&["shell", "bash", "exec", "execute", "process", "command"]) {
+        ToolKind::Execute
+    } else if has(&["fetch", "http", "url"]) || tokens.first().is_some_and(|t| t == "web") {
+        ToolKind::Fetch
+    } else {
+        ToolKind::Other
     }
 }
 

@@ -364,7 +364,7 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
     assert_eq!(public.status(), StatusCode::CREATED);
 
     let protected_path = "/api/extensions/http-routes-test/protected-probe/8";
-    let no_auth = app
+    let authenticated = app
         .clone()
         .oneshot(
             Request::builder()
@@ -376,21 +376,24 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
         )
         .await
         .unwrap();
-    assert_eq!(no_auth.status(), StatusCode::CREATED);
+    assert_eq!(authenticated.status(), StatusCode::CREATED);
 
-    let authorized = app
+    let non_json_protected = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri(protected_path)
-                .header("content-type", "application/json")
+                .header("content-type", "text/plain")
                 .body(Body::from(r#"{"source":"authenticated"}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(authorized.status(), StatusCode::CREATED);
+    assert_eq!(
+        non_json_protected.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 
     let invalid_json = app
         .clone()
@@ -1782,7 +1785,11 @@ id = "test-model"
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", webhook_port))
         .await
         .expect("reloaded webhook port should accept TCP connections");
-    let body = r#"{"op":13,"d":{"plain_token":"reload-probe","event_ts":"1700000000"}}"#;
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_secs();
+    let body = format!(r#"{{"op":13,"d":{{"plain_token":"reload-probe","event_ts":"{now_ts}"}}}}"#);
     let req = format!(
         "POST /qq/webhook HTTP/1.1\r\nHost: 127.0.0.1:{webhook_port}\r\nContent-Type: \
          application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3565,11 +3572,24 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     // bundled set(含 astrcode-coding)已由 runtime helper 经 source generation 加载。
     let runtime = runtime(Arc::new(summary_llm())).await;
     let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let created = post_json_owned(
+        app.clone(),
+        "/api/sessions",
+        serde_json::json!({ "workingDir": fixture_dir.path().to_string_lossy() }).to_string(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
+        .unwrap()
+        .session_id;
     let sid = SessionId::from(session_id.clone());
-    let read_fixture = "target/post-compact-read-fixture.txt";
-    fs::create_dir_all("target").unwrap();
-    fs::write(read_fixture, "pub fn compact_restore_fixture() {}").unwrap();
+    let read_fixture = "post-compact-read-fixture.txt";
+    fs::write(
+        fixture_dir.path().join(read_fixture),
+        "pub fn compact_restore_fixture() {}",
+    )
+    .unwrap();
 
     runtime
         .event_store()
@@ -3678,7 +3698,6 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     .await;
     assert_eq!(state_dto.session_id, session_id);
     assert_eq!(state_dto.cursor.value, state.cursor());
-    let _ = fs::remove_file(read_fixture);
 }
 
 #[tokio::test]
@@ -3907,6 +3926,8 @@ id = "test-model"
         traversal_resp.status() == StatusCode::BAD_REQUEST
             || traversal_resp.status() == StatusCode::NOT_FOUND
     );
+
+    shutdown_extensions_for_test(&runtime).await;
 }
 
 async fn create_session(app: Router) -> String {
@@ -5409,4 +5430,197 @@ async fn authenticated_extension_http_binds_optional_session_scope() {
     let unscoped_body: serde_json::Value =
         serde_json::from_slice(&body_bytes(unscoped).await).unwrap();
     assert_eq!(unscoped_body["hasSessionScope"], false);
+}
+
+#[tokio::test]
+async fn mutating_http_routes_block_cross_origin_requests_and_allow_loopback_or_tauri() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime));
+
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/config/reload")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let err: ConversationErrorEnvelopeDto =
+        serde_json::from_slice(&body_bytes(blocked).await).unwrap();
+    assert_eq!(err.code, "origin_not_allowed");
+
+    let null_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/config/reload")
+                .header(header::ORIGIN, "null")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_origin.status(), StatusCode::FORBIDDEN);
+
+    for allowed_origin in [
+        "http://127.0.0.1:3847",
+        "http://localhost:5173",
+        "http://[::1]:3847",
+        "tauri://localhost",
+    ] {
+        let allowed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions")
+                    .header(header::ORIGIN, allowed_origin)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"workingDir":"."}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed.status(),
+            StatusCode::OK,
+            "expected allowed origin `{allowed_origin}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_test_route_reports_stream_failure_and_validates_request_contract() {
+    let failing_llm = Arc::new(ScriptedLlm::always(vec![LlmEvent::Failed {
+        error: Box::new(astrcode_core::llm::LlmError::InvalidApiKey {
+            status: 401,
+            message: "invalid credentials".into(),
+        }),
+    }]));
+    let runtime = runtime(failing_llm).await;
+    let app = router(Arc::clone(&runtime));
+
+    let missing_ct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/models/test")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let invalid_json = post_json(app.clone(), "/api/models/test", "{").await;
+    assert_eq!(invalid_json.status(), StatusCode::BAD_REQUEST);
+
+    let half_specified = post_json(
+        app.clone(),
+        "/api/models/test",
+        r#"{"profileName":"only-profile"}"#,
+    )
+    .await;
+    assert_eq!(half_specified.status(), StatusCode::BAD_REQUEST);
+
+    let failed = post_json(app.clone(), "/api/models/test", "{}").await;
+    assert_eq!(failed.status(), StatusCode::OK);
+    let body: astrcode_protocol::http::ModelTestResponseDto =
+        serde_json::from_slice(&body_bytes(failed).await).unwrap();
+    assert!(!body.success, "LlmEvent::Failed must not report success");
+    assert!(
+        body.message.contains("invalid credentials"),
+        "unexpected error message: {}",
+        body.message
+    );
+}
+
+#[tokio::test]
+async fn workbench_and_ui_kit_do_not_reflect_forwarded_host_or_set_wildcard_cors() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime));
+
+    let html_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-coding/ui/index.html")
+                .header("x-forwarded-host", "attacker.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let csp = html_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        !csp.contains("attacker.example"),
+        "CSP reflected header: {csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors "),
+        "CSP missing frame-ancestors: {csp}"
+    );
+    assert_ne!(
+        html_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
+    let ui_kit_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/ui-kit/astrcode-bridge.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_kit_resp.status(), StatusCode::OK);
+    assert_ne!(
+        ui_kit_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+}
+
+#[tokio::test]
+async fn conversation_items_rejects_cursor_above_i64_max() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime));
+    let session_id = create_session(app.clone()).await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/sessions/{session_id}/conversation/items?before=timeline-v1:e:\
+                     8000000000000000"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

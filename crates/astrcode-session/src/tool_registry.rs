@@ -154,9 +154,11 @@ impl ToolRegistry {
         let mut seen = HashSet::new();
         for name in tool_names {
             let group = self
-                .find_prompt_metadata(name)
-                .and_then(|metadata| metadata.deferred_discovery_group);
-            if group.as_deref() != Some(gate) {
+                .tools
+                .get(name)
+                .and_then(|entry| entry.prompt_metadata.as_ref())
+                .and_then(|metadata| metadata.deferred_discovery_group.as_deref());
+            if group != Some(gate) {
                 return Err(format!(
                     "tool `{source_tool}` cannot activate unknown or unauthorized deferred tool \
                      `{name}`"

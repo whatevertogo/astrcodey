@@ -107,6 +107,30 @@ export function resolveDaemonRuntimeDir({
   return path.join(base, computeDaemonScopeId(dataDir, platform))
 }
 
+function isValidHostPort(raw) {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed || /[\s/?#@]/.test(trimmed)) return false
+  const portMatch = /:(\d{1,5})$/.exec(trimmed)
+  if (!portMatch) return false
+  const port = Number(portMatch[1])
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false
+  try {
+    const parsed = new URL(`http://${trimmed}`)
+    return (
+      parsed.protocol === 'http:' &&
+      parsed.pathname === '/' &&
+      parsed.search === '' &&
+      parsed.hash === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      Boolean(parsed.hostname)
+    )
+  } catch {
+    return false
+  }
+}
+
 export function readDaemonEndpoint(options = {}) {
   const runtimeDir = resolveDaemonRuntimeDir(options)
   const endpointPath = path.join(runtimeDir, 'endpoint.json')
@@ -116,12 +140,11 @@ export function readDaemonEndpoint(options = {}) {
     if (
       parsed &&
       parsed.schemaVersion === DAEMON_SCHEMA_VERSION &&
-      typeof parsed.addr === 'string' &&
-      parsed.addr.trim().length > 0 &&
+      isValidHostPort(parsed.addr) &&
       typeof parsed.port === 'number' &&
       parsed.port > 0
     ) {
-      return parsed
+      return { ...parsed, addr: parsed.addr.trim() }
     }
     return undefined
   } catch {
@@ -136,7 +159,7 @@ export function resolveDaemonTarget(options = {}) {
     return explicitUrl.replace(/\/+$/, '')
   }
   const endpoint = readDaemonEndpoint(options)
-  if (endpoint) {
+  if (endpoint && isValidHostPort(endpoint.addr)) {
     return `http://${endpoint.addr}`
   }
   return DEFAULT_SERVER_URL

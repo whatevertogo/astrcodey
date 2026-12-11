@@ -75,7 +75,7 @@ export interface AppState {
 
   initServer: () => Promise<void>
   refreshSessions: () => Promise<void>
-  createSession: (workingDir: string) => Promise<void>
+  createSession: (workingDir: string) => Promise<boolean>
   deleteSession: (sessionId: string) => Promise<void>
   forkSession: (sourceSessionId: string, storageSeq?: number) => Promise<void>
   deleteProject: (workingDir: string) => Promise<void>
@@ -85,7 +85,7 @@ export interface AppState {
   loadOlderConversationItems: () => Promise<void>
   returnToLatestConversation: () => Promise<void>
   refreshPendingAskUserQuestions: () => Promise<void>
-  refreshExtensionData: () => Promise<void>
+  refreshExtensionData: (options?: { rethrow?: boolean }) => Promise<void>
   refreshCommands: () => Promise<void>
   executeExtensionCommand: (
     command: string,

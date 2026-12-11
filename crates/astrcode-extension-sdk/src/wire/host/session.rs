@@ -3,10 +3,14 @@
 use serde::{Deserialize, Serialize};
 
 use super::llm::HostLlmMessage;
-use crate::wire::session::{SessionMessageOriginDto, SessionPhaseDto, SessionToolSelectionDto};
+use crate::wire::{
+    operation::ValidateHostRequest,
+    session::{SessionMessageOriginDto, SessionPhaseDto, SessionToolSelectionDto},
+};
 
 /// Stable summary returned by the narrow session-history domain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct HostSessionSummary {
     pub session_id: String,
     pub parent_session_id: Option<String>,
@@ -151,6 +155,22 @@ impl HostConfigureSessionModelRequest {
             model_preference: None,
             inherit_default: true,
         }
+    }
+}
+
+impl ValidateHostRequest for HostConfigureSessionModelRequest {
+    fn validate(&self) -> Result<(), String> {
+        if self.target_session_id.trim().is_empty() {
+            return Err("target_session_id must not be empty".to_owned());
+        }
+        astrcode_core::config::SessionModelTarget::from_fields(
+            self.inherit_default,
+            self.profile_name.as_deref(),
+            self.model_id.as_deref(),
+            self.model_preference.as_deref(),
+        )
+        .map(|_| ())
+        .map_err(str::to_owned)
     }
 }
 

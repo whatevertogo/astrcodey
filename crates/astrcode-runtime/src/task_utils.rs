@@ -1,11 +1,4 @@
-use std::{
-    future::Future,
-    panic::AssertUnwindSafe,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{future::Future, panic::AssertUnwindSafe, sync::Arc};
 
 use futures_util::FutureExt;
 use parking_lot::Mutex;
@@ -16,14 +9,19 @@ use tokio_util::task::TaskTracker;
 #[error("server background tasks are shutting down")]
 pub(crate) struct OwnedTaskSetClosed;
 
+struct AdmissionState {
+    accepting: bool,
+    closed: bool,
+    active_admissions: usize,
+}
+
 /// Kernel-owned task lifetime.
 ///
 /// An admission reserves the right to spawn one task. Shutdown first rejects
 /// new admissions, waits for admitted callers to register their task, then
 /// closes and drains the tracker.
 pub(crate) struct OwnedTaskSet {
-    accepting: AtomicBool,
-    active_admissions: Mutex<usize>,
+    state: Mutex<AdmissionState>,
     admissions_drained: Notify,
     tracker: TaskTracker,
 }
@@ -31,19 +29,22 @@ pub(crate) struct OwnedTaskSet {
 impl OwnedTaskSet {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            accepting: AtomicBool::new(true),
-            active_admissions: Mutex::new(0),
+            state: Mutex::new(AdmissionState {
+                accepting: true,
+                closed: false,
+                active_admissions: 0,
+            }),
             admissions_drained: Notify::new(),
             tracker: TaskTracker::new(),
         })
     }
 
     pub(crate) fn admit(self: &Arc<Self>) -> Result<OwnedTaskAdmission, OwnedTaskSetClosed> {
-        let mut active = self.active_admissions.lock();
-        if !self.accepting.load(Ordering::Acquire) {
+        let mut state = self.state.lock();
+        if !state.accepting || state.closed {
             return Err(OwnedTaskSetClosed);
         }
-        *active += 1;
+        state.active_admissions += 1;
         Ok(OwnedTaskAdmission {
             tasks: Arc::clone(self),
         })
@@ -68,19 +69,28 @@ impl OwnedTaskSet {
         Ok(self.admit()?.spawn_named(name, task))
     }
 
-    /// Invariant: only for cleanup/teardown tasks spawned during shutdown drain
-    /// after `stop_accepting()` and before `close_and_wait()` closes `tracker`.
-    pub(crate) fn spawn_tracked<F>(&self, task: F) -> tokio::task::JoinHandle<F::Output>
+    /// Spawns a teardown task that remains permitted during shutdown drain
+    /// (between `stop_accepting()` and `close_and_wait()`), but is rejected
+    /// once `close_and_wait()` closes the tracker.
+    pub(crate) fn spawn_teardown<F>(
+        &self,
+        task: F,
+    ) -> Result<tokio::task::JoinHandle<F::Output>, OwnedTaskSetClosed>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.tracker.spawn(task)
+        let state = self.state.lock();
+        if state.closed {
+            return Err(OwnedTaskSetClosed);
+        }
+        // Invariant: holding `state` serializes with `close_admission` so
+        // `self.tracker.spawn` cannot race with `self.tracker.close()`.
+        Ok(self.tracker.spawn(task))
     }
 
     pub(crate) fn stop_accepting(&self) {
-        let _active = self.active_admissions.lock();
-        self.accepting.store(false, Ordering::Release);
+        self.state.lock().accepting = false;
     }
 
     pub(crate) async fn wait_for_admissions(&self) {
@@ -88,7 +98,7 @@ impl OwnedTaskSet {
             let notified = self.admissions_drained.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if *self.active_admissions.lock() == 0 {
+            if self.state.lock().active_admissions == 0 {
                 break;
             }
             notified.await;
@@ -98,6 +108,8 @@ impl OwnedTaskSet {
     async fn close_admission(&self) {
         self.stop_accepting();
         self.wait_for_admissions().await;
+        let mut state = self.state.lock();
+        state.closed = true;
         self.tracker.close();
     }
 
@@ -113,7 +125,8 @@ impl OwnedTaskSet {
 
     #[cfg(feature = "testing")]
     pub(crate) fn is_accepting(&self) -> bool {
-        self.accepting.load(Ordering::Acquire)
+        let state = self.state.lock();
+        state.accepting && !state.closed
     }
 }
 
@@ -147,9 +160,9 @@ impl OwnedTaskAdmission {
 
 impl Drop for OwnedTaskAdmission {
     fn drop(&mut self) {
-        let mut active = self.tasks.active_admissions.lock();
-        *active -= 1;
-        if *active == 0 {
+        let mut state = self.tasks.state.lock();
+        state.active_admissions -= 1;
+        if state.active_admissions == 0 {
             self.tasks.admissions_drained.notify_waiters();
         }
     }
@@ -200,5 +213,19 @@ mod tests {
         dropped_rx.await.unwrap();
         (&mut closing).await.unwrap();
         assert!(tasks.spawn(async {}).is_err());
+        assert!(tasks.spawn_teardown(async {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn spawn_teardown_runs_during_drain_and_rejects_after_close() {
+        let tasks = OwnedTaskSet::new();
+        tasks.stop_accepting();
+        assert!(tasks.spawn(async {}).is_err());
+
+        let handle = tasks.spawn_teardown(async { 42usize }).unwrap();
+        assert_eq!(handle.await.unwrap(), 42);
+
+        tasks.close_and_wait().await;
+        assert!(tasks.spawn_teardown(async {}).is_err());
     }
 }

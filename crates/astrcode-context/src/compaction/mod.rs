@@ -40,7 +40,7 @@ pub use prune::{
 
 use crate::{
     CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions,
-    is_prompt_too_long_message, is_synthetic_context_message,
+    is_compact_summary_message, is_prompt_too_long_message, is_synthetic_context_message,
 };
 
 /// 一次 LLM compact 摘要请求的消息序列与缓存前缀边界。
@@ -306,7 +306,7 @@ fn should_retry_prompt_too_long(error: &CompactError) -> bool {
 /// `keep_start` 为保留区首条消息下标时，应对 `split_after = keep_start - 1` 调用本函数。
 fn can_split_after<M: Borrow<LlmMessage>>(messages: &[M], split_after: usize) -> bool {
     let Some(message) = messages.get(split_after).map(Borrow::borrow) else {
-        return true;
+        return false;
     };
     if message.role == LlmRole::User && !is_synthetic_context_message(message) {
         return false;
@@ -758,6 +758,9 @@ scratchpad that should not survive
         assert!(!can_split_after(&messages, 2));
         assert!(!can_split_after(&messages, 3));
         assert!(can_split_after(&messages, 4));
+        assert!(!can_split_after(&messages, messages.len()));
+        assert!(!can_split_after(&messages, messages.len() + 5));
+        assert!(!can_split_after::<LlmMessage>(&[], 0));
     }
 
     #[test]
@@ -905,6 +908,14 @@ scratchpad that should not survive
         assert!(summary_request.contains("<summary>"));
         assert!(summary_request.contains("preserve compact instruction"));
         assert!(!summary_request.contains("Current runtime system prompt"));
+        assert!(
+            !summary_request.contains("## Incremental Mode"),
+            "fresh compaction must not include incremental instructions: {summary_request}"
+        );
+        assert!(
+            !summary_request.contains("<previous-summary>"),
+            "fresh compaction must not embed an ordinary user message as previous summary"
+        );
     }
 
     #[tokio::test]
@@ -977,6 +988,16 @@ scratchpad that should not survive
             visible_message_text(message).contains("tool read result")
                 && visible_message_text(message).contains("pub fn compact_fixture()")
         }));
+        let ptl_prompt = visible_message_text(requests[1].messages.last().unwrap());
+        assert!(
+            !ptl_prompt.contains("<previous-summary>"),
+            "PTL fallback on fresh history must not inject ordinary user message as previous \
+             summary: {ptl_prompt}"
+        );
+        assert!(
+            !ptl_prompt.contains("## Incremental Mode"),
+            "PTL fallback on fresh history must stay in Fresh mode: {ptl_prompt}"
+        );
     }
 
     #[tokio::test]

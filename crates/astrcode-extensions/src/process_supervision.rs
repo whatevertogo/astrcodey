@@ -75,7 +75,8 @@ impl SupervisedCommand {
                 .id()
                 .map(libc::pid_t::try_from)
                 .transpose()
-                .map_err(|_| io::Error::other("child process id exceeds pid_t"))?;
+                .map_err(|_| io::Error::other("child process id exceeds pid_t"))?
+                .filter(|pgid| *pgid > 1);
             Ok(SupervisedChild {
                 inner,
                 #[cfg(unix)]
@@ -138,7 +139,14 @@ impl SupervisedChild {
     }
 
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.inner.wait().await
+        let status = self.inner.wait().await?;
+        // Once the direct child is reaped its PID/PGID may be recycled by the OS; clear
+        // `process_group_id` so subsequent `Drop` or `terminate` never signals an unrelated group.
+        #[cfg(unix)]
+        {
+            self.process_group_id = None;
+        }
+        Ok(status)
     }
 
     /// Terminates the complete child process tree and waits for the direct child to be reaped.
@@ -240,7 +248,14 @@ fn configure_unix_child(command: &mut Command) {
 
 #[cfg(unix)]
 fn signal_process_group(process_group_id: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: the child was spawned as the leader of this process group.
+    if process_group_id <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal invalid process group id {process_group_id}"),
+        ));
+    }
+    // SAFETY: `process_group_id > 1`, so `-process_group_id < -1` targets only this owned child
+    // process group and can never invoke `kill(0, ...)` or `kill(-1, ...)`.
     let result = unsafe { libc::kill(-process_group_id, signal) };
     if result == 0 {
         return Ok(());
@@ -255,7 +270,11 @@ fn signal_process_group(process_group_id: libc::pid_t, signal: libc::c_int) -> i
 
 #[cfg(unix)]
 fn process_group_exists(process_group_id: libc::pid_t) -> bool {
-    // SAFETY: signal 0 performs existence and permission checking without delivering a signal.
+    if process_group_id <= 1 {
+        return false;
+    }
+    // SAFETY: `process_group_id > 1` and signal 0 performs existence and permission checking
+    // without delivering a signal.
     let result = unsafe { libc::kill(-process_group_id, 0) };
     result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }

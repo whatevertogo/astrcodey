@@ -232,12 +232,17 @@ pub(crate) async fn consume_llm_stream(
                             "delayMs": delay_ms,
                         }));
                         retry_ctx.replace_model(effective_model.clone());
-                        crate::turn_context::emit_lifecycle_best_effort(
-                            hooks,
-                            astrcode_core::hooks::LifecycleEvent::ProviderRetry,
-                            retry_ctx,
-                        )
-                        .await;
+                        tokio::select! {
+                            biased;
+                            _ = cancellation_token.cancelled() => {
+                                return Err(TurnError::Aborted);
+                            }
+                            _ = crate::turn_context::emit_lifecycle_best_effort(
+                                hooks,
+                                astrcode_core::hooks::LifecycleEvent::ProviderRetry,
+                                retry_ctx,
+                            ) => {}
+                        }
                     }
                 },
                 LlmEvent::RetryRecovered => {
@@ -357,9 +362,14 @@ impl StreamConsumer<'_> {
                 "duplicate ToolCallStart with same call_id, replacing previous entry"
             );
             ensure_tool_call_args_limit(arguments.len())?;
+            let existing_call_id = existing.call_id.clone();
             existing.name = name.clone();
             existing.arguments = arguments.clone();
-            existing.call_id.clone().into()
+            self.publisher
+                .live(LiveEventPayload::ToolCallPreviewDiscarded {
+                    call_id: existing_call_id.clone().into(),
+                });
+            existing_call_id.into()
         } else {
             if self.response.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
                 return Err(stream_parse_limit_error(format!(

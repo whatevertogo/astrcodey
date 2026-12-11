@@ -108,7 +108,8 @@ pub fn open_file_no_follow(path: &Path) -> io::Result<File> {
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let file = open_file_no_follow(path)?;
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
     Ok((bytes.len() <= max_bytes).then_some(bytes))
 }
 
@@ -118,7 +119,8 @@ pub fn read_bounded_file_prefix(path: &Path, max_bytes: usize) -> io::Result<Bou
     let file = open_file_no_follow(path)?;
     let meta_len = file.metadata()?.len();
     let mut bytes = Vec::with_capacity(meta_len.min(max_bytes as u64) as usize);
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
     let truncated = bytes.len() > max_bytes;
     if truncated {
         bytes.truncate(max_bytes);
@@ -323,8 +325,8 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     components.pop();
                 },
-                Some(Component::RootDir | Component::Prefix(_)) => {},
-                Some(Component::ParentDir | Component::CurDir) | None => {
+                Some(Component::RootDir) => {},
+                Some(Component::Prefix(_) | Component::ParentDir | Component::CurDir) | None => {
                     components.push(Component::ParentDir);
                 },
             },
@@ -334,28 +336,58 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     components.into_iter().collect()
 }
 
+#[derive(Clone, Copy)]
+enum SensitiveMatchKind {
+    Exact,
+    ExactOrDotPrefix,
+    Prefix,
+    Suffix,
+}
+
+/// Single source of truth for sensitive filename/directory fragments shared by component
+/// matching and glob/pattern matching. Every entry is ASCII lowercase.
+const SENSITIVE_PATH_ENTRIES: &[(&str, SensitiveMatchKind)] = &[
+    (".git", SensitiveMatchKind::Exact),
+    (".ssh", SensitiveMatchKind::Exact),
+    (".aws", SensitiveMatchKind::Exact),
+    (".azure", SensitiveMatchKind::Exact),
+    (".gcloud", SensitiveMatchKind::Exact),
+    (".kube", SensitiveMatchKind::Exact),
+    (".gitconfig", SensitiveMatchKind::Exact),
+    (".npmrc", SensitiveMatchKind::Exact),
+    (".pypirc", SensitiveMatchKind::Exact),
+    (".netrc", SensitiveMatchKind::Exact),
+    (".env", SensitiveMatchKind::ExactOrDotPrefix),
+    ("credential", SensitiveMatchKind::Prefix),
+    ("secret", SensitiveMatchKind::Prefix),
+    (".pem", SensitiveMatchKind::Suffix),
+    (".key", SensitiveMatchKind::Suffix),
+    ("id_rsa", SensitiveMatchKind::Prefix),
+    ("id_ed25519", SensitiveMatchKind::Prefix),
+];
+
 /// Single source of truth for sensitive filename/directory-name matching across
 /// session permission policies and workspace host routing.
 pub fn is_sensitive_path_component(component: &str) -> bool {
-    let name = component.to_ascii_lowercase();
-    name == ".git"
-        || name == ".ssh"
-        || name == ".aws"
-        || name == ".azure"
-        || name == ".gcloud"
-        || name == ".kube"
-        || name == ".gitconfig"
-        || name == ".npmrc"
-        || name == ".pypirc"
-        || name == ".netrc"
-        || name == ".env"
-        || name.starts_with(".env.")
-        || name.starts_with("credentials")
-        || name.starts_with("secret")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.starts_with("id_rsa")
-        || name.starts_with("id_ed25519")
+    let bytes = component.as_bytes();
+    SENSITIVE_PATH_ENTRIES
+        .iter()
+        .any(|&(needle, kind)| match kind {
+            SensitiveMatchKind::Exact => bytes.eq_ignore_ascii_case(needle.as_bytes()),
+            SensitiveMatchKind::ExactOrDotPrefix => {
+                bytes.len() >= needle.len()
+                    && bytes[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+                    && (bytes.len() == needle.len() || bytes[needle.len()] == b'.')
+            },
+            SensitiveMatchKind::Prefix => {
+                bytes.len() >= needle.len()
+                    && bytes[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+            },
+            SensitiveMatchKind::Suffix => {
+                bytes.len() >= needle.len()
+                    && bytes[bytes.len() - needle.len()..].eq_ignore_ascii_case(needle.as_bytes())
+            },
+        })
 }
 
 /// Return whether `path` (raw or lexically normalized) touches any sensitive component.
@@ -376,28 +408,13 @@ fn path_has_raw_sensitive_component(path: &Path) -> bool {
 
 /// Return whether a search glob/pattern explicitly references a sensitive path fragment.
 pub fn pattern_explicitly_targets_sensitive_path(pattern: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    [
-        ".git",
-        ".ssh",
-        ".aws",
-        ".azure",
-        ".gcloud",
-        ".kube",
-        ".gitconfig",
-        ".npmrc",
-        ".pypirc",
-        ".netrc",
-        ".env",
-        "credential",
-        "secret",
-        ".pem",
-        ".key",
-        "id_rsa",
-        "id_ed25519",
-    ]
-    .iter()
-    .any(|sensitive| pattern.contains(sensitive))
+    let pattern_bytes = pattern.as_bytes();
+    SENSITIVE_PATH_ENTRIES.iter().any(|&(needle, _)| {
+        let needle_bytes = needle.as_bytes();
+        pattern_bytes
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+    })
 }
 
 #[cfg(test)]
@@ -406,12 +423,8 @@ mod tests {
 
     #[test]
     fn write_file_atomic_replaces_the_target_and_leaves_no_temporary_file() {
-        let root = std::env::temp_dir().join(format!(
-            "astrcode-sdk-hostpaths-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let path = root.join("nested").join("state.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("state.json");
 
         write_file_atomic(&path, "old").unwrap();
         write_file_atomic(&path, "new").unwrap();
@@ -421,7 +434,6 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -444,24 +456,40 @@ mod tests {
             PathBuf::from("../../etc/passwd")
         );
 
-        let dir = std::env::temp_dir().join(format!(
-            "astrcode-hostpaths-within-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         assert!(!is_path_within(
-            &dir.join("nonexistent")
+            &dir.path()
+                .join("nonexistent")
                 .join("..")
                 .join("..")
                 .join("outside"),
-            &dir
+            dir.path()
         ));
         assert!(is_path_within(
-            &dir.join("nonexistent").join("file.txt"),
-            &dir
+            &dir.path().join("nonexistent").join("file.txt"),
+            dir.path()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_lexical_path_preserves_parent_dir_after_drive_relative_prefix() {
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"C:..\secret")),
+            PathBuf::from(r"C:..\secret")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"C:a\..\..\secret")),
+            PathBuf::from(r"C:..\secret")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"C:\..\secret")),
+            PathBuf::from(r"C:\secret")
+        );
+        assert!(!is_path_within(
+            Path::new(r"C:..\secret"),
+            Path::new(r"C:workspace")
+        ));
     }
 
     #[test]
@@ -479,6 +507,8 @@ mod tests {
             "certs/server.KEY",
             "certs/ca.PEM",
             "secrets/credentials.json",
+            "auth/credential.json",
+            "auth/CREDENTIAL_STORE",
         ] {
             assert!(
                 has_sensitive_path_component(Path::new(sensitive)),
@@ -492,22 +522,23 @@ mod tests {
             ".gitmodules",
             ".github/workflows/ci.yml",
             "src/../Cargo.toml",
+            "密钥/€a.txt",
         ] {
             assert!(
                 !has_sensitive_path_component(Path::new(safe)),
                 "expected non-sensitive: {safe}"
             );
         }
+
+        assert!(pattern_explicitly_targets_sensitive_path("**/CREDENTIAL*"));
+        assert!(pattern_explicitly_targets_sensitive_path("**/*.PEM"));
+        assert!(!pattern_explicitly_targets_sensitive_path("src/**/*.rs"));
     }
 
     #[tokio::test]
     async fn json_state_async_round_trips_and_updates() {
-        let root = std::env::temp_dir().join(format!(
-            "astrcode-sdk-hostpaths-async-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let path = root.join("nested").join("state.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("state.json");
 
         assert_eq!(read_json_state_async::<u64>(&path).await.unwrap(), None);
 
@@ -532,18 +563,12 @@ mod tests {
             read_json_state_async::<String>(&path).await.unwrap(),
             Some("hello-world".to_string())
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn canonicalize_workspace_path_enforces_sandbox_boundaries() {
-        let temp = std::env::temp_dir().join(format!(
-            "astrcode-hostpaths-sandbox-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&temp);
-        let root = temp.join("workspace");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("nested/file.txt"), "ok").unwrap();
 
@@ -569,7 +594,5 @@ mod tests {
             canonicalize_workspace_path(&root, "/etc/passwd"),
             Err(WorkspacePathError::AbsolutePathNotAllowed)
         ));
-
-        let _ = std::fs::remove_dir_all(&temp);
     }
 }

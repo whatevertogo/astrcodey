@@ -19,7 +19,7 @@ pub(crate) const OP_CALLBACK_VALIDATION: u8 = 13;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum QqOfficialError {
     #[error("qq official http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
     #[error("qq official json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("qq official api error (status={status}, code={code:?}): {message}")]
@@ -73,32 +73,33 @@ pub(crate) fn decode_dispatch_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_envelope(
-    data: &Value,
-    instance_id: &str,
-    app_id: &str,
+struct EnvelopeInput<'a> {
+    data: &'a Value,
+    instance_id: &'a str,
+    app_id: &'a str,
     chat_kind: ChatKind,
-    chat_id: &str,
-    sender_id: &str,
+    chat_id: &'a str,
+    sender_id: &'a str,
     self_id: Option<String>,
     mentioned_bot: bool,
-    text: &str,
-) -> InboundEnvelope {
+    text: &'a str,
+}
+
+fn build_envelope(input: EnvelopeInput<'_>) -> InboundEnvelope {
     InboundEnvelope {
         origin: ChannelOrigin::new(
             ChannelPlatform::QqOfficial,
-            instance_id,
-            chat_kind,
-            chat_id.to_owned(),
+            input.instance_id,
+            input.chat_kind,
+            input.chat_id.to_owned(),
         ),
-        account_scope: account_scope(instance_id, app_id),
+        account_scope: account_scope(input.instance_id, input.app_id),
         legacy_chat_key: None,
-        sender_id: sender_id.to_owned(),
-        message_id: non_empty_str(data.get("id")).map(str::to_owned),
-        self_id,
-        mentioned_bot,
-        text: text.to_owned(),
+        sender_id: input.sender_id.to_owned(),
+        message_id: non_empty_str(input.data.get("id")).map(str::to_owned),
+        self_id: input.self_id,
+        mentioned_bot: input.mentioned_bot,
+        text: input.text.to_owned(),
     }
 }
 
@@ -108,26 +109,32 @@ fn decode_c2c_event(
     app_id: &str,
     known_bot_id: Option<&str>,
 ) -> Option<InboundEnvelope> {
+    if data.pointer("/author/bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let sender_id = non_empty_str(
         data.pointer("/author/user_openid")
             .or_else(|| data.pointer("/author/id")),
     )?;
+    if known_bot_id.is_some_and(|bot_id| bot_id == sender_id) {
+        return None;
+    }
     let text = data.get("content").and_then(Value::as_str)?.trim();
     if text.is_empty() {
         return None;
     }
 
-    Some(build_envelope(
+    Some(build_envelope(EnvelopeInput {
         data,
         instance_id,
         app_id,
-        ChatKind::Direct,
+        chat_kind: ChatKind::Direct,
+        chat_id: sender_id,
         sender_id,
-        sender_id,
-        known_bot_id.map(str::to_owned),
-        false,
+        self_id: known_bot_id.map(str::to_owned),
+        mentioned_bot: false,
         text,
-    ))
+    }))
 }
 
 fn decode_group_event(
@@ -137,11 +144,17 @@ fn decode_group_event(
     known_bot_id: Option<&str>,
     is_at_event: bool,
 ) -> Option<InboundEnvelope> {
+    if data.pointer("/author/bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let group_openid = non_empty_str(data.get("group_openid"))?;
     let sender_id = non_empty_str(
         data.pointer("/author/member_openid")
             .or_else(|| data.pointer("/author/id")),
     )?;
+    if known_bot_id.is_some_and(|bot_id| bot_id == sender_id) {
+        return None;
+    }
     let raw_content = data.get("content").and_then(Value::as_str)?;
 
     let mut bot_ids = collect_group_bot_mention_ids(data.get("mentions"));
@@ -164,17 +177,17 @@ fn decode_group_event(
         .next()
         .or_else(|| known_bot_id.map(str::to_owned));
 
-    Some(build_envelope(
+    Some(build_envelope(EnvelopeInput {
         data,
         instance_id,
         app_id,
-        ChatKind::Group,
-        group_openid,
+        chat_kind: ChatKind::Group,
+        chat_id: group_openid,
         sender_id,
         self_id,
         mentioned_bot,
-        trimmed,
-    ))
+        text: trimmed,
+    }))
 }
 
 fn decode_guild_event(
@@ -212,17 +225,17 @@ fn decode_guild_event(
         .next()
         .or_else(|| known_bot_id.map(str::to_owned));
 
-    Some(build_envelope(
+    Some(build_envelope(EnvelopeInput {
         data,
         instance_id,
         app_id,
-        ChatKind::GuildChannel,
-        channel_id,
+        chat_kind: ChatKind::GuildChannel,
+        chat_id: channel_id,
         sender_id,
         self_id,
         mentioned_bot,
-        trimmed,
-    ))
+        text: trimmed,
+    }))
 }
 
 fn decode_guild_dm_event(
@@ -241,17 +254,17 @@ fn decode_guild_dm_event(
         return None;
     }
 
-    Some(build_envelope(
+    Some(build_envelope(EnvelopeInput {
         data,
         instance_id,
         app_id,
-        ChatKind::GuildDirect,
-        guild_id,
+        chat_kind: ChatKind::GuildDirect,
+        chat_id: guild_id,
         sender_id,
-        known_bot_id.map(str::to_owned),
-        false,
+        self_id: known_bot_id.map(str::to_owned),
+        mentioned_bot: false,
         text,
-    ))
+    }))
 }
 
 pub(crate) fn build_send_request(
@@ -311,9 +324,12 @@ fn account_scope(instance_id: &str, app_id: &str) -> String {
 
 fn is_safe_path_segment(segment: &str) -> bool {
     !segment.is_empty()
-        && !segment.contains(['/', '\\', '?', '#'])
+        && segment != "."
+        && !segment.contains(['/', '\\', '?', '#', '%'])
         && !segment.contains("..")
-        && !segment.chars().any(char::is_whitespace)
+        && !segment
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 fn non_empty_str(value: Option<&Value>) -> Option<&str> {
@@ -437,4 +453,21 @@ fn parse_mention_tag(input: &str) -> Option<(usize, &str)> {
         return (!id.is_empty()).then_some((gt_idx + 1, id));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_path_segment;
+
+    #[test]
+    fn is_safe_path_segment_rejects_percent_dots_and_control_chars() {
+        assert!(is_safe_path_segment("group-open_123.abc"));
+        assert!(!is_safe_path_segment(""));
+        assert!(!is_safe_path_segment("."));
+        assert!(!is_safe_path_segment(".."));
+        assert!(!is_safe_path_segment("a%2fb"));
+        assert!(!is_safe_path_segment("%2e%2e"));
+        assert!(!is_safe_path_segment("bad\x00id"));
+        assert!(!is_safe_path_segment("bad\r\nid"));
+    }
 }

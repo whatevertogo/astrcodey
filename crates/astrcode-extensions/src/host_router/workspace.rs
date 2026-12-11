@@ -8,10 +8,13 @@ use std::{
 
 use astrcode_core::{
     hostpaths::{
-        has_sensitive_path_component, is_sensitive_path_component, open_file_no_follow,
-        pattern_explicitly_targets_sensitive_path, read_bounded_file,
+        WORKSPACE_IGNORED_DIRECTORIES, has_sensitive_path_component, is_sensitive_path_component,
+        open_file_no_follow, pattern_explicitly_targets_sensitive_path, read_bounded_file,
     },
-    tool::{FileObservation, FileObservationStore, access::ResourceAccess},
+    tool::{
+        FileObservation, FileObservationStore,
+        access::{ResourceAccess, ResourceLease},
+    },
 };
 use astrcode_extension_sdk::{
     extension::ExtensionCapability,
@@ -51,16 +54,6 @@ use super::{
 const MAX_WALK_ENTRIES: usize = 5_000;
 const MAX_SEARCH_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const IGNORED_DIRECTORIES: &[&str] = &[".git", "node_modules"];
-const SEARCH_VCS_DIRECTORIES: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
-const SEARCH_BUILD_DIRECTORIES: &[&str] = &[
-    "target",
-    "node_modules",
-    "__pycache__",
-    ".gradle",
-    ".dart_tool",
-    "Pods",
-    ".swiftbuild",
-];
 
 pub(super) struct WorkspaceGroup {
     default_working_dir: Option<String>,
@@ -114,8 +107,8 @@ impl WorkspaceGroup {
             },
             WorkspaceList => operations::WorkspaceList => |request| {
                 let access = ResourceAccess::search_file(call.path(&request.path), true);
-                call.run_read_op(access, request, |root, request, name, _, allow_sensitive| {
-                    list_with_access(root, request, name, allow_sensitive)
+                call.run_read_op(access, request, |guard, request, _| {
+                    list_with_access(guard, request)
                 })
             },
             WorkspaceGrep => operations::WorkspaceGrep => |request| {
@@ -123,8 +116,8 @@ impl WorkspaceGroup {
                     call.path(request.path.as_deref().unwrap_or(".")),
                     true,
                 );
-                call.run_read_op(access, request, |root, request, name, _, allow_sensitive| {
-                    grep_with_access(root, request, name, allow_sensitive)
+                call.run_read_op(access, request, |guard, request, _| {
+                    grep_with_access(guard, request)
                 })
             },
             WorkspaceGlob => operations::WorkspaceGlob => |request| {
@@ -132,8 +125,8 @@ impl WorkspaceGroup {
                     call.path(request.root.as_deref().unwrap_or(".")),
                     true,
                 );
-                call.run_read_op(access, request, |root, request, name, _, allow_sensitive| {
-                    glob_with_access(root, request, name, allow_sensitive)
+                call.run_read_op(access, request, |guard, request, _| {
+                    glob_with_access(guard, request)
                 })
             },
             WorkspaceWrite => operations::WorkspaceWrite => |request| async move {
@@ -158,6 +151,204 @@ impl WorkspaceGroup {
             .or(self.default_working_dir.as_deref())
             .ok_or_else(|| backend_unavailable("working_dir not set"))
     }
+}
+
+#[derive(Clone)]
+pub(super) struct WorkspaceAccessGuard {
+    operation: HostOperation,
+    root: String,
+    lease: Option<ResourceLease>,
+    allow_sensitive_paths: bool,
+}
+
+impl WorkspaceAccessGuard {
+    pub(super) fn new(
+        operation: HostOperation,
+        root: String,
+        lease: Option<ResourceLease>,
+        allow_sensitive_paths: bool,
+    ) -> Self {
+        Self {
+            operation,
+            root,
+            lease,
+            allow_sensitive_paths,
+        }
+    }
+
+    pub(super) fn capability(&self) -> &'static str {
+        self.operation.wire_name()
+    }
+
+    pub(super) fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub(super) fn allow_sensitive_paths(&self) -> bool {
+        self.allow_sensitive_paths
+    }
+
+    /// Re-validates sensitive-path denial and `ResourceLease` scope against a resolved/canonical
+    /// filesystem target so symlinks cannot escape either guard.
+    pub(super) fn enforce_canonical_access(
+        &self,
+        raw_path: &str,
+        canonical_path: &Path,
+        allow_sensitive_canonical: bool,
+        build_access: impl Fn(&Path) -> ResourceAccess,
+    ) -> Result<(), ErrorPayload> {
+        if !allow_sensitive_canonical {
+            let check_path = if Path::new(raw_path).is_absolute() {
+                canonical_path
+            } else if let Ok(canon_root) = canonical_root(&self.root) {
+                canonical_path
+                    .strip_prefix(&canon_root)
+                    .unwrap_or(canonical_path)
+            } else {
+                canonical_path
+            };
+            if has_sensitive_path_component(check_path) {
+                return Err(ErrorPayload::new(
+                    WireErrorCode::PermissionDenied,
+                    "workspace access to sensitive files is not allowed",
+                ));
+            }
+        }
+        if let Some(lease) = &self.lease
+            && !lease_permits_canonical(lease, &self.root, canonical_path, &build_access)
+        {
+            return Err(ErrorPayload::new(
+                WireErrorCode::PermissionDenied,
+                format!(
+                    "{} exceeds the resource lease for this tool call",
+                    self.operation.wire_name()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn lease_permits_canonical(
+    lease: &ResourceLease,
+    root: &str,
+    canonical_path: &Path,
+    build_access: &impl Fn(&Path) -> ResourceAccess,
+) -> bool {
+    let normalized = strip_windows_verbatim_prefix(canonical_path);
+    if lease.permits(&build_access(&normalized)) {
+        return true;
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root)
+        && let Ok(relative) = canonical_path.strip_prefix(&canon_root)
+        && lease.permits(&build_access(&Path::new(root).join(relative)))
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(stripped) = strip_macos_private_prefix(&normalized)
+        && lease.permits(&build_access(&stripped))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let required = build_access(&normalized);
+        for granted in lease.resources() {
+            if let ResourceAccess::File {
+                operation,
+                path,
+                recursive,
+            } = granted
+                && let Some(expanded) = canonicalize_non_symlink_path(Path::new(path))
+            {
+                let expanded_lease =
+                    ResourceLease::from_plan(&astrcode_core::tool::access::ToolPlan::new([
+                        ResourceAccess::File {
+                            operation: *operation,
+                            path: expanded.to_string_lossy().into_owned(),
+                            recursive: *recursive,
+                        },
+                    ]));
+                if expanded_lease.permits(&required) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(local) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn strip_macos_private_prefix(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    for prefix in ["/private/var", "/private/tmp", "/private/etc"] {
+        if raw == prefix
+            || raw
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(PathBuf::from(&raw["/private".len()..]));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn canonicalize_non_symlink_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let mut current = PathBuf::new();
+    let mut existing_prefix = None;
+    let mut suffix = Vec::new();
+    let mut in_missing_tail = false;
+
+    for component in path.components() {
+        if in_missing_tail {
+            suffix.push(component.as_os_str().to_os_string());
+            continue;
+        }
+        current.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink()
+                    || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return None;
+                }
+                existing_prefix = Some(current.clone());
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                in_missing_tail = true;
+                suffix.push(component.as_os_str().to_os_string());
+            },
+            Err(_) => return None,
+        }
+    }
+
+    let mut canonical =
+        strip_windows_verbatim_prefix(&std::fs::canonicalize(existing_prefix?).ok()?);
+    for component in suffix {
+        canonical.push(component);
+    }
+    Some(canonical)
 }
 
 struct WorkspaceCallContext<'a> {
@@ -191,6 +382,15 @@ impl<'a> WorkspaceCallContext<'a> {
         enforce_resource_lease(self.operation, self.context, accesses)
     }
 
+    fn access_guard(&self) -> WorkspaceAccessGuard {
+        WorkspaceAccessGuard::new(
+            self.operation,
+            self.root.clone(),
+            self.context.resource_lease.clone(),
+            self.allow_sensitive_paths,
+        )
+    }
+
     async fn run_read_op<Request, Output, F>(
         self,
         access: ResourceAccess,
@@ -201,30 +401,17 @@ impl<'a> WorkspaceCallContext<'a> {
         Request: Send + 'static,
         Output: Send + 'static,
         F: FnOnce(
-                &str,
+                &WorkspaceAccessGuard,
                 Request,
-                &'static str,
                 Option<&std::sync::Arc<dyn FileObservationStore>>,
-                bool,
             ) -> Result<Output, ErrorPayload>
             + Send
             + 'static,
     {
         self.check_lease(&[access])?;
-        let wire_name = self.operation.wire_name();
-        let root = self.root;
+        let guard = self.access_guard();
         let observations = self.context.file_observation_store.clone();
-        let allow_sensitive_paths = self.allow_sensitive_paths;
-        run_blocking_io(move || {
-            handler(
-                &root,
-                request,
-                wire_name,
-                observations.as_ref(),
-                allow_sensitive_paths,
-            )
-        })
-        .await
+        run_blocking_io(move || handler(&guard, request, observations.as_ref())).await
     }
 
     async fn run_persistent_op<Request, Output, F>(
@@ -238,43 +425,39 @@ impl<'a> WorkspaceCallContext<'a> {
         Request: Send + 'static,
         Output: Send + 'static,
         F: FnOnce(
-                &str,
+                &WorkspaceAccessGuard,
                 Request,
-                &'static str,
                 Option<&std::sync::Arc<dyn FileObservationStore>>,
-                bool,
             ) -> Result<Output, ErrorPayload>
             + Send
             + 'static,
     {
         self.check_lease(accesses)?;
-        let wire_name = self.operation.wire_name();
-        let root = self.root;
+        let guard = self.access_guard();
         let observations = self.context.file_observation_store.clone();
-        let allow_sensitive_paths = self.allow_sensitive_paths;
         run_blocking_io_to_completion(self.context.tasks.as_ref(), task_name, move || {
-            handler(
-                &root,
-                request,
-                wire_name,
-                observations.as_ref(),
-                allow_sensitive_paths,
-            )
+            handler(&guard, request, observations.as_ref())
         })
         .await
     }
 }
 
 fn read_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceReadRequest,
-    capability: &'static str,
     observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
-    allow_sensitive_paths: bool,
 ) -> Result<HostWorkspaceReadOutput, ErrorPayload> {
+    let capability = guard.capability();
     let relative_path = required_non_empty(&request.path, "path")?;
-    enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
-    let path = resolve_existing_path(root, relative_path, capability)?;
+    let allow_sensitive_canonical = guard.allow_sensitive_paths && is_sensitive_path(relative_path);
+    enforce_sensitive_path(relative_path, allow_sensitive_canonical)?;
+    let path = resolve_existing_path(&guard.root, relative_path, capability)?;
+    guard.enforce_canonical_access(
+        relative_path,
+        &path,
+        allow_sensitive_canonical,
+        |candidate| ResourceAccess::read_file(candidate),
+    )?;
     let metadata = std::fs::metadata(&path).map_err(io_error)?;
     if !metadata.is_file() {
         return Err(ErrorPayload::new(
@@ -595,15 +778,18 @@ fn image_media_type(path: &Path) -> Option<&'static str> {
 }
 
 fn list_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceListRequest,
-    capability: &'static str,
-    approved_sensitive_access: bool,
 ) -> Result<HostWorkspaceListOutput, ErrorPayload> {
+    let capability = guard.capability();
+    let root = guard.root();
     let relative_path = request.path.as_str();
-    let allow_sensitive_paths = approved_sensitive_access && is_sensitive_path(relative_path);
+    let allow_sensitive_paths = guard.allow_sensitive_paths && is_sensitive_path(relative_path);
     enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
     let path = resolve_existing_path(root, relative_path, capability)?;
+    guard.enforce_canonical_access(relative_path, &path, allow_sensitive_paths, |resolved| {
+        ResourceAccess::search_file(resolved, true)
+    })?;
     if !path.is_dir() {
         return Err(ErrorPayload::new(
             WireErrorCode::InvalidInput,
@@ -613,7 +799,7 @@ fn list_with_access(
     let depth = request.depth;
     let limit = request.limit.unwrap_or(HOST_WORKSPACE_LIST_DEFAULT_LIMIT);
     let canonical_root = canonical_root(root)?;
-    let filter_root = canonical_root.clone();
+    let filter_root = path.clone();
     let mut entries = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
@@ -678,11 +864,11 @@ fn list_with_access(
 }
 
 fn grep_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceGrepRequest,
-    capability: &'static str,
-    approved_sensitive_access: bool,
 ) -> Result<HostWorkspaceGrepOutput, ErrorPayload> {
+    let capability = guard.capability();
+    let root = guard.root();
     let pattern = required_non_empty(&request.pattern, "pattern")?;
     let regex = RegexBuilder::new(pattern)
         .multi_line(request.multiline)
@@ -696,7 +882,7 @@ fn grep_with_access(
         })?;
     let path_filters = compile_path_filters(&request.path_filters)?;
     let relative_path = request.path.as_deref().unwrap_or(".");
-    let allow_sensitive_paths = approved_sensitive_access
+    let allow_sensitive_paths = guard.allow_sensitive_paths
         && (is_sensitive_path(relative_path)
             || request
                 .path_filters
@@ -704,6 +890,12 @@ fn grep_with_access(
                 .any(|filter| pattern_explicitly_targets_sensitive_path(filter)));
     enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
     let search_root = resolve_existing_path(root, relative_path, capability)?;
+    guard.enforce_canonical_access(
+        relative_path,
+        &search_root,
+        allow_sensitive_paths,
+        |resolved| ResourceAccess::search_file(resolved, true),
+    )?;
     let canonical_root = canonical_root(root)?;
     let max_matches = request
         .max_matches
@@ -716,7 +908,6 @@ fn grep_with_access(
         .unwrap_or(HOST_WORKSPACE_GREP_DEFAULT_MAX_LINE_CHARS);
     let offset = request.offset;
     let searchable = searchable_files_with_limit(
-        &canonical_root,
         &search_root,
         MAX_WALK_ENTRIES,
         request.recursive,
@@ -1011,11 +1202,11 @@ fn grep_entry_bytes(entry: &HostWorkspaceGrepEntry) -> usize {
 }
 
 fn glob_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceGlobRequest,
-    capability: &'static str,
-    approved_sensitive_access: bool,
 ) -> Result<HostWorkspaceGlobOutput, ErrorPayload> {
+    let capability = guard.capability();
+    let root = guard.root();
     let pattern = required_non_empty(&request.pattern, "pattern")?;
     if Path::new(pattern).is_absolute() {
         return Err(ErrorPayload::new(
@@ -1027,7 +1218,7 @@ fn glob_with_access(
         .map_err(|error| ErrorPayload::new(WireErrorCode::InvalidInput, error.to_string()))?
         .compile_matcher();
     let relative_root = request.root.as_deref().unwrap_or(".");
-    let allow_sensitive_paths = approved_sensitive_access
+    let allow_sensitive_paths = guard.allow_sensitive_paths
         && (is_sensitive_path(relative_root) || pattern_explicitly_targets_sensitive_path(pattern));
     if is_overly_broad_glob(pattern, relative_root) {
         return Err(ErrorPayload::new(
@@ -1041,6 +1232,12 @@ fn glob_with_access(
     }
     enforce_sensitive_path(relative_root, allow_sensitive_paths)?;
     let search_root = resolve_existing_path(root, relative_root, capability)?;
+    guard.enforce_canonical_access(
+        relative_root,
+        &search_root,
+        allow_sensitive_paths,
+        |resolved| ResourceAccess::search_file(resolved, true),
+    )?;
     if !search_root.is_dir() {
         return Err(ErrorPayload::new(
             WireErrorCode::InvalidInput,
@@ -1058,7 +1255,6 @@ fn glob_with_access(
     let mut scanned = 0usize;
     let mut walk_truncated = false;
     let walker = workspace_search_walker(
-        &canonical_root,
         &search_root,
         include_hidden,
         request.respect_gitignore,
@@ -1200,19 +1396,12 @@ fn order_paths_balanced(paths: Vec<String>, search_root_rel: &str) -> Vec<String
 }
 
 fn workspace_search_walker(
-    workspace_root: &Path,
     search_root: &Path,
     include_hidden: bool,
     respect_gitignore: bool,
     allow_sensitive_paths: bool,
 ) -> WalkBuilder {
-    let ignored_groups: &[&[&str]] =
-        if path_contains_component(search_root, SEARCH_BUILD_DIRECTORIES) {
-            &[SEARCH_VCS_DIRECTORIES]
-        } else {
-            &[SEARCH_VCS_DIRECTORIES, SEARCH_BUILD_DIRECTORIES]
-        };
-    let workspace_root = workspace_root.to_owned();
+    let filter_root = search_root.to_owned();
     let mut builder = WalkBuilder::new(search_root);
     builder
         .hidden(!include_hidden)
@@ -1225,17 +1414,17 @@ fn workspace_search_walker(
         .follow_links(false)
         .filter_entry(move |entry| {
             entry_components_allowed(
-                &workspace_root,
+                &filter_root,
                 entry,
                 allow_sensitive_paths,
-                ignored_groups,
+                &[WORKSPACE_IGNORED_DIRECTORIES],
             )
         });
     builder
 }
 
 fn entry_components_allowed(
-    workspace_root: &Path,
+    search_root: &Path,
     entry: &DirEntry,
     allow_sensitive_paths: bool,
     ignored_groups: &[&[&str]],
@@ -1245,7 +1434,7 @@ fn entry_components_allowed(
     }
     let relative = entry
         .path()
-        .strip_prefix(workspace_root)
+        .strip_prefix(search_root)
         .unwrap_or(entry.path());
     for component in relative.components() {
         let Component::Normal(name) = component else {
@@ -1261,15 +1450,6 @@ fn entry_components_allowed(
         }
     }
     true
-}
-
-fn path_contains_component(path: &Path, names: &[&str]) -> bool {
-    path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|name| names.contains(&name))
-    })
 }
 
 fn is_overly_broad_glob(pattern: &str, relative_root: &str) -> bool {
@@ -1307,20 +1487,37 @@ fn segment_has_literal(segment: &str) -> bool {
 }
 
 fn write_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceWriteRequest,
-    capability: &'static str,
     observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
-    allow_sensitive_paths: bool,
 ) -> Result<HostWorkspaceWriteOutput, ErrorPayload> {
+    let capability = guard.capability();
+    let root = guard.root();
     let relative_path = required_non_empty(&request.path, "path")?;
     let content = request.content.as_str();
     enforce_content_limit(content)?;
-    enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
+    let allow_sensitive_canonical = guard.allow_sensitive_paths && is_sensitive_path(relative_path);
+    enforce_sensitive_path(relative_path, allow_sensitive_canonical)?;
+    if Path::new(relative_path).is_absolute() {
+        reject_symlink_target(Path::new(relative_path), capability)?;
+    }
+    let projected_canonical = project_canonical_target(root, relative_path, capability)?;
+    guard.enforce_canonical_access(
+        relative_path,
+        &projected_canonical,
+        allow_sensitive_canonical,
+        |candidate| ResourceAccess::write_file(candidate),
+    )?;
     let (parent, file_name) =
         resolve_write_target(root, relative_path, capability, request.create_dirs)?;
     let path = parent.join(file_name);
     reject_symlink_target(&path, capability)?;
+    guard.enforce_canonical_access(
+        relative_path,
+        &path,
+        allow_sensitive_canonical,
+        |candidate| ResourceAccess::write_file(candidate),
+    )?;
     let previous_bytes = std::fs::metadata(&path)
         .map(|metadata| metadata.len())
         .map(Some)
@@ -1335,11 +1532,22 @@ fn write_with_access(
     if previous_bytes.is_some() {
         // 与 write 工具契约对齐：覆写既有文件前必须已读取且未发生外部漂移。
         let canonical_existing = std::fs::canonicalize(&path).map_err(io_error)?;
+        guard.enforce_canonical_access(
+            relative_path,
+            &canonical_existing,
+            allow_sensitive_canonical,
+            |candidate| ResourceAccess::write_file(candidate),
+        )?;
         ensure_observation_current(observations, &canonical_existing)?;
     }
     let previous_content = previous_bytes
         .filter(|bytes| *bytes <= HOST_WORKSPACE_MAX_FILE_BYTES as u64)
-        .and_then(|_| std::fs::read_to_string(&path).ok());
+        .and_then(|_| {
+            read_bounded_file(&path, HOST_WORKSPACE_MAX_FILE_BYTES)
+                .ok()
+                .flatten()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok());
     write_file_atomic_bytes(&path, content.as_bytes()).map_err(io_error)?;
     let canonical_written = std::fs::canonicalize(&path).unwrap_or(path);
     remember_observation(observations, &canonical_written)?;
@@ -1356,16 +1564,27 @@ fn write_with_access(
 }
 
 fn edit_with_access(
-    root: &str,
+    guard: &WorkspaceAccessGuard,
     request: HostWorkspaceEditRequest,
-    capability: &'static str,
     observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
-    allow_sensitive_paths: bool,
 ) -> Result<HostWorkspaceEditOutput, ErrorPayload> {
+    let capability = guard.capability();
+    let root = guard.root();
     let relative_path = required_non_empty(&request.path, "path")?;
     let operations = normalize_edits(&request)?;
-    enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
+    let allow_sensitive_canonical = guard.allow_sensitive_paths && is_sensitive_path(relative_path);
+    enforce_sensitive_path(relative_path, allow_sensitive_canonical)?;
+    if Path::new(relative_path).is_absolute() {
+        reject_symlink_target(Path::new(relative_path), capability)?;
+    }
     let path = resolve_existing_path(root, relative_path, capability)?;
+    reject_symlink_target(&path, capability)?;
+    guard.enforce_canonical_access(
+        relative_path,
+        &path,
+        allow_sensitive_canonical,
+        |candidate| ResourceAccess::read_write_file(candidate),
+    )?;
     ensure_observation_current(observations, &path)?;
     let content = read_bounded_utf8_file(&path, capability)?;
     // read 工具对模型统一返回 LF 换行；匹配与替换在 LF 视图上执行，落盘时还原原始换行风格。
@@ -1582,6 +1801,45 @@ pub(super) fn resolve_existing_path(
     canonicalize_workspace_path(root, relative_path)
 }
 
+/// Resolves the canonical destination path of a write/create target without creating missing
+/// parent directories, so canonical sensitive-path and lease checks run before any disk mutation.
+pub(super) fn project_canonical_target(
+    root: &str,
+    relative_path: &str,
+    capability: &str,
+) -> Result<PathBuf, ErrorPayload> {
+    let target = Path::new(relative_path);
+    if target.is_absolute() {
+        let absolute = validate_absolute_path(relative_path)?;
+        let file_name = require_target_file_name(absolute)?;
+        reject_symlink_target(absolute, capability)?;
+        if absolute.exists() {
+            return std::fs::canonicalize(absolute).map_err(io_error);
+        }
+        let mut cursor = absolute.parent();
+        let mut missing_tail = vec![file_name.to_os_string()];
+        while let Some(ancestor) = cursor {
+            if ancestor.exists() {
+                let mut canonical = std::fs::canonicalize(ancestor).map_err(io_error)?;
+                for component in missing_tail.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            if let Some(name) = ancestor.file_name() {
+                missing_tail.push(name.to_os_string());
+            }
+            cursor = ancestor.parent();
+        }
+        return Ok(absolute.to_path_buf());
+    }
+    validate_relative_path_components(target)?;
+    require_target_file_name(target)?;
+    let canonical_root = canonical_root(root)?;
+    reject_symlink_components(&canonical_root, target, capability)?;
+    Ok(canonical_root.join(target))
+}
+
 /// 仅校验新建文件目标路径的合法性与符号链接约束，不在磁盘上提前创建缺失父目录。
 ///
 /// 供 multi-file patch 预检阶段使用，确保任一文件失败时磁盘保持零副作用。
@@ -1718,7 +1976,7 @@ pub(super) fn reject_sensitive_path(relative_path: &str) -> Result<(), ErrorPayl
     Ok(())
 }
 
-fn is_sensitive_path(path: &str) -> bool {
+pub(super) fn is_sensitive_path(path: &str) -> bool {
     has_sensitive_path_component(Path::new(path))
 }
 
@@ -1799,7 +2057,6 @@ struct SearchableFiles {
 }
 
 fn searchable_files_with_limit(
-    root: &Path,
     search_root: &Path,
     max_entries: usize,
     recursive: bool,
@@ -1824,7 +2081,7 @@ fn searchable_files_with_limit(
     let mut files = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
-    let mut walk = workspace_search_walker(root, search_root, true, true, allow_sensitive_paths);
+    let mut walk = workspace_search_walker(search_root, true, true, allow_sensitive_paths);
     if !recursive {
         walk.max_depth(Some(1));
     }
@@ -1911,7 +2168,7 @@ fn capture_observation(path: &Path) -> Result<FileObservation, ErrorPayload> {
         .ok()
         .and_then(|time| time.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64);
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let mut file = open_file_no_follow(path).map_err(io_error)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
@@ -1942,55 +2199,75 @@ mod tests {
 
     use super::*;
 
+    fn guard(
+        operation: HostOperation,
+        root: &str,
+        allow_sensitive_paths: bool,
+    ) -> WorkspaceAccessGuard {
+        WorkspaceAccessGuard::new(operation, root.into(), None, allow_sensitive_paths)
+    }
+
     fn read(
         root: &str,
         request: HostWorkspaceReadRequest,
-        capability: &'static str,
+        _capability: &'static str,
         observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
     ) -> Result<HostWorkspaceReadOutput, ErrorPayload> {
-        read_with_access(root, request, capability, observations, false)
+        read_with_access(
+            &guard(HostOperation::WorkspaceRead, root, false),
+            request,
+            observations,
+        )
     }
 
     fn list(
         root: &str,
         request: HostWorkspaceListRequest,
-        capability: &'static str,
+        _capability: &'static str,
     ) -> Result<HostWorkspaceListOutput, ErrorPayload> {
-        list_with_access(root, request, capability, false)
+        list_with_access(&guard(HostOperation::WorkspaceList, root, false), request)
     }
 
     fn grep(
         root: &str,
         request: HostWorkspaceGrepRequest,
-        capability: &'static str,
+        _capability: &'static str,
     ) -> Result<HostWorkspaceGrepOutput, ErrorPayload> {
-        grep_with_access(root, request, capability, false)
+        grep_with_access(&guard(HostOperation::WorkspaceGrep, root, false), request)
     }
 
     fn glob(
         root: &str,
         request: HostWorkspaceGlobRequest,
-        capability: &'static str,
+        _capability: &'static str,
     ) -> Result<HostWorkspaceGlobOutput, ErrorPayload> {
-        glob_with_access(root, request, capability, false)
+        glob_with_access(&guard(HostOperation::WorkspaceGlob, root, false), request)
     }
 
     fn write(
         root: &str,
         request: HostWorkspaceWriteRequest,
-        capability: &'static str,
+        _capability: &'static str,
         observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
     ) -> Result<HostWorkspaceWriteOutput, ErrorPayload> {
-        write_with_access(root, request, capability, observations, false)
+        write_with_access(
+            &guard(HostOperation::WorkspaceWrite, root, false),
+            request,
+            observations,
+        )
     }
 
     fn edit(
         root: &str,
         request: HostWorkspaceEditRequest,
-        capability: &'static str,
+        _capability: &'static str,
         observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
     ) -> Result<HostWorkspaceEditOutput, ErrorPayload> {
-        edit_with_access(root, request, capability, observations, false)
+        edit_with_access(
+            &guard(HostOperation::WorkspaceEdit, root, false),
+            request,
+            observations,
+        )
     }
 
     fn glob_request(pattern: &str) -> HostWorkspaceGlobRequest {
@@ -2379,9 +2656,8 @@ mod tests {
             std::fs::write(workspace.path().join(name), name).expect("seed searchable file");
         }
 
-        let result =
-            searchable_files_with_limit(workspace.path(), workspace.path(), 2, true, &[], false)
-                .expect("collect searchable files");
+        let result = searchable_files_with_limit(workspace.path(), 2, true, &[], false)
+            .expect("collect searchable files");
 
         assert!(result.truncated);
         assert!(result.files.len() < 3);
@@ -2567,21 +2843,17 @@ mod tests {
         assert_eq!(directory.paths, ["src/"]);
 
         let untargeted_sensitive = grep_with_access(
-            root,
+            &guard(HostOperation::WorkspaceGrep, root, true),
             grep_request("TOKEN", None),
-            HostOperation::WorkspaceGrep.wire_name(),
-            true,
         )
         .expect("approved broad grep still hides sensitive paths");
         assert!(untargeted_sensitive.entries.is_empty());
         let targeted_sensitive = grep_with_access(
-            root,
+            &guard(HostOperation::WorkspaceGrep, root, true),
             HostWorkspaceGrepRequest {
                 path_filters: vec!["**/.env".into()],
                 ..grep_request("TOKEN", None)
             },
-            HostOperation::WorkspaceGrep.wire_name(),
-            true,
         )
         .expect("approved targeted grep reads sensitive paths");
         assert_eq!(
@@ -2596,10 +2868,8 @@ mod tests {
             }]
         );
         let targeted_sensitive = glob_with_access(
-            root,
+            &guard(HostOperation::WorkspaceGlob, root, true),
             glob_request(".env"),
-            HostOperation::WorkspaceGlob.wire_name(),
-            true,
         )
         .expect("approved targeted glob lists sensitive paths");
         assert_eq!(targeted_sensitive.paths, [".env"]);
@@ -2923,5 +3193,157 @@ mod tests {
             12,
             "pages must form a disjoint complete partition"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_symlink_canonical_rechecks_sensitive_path_lease_and_edit_target() {
+        use std::os::unix::fs::symlink;
+
+        use astrcode_core::tool::access::{FileOperation, ResourceAccess, ResourceLease, ToolPlan};
+
+        let workspace = tempdir().expect("workspace");
+        let outside = tempdir().expect("outside");
+        let secret_dir = outside.path().join(".ssh");
+        let allowed_dir = outside.path().join("allowed");
+        let other_dir = outside.path().join("other");
+        std::fs::create_dir_all(&secret_dir).expect("create .ssh");
+        std::fs::create_dir_all(&allowed_dir).expect("create allowed");
+        std::fs::create_dir_all(&other_dir).expect("create other");
+
+        let secret_file = secret_dir.join("id_rsa");
+        std::fs::write(&secret_file, "PRIVATE_KEY\n").expect("seed secret");
+        let other_file = other_dir.join("note.txt");
+        std::fs::write(&other_file, "outside-lease\n").expect("seed other");
+
+        let link_to_sensitive = allowed_dir.join("alias.txt");
+        let link_to_outside = allowed_dir.join("escape.txt");
+        let dir_link_to_sensitive = allowed_dir.join("sub");
+        symlink(&secret_file, &link_to_sensitive).expect("symlink sensitive file");
+        symlink(&other_file, &link_to_outside).expect("symlink outside file");
+        symlink(&secret_dir, &dir_link_to_sensitive).expect("symlink sensitive dir");
+
+        let root = workspace.path().to_str().expect("utf-8 workspace");
+
+        // Canonical path resolves into `.ssh`, so sensitive-path denial must trigger on read &
+        // write.
+        let read_sensitive = read_with_access(
+            &guard(HostOperation::WorkspaceRead, root, false),
+            HostWorkspaceReadRequest {
+                path: link_to_sensitive.to_string_lossy().into_owned(),
+                max_bytes: None,
+                line_offset: 0,
+                line_limit: None,
+            },
+            None,
+        )
+        .expect_err("absolute symlink to .ssh/id_rsa must be blocked");
+        assert_eq!(
+            read_sensitive.code_enum(),
+            Some(WireErrorCode::PermissionDenied)
+        );
+
+        let write_via_dir_symlink = write_with_access(
+            &guard(HostOperation::WorkspaceWrite, root, false),
+            HostWorkspaceWriteRequest {
+                path: dir_link_to_sensitive
+                    .join("authorized_keys")
+                    .to_string_lossy()
+                    .into_owned(),
+                content: "ssh-ed25519 forged\n".into(),
+                create_dirs: false,
+            },
+            None,
+        )
+        .expect_err("write through directory symlink into .ssh must be blocked");
+        assert_eq!(
+            write_via_dir_symlink.code_enum(),
+            Some(WireErrorCode::PermissionDenied)
+        );
+        assert!(!secret_dir.join("authorized_keys").exists());
+
+        // Lexical path is inside `allowed_dir`, but canonical path escapes the ResourceLease.
+        let lease = ResourceLease::from_plan(&ToolPlan::new(vec![ResourceAccess::File {
+            operation: FileOperation::ReadWrite,
+            path: allowed_dir.to_string_lossy().into_owned(),
+            recursive: true,
+        }]));
+        let lease_guard = WorkspaceAccessGuard::new(
+            HostOperation::WorkspaceRead,
+            root.into(),
+            Some(lease),
+            false,
+        );
+        let read_outside_lease = read_with_access(
+            &lease_guard,
+            HostWorkspaceReadRequest {
+                path: link_to_outside.to_string_lossy().into_owned(),
+                max_bytes: None,
+                line_offset: 0,
+                line_limit: None,
+            },
+            None,
+        )
+        .expect_err("symlink target outside lease must be rejected");
+        assert_eq!(
+            read_outside_lease.code_enum(),
+            Some(WireErrorCode::PermissionDenied)
+        );
+
+        // `edit_with_access` must reject symlink targets instead of mutating the symlink target.
+        let edit_symlink = edit_with_access(
+            &guard(HostOperation::WorkspaceEdit, root, false),
+            HostWorkspaceEditRequest {
+                path: link_to_outside.to_string_lossy().into_owned(),
+                old_text: Some("outside-lease".into()),
+                new_text: Some("mutated".into()),
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            None,
+        )
+        .expect_err("edit must reject symlink targets");
+        assert_eq!(
+            edit_symlink.code_enum(),
+            Some(WireErrorCode::PermissionDenied)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&other_file).expect("target untouched"),
+            "outside-lease\n"
+        );
+    }
+
+    #[test]
+    fn search_under_absolute_dir_ignores_ancestor_directory_names() {
+        let workspace = tempdir().expect("workspace");
+        let outside = tempdir().expect("outside");
+        // Ancestor directory named `target` matches WORKSPACE_IGNORED_DIRECTORIES, but lies above
+        // `search_root` and must not filter results inside `search_root`.
+        let search_root = outside.path().join("target").join("project");
+        std::fs::create_dir_all(&search_root).expect("create search_root");
+        std::fs::write(search_root.join("hello.rs"), "fn find_me() {}\n").expect("seed file");
+
+        let root = workspace.path().to_str().expect("utf-8 workspace");
+        let search_root_str = search_root.to_str().expect("utf-8 search_root");
+
+        let listed = list(
+            root,
+            HostWorkspaceListRequest {
+                path: search_root_str.into(),
+                depth: 1,
+                limit: None,
+            },
+            HostOperation::WorkspaceList.wire_name(),
+        )
+        .expect("list under absolute directory with ignored ancestor name");
+        assert!(listed.entries.iter().any(|entry| entry.name == "hello.rs"));
+
+        let matches = grep(
+            root,
+            grep_request("find_me", Some(search_root_str)),
+            HostOperation::WorkspaceGrep.wire_name(),
+        )
+        .expect("grep under absolute directory with ignored ancestor name");
+        assert_eq!(matches.entries.len(), 1);
     }
 }

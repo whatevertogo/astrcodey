@@ -224,19 +224,59 @@ async fn run_loop(
 
     let mut recap_deadline: Option<tokio::time::Instant> = None;
     let mut exit_reason: Option<String> = None;
+    let mut workspace_scan: Option<(String, tokio::task::JoinHandle<Vec<String>>)> = None;
 
     loop {
         let mut dirty = false;
         let was_streaming = state.is_streaming;
 
+        // Lazily scan workspace files off the UI thread only when an `@` mention is active.
+        if state.composer.active_mention().is_some()
+            && state.composer.needs_workspace_scan(&state.working_dir)
+        {
+            let needs_spawn = workspace_scan
+                .as_ref()
+                .is_none_or(|(dir, _)| dir != &state.working_dir);
+            if needs_spawn {
+                if let Some((_, old_handle)) = workspace_scan.take() {
+                    old_handle.abort();
+                }
+                let scan_dir = state.working_dir.clone();
+                let scan_path = std::path::PathBuf::from(&scan_dir);
+                let handle =
+                    tokio::task::spawn_blocking(move || composer::scan_workspace_files(&scan_path));
+                workspace_scan = Some((scan_dir, handle));
+            }
+        }
+
+        let mut clear_workspace_scan = false;
         let recap_sleep = async {
             match recap_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
+        let workspace_scan_fut = async {
+            match workspace_scan.as_mut() {
+                Some((dir, handle)) => (dir.clone(), handle.await),
+                None => std::future::pending().await,
+            }
+        };
 
         tokio::select! {
+            (scanned_dir, scan_result) = workspace_scan_fut => {
+                clear_workspace_scan = true;
+                match scan_result {
+                    Ok(files) if scanned_dir == state.working_dir => {
+                        state.composer.set_workspace_files(scanned_dir, files);
+                        dirty = true;
+                    },
+                    Ok(_) => {},
+                    Err(error) => {
+                        tracing::warn!(%error, "workspace file scan task failed");
+                    },
+                }
+            }
             maybe_input = term_events.next() => {
                 match maybe_input {
                     Some(Ok(event)) => {
@@ -307,6 +347,9 @@ async fn run_loop(
                 }
             }
         }
+        if clear_workspace_scan {
+            workspace_scan = None;
+        }
 
         // Update terminal progress bar & idle recap schedule when streaming state transitions.
         terminal.set_progress_active(state.is_streaming);
@@ -323,6 +366,10 @@ async fn run_loop(
         if dirty {
             terminal.draw(&mut state)?;
         }
+    }
+
+    if let Some((_, handle)) = workspace_scan {
+        handle.abort();
     }
 
     Ok(exit_reason)

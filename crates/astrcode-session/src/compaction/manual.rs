@@ -25,6 +25,9 @@ pub async fn compact_manual_session(
 ) -> Result<ManualCompactionOutcome, SessionError> {
     let runtime_services = session.runtime_services();
     let (runtime_generation, runtime_view) = runtime_services.pin_turn_generation().await?;
+    session
+        .runtime()
+        .configure_compact_circuit_breaker(&runtime_generation.effective().context);
     let extension_runner = runtime_view.turn_hooks_arc();
     let session_store_dir = session.session_store_dir().await?;
     let state = session.read_model().await?;

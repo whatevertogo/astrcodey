@@ -44,7 +44,7 @@ impl ToolCalls {
             extension_runner,
             session,
             tool_result_reader,
-            max_parallel_tool_calls,
+            max_parallel_tool_calls: max_parallel_tool_calls.max(1),
         }
     }
 

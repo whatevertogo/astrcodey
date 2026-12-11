@@ -5,8 +5,9 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fmt::Write as _,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use astrcode_core::types::{SessionId, project_key_from_path};
@@ -14,18 +15,125 @@ use astrcode_core::types::{SessionId, project_key_from_path};
 use super::{FileSystemSessionRepository, validate_storage_session_id};
 use crate::{SessionPathResolver, StorageError, durable_write::spawn_blocking_storage};
 
-/// 判断目录是否位于 subagents 子树下。
-pub(super) fn is_subagent_dir(dir: &Path) -> bool {
-    dir.ancestors()
-        .any(|a| a.file_name().is_some_and(|n| n == "subagents"))
+/// 判断目录是否位于 `projects_base` 之下的 subagents 子树中。
+///
+/// 仅检查相对 `projects_base` 的路径段（跳过 `<project>/sessions/<root>` 前缀），
+/// 避免 `projects_base` 上层祖先或项目名恰好为 `subagents` 时误判根会话。
+pub(super) fn is_subagent_dir(dir: &Path, projects_base: &Path) -> bool {
+    let relative = match dir.strip_prefix(projects_base) {
+        Ok(relative) => relative,
+        Err(_) => {
+            if let (Ok(canon_dir), Ok(canon_base)) = (
+                std::fs::canonicalize(dir),
+                std::fs::canonicalize(projects_base),
+            ) && let Ok(relative) = canon_dir.strip_prefix(&canon_base)
+            {
+                return rel_is_subagent_dir(relative);
+            }
+            return false;
+        },
+    };
+    rel_is_subagent_dir(relative)
+}
+
+fn rel_is_subagent_dir(relative: &Path) -> bool {
+    relative
+        .components()
+        .skip(3)
+        .any(|component| matches!(component, Component::Normal(name) if name == "subagents"))
 }
 
 /// 会话目录内由存储层维护的元数据目录，扫描会话目录时必须跳过。
 fn is_session_metadata_dir(name: &str) -> bool {
     matches!(
         name,
-        ".recycled" | "subagents" | "snapshots" | "compact-snapshots" | "tool-results" | "blobs"
+        ".recycled"
+            | "subagents"
+            | "snapshots"
+            | "compact-snapshots"
+            | "tool-results"
+            | "blobs"
+            | "event-consumers"
     )
+}
+
+/// 校验来自 SQLite 索引的会话目录提示，防止损坏或恶意行诱导删除/重命名越界目录。
+fn validate_indexed_session_dir(
+    projects_base: &Path,
+    hint: &Path,
+    id: &SessionId,
+    recycled: bool,
+) -> Option<PathBuf> {
+    if hint
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    if hint.file_name() != Some(OsStr::new(id.as_str())) {
+        return None;
+    }
+    let canon_base = std::fs::canonicalize(projects_base).ok()?;
+    let canon_hint = std::fs::canonicalize(hint).ok()?;
+    if !canon_hint.is_dir()
+        || !canon_hint.starts_with(&canon_base)
+        || canon_hint == canon_base
+        || canon_hint.file_name() != Some(OsStr::new(id.as_str()))
+    {
+        return None;
+    }
+    let relative = canon_hint.strip_prefix(&canon_base).ok()?;
+    if !has_valid_session_rel_structure(relative, id, recycled) {
+        return None;
+    }
+    let resolved = projects_base.join(relative);
+    resolved.is_dir().then_some(resolved)
+}
+
+fn has_valid_session_rel_structure(rel: &Path, id: &SessionId, recycled: bool) -> bool {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => parts.push(name),
+            _ => return false,
+        }
+    }
+    if parts.len() < 3
+        || parts[1] != OsStr::new("sessions")
+        || is_session_metadata_dir(&parts[2].to_string_lossy())
+        || parts.last().copied() != Some(OsStr::new(id.as_str()))
+    {
+        return false;
+    }
+    let mut idx = 3;
+    let mut saw_recycled = false;
+    while idx < parts.len() {
+        if parts[idx] != OsStr::new("subagents") {
+            return false;
+        }
+        idx += 1;
+        if idx >= parts.len() {
+            return false;
+        }
+        if parts[idx] == OsStr::new(".recycled") {
+            if !recycled || saw_recycled {
+                return false;
+            }
+            saw_recycled = true;
+            idx += 1;
+        }
+        if idx + 2 > parts.len() {
+            return false;
+        }
+        let extension = parts[idx];
+        let child = parts[idx + 1];
+        if extension == OsStr::new(".recycled") || is_session_metadata_dir(&child.to_string_lossy())
+        {
+            return false;
+        }
+        idx += 2;
+    }
+    saw_recycled == recycled
 }
 
 fn source_extension_dir_component(source_extension: &str) -> Result<String, StorageError> {
@@ -67,11 +175,19 @@ impl FileSystemSessionRepository {
         let index = std::sync::Arc::clone(&self.index);
         let id = id.clone();
         match tokio::task::spawn_blocking(move || {
-            if let Some(hint) = index.lookup_dir(&id, recycled)
-                && hint.starts_with(&projects_base)
-                && hint.is_dir()
-            {
-                return Some(hint);
+            if let Some(hint) = index.lookup_dir(&id, recycled) {
+                if let Some(validated) =
+                    validate_indexed_session_dir(&projects_base, &hint, &id, recycled)
+                {
+                    return Some(validated);
+                }
+                tracing::warn!(
+                    session_id = %id,
+                    hint = %hint.display(),
+                    recycled,
+                    "ignoring invalid session directory hint from sqlite index; falling back to \
+                     disk scan"
+                );
             }
             fallback(&projects_base, &id)
         })
@@ -150,7 +266,7 @@ impl FileSystemSessionRepository {
             .sessions
             .read()
             .iter()
-            .filter(|(_, meta)| !root_only || !is_subagent_dir(&meta.dir))
+            .filter(|(_, meta)| !root_only || !is_subagent_dir(&meta.dir, &self.projects_base))
             .map(|(id, meta)| (id.clone(), meta.dir.clone()))
             .collect();
         let projects_base = self.projects_base.clone();

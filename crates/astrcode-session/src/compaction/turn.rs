@@ -5,8 +5,8 @@ use std::sync::Arc;
 use astrcode_context::{
     ContextPrepareInput, ContextSettings, ContextSnapshot,
     compaction::{
-        MICRO_COMPACT_MIN_SAVINGS_CHARS, MICRO_COMPACT_TRIGGER_RATIO, ToolResultPrunePolicy,
-        can_compact_messages, micro_compact_cutoff, prune_tool_results_before,
+        MICRO_COMPACT_TRIGGER_RATIO, ToolResultPrunePolicy, can_compact_messages,
+        micro_compact_cutoff, prune_tool_results_before,
     },
     should_auto_compact,
     token_budget::{PROVIDER_COUNT_GATE_RATIO, compact_threshold_tokens},
@@ -21,7 +21,9 @@ use astrcode_core::{
 
 use super::{
     circuit_breaker::{CompactAttemptPermit, CompactCircuitBreaker},
-    pipeline::{CompactionPipeline, CompactionPipelineOutcome, try_provider_input_tokens},
+    pipeline::{
+        CompactionPipeline, CompactionPipelineOutcome, PreTokensHint, try_provider_input_tokens,
+    },
 };
 use crate::{
     projection_context::context_snapshot, session::Session, turn_context::TurnError,
@@ -42,7 +44,7 @@ pub(crate) enum AutoCompactionDecision {
 pub(crate) struct CompactionPlan {
     strategy: CompactStrategy,
     keep_recent_turns_override: Option<usize>,
-    pre_tokens_hint: Option<usize>,
+    pre_tokens_hint: Option<PreTokensHint>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -91,6 +93,7 @@ pub(crate) async fn plan_auto_compaction(
     // oversized tool results before invoking provider token counting or full LLM compaction.
     let policy = ToolResultPrunePolicy::default();
     let active_watermark = host.session.runtime().micro_compact_watermark();
+    let mut effective_watermark = active_watermark;
     let (mut pruned_snapshot, baseline_saved) = match active_watermark {
         Some(watermark) => {
             let (pruned, _, saved) = snapshot.with_pruned_tool_results(watermark, &policy);
@@ -117,6 +120,7 @@ pub(crate) async fn plan_auto_compaction(
             host.session
                 .runtime()
                 .advance_micro_compact_watermark(cutoff);
+            effective_watermark = Some(cutoff);
             tracing::info!(
                 cutoff,
                 pruned_count,
@@ -167,7 +171,11 @@ pub(crate) async fn plan_auto_compaction(
     AutoCompactionDecision::Compact(CompactionPlan {
         strategy: CompactStrategy::Auto,
         keep_recent_turns_override: None,
-        pre_tokens_hint: provider_input_tokens,
+        pre_tokens_hint: provider_input_tokens.map(|tokens| PreTokensHint {
+            source_seq: snapshot.source_seq,
+            watermark: effective_watermark,
+            tokens,
+        }),
     })
 }
 
@@ -225,16 +233,15 @@ pub(crate) async fn run_reactive_compaction(
     if !force_full_compact {
         let policy = ToolResultPrunePolicy::default();
         let active_watermark = host.session.runtime().micro_compact_watermark();
-        let baseline_saved = active_watermark
-            .map(|existing| {
-                prune_tool_results_before(snapshot.messages(), existing, &policy).chars_saved
-            })
-            .unwrap_or(0);
         let candidate_cutoff = snapshot.messages().len();
         if active_watermark.is_none_or(|existing| candidate_cutoff > existing) {
-            let report = prune_tool_results_before(snapshot.messages(), candidate_cutoff, &policy);
-            let incremental_saved = report.chars_saved.saturating_sub(baseline_saved);
-            if incremental_saved >= MICRO_COMPACT_MIN_SAVINGS_CHARS {
+            // `prune_tool_results_before` 按消息下标独立计算，仅扫描尚未覆盖的尾部切片即可
+            // 精确得到增量节省字符数，避免对 `[0..existing]` 重复剪枝与二次分配。
+            let scan_start = active_watermark.unwrap_or(0).min(candidate_cutoff);
+            let tail = &snapshot.messages()[scan_start..candidate_cutoff];
+            let report = prune_tool_results_before(tail, tail.len(), &policy);
+            let incremental_saved = report.chars_saved;
+            if incremental_saved >= policy.min_savings_chars {
                 host.session
                     .runtime()
                     .advance_micro_compact_watermark(candidate_cutoff);
@@ -333,21 +340,21 @@ async fn run_compaction(
     if host.hook_call.cancellation().is_cancelled() {
         return Err(TurnError::Aborted);
     }
-    let fallback_snapshot = match &outcome {
+    let (result, fallback_snapshot) = match outcome {
+        CompactionPipelineOutcome::Compacted { .. } => (CompactionOutcome::Committed, None),
+        CompactionPipelineOutcome::Skipped { message } => {
+            (CompactionOutcome::NotCommitted { reason: message }, None)
+        },
         CompactionPipelineOutcome::Failed {
-            source_snapshot: Some(snapshot),
+            error,
+            source_snapshot,
             ..
-        } => Some(snapshot.as_ref().clone()),
-        _ => None,
-    };
-    let result = match outcome {
-        CompactionPipelineOutcome::Compacted { .. } => CompactionOutcome::Committed,
-        CompactionPipelineOutcome::Skipped { message, .. } => {
-            CompactionOutcome::NotCommitted { reason: message }
-        },
-        CompactionPipelineOutcome::Failed { error, .. } => CompactionOutcome::NotCommitted {
-            reason: error.to_string(),
-        },
+        } => (
+            CompactionOutcome::NotCommitted {
+                reason: error.to_string(),
+            },
+            source_snapshot.map(|snapshot| *snapshot),
+        ),
     };
     let snapshot = match fallback_snapshot {
         Some(snapshot) => snapshot,

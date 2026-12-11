@@ -143,7 +143,9 @@ export function SettingsFeedbackView({
         'mt-4 rounded-lg border px-4 py-3 text-[13px]',
         feedback.kind === 'success'
           ? 'border-success/20 bg-success-soft text-success'
-          : 'border-danger/20 bg-danger-soft text-danger'
+          : feedback.kind === 'warning'
+            ? 'border-warning/25 bg-warning-soft text-warning'
+            : 'border-danger/20 bg-danger-soft text-danger'
       )}
     >
       {feedback.message}

@@ -74,6 +74,12 @@ impl ExtensionRunner {
         );
     }
 
+    pub(super) fn record_runtime_failure(&self, extension_id: &str, error: impl Into<String>) {
+        let mut diagnostics = self.diagnostics.write();
+        let entry = diagnostics.entry(extension_id.to_string()).or_default();
+        entry.last_error = Some(error.into());
+    }
+
     pub(super) fn record_stage_running(&self, extension_id: &str, stage: ExtensionDiagnosticStage) {
         let mut diagnostics = self.diagnostics.write();
         let entry = diagnostics.entry(extension_id.to_string()).or_default();

@@ -230,6 +230,29 @@ pub struct HostWorkspaceEditRequest {
     pub edits: Vec<HostWorkspaceTextEdit>,
 }
 
+impl ValidateHostRequest for HostWorkspaceEditRequest {
+    fn validate(&self) -> Result<(), String> {
+        let has_top_level = self.old_text.is_some() || self.new_text.is_some();
+        if has_top_level && !self.edits.is_empty() {
+            return Err("use either old_text/new_text or edits, not both".to_owned());
+        }
+        if self.edits.is_empty() {
+            let Some(old_text) = self.old_text.as_deref() else {
+                return Err("old_text is required".to_owned());
+            };
+            if self.new_text.is_none() {
+                return Err("new_text is required".to_owned());
+            }
+            if old_text.is_empty() {
+                return Err("old_text must not be empty".to_owned());
+            }
+        } else if self.edits.iter().any(|edit| edit.old_text.is_empty()) {
+            return Err("old_text must not be empty".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HostWorkspaceTextEdit {

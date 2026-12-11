@@ -130,9 +130,9 @@ export default function PluginsPage({
     setRefreshing(true)
     setErrorMessage(null)
     try {
-      await refreshExtensionData()
+      await refreshExtensionData({ rethrow: true })
     } catch (err) {
-      setErrorMessage(formatErrorMessage(err))
+      setErrorMessage(`操作失败：${formatErrorMessage(err)}`)
     } finally {
       setRefreshing(false)
     }
@@ -143,10 +143,15 @@ export default function PluginsPage({
       setBusyExtensionId(extensionId)
       setErrorMessage(null)
       try {
-        await api.setExtensionEnabled(extensionId, enabled)
-        await refreshExtensionData()
+        const res = await api.setExtensionEnabled(extensionId, enabled)
+        await refreshExtensionData({ rethrow: true })
+        if (res.reloadErrors.length > 0) {
+          setErrorMessage(
+            `扩展状态已更新，但重载时出现错误：${res.reloadErrors.join('；')}`
+          )
+        }
       } catch (err) {
-        setErrorMessage(formatErrorMessage(err))
+        setErrorMessage(`操作失败：${formatErrorMessage(err)}`)
       } finally {
         setBusyExtensionId(null)
       }
@@ -329,8 +334,11 @@ export default function PluginsPage({
           </section>
 
           {errorMessage && (
-            <div className="rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-[13px] text-danger">
-              操作失败：{errorMessage}
+            <div
+              role="alert"
+              className="rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-[13px] text-danger"
+            >
+              {errorMessage}
             </div>
           )}
 

@@ -9,19 +9,6 @@ use tokio::{
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_FRAME_HEADER_BYTES: usize = 32;
 
-#[cfg(test)]
-pub(crate) fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(FrameError::TooLarge {
-            size: payload.len(),
-            max: MAX_FRAME_BYTES,
-        });
-    }
-    let mut frame = format!("{}\n", payload.len()).into_bytes();
-    frame.extend_from_slice(payload);
-    Ok(frame)
-}
-
 fn encode_frame_header(
     size: usize,
     buf: &mut [u8; MAX_FRAME_HEADER_BYTES],
@@ -74,7 +61,16 @@ where
     let mut header = [0u8; MAX_FRAME_HEADER_BYTES];
     let mut header_len = 0usize;
     loop {
-        let byte = reader.read_u8().await?;
+        let byte = match reader.read_u8().await {
+            Ok(byte) => byte,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                if header_len == 0 {
+                    return Err(FrameError::Closed);
+                }
+                return Err(FrameError::Truncated("unexpected EOF in frame header"));
+            },
+            Err(error) => return Err(FrameError::Io(error)),
+        };
         if byte == b'\n' {
             break;
         }
@@ -86,7 +82,12 @@ where
     }
     let size = parse_frame_header(&header[..header_len])?;
     let mut payload = vec![0; size];
-    reader.read_exact(&mut payload).await?;
+    if let Err(error) = reader.read_exact(&mut payload).await {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(FrameError::Truncated("unexpected EOF in frame payload"));
+        }
+        return Err(FrameError::Io(error));
+    }
     Ok(payload)
 }
 
@@ -104,6 +105,10 @@ where
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
+    #[error("frame transport closed")]
+    Closed,
+    #[error("truncated frame: {0}")]
+    Truncated(&'static str),
     #[error("frame I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error("invalid frame header: {0}")]
@@ -123,6 +128,15 @@ pub trait FrameTransport: Send + Sync {
 pub struct BufferedFrameTransport<R, W> {
     reader: Arc<Mutex<BufReader<R>>>,
     writer: Arc<Mutex<BufWriter<W>>>,
+}
+
+impl<R, W> Clone for BufferedFrameTransport<R, W> {
+    fn clone(&self) -> Self {
+        Self {
+            reader: Arc::clone(&self.reader),
+            writer: Arc::clone(&self.writer),
+        }
+    }
 }
 
 impl<R, W> BufferedFrameTransport<R, W>
@@ -203,5 +217,36 @@ mod tests {
             parse_frame_header((MAX_FRAME_BYTES + 1).to_string().as_bytes()),
             Err(FrameError::TooLarge { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn read_frame_distinguishes_clean_eof_from_truncated_header_and_payload() {
+        let mut clean_eof = io::Cursor::new(Vec::<u8>::new());
+        assert!(matches!(
+            read_frame_from(&mut clean_eof).await,
+            Err(FrameError::Closed)
+        ));
+
+        let mut truncated_header = io::Cursor::new(b"12".to_vec());
+        assert!(matches!(
+            read_frame_from(&mut truncated_header).await,
+            Err(FrameError::Truncated(_))
+        ));
+
+        let mut truncated_payload = io::Cursor::new(b"10\nhello".to_vec());
+        assert!(matches!(
+            read_frame_from(&mut truncated_payload).await,
+            Err(FrameError::Truncated(_))
+        ));
+
+        let (left, right) = tokio::io::duplex(1024);
+        let (lr, lw) = tokio::io::split(left);
+        let (rr, rw) = tokio::io::split(right);
+        let a = BufferedFrameTransport::from_io(lr, lw);
+        let b = BufferedFrameTransport::from_io(rr, rw);
+        a.write_frame(b"hello").await.unwrap();
+        assert_eq!(b.read_frame().await.unwrap(), b"hello");
+        drop(a);
+        assert!(matches!(b.read_frame().await, Err(FrameError::Closed)));
     }
 }

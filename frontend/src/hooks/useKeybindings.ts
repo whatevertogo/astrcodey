@@ -15,6 +15,7 @@ export function useKeybindings() {
     if (!activeSessionId || keybindings.length === 0) return
 
     const handler = (event: KeyboardEvent) => {
+      if (event.isComposing) return
       const pressed = keyIdFromKeyboardEvent(event)
       const binding = findKeybinding(keybindings, pressed)
       if (!binding) return

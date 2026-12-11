@@ -25,20 +25,79 @@ use crate::{
         SessionBinding, UpsertMemoryInput, UpsertMemoryOutcome, check_namespace_access,
         project_namespace, validate_namespace,
     },
-    profile::{CompiledProfile, SessionProfileFreezeCache, compile_resident_profile},
+    profile::{
+        CompiledProfile, SessionProfileFreezeCache, compile_live_resident_profile,
+        compile_resident_profile,
+    },
 };
 
 const BASE_COOLDOWN_SECS: u64 = 30;
 const LONG_REFLECTIVE_COOLDOWN_SECS: u64 = 150;
+const MAX_TRACKED_SESSIONS: usize = 256;
+const MAX_PENDING_DELIVERIES: usize = 256;
+const PENDING_DELIVERY_TTL_SECS: u64 = 300;
+
+pub(crate) struct RecallQueryInput {
+    pub namespaces: Vec<String>,
+    pub query: String,
+    pub mode: RecallMode,
+    pub session_id: Option<String>,
+    pub limit: usize,
+    pub max_chars: usize,
+    pub min_score: f32,
+    pub include_debug: bool,
+}
+
+struct PendingDelivery {
+    session_id: String,
+    entries: Vec<(String, bool)>,
+    created_at: Instant,
+}
 
 #[derive(Default)]
 struct SessionRecallTracker {
-    /// Pending contribution ID -> (session_id, memory_ids_with_long_reflective_flag).
-    pending: HashMap<String, (String, Vec<(String, bool)>)>,
+    /// Pending contribution ID -> staged delivery metadata.
+    pending: HashMap<String, PendingDelivery>,
     /// Delivered memories per session: memory_id -> expiry timestamp (or permanent until compact).
     delivered: HashMap<String, HashMap<String, Instant>>,
     /// Unconsolidated turn count since last extraction trigger per session.
     turns_since_consolidate: HashMap<String, usize>,
+    /// Last activity timestamp per session for bounded LRU eviction.
+    last_seen: HashMap<String, Instant>,
+}
+
+impl SessionRecallTracker {
+    fn touch_and_prune(&mut self, session_id: &str, now: Instant) {
+        self.last_seen.insert(session_id.to_owned(), now);
+        let ttl = Duration::from_secs(PENDING_DELIVERY_TTL_SECS);
+        self.pending
+            .retain(|_, item| now.saturating_duration_since(item.created_at) <= ttl);
+        while self.pending.len() > MAX_PENDING_DELIVERIES {
+            let Some(oldest_id) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, item)| item.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.pending.remove(&oldest_id);
+        }
+        while self.last_seen.len() > MAX_TRACKED_SESSIONS {
+            let Some(oldest_sid) = self
+                .last_seen
+                .iter()
+                .filter(|(k, _)| k.as_str() != session_id)
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.last_seen.remove(&oldest_sid);
+            self.delivered.remove(&oldest_sid);
+            self.turns_since_consolidate.remove(&oldest_sid);
+        }
+    }
 }
 
 /// Shared memory engine owned by one extension generation.
@@ -155,6 +214,12 @@ impl MemoryEngine {
         Ok(scopes)
     }
 
+    pub(crate) fn maybe_refresh_markdown_view(&self, db: &MemoryDb, namespace: &str) {
+        if self.config.read().export_markdown_view {
+            let _ = db.write_markdown_view(namespace);
+        }
+    }
+
     pub(crate) fn delete_memories(
         &self,
         namespace: &str,
@@ -162,11 +227,14 @@ impl MemoryEngine {
         match_pattern: Option<&str>,
         hard_delete: bool,
     ) -> Result<(Option<String>, Vec<MemoryRecord>), ExtensionError> {
-        let res = self
-            .db()?
+        let db = self.db()?;
+        let res = db
             .soft_delete_memories(namespace, ids, match_pattern, hard_delete)
             .map_err(db_err)?;
         self.index_cache.invalidate(namespace);
+        if !res.1.is_empty() {
+            self.maybe_refresh_markdown_view(&db, namespace);
+        }
         Ok(res)
     }
 
@@ -175,11 +243,12 @@ impl MemoryEngine {
         namespace: &str,
         batch_id: &str,
     ) -> Result<Vec<String>, ExtensionError> {
-        let ids = self
-            .db()?
+        let db = self.db()?;
+        let ids = db
             .restore_deletion_batch(namespace, batch_id)
             .map_err(db_err)?;
         self.index_cache.invalidate(namespace);
+        self.maybe_refresh_markdown_view(&db, namespace);
         Ok(ids)
     }
 
@@ -189,11 +258,12 @@ impl MemoryEngine {
         id: &str,
         status: crate::model::MemoryStatus,
     ) -> Result<MemoryRecord, ExtensionError> {
-        let rec = self
-            .db()?
+        let db = self.db()?;
+        let rec = db
             .set_memory_status(namespace, id, status)
             .map_err(db_err)?;
         self.index_cache.invalidate(namespace);
+        self.maybe_refresh_markdown_view(&db, namespace);
         Ok(rec)
     }
 
@@ -205,11 +275,12 @@ impl MemoryEngine {
         domain: Option<crate::model::MemoryDomain>,
         importance: Option<u8>,
     ) -> Result<MemoryRecord, ExtensionError> {
-        let rec = self
-            .db()?
+        let db = self.db()?;
+        let rec = db
             .update_memory_content(namespace, id, content, domain, importance)
             .map_err(db_err)?;
         self.index_cache.invalidate(namespace);
+        self.maybe_refresh_markdown_view(&db, namespace);
         Ok(rec)
     }
 
@@ -235,12 +306,7 @@ impl MemoryEngine {
         let db = self.db()?;
         let (indexed, total) = match status.active_model_id.as_deref() {
             Some(mid) => db.count_vector_coverage(mid).map_err(db_err)?,
-            None => (
-                0,
-                db.load_recallable_memories(OWNER_NAMESPACE)
-                    .map_err(db_err)?
-                    .len(),
-            ),
+            None => (0, db.count_recallable_memories().map_err(db_err)?),
         };
         Ok((status, indexed, total))
     }
@@ -252,6 +318,12 @@ impl MemoryEngine {
         tracker.pending.clear();
         tracker.delivered.clear();
         tracker.turns_since_consolidate.clear();
+        tracker.last_seen.clear();
+    }
+
+    pub(crate) fn invalidate_session_profile(&self, session_id: &str) {
+        self.profile_cache.invalidate_session(session_id);
+        self.recall_tracker.lock().delivered.remove(session_id);
     }
 
     /// Resolves `(primary_namespace, read_overlay_namespaces)` for a session:
@@ -312,24 +384,24 @@ impl MemoryEngine {
         let ns = input.namespace.clone();
         let outcome = db.upsert_memory(input).map_err(db_err)?;
         self.index_cache.invalidate(&ns);
-        if self.config.read().export_markdown_view {
-            let _ = db.write_markdown_view(&ns);
-        }
+        self.maybe_refresh_markdown_view(&db, &ns);
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn recall_async(
         &self,
-        namespaces: Vec<String>,
-        query: String,
-        mode: RecallMode,
-        session_id: Option<String>,
-        limit: usize,
-        max_chars: usize,
-        min_score: f32,
-        include_debug: bool,
+        input: RecallQueryInput,
     ) -> Result<RecallOutput, ExtensionError> {
+        let RecallQueryInput {
+            namespaces,
+            query,
+            mode,
+            session_id,
+            limit,
+            max_chars,
+            min_score,
+            include_debug,
+        } = input;
         let db = self.db()?;
         let cfg = self.config();
         let query_vector = if let Ok(hub) = self.embeddings()
@@ -406,6 +478,24 @@ impl MemoryEngine {
         )
     }
 
+    pub(crate) fn compile_live_profile_sync(
+        &self,
+        primary_namespace: &str,
+        overlay_namespaces: &[String],
+        budget_chars: usize,
+    ) -> DbResult<CompiledProfile> {
+        let db = self.db.read().clone().ok_or_else(|| {
+            MemoryDbError::InvalidInput("memory database is not initialized".to_owned())
+        })?;
+        compile_live_resident_profile(
+            &db,
+            &self.index_cache,
+            primary_namespace,
+            overlay_namespaces,
+            budget_chars,
+        )
+    }
+
     pub(crate) fn compile_frozen_session_profile(
         &self,
         session_id: &str,
@@ -450,21 +540,29 @@ impl MemoryEngine {
                 (item.id.clone(), long_reflective)
             })
             .collect();
-        self.recall_tracker
-            .lock()
-            .pending
-            .insert(contribution_id, (session_id, entries));
+        let now = Instant::now();
+        let mut tracker = self.recall_tracker.lock();
+        tracker.touch_and_prune(&session_id, now);
+        tracker.pending.insert(
+            contribution_id,
+            PendingDelivery {
+                session_id,
+                entries,
+                created_at: now,
+            },
+        );
     }
 
     pub(crate) fn acknowledge_delivery(&self, contribution_id: &str) -> Vec<String> {
         let mut tracker = self.recall_tracker.lock();
-        let Some((session_id, entries)) = tracker.pending.remove(contribution_id) else {
+        let Some(pending) = tracker.pending.remove(contribution_id) else {
             return Vec::new();
         };
         let now = Instant::now();
-        let delivered = tracker.delivered.entry(session_id).or_default();
-        let mut acked_ids = Vec::with_capacity(entries.len());
-        for (id, long_reflective) in entries {
+        tracker.touch_and_prune(&pending.session_id, now);
+        let delivered = tracker.delivered.entry(pending.session_id).or_default();
+        let mut acked_ids = Vec::with_capacity(pending.entries.len());
+        for (id, long_reflective) in pending.entries {
             let secs = if long_reflective {
                 LONG_REFLECTIVE_COOLDOWN_SECS
             } else {
@@ -479,16 +577,26 @@ impl MemoryEngine {
     pub(crate) fn active_cooldown_ids(&self, session_id: &str) -> HashSet<String> {
         let now = Instant::now();
         let mut tracker = self.recall_tracker.lock();
-        let Some(map) = tracker.delivered.get_mut(session_id) else {
-            return HashSet::new();
+        let ids = {
+            let Some(map) = tracker.delivered.get_mut(session_id) else {
+                return HashSet::new();
+            };
+            map.retain(|_, exp| *exp > now);
+            map.keys().cloned().collect::<HashSet<_>>()
         };
-        map.retain(|_, exp| *exp > now);
-        map.keys().cloned().collect()
+        if ids.is_empty() {
+            tracker.delivered.remove(session_id);
+        } else {
+            tracker.touch_and_prune(session_id, now);
+        }
+        ids
     }
 
     pub(crate) fn on_session_compacted(&self, session_id: &str) {
         self.profile_cache.advance_epoch(session_id);
+        let now = Instant::now();
         let mut tracker = self.recall_tracker.lock();
+        tracker.touch_and_prune(session_id, now);
         tracker.delivered.remove(session_id);
         tracker
             .turns_since_consolidate
@@ -500,7 +608,9 @@ impl MemoryEngine {
         session_id: &str,
         threshold: usize,
     ) -> bool {
+        let now = Instant::now();
         let mut tracker = self.recall_tracker.lock();
+        tracker.touch_and_prune(session_id, now);
         let count = tracker
             .turns_since_consolidate
             .entry(session_id.to_owned())
@@ -516,26 +626,21 @@ impl MemoryEngine {
 
     pub(crate) fn list_memories_for_legacy_display(
         &self,
-        working_dir: &str,
+        scopes: &[String],
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<String>, ExtensionError> {
         let db = self.db()?;
-        let proj_ns = project_namespace(working_dir);
-        let _ = db.ensure_namespace(
-            &proj_ns,
-            crate::config::EXTENSION_ID,
-            Some(working_dir),
-            None,
-        );
-        let scopes = vec![OWNER_NAMESPACE.to_owned(), proj_ns];
+        if scopes.is_empty() {
+            return Ok(Vec::new());
+        }
 
         if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             let output = execute_recall(
                 &db,
                 &self.index_cache,
                 RecallRequest {
-                    namespaces: &scopes,
+                    namespaces: scopes,
                     query: q,
                     query_vector: None,
                     mode: RecallMode::Explicit,
@@ -563,10 +668,12 @@ impl MemoryEngine {
         }
 
         let mut out = Vec::new();
-        for (prefix, ns) in [
-            ("user", scopes[0].as_str()),
-            ("project", scopes[1].as_str()),
-        ] {
+        for ns in scopes {
+            let prefix = if ns == OWNER_NAMESPACE {
+                "user"
+            } else {
+                "project"
+            };
             let recs: Vec<MemoryRecord> = db.load_recallable_memories(ns).map_err(db_err)?;
             for rec in recs {
                 out.push(format!(
@@ -586,6 +693,10 @@ impl MemoryEngine {
 pub(crate) fn db_err(error: MemoryDbError) -> ExtensionError {
     match error {
         MemoryDbError::InvalidInput(msg) => ExtensionError::invalid_input(msg, None),
+        MemoryDbError::NotFound(msg) => ExtensionError::NotFound(msg),
+        MemoryDbError::PermissionDenied(msg) => {
+            ExtensionError::Host(HostError::new(WireErrorCode::PermissionDenied, msg))
+        },
         other => ExtensionError::Internal(other.to_string()),
     }
 }

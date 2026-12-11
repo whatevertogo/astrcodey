@@ -417,6 +417,7 @@ fn render_code_block(
 
     for (idx, raw) in code_lines.iter().enumerate() {
         let expanded = raw.replace('\t', "    ");
+        let line_style = style_code_line(lang, &expanded, palette);
         let chunks = split_to_width(&expanded, inner_width);
         for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
             let gutter = if chunk_idx == 0 {
@@ -425,7 +426,6 @@ fn render_code_block(
                 format!("{:>width$} · ", "", width = gutter_digits)
             };
             let pad_len = width.saturating_sub(display_width(&gutter) + display_width(&chunk));
-            let line_style = style_code_line(&chunk, palette);
             out.push(Line::from(vec![
                 Span::styled(gutter, palette.subtle().bg(palette.code_bg)),
                 Span::styled(chunk, line_style),
@@ -435,14 +435,53 @@ fn render_code_block(
     }
 }
 
-fn style_code_line(line: &str, palette: &GrokPalette) -> Style {
+fn is_hash_comment(lang: &str, trimmed: &str) -> bool {
+    if !trimmed.starts_with('#') {
+        return false;
+    }
+    let normalized = lang.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "rust" | "rs" | "c" | "cpp" | "c++" | "cc" | "cxx" | "h" | "hpp" | "csharp" | "cs"
+        | "objc" | "objective-c" | "css" | "scss" | "less" | "html" | "xml" | "markdown" | "md" => {
+            false
+        },
+        "python" | "py" | "sh" | "bash" | "zsh" | "shell" | "yaml" | "yml" | "toml" | "ruby"
+        | "rb" | "perl" | "r" | "dockerfile" | "makefile" | "make" | "nix" | "cmake" | "ini"
+        | "conf" | "powershell" | "ps1" | "pwsh" | "fish" | "awk" => true,
+        _ => {
+            // Avoid mistaking Rust attributes (`#[...]`, `#![...]`) or C/C++ preprocessor
+            // directives (`#include`, `#define`, ...) for comments when the fence omits a language.
+            if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+                return false;
+            }
+            const DIRECTIVES: [&str; 10] = [
+                "#include", "#define", "#undef", "#ifdef", "#ifndef", "#if", "#elif", "#else",
+                "#endif", "#pragma",
+            ];
+            !DIRECTIVES.iter().any(|dir| {
+                trimmed.strip_prefix(dir).is_some_and(|rest| {
+                    rest.is_empty()
+                        || !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+        },
+    }
+}
+
+fn style_code_line(lang: &str, line: &str, palette: &GrokPalette) -> Style {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("-- ") {
+    let is_diff = matches!(lang.trim().to_ascii_lowercase().as_str(), "diff" | "patch");
+    if is_diff {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            return palette.diff_add();
+        }
+        if line.starts_with('-') && !line.starts_with("---") {
+            return palette.diff_del();
+        }
+        return palette.code_block_line();
+    }
+    if trimmed.starts_with("//") || is_hash_comment(lang, trimmed) || trimmed.starts_with("-- ") {
         palette.muted().bg(palette.code_bg)
-    } else if trimmed.starts_with('+') && !trimmed.starts_with("+++") {
-        palette.diff_add()
-    } else if trimmed.starts_with('-') && !trimmed.starts_with("---") {
-        palette.diff_del()
     } else {
         palette.code_block_line()
     }
@@ -613,6 +652,17 @@ fn parse_ordered_item(line: &str) -> Option<(usize, &str, &str)> {
 /// Parses inline Markdown markers (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`,
 /// `[text](url)`).
 fn parse_inline_spans(text: &str, base: Style, palette: &GrokPalette) -> Vec<Span<'static>> {
+    parse_inline_spans_depth(text, base, palette, 0)
+}
+
+const MAX_INLINE_NESTING_DEPTH: u8 = 4;
+
+fn parse_inline_spans_depth(
+    text: &str,
+    base: Style,
+    palette: &GrokPalette,
+    depth: u8,
+) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
@@ -638,10 +688,18 @@ fn parse_inline_spans(text: &str, base: Style, palette: &GrokPalette) -> Vec<Spa
             && end > 0
         {
             flush_plain(&mut spans, &mut plain, base);
-            spans.push(Span::styled(
-                after[..end].to_string(),
-                base.add_modifier(Modifier::BOLD),
-            ));
+            let inner = &after[..end];
+            let bold_style = base.add_modifier(Modifier::BOLD);
+            if depth < MAX_INLINE_NESTING_DEPTH {
+                spans.extend(parse_inline_spans_depth(
+                    inner,
+                    bold_style,
+                    palette,
+                    depth + 1,
+                ));
+            } else {
+                spans.push(Span::styled(inner.to_string(), bold_style));
+            }
             rest = &after[end + 2..];
             continue;
         }
@@ -652,29 +710,43 @@ fn parse_inline_spans(text: &str, base: Style, palette: &GrokPalette) -> Vec<Spa
             && end > 0
         {
             flush_plain(&mut spans, &mut plain, base);
-            spans.push(Span::styled(
-                after[..end].to_string(),
-                palette.muted().add_modifier(Modifier::CROSSED_OUT),
-            ));
+            let inner = &after[..end];
+            let strike_style = palette.muted().add_modifier(Modifier::CROSSED_OUT);
+            if depth < MAX_INLINE_NESTING_DEPTH {
+                spans.extend(parse_inline_spans_depth(
+                    inner,
+                    strike_style,
+                    palette,
+                    depth + 1,
+                ));
+            } else {
+                spans.push(Span::styled(inner.to_string(), strike_style));
+            }
             rest = &after[end + 2..];
             continue;
         }
 
-        // Markdown link: [label](url)
+        // Markdown link: [label](url) — stop at the nearest `]` so `[a] text [b](url)` does
+        // not greedily swallow `[a] text [b` as a single broken link label.
         if let Some(after_bracket) = rest.strip_prefix('[')
-            && let Some(mid) = after_bracket.find("](")
-            && let Some(close_rel) = after_bracket[mid + 2..].find(')')
+            && let Some(close_bracket) = after_bracket.find(']')
+            && let Some(after_paren) = after_bracket[close_bracket + 1..].strip_prefix('(')
+            && let Some(close_rel) = after_paren.find(')')
         {
-            let label = &after_bracket[..mid];
-            let url = &after_bracket[mid + 2..mid + 2 + close_rel];
-            if !label.is_empty() && !url.is_empty() {
+            let label = &after_bracket[..close_bracket];
+            let url = &after_paren[..close_rel];
+            if !label.is_empty()
+                && !label.contains(['[', '\n'])
+                && !url.is_empty()
+                && !url.chars().any(char::is_whitespace)
+            {
                 flush_plain(&mut spans, &mut plain, base);
                 spans.push(Span::styled(
                     label.to_string(),
                     palette.accent().add_modifier(Modifier::UNDERLINED),
                 ));
                 spans.push(Span::styled(format!(" ({url})"), palette.muted()));
-                rest = &after_bracket[mid + 2 + close_rel + 1..];
+                rest = &after_paren[close_rel + 1..];
                 continue;
             }
         }
@@ -687,10 +759,18 @@ fn parse_inline_spans(text: &str, base: Style, palette: &GrokPalette) -> Vec<Spa
             && end > 0
         {
             flush_plain(&mut spans, &mut plain, base);
-            spans.push(Span::styled(
-                after[..end].to_string(),
-                base.add_modifier(Modifier::ITALIC),
-            ));
+            let inner = &after[..end];
+            let italic_style = base.add_modifier(Modifier::ITALIC);
+            if depth < MAX_INLINE_NESTING_DEPTH {
+                spans.extend(parse_inline_spans_depth(
+                    inner,
+                    italic_style,
+                    palette,
+                    depth + 1,
+                ));
+            } else {
+                spans.push(Span::styled(inner.to_string(), italic_style));
+            }
             rest = &after[end + 1..];
             continue;
         }
@@ -786,5 +866,61 @@ fn main() {
         let lines = render_diff_lines(diff, 40, &palette, Some(3));
         assert_eq!(lines.len(), 4);
         assert!(lines[3].to_string().contains("more diff lines"));
+    }
+
+    #[test]
+    fn code_line_styling_distinguishes_comments_attributes_and_diffs() {
+        let palette = ThemeKind::GrokNight.palette();
+        let comment = palette.muted().bg(palette.code_bg);
+        let normal = palette.code_block_line();
+
+        assert_eq!(
+            style_code_line("rust", "#[derive(Debug)]", &palette),
+            normal
+        );
+        assert_eq!(style_code_line("c", "#include <stdio.h>", &palette), normal);
+        assert_eq!(style_code_line("", "#[test]", &palette), normal);
+        assert_eq!(style_code_line("", "#include <stdint.h>", &palette), normal);
+        assert_eq!(
+            style_code_line("python", "# real comment", &palette),
+            comment
+        );
+        assert_eq!(style_code_line("rust", "+1", &palette), normal);
+        assert_eq!(
+            style_code_line("diff", "+added", &palette),
+            palette.diff_add()
+        );
+        assert_eq!(
+            style_code_line("patch", "-removed", &palette),
+            palette.diff_del()
+        );
+    }
+
+    #[test]
+    fn inline_parser_handles_preceding_brackets_and_nested_code_in_bold() {
+        let palette = ThemeKind::GrokNight.palette();
+        let link_style = palette.accent().add_modifier(Modifier::UNDERLINED);
+
+        let spans = parse_inline_spans(
+            "[a] text [b](https://example.com)",
+            palette.primary(),
+            &palette,
+        );
+        assert!(spans.iter().any(|s| s.content.as_ref() == "[a] text "));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content.as_ref() == "b" && s.style == link_style)
+        );
+
+        let nested = parse_inline_spans("**bold `code`**", palette.primary(), &palette);
+        assert!(nested.iter().any(|s| {
+            s.content.as_ref() == "bold " && s.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(
+            nested
+                .iter()
+                .any(|s| s.content.as_ref() == " code " && s.style == palette.inline_code())
+        );
     }
 }

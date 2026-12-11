@@ -1,9 +1,10 @@
 //! Tool definitions and handlers for switchMode and upsertSessionPlan.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use astrcode_extension_sdk::tool::{
-    ToolDefinition, ToolOrigin, ToolResult, ToolWorkbenchViewRef, tool_metadata,
+use astrcode_extension_sdk::{
+    extension::ExtensionError,
+    tool::{ToolDefinition, ToolOrigin, ToolResult, ToolWorkbenchViewRef, tool_metadata},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -97,6 +98,30 @@ pub(crate) struct UpsertPlanArgs {
     content: String,
 }
 
+pub(crate) fn validate_switch_mode_args(
+    args: &SwitchModeArgs,
+    catalog: &ModeCatalog,
+) -> Result<(), ExtensionError> {
+    let target_id = ModeId::from_raw(&args.mode);
+    if catalog.get(&target_id).is_none() {
+        return Err(ExtensionError::invalid_input(
+            format!("unknown target mode '{}'", args.mode),
+            Some("set mode to 'code' or 'plan'".into()),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_upsert_plan_args(args: &UpsertPlanArgs) -> Result<(), ExtensionError> {
+    if args.content.trim().is_empty() {
+        return Err(ExtensionError::invalid_input(
+            "plan content cannot be empty",
+            Some("provide non-empty markdown content for the session plan".into()),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModeTransitionSource {
     SlashCommand,
@@ -123,19 +148,12 @@ fn transition_context(from: &ModeId, to: &ModeId, user_initiated: bool) -> Optio
     }
 }
 
-pub(crate) fn apply_mode_transition(
+fn apply_validated_transition(
     state: &mut store::ModeState,
-    catalog: &ModeCatalog,
+    current_id: &ModeId,
     target_id: &ModeId,
     source: ModeTransitionSource,
-) -> Result<bool, String> {
-    let current_id = ModeId::from_raw(&state.current_mode);
-    if current_id == *target_id {
-        return Ok(false);
-    }
-
-    validate_transition(catalog, &current_id, target_id)?;
-
+) {
     let exit_requires_approval = match source {
         ModeTransitionSource::SlashCommand => false,
         ModeTransitionSource::ToolCall { .. } => state.user_initiated,
@@ -149,8 +167,23 @@ pub(crate) fn apply_mode_transition(
         },
     };
 
-    let context = transition_context(&current_id, target_id, exit_requires_approval);
+    let context = transition_context(current_id, target_id, exit_requires_approval);
     state.replace_pending_transition(context);
+}
+
+pub(crate) fn apply_mode_transition(
+    state: &mut store::ModeState,
+    catalog: &ModeCatalog,
+    target_id: &ModeId,
+    source: ModeTransitionSource,
+) -> Result<bool, String> {
+    let current_id = ModeId::from_raw(&state.current_mode);
+    if current_id == *target_id {
+        return Ok(false);
+    }
+
+    validate_transition(catalog, &current_id, target_id)?;
+    apply_validated_transition(state, &current_id, target_id, source);
     Ok(true)
 }
 
@@ -158,55 +191,59 @@ pub(crate) async fn handle_switch_mode(
     args: SwitchModeArgs,
     mode_root: &Path,
     plan_dir: &Path,
-    catalog: &ModeCatalog,
+    catalog: &Arc<ModeCatalog>,
+    state_cache: &store::ModeStateCache,
 ) -> Result<ToolResult, String> {
     let target_id = ModeId::from_raw(&args.mode);
     let target_id_for_update = target_id.clone();
     let plan_dir = plan_dir.to_path_buf();
-    let catalog_for_update = catalog.clone();
+    let catalog_for_update = Arc::clone(catalog);
     let require_approval = args.require_approval;
-    let step = store::update_mode_state(mode_root, move |state| {
-        let current_id = ModeId::from_raw(&state.current_mode);
-        if current_id == target_id_for_update {
-            return Ok((
-                false,
-                SwitchModeStep::AlreadyInMode {
-                    current_mode: state.current_mode.clone(),
+    let step = state_cache
+        .update(mode_root, move |state| {
+            let current_id = ModeId::from_raw(&state.current_mode);
+            if current_id == target_id_for_update {
+                return Ok((
+                    false,
+                    SwitchModeStep::AlreadyInMode {
+                        current_mode: state.current_mode.clone(),
+                    },
+                ));
+            }
+
+            validate_transition(&catalog_for_update, &current_id, &target_id_for_update)?;
+
+            let current_spec = catalog_for_update
+                .get(&current_id)
+                .ok_or_else(|| format!("unknown current mode '{current_id}'"))?;
+
+            // Require a non-blank plan artifact before leaving plan mode.
+            if current_spec.requires_plan_artifact
+                && store::load_plan(&plan_dir)?.is_none_or(|plan| plan.trim().is_empty())
+            {
+                return Ok((
+                    false,
+                    SwitchModeStep::GateBlocked {
+                        mode_name: current_spec.name.clone(),
+                    },
+                ));
+            }
+
+            apply_validated_transition(
+                state,
+                &current_id,
+                &target_id_for_update,
+                ModeTransitionSource::ToolCall { require_approval },
+            );
+            Ok((
+                true,
+                SwitchModeStep::Switched {
+                    from: current_id,
+                    to: target_id_for_update,
                 },
-            ));
-        }
-
-        validate_transition(&catalog_for_update, &current_id, &target_id_for_update)?;
-
-        let current_spec = catalog_for_update
-            .get(&current_id)
-            .ok_or_else(|| format!("unknown current mode '{current_id}'"))?;
-
-        // Require plan artifact before leaving plan mode.
-        if current_spec.requires_plan_artifact && store::load_plan(&plan_dir)?.is_none() {
-            return Ok((
-                false,
-                SwitchModeStep::GateBlocked {
-                    mode_name: current_spec.name.clone(),
-                },
-            ));
-        }
-
-        apply_mode_transition(
-            state,
-            &catalog_for_update,
-            &target_id_for_update,
-            ModeTransitionSource::ToolCall { require_approval },
-        )?;
-        Ok((
-            true,
-            SwitchModeStep::Switched {
-                from: current_id,
-                to: target_id_for_update,
-            },
-        ))
-    })
-    .await?;
+            ))
+        })
+        .await?;
 
     match step {
         SwitchModeStep::AlreadyInMode { current_mode } => {
@@ -262,32 +299,62 @@ pub(crate) async fn handle_switch_mode(
     }
 }
 
+enum UpsertPlanStep {
+    NotInPlanMode { current_mode: String },
+    Saved { is_create: bool, path: String },
+}
+
 pub(crate) async fn handle_upsert_plan(
     args: UpsertPlanArgs,
     mode_root: &Path,
     plan_dir: &Path,
+    state_cache: &store::ModeStateCache,
 ) -> Result<ToolResult, String> {
-    let state = store::load_mode_state(mode_root).await?;
-    if state.current_mode != "plan" {
-        return Ok(ToolResult::text(
-            format!(
-                "{UPSERT_PLAN_TOOL_NAME} is only available in plan mode. Current mode: {}.",
-                state.current_mode
-            ),
-            true,
-            tool_metadata([("currentMode", json!(state.current_mode))]),
-        ));
+    if args.content.trim().is_empty() {
+        return Err("plan content cannot be empty".to_owned());
     }
 
-    let is_create = store::load_plan(plan_dir)?.is_none();
-    let path = store::save_plan(plan_dir, &args.content)?;
+    let plan_dir = plan_dir.to_path_buf();
+    let content_for_write = args.content.clone();
+    // Run mode verification and plan write under the mode-state file lock on a blocking thread
+    // so concurrent `/mode code` transitions cannot race with plan creation.
+    let step = state_cache
+        .update(mode_root, move |state| {
+            if state.current_mode != "plan" {
+                return Ok((
+                    false,
+                    UpsertPlanStep::NotInPlanMode {
+                        current_mode: state.current_mode.clone(),
+                    },
+                ));
+            }
+            let is_create =
+                store::load_plan(&plan_dir)?.is_none_or(|existing| existing.trim().is_empty());
+            let path = store::save_plan(&plan_dir, &content_for_write)?;
+            Ok((false, UpsertPlanStep::Saved { is_create, path }))
+        })
+        .await?;
+
+    let (is_create, path) = match step {
+        UpsertPlanStep::NotInPlanMode { current_mode } => {
+            return Ok(ToolResult::text(
+                format!(
+                    "{UPSERT_PLAN_TOOL_NAME} is only available in plan mode. Current mode: \
+                     {current_mode}."
+                ),
+                true,
+                tool_metadata([("currentMode", json!(current_mode))]),
+            ));
+        },
+        UpsertPlanStep::Saved { is_create, path } => (is_create, path),
+    };
 
     let operation = if is_create { "create" } else { "update" };
     Ok(ToolResult::text(
         if is_create {
-            format!("Plan artifact created at {}.", path)
+            format!("Plan artifact created at {path}.")
         } else {
-            format!("Plan artifact updated at {}.", path)
+            format!("Plan artifact updated at {path}.")
         },
         false,
         tool_metadata([
@@ -310,13 +377,15 @@ mod tests {
     async fn switch_idempotent_returns_message() {
         let dir = tempfile::tempdir().unwrap();
         let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
+        let catalog = Arc::new(builtin_catalog());
+        let cache = store::ModeStateCache::default();
 
         let result = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "code" })).unwrap(),
             &dir.path().join("mode"),
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .expect("same mode should succeed");
@@ -329,50 +398,88 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mode_root = dir.path().join("mode");
         let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
+        let catalog = Arc::new(builtin_catalog());
+        let cache = store::ModeStateCache::default();
 
-        handle_switch_mode(
+        let entered = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "plan" })).unwrap(),
             &mode_root,
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .unwrap();
+        assert!(
+            entered
+                .content
+                .contains("edit, patch, shell, shell_poll, shell_session, write")
+        );
 
         let result = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "code" })).unwrap(),
             &mode_root,
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .expect("should return result");
         assert!(result.is_error);
         assert!(result.content.contains("no plan artifact found"));
+
+        // Whitespace-only plan on disk must not satisfy the exit gate either.
+        store::save_plan(&plan_dir, "   \n\t  ").unwrap();
+        let blank_exit = handle_switch_mode(
+            serde_json::from_value(json!({ "mode": "code" })).unwrap(),
+            &mode_root,
+            &plan_dir,
+            &catalog,
+            &cache,
+        )
+        .await
+        .expect("should return result");
+        assert!(blank_exit.is_error);
+        assert!(blank_exit.content.contains("no plan artifact found"));
     }
 
     #[tokio::test]
-    async fn upsert_plan_creates_artifact_in_plan_mode() {
+    async fn upsert_plan_creates_artifact_in_plan_mode_and_rejects_blank_plans() {
         let dir = tempfile::tempdir().unwrap();
         let mode_root = dir.path().join("mode");
         let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
+        let catalog = Arc::new(builtin_catalog());
+        let cache = store::ModeStateCache::default();
 
         handle_switch_mode(
             serde_json::from_value(json!({ "mode": "plan" })).unwrap(),
             &mode_root,
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .unwrap();
+
+        for blank in ["", "   \n\t  "] {
+            let err = handle_upsert_plan(
+                serde_json::from_value(json!({ "content": blank })).unwrap(),
+                &mode_root,
+                &plan_dir,
+                &cache,
+            )
+            .await
+            .expect_err("blank plan must be rejected");
+            assert!(err.contains("cannot be empty"));
+        }
+        assert!(store::load_plan(&plan_dir).unwrap().is_none());
 
         let plan = "# Plan: test plan\n\n## Goal\n\nDo something.\n";
         let result = handle_upsert_plan(
             serde_json::from_value(json!({ "content": plan })).unwrap(),
             &mode_root,
             &plan_dir,
+            &cache,
         )
         .await
         .expect("upsert should succeed");
@@ -395,11 +502,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mode_root = dir.path().join("mode");
         let plan_dir = dir.path().join("plan");
+        let cache = store::ModeStateCache::default();
 
         let result = handle_upsert_plan(
             serde_json::from_value(json!({ "content": "## Goal\nTest" })).unwrap(),
             &mode_root,
             &plan_dir,
+            &cache,
         )
         .await
         .expect("should return result");
@@ -414,13 +523,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mode_root = dir.path().join("mode");
         let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
+        let catalog = Arc::new(builtin_catalog());
+        let cache = store::ModeStateCache::default();
 
         handle_switch_mode(
             serde_json::from_value(json!({ "mode": "plan" })).unwrap(),
             &mode_root,
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .unwrap();
@@ -430,6 +541,7 @@ mod tests {
             serde_json::from_value(json!({ "content": plan })).unwrap(),
             &mode_root,
             &plan_dir,
+            &cache,
         )
         .await
         .unwrap();
@@ -439,6 +551,7 @@ mod tests {
             &mode_root,
             &plan_dir,
             &catalog,
+            &cache,
         )
         .await
         .unwrap();

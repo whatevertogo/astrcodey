@@ -355,12 +355,16 @@ async fn run_host_llm_chat(
         .map_err(llm_error_payload)?;
 
     let mut text = String::new();
+    let mut completed = false;
     while let Some(event) = rx.recv().await {
         match event {
             LlmEvent::ContentDelta { delta } => {
                 text.push_str(&delta);
             },
-            LlmEvent::Done { .. } => break,
+            LlmEvent::Done { .. } => {
+                completed = true;
+                break;
+            },
             LlmEvent::Error { message } => {
                 let mut payload = ErrorPayload::new(WireErrorCode::LlmStreamError, message);
                 payload.details = Some(Box::new(serde_json::json!({ "kind": "stream_error" })));
@@ -369,6 +373,12 @@ async fn run_host_llm_chat(
             LlmEvent::Failed { error } => return Err(llm_error_payload(*error)),
             _ => {},
         }
+    }
+    if !completed {
+        return Err(ErrorPayload::new(
+            WireErrorCode::StreamClosed,
+            "model provider closed before a terminal event",
+        ));
     }
     Ok(HostLlmChatOutput {
         content: text,

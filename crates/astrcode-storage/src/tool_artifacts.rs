@@ -86,6 +86,22 @@ pub(crate) fn write_tool_result_file(
     let content_bytes = input.content.as_bytes();
     let compressed = content_bytes.len() >= TOOL_RESULT_COMPRESS_THRESHOLD_BYTES;
 
+    let initial_file_name =
+        tool_result_artifact_id_for_format(&input.tool_name, &input.call_id, 0, compressed);
+    let initial_path = dir.join(&initial_file_name);
+    match existing_artifact_matches(&initial_path, content_bytes, compressed) {
+        Ok(true) => {
+            sync_existing_artifact(&initial_path, dir)?;
+            return Ok(ToolResultArtifactRef {
+                bytes: content_bytes.len(),
+                artifact_id: initial_file_name,
+            });
+        },
+        Ok(false) => {},
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+
     let mut temporary = NamedTempFile::new_in(dir)?;
     if compressed {
         let mut encoder =
@@ -116,16 +132,17 @@ pub(crate) fn write_tool_result_file(
             },
             Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
                 temporary = error.file;
-                if existing_artifact_matches(&path, content_bytes, compressed)? {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&path)?
-                        .sync_all()?;
-                    sync_artifact_directories(dir)?;
-                    return Ok(ToolResultArtifactRef {
-                        bytes: content_bytes.len(),
-                        artifact_id: file_name,
-                    });
+                match existing_artifact_matches(&path, content_bytes, compressed) {
+                    Ok(true) => {
+                        sync_existing_artifact(&path, dir)?;
+                        return Ok(ToolResultArtifactRef {
+                            bytes: content_bytes.len(),
+                            artifact_id: file_name,
+                        });
+                    },
+                    Ok(false) => {},
+                    Err(error) if error.kind() == ErrorKind::NotFound => {},
+                    Err(error) => return Err(error),
                 }
             },
             Err(error) => return Err(error.error),
@@ -137,25 +154,45 @@ pub(crate) fn write_tool_result_file(
     ))
 }
 
+fn sync_existing_artifact(path: &Path, dir: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    sync_artifact_directories(dir)
+}
+
 fn existing_artifact_matches(
     path: &Path,
     expected: &[u8],
     compressed: bool,
 ) -> std::io::Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("artifact path '{}' is not a regular file", path.display()),
+        ));
+    }
     if !compressed {
-        if fs::metadata(path)?.len() != expected.len() as u64 {
+        if metadata.len() != expected.len() as u64 {
             return Ok(false);
         }
         let mut file = File::open(path)?;
         return stream_bytes_equal(&mut file, expected);
     }
-    let mut reader = match open_zstd_reader(path, expected.len() as u64) {
-        Ok(reader) => reader,
-        Err(_) => return Ok(false),
-    };
+    let mut reader = open_zstd_reader(path, expected.len() as u64)?;
     match stream_bytes_equal(&mut reader, expected) {
         Ok(matches) => Ok(matches),
-        Err(error) if error.kind() == ErrorKind::InvalidData => Ok(false),
+        Err(error)
+            if error.raw_os_error().is_none()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::Other
+                ) =>
+        {
+            Ok(false)
+        },
         Err(error) => Err(error),
     }
 }
@@ -712,5 +749,42 @@ mod tests {
 
         assert_eq!(read_zstd_pledged_size(&trunc_path).unwrap(), None);
         assert!(read_tool_result_file(&trunc_path, &trunc_id, 0, 64).is_err());
+    }
+
+    #[test]
+    fn existing_artifact_matches_propagates_io_errors_and_handles_corrupt_zstd_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = "large payload line 0123456789\n".repeat(1024);
+        let input = ToolResultArtifactInput {
+            call_id: "call-io-err".into(),
+            tool_name: "shell".into(),
+            content: payload.clone(),
+        };
+        let suffix0 = tool_result_artifact_id_for_format(&input.tool_name, &input.call_id, 0, true);
+        let suffix0_path = dir.path().join(&suffix0);
+
+        // Missing file surfaces NotFound rather than Ok(false).
+        assert_eq!(
+            existing_artifact_matches(&suffix0_path, payload.as_bytes(), true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+
+        // A directory colliding with suffix-0 must fail immediately instead of spinning 1,000
+        // retries.
+        fs::create_dir(&suffix0_path).unwrap();
+        assert!(existing_artifact_matches(&suffix0_path, payload.as_bytes(), true).is_err());
+        assert!(write_tool_result_file(dir.path(), &input).is_err());
+        let suffix1 = tool_result_artifact_id_for_format(&input.tool_name, &input.call_id, 1, true);
+        assert!(!dir.path().join(&suffix1).exists());
+        fs::remove_dir(&suffix0_path).unwrap();
+
+        // Corrupt zstd bytes at suffix-0 are treated as content mismatch (Ok(false)), advancing to
+        // -1.
+        fs::write(&suffix0_path, b"not-valid-zstd-frame").unwrap();
+        assert!(!existing_artifact_matches(&suffix0_path, payload.as_bytes(), true).unwrap());
+        let written = write_tool_result_file(dir.path(), &input).unwrap();
+        assert_eq!(written.artifact_id, suffix1);
     }
 }

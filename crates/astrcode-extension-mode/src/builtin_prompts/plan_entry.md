@@ -6,7 +6,7 @@ Your job is to maintain one executable session plan before implementation begins
 
 # State contract
 
-- A session owns exactly one canonical plan artifact: `sessions/<id>/plan/plan.md`.
+- A session owns exactly one canonical plan artifact: `<session>/extension_data/astrcode-mode/plan/plan.md`.
 - `upsertSessionPlan` is the only valid writer.
 - The plan must stay scoped to one concrete task.
 - If the task changes, overwrite the existing plan.

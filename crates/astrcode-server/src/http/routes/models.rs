@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use astrcode_core::config::LlmSettings;
+use astrcode_core::{config::LlmSettings, llm::LlmEvent};
 use astrcode_protocol::http::{
     AvailableModelDto, CurrentModelResponseDto, ModelListResponseDto, ModelTestRequest,
     ModelTestResponseDto,
@@ -11,10 +11,11 @@ use axum::{
     Json,
     body::Bytes,
     extract::State,
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 
-use super::super::HttpState;
+use super::super::{HttpState, auth::require_json_content_type, bad_request_response};
 
 pub(in crate::http) async fn get_current_model(State(state): State<HttpState>) -> Response {
     let (raw, eff) = state.app.runtime().config_manager().config_snapshot().await;
@@ -52,7 +53,23 @@ async fn run_model_test(
         .await
     {
         Ok(mut rx) => {
-            while rx.recv().await.is_some() {}
+            while let Some(event) = rx.recv().await {
+                match event {
+                    LlmEvent::Failed { error } => {
+                        return ModelTestResponseDto {
+                            success: false,
+                            message: error.to_string(),
+                        };
+                    },
+                    LlmEvent::Error { message } => {
+                        return ModelTestResponseDto {
+                            success: false,
+                            message,
+                        };
+                    },
+                    _ => {},
+                }
+            }
             ModelTestResponseDto {
                 success: true,
                 message: format!("ok ({}ms)", start.elapsed().as_millis()),
@@ -65,7 +82,15 @@ async fn run_model_test(
     }
 }
 
-pub(in crate::http) async fn test_model(State(state): State<HttpState>, body: Bytes) -> Response {
+pub(in crate::http) async fn test_model(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(rejection) = require_json_content_type(&headers) {
+        return rejection;
+    }
+
     let trimmed = body.as_ref();
     if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
         return Json(
@@ -77,11 +102,10 @@ pub(in crate::http) async fn test_model(State(state): State<HttpState>, body: By
     let request: ModelTestRequest = match serde_json::from_slice(trimmed) {
         Ok(req) => req,
         Err(error) => {
-            return Json(ModelTestResponseDto {
-                success: false,
-                message: format!("invalid model test request: {error}"),
-            })
-            .into_response();
+            return bad_request_response(
+                "invalid_model_test_request",
+                format!("invalid model test request: {error}"),
+            );
         },
     };
 
@@ -112,8 +136,14 @@ pub(in crate::http) async fn test_model(State(state): State<HttpState>, body: By
                 .into_response(),
             }
         },
-        _ => Json(run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await)
-            .into_response(),
+        (None, None) => {
+            Json(run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await)
+                .into_response()
+        },
+        (Some(_), None) | (None, Some(_)) => bad_request_response(
+            "incomplete_model_test_target",
+            "profileName and modelId must either both be provided or both be omitted",
+        ),
     }
 }
 
@@ -125,4 +155,70 @@ fn current_model_response(profile_name: String, model: &LlmSettings) -> Response
         wire_format: model.wire_format.into(),
     })
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_core::llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, ModelLimits};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    struct ScriptedTestProvider {
+        events: Vec<LlmEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedTestProvider {
+        async fn generate_request(
+            &self,
+            _request: LlmRequest,
+        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            for event in &self.events {
+                let _ = tx.send(event.clone());
+            }
+            Ok(rx)
+        }
+
+        fn model_limits(&self) -> ModelLimits {
+            ModelLimits {
+                max_input_tokens: 8192,
+                max_output_tokens: 1024,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_model_test_reports_streamed_failed_and_error_events_as_failure() {
+        let failed_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedTestProvider {
+            events: vec![LlmEvent::Failed {
+                error: Box::new(LlmError::InvalidApiKey {
+                    status: 401,
+                    message: "bad key".into(),
+                }),
+            }],
+        });
+        let failed = run_model_test(&failed_provider).await;
+        assert!(!failed.success);
+        assert!(failed.message.contains("bad key"), "{}", failed.message);
+
+        let error_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedTestProvider {
+            events: vec![LlmEvent::Error {
+                message: "upstream stream aborted".into(),
+            }],
+        });
+        let errored = run_model_test(&error_provider).await;
+        assert!(!errored.success);
+        assert_eq!(errored.message, "upstream stream aborted");
+
+        let ok_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedTestProvider {
+            events: vec![LlmEvent::Done {
+                finish_reason: "stop".into(),
+            }],
+        });
+        let ok = run_model_test(&ok_provider).await;
+        assert!(ok.success);
+        assert!(ok.message.starts_with("ok ("));
+    }
 }

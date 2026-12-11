@@ -1,6 +1,6 @@
 //! ACP v1 prompt execution, event forwarding, input mapping, and tool approval bridge.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use agent_client_protocol::{
     Client, Error,
@@ -119,8 +119,6 @@ async fn handle_prompt(
         } => (turn_id, completion),
     };
 
-    let mut accepted_sessions = HashSet::new();
-    accepted_sessions.insert(session_id.clone());
     let mut forwarder = PromptForwarder::new(
         &session_id,
         server_app,
@@ -132,12 +130,12 @@ async fn handle_prompt(
     );
 
     let completion = wait_for_turn_completion(&mut event_rx, &mut completion_rx, |event| {
-        if event_belongs_to_prompt(&event, &accepted_sessions, &turn_id) {
+        if event_belongs_to_prompt(&event, &session_id, &turn_id) {
             forwarder.forward_event(&event);
         }
     })
     .await;
-    forwarder.flush_turn_events(&mut event_rx, &accepted_sessions, &turn_id);
+    forwarder.flush_turn_events(&mut event_rx, &session_id, &turn_id);
 
     match completion {
         Ok(TurnCompletion::Completed { finish_reason }) => {
@@ -145,7 +143,7 @@ async fn handle_prompt(
         },
         Ok(TurnCompletion::Failed { error }) => {
             tracing::warn!(error, "ACP prompt turn failed");
-            Ok(StopReason::Cancelled)
+            Err(Error::internal_error().data(error))
         },
         Ok(TurnCompletion::Dropped) => Ok(StopReason::Cancelled),
         // `TurnScheduler::abort` settles the active turn out-of-band, so the
@@ -225,11 +223,11 @@ impl<'a> PromptForwarder<'a> {
     fn flush_turn_events(
         &mut self,
         event_rx: &mut broadcast::Receiver<Arc<Event>>,
-        accepted_sessions: &HashSet<SessionId>,
+        session_id: &SessionId,
         turn_id: &TurnId,
     ) {
         while let Ok(event) = event_rx.try_recv() {
-            if event_belongs_to_prompt(&event, accepted_sessions, turn_id) {
+            if event_belongs_to_prompt(&event, session_id, turn_id) {
                 self.forward_event(&event);
             }
         }
@@ -388,12 +386,8 @@ fn permission_response_to_decision(response: &RequestPermissionResponse) -> Appr
     }
 }
 
-fn event_belongs_to_prompt(
-    event: &Event,
-    accepted_sessions: &HashSet<SessionId>,
-    turn_id: &TurnId,
-) -> bool {
-    if !accepted_sessions.contains(&event.session_id) {
+fn event_belongs_to_prompt(event: &Event, session_id: &SessionId, turn_id: &TurnId) -> bool {
+    if event.session_id != *session_id {
         return false;
     }
 
@@ -676,42 +670,42 @@ mod tests {
             },
         );
 
-        let mut accepted = HashSet::new();
-        accepted.insert(session_id);
-        assert!(!event_belongs_to_prompt(&event, &accepted, &turn_id));
+        assert!(!event_belongs_to_prompt(&event, &session_id, &turn_id));
     }
 
     #[test]
-    fn event_filter_accepts_an_explicitly_registered_child_session() {
+    fn event_filter_accepts_matching_session_and_rejects_child_session() {
         let parent_session = SessionId::from("parent-1");
         let child_session = SessionId::from("child-1");
         let turn_id = TurnId::from("turn-1");
 
-        let mut accepted = HashSet::new();
-        accepted.insert(parent_session.clone());
-
         let parent_event = live_event(
-            parent_session,
+            parent_session.clone(),
             Some(turn_id.clone()),
             LiveEventPayload::AssistantMessageDelta {
                 message_id: "msg-1".into(),
                 delta: astrcode_core::event::AssistantDelta::Text("hello".into()),
             },
         );
-        assert!(event_belongs_to_prompt(&parent_event, &accepted, &turn_id));
+        assert!(event_belongs_to_prompt(
+            &parent_event,
+            &parent_session,
+            &turn_id
+        ));
 
         let child_event = live_event(
-            child_session.clone(),
+            child_session,
             Some(turn_id.clone()),
             LiveEventPayload::AssistantMessageDelta {
                 message_id: "msg-2".into(),
                 delta: astrcode_core::event::AssistantDelta::Text("world".into()),
             },
         );
-        assert!(!event_belongs_to_prompt(&child_event, &accepted, &turn_id));
-
-        accepted.insert(child_session);
-        assert!(event_belongs_to_prompt(&child_event, &accepted, &turn_id));
+        assert!(!event_belongs_to_prompt(
+            &child_event,
+            &parent_session,
+            &turn_id
+        ));
     }
 
     #[test]
@@ -720,11 +714,8 @@ mod tests {
         let unrelated_session = SessionId::from("session-2");
         let turn_id = TurnId::from("turn-1");
 
-        let mut accepted = HashSet::new();
-        accepted.insert(session_id);
-
         let event = durable_event(unrelated_session, None, DurableEventPayload::TurnStarted);
-        assert!(!event_belongs_to_prompt(&event, &accepted, &turn_id));
+        assert!(!event_belongs_to_prompt(&event, &session_id, &turn_id));
     }
 
     #[tokio::test]

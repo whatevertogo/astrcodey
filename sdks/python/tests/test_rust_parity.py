@@ -15,11 +15,25 @@ from pathlib import Path
 import s5r
 from s5r.errors import WireErrorCode
 from s5r.host import HostOperation
-from s5r.manifest import _BLOCKING_ALLOWED, ALL_CAPABILITIES, FIXED_HOOK_MODES
-
-RUST_SDK = (
-    Path(__file__).resolve().parents[3] / "crates" / "astrcode-extension-sdk" / "src"
+from s5r.manifest import (
+    _BLOCKING_ALLOWED,
+    ALL_CAPABILITIES,
+    ALL_LIFECYCLE_EVENTS,
+    FIXED_HOOK_MODES,
+    LifecycleEvent,
 )
+from s5r import protocol as protocol_module
+from s5r.results import HandlerEffect, HostResource
+from s5r.worker import _SUPPORTED_FEATURES
+
+REPO_CRATES = Path(__file__).resolve().parents[3] / "crates"
+RUST_CORE = REPO_CRATES / "astrcode-core" / "src"
+RUST_SDK = REPO_CRATES / "astrcode-extension-sdk" / "src"
+RUST_S5R_RUNTIME = REPO_CRATES / "astrcode-s5r-runtime" / "src"
+
+# Features defined in Rust `astrcode-s5r-runtime` that the Python worker does
+# not yet implement handlers for (`s5r.config.view` / `s5r.config.update`).
+_PYTHON_UNIMPLEMENTED_FEATURES = {"FEATURE_CONFIG_API_V1": "config_api_v1"}
 
 
 def _block(text: str, anchor: str) -> str:
@@ -76,6 +90,57 @@ def _rust_blocking_allowed(text: str) -> set[str]:
     return {_snake(event) for event in events}
 
 
+def _strip_rust_comments(text: str) -> str:
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _rust_unit_enum_variants(path: Path, anchor: str) -> set[str]:
+    body = _strip_rust_comments(_block(path.read_text(encoding="utf-8"), anchor))
+    return {_snake(name) for name in re.findall(r"\b([A-Z][A-Za-z0-9]*)\s*,", body)}
+
+
+def _rust_model_stream_events(path: Path) -> dict[str, frozenset[str]]:
+    body = _strip_rust_comments(
+        _block(path.read_text(encoding="utf-8"), "pub enum ModelStreamEvent")
+    )
+    events: dict[str, frozenset[str]] = {}
+    index = 0
+    while index < len(body):
+        match = re.search(r"\b([A-Z][A-Za-z0-9]*)\b", body[index:])
+        if match is None:
+            break
+        variant_name = _snake(match.group(1))
+        cursor = index + match.end()
+        while cursor < len(body) and body[cursor].isspace():
+            cursor += 1
+        if cursor < len(body) and body[cursor] == "{":
+            depth = 0
+            start = cursor + 1
+            while cursor < len(body):
+                if body[cursor] == "{":
+                    depth += 1
+                elif body[cursor] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                cursor += 1
+            fields_block = body[start:cursor]
+            field_names = frozenset(re.findall(r"\b([a-z_][a-z0-9_]*)\s*:", fields_block))
+            events[variant_name] = frozenset({"type"}) | field_names
+            index = cursor + 1
+        else:
+            events[variant_name] = frozenset({"type"})
+            index = cursor + 1
+    return events
+
+
+def _rust_protocol_features(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    return dict(
+        re.findall(r'const\s+(FEATURE_[A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;', text)
+    )
+
+
 class RustParityTest(unittest.TestCase):
     def test_wire_error_codes_match(self) -> None:
         rust = _rust_macro_wires(RUST_SDK / "wire" / "error.rs", "wire_error_codes! {")
@@ -86,6 +151,49 @@ class RustParityTest(unittest.TestCase):
             RUST_SDK / "wire" / "capability.rs", "extension_capabilities! {"
         )
         self.assertEqual(set(ALL_CAPABILITIES), rust)
+
+    def test_lifecycle_events_match(self) -> None:
+        rust = _rust_unit_enum_variants(
+            RUST_CORE / "hooks.rs", "pub enum LifecycleEvent"
+        )
+        self.assertEqual(_class_strings(LifecycleEvent), rust)
+        self.assertEqual(set(ALL_LIFECYCLE_EVENTS), rust)
+
+    def test_handler_effects_match(self) -> None:
+        rust = _rust_unit_enum_variants(
+            RUST_S5R_RUNTIME / "wire" / "effects.rs", "pub enum HandlerEffect"
+        )
+        self.assertEqual(_class_strings(HandlerEffect), rust)
+
+    def test_host_resources_match(self) -> None:
+        rust = _rust_unit_enum_variants(
+            RUST_CORE / "tool" / "access.rs", "pub enum HostResource"
+        )
+        self.assertEqual(_class_strings(HostResource), rust)
+
+    def test_model_stream_events_match(self) -> None:
+        rust = _rust_model_stream_events(RUST_SDK / "wire" / "protocol.rs")
+        self.assertEqual(protocol_module._STREAM_EVENT_FIELDS, rust)
+
+    def test_protocol_features_match(self) -> None:
+        rust = _rust_protocol_features(RUST_S5R_RUNTIME / "wire" / "protocol.rs")
+        self.assertTrue(
+            _PYTHON_UNIMPLEMENTED_FEATURES.items() <= rust.items(),
+            "unimplemented feature exclusion drifted from Rust",
+        )
+        expected = {
+            name: value
+            for name, value in rust.items()
+            if name not in _PYTHON_UNIMPLEMENTED_FEATURES
+        }
+        python_features = {
+            name: value
+            for name, value in vars(protocol_module).items()
+            if name.startswith("FEATURE_")
+        }
+        self.assertEqual(python_features, expected)
+        self.assertEqual(set(_SUPPORTED_FEATURES), set(expected.values()))
+        self.assertTrue(set(expected).issubset(set(s5r.__all__)))
 
     def test_host_operation_wire_names_match(self) -> None:
         body = _block(

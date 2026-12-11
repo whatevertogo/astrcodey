@@ -13,6 +13,16 @@ import {
   resolveWorkbenchIcon,
 } from '../Workbench/resolveWorkbenchIcon'
 
+type PaletteAction =
+  | { kind: 'new-conversation' }
+  | { kind: 'toggle-dock' }
+  | { kind: 'plugins' }
+  | { kind: 'extension'; extensionId: string; viewId: string }
+  | { kind: 'settings' }
+  | { kind: 'session'; sessionId: string }
+  | { kind: 'file'; sessionId: string; path: string }
+  | { kind: 'command'; commandName: string }
+
 interface PaletteItem {
   id: string
   group: 'action' | 'session' | 'file' | 'command'
@@ -21,7 +31,7 @@ interface PaletteItem {
   meta?: string
   filePath?: string
   icon: IconName
-  onSelect: () => void
+  action: PaletteAction
 }
 
 interface CommandPaletteProps {
@@ -61,6 +71,7 @@ export default function CommandPalette({
   >([])
   const [searching, setSearching] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
   const searchSeqRef = useRef(0)
 
   const [prevOpen, setPrevOpen] = useState(isOpen)
@@ -77,7 +88,8 @@ export default function CommandPalette({
 
   useEffect(() => {
     if (!isOpen) return
-    requestAnimationFrame(() => inputRef.current?.focus())
+    const rafId = requestAnimationFrame(() => inputRef.current?.focus())
+    return () => cancelAnimationFrame(rafId)
   }, [isOpen])
 
   useEffect(() => {
@@ -108,7 +120,10 @@ export default function CommandPalette({
           if (searchSeqRef.current === seq) setSearching(false)
         })
     }, 160)
-    return () => window.clearTimeout(timer)
+    return () => {
+      window.clearTimeout(timer)
+      searchSeqRef.current += 1
+    }
   }, [activeSessionId, isOpen, query])
 
   const items = useMemo<PaletteItem[]>(() => {
@@ -122,10 +137,7 @@ export default function CommandPalette({
         title: '新建对话',
         subtitle: '在当前项目创建新会话',
         icon: 'plus',
-        onSelect: () => {
-          close()
-          onNewConversation()
-        },
+        action: { kind: 'new-conversation' },
       },
       {
         id: 'action:toggle-dock',
@@ -133,10 +145,7 @@ export default function CommandPalette({
         title: '切换右侧工作区面板',
         subtitle: 'Ctrl+\\',
         icon: 'panel-right',
-        onSelect: () => {
-          close()
-          onToggleDock()
-        },
+        action: { kind: 'toggle-dock' },
       },
       {
         id: 'action:plugins',
@@ -144,10 +153,7 @@ export default function CommandPalette({
         title: '插件管理',
         subtitle: '管理内置与扩展插件',
         icon: 'plug',
-        onSelect: () => {
-          close()
-          onOpenPlugins()
-        },
+        action: { kind: 'plugins' },
       },
       ...collectActiveWorkbenchViews(extensions, 'primary_nav').map(
         ({ extension: ext, view }): PaletteItem => ({
@@ -156,9 +162,10 @@ export default function CommandPalette({
           title: view.title,
           subtitle: ext.extensionId,
           icon: resolveWorkbenchIcon(view.icon),
-          onSelect: () => {
-            close()
-            onOpenExtensionView(ext.extensionId, view.id)
+          action: {
+            kind: 'extension',
+            extensionId: ext.extensionId,
+            viewId: view.id,
           },
         })
       ),
@@ -168,10 +175,7 @@ export default function CommandPalette({
         title: '系统设置',
         subtitle: '模型、Provider 与运行配置',
         icon: 'settings',
-        onSelect: () => {
-          close()
-          onOpenSettings()
-        },
+        action: { kind: 'settings' },
       },
     ]
 
@@ -209,10 +213,7 @@ export default function CommandPalette({
         subtitle: projectNameFromDir(session.workingDir),
         meta: formatRelativeTime(session.updatedAt),
         icon: 'chat',
-        onSelect: () => {
-          close()
-          onSelectSession(session.sessionId)
-        },
+        action: { kind: 'session', sessionId: session.sessionId },
       })
     }
 
@@ -225,10 +226,7 @@ export default function CommandPalette({
           subtitle: file.path,
           filePath: file.path,
           icon: 'file-text',
-          onSelect: () => {
-            close()
-            void openFile(activeSessionId, file.path)
-          },
+          action: { kind: 'file', sessionId: activeSessionId, path: file.path },
         })
       }
     }
@@ -249,10 +247,7 @@ export default function CommandPalette({
           title: `/${cmd.name}`,
           subtitle: cmd.description,
           icon: 'code',
-          onSelect: () => {
-            close()
-            onRunCommand(cmd.name)
-          },
+          action: { kind: 'command', commandName: cmd.name },
         })
       }
     }
@@ -260,16 +255,7 @@ export default function CommandPalette({
     return list
   }, [
     activeSessionId,
-    close,
     extensions,
-    onNewConversation,
-    onOpenExtensionView,
-    onOpenPlugins,
-    onOpenSettings,
-    onRunCommand,
-    onSelectSession,
-    onToggleDock,
-    openFile,
     query,
     remoteSessions,
     sessions,
@@ -277,8 +263,59 @@ export default function CommandPalette({
     workspaceFiles,
   ])
 
+  const selectItem = useCallback(
+    (item: PaletteItem) => {
+      close()
+      switch (item.action.kind) {
+        case 'new-conversation':
+          onNewConversation()
+          break
+        case 'toggle-dock':
+          onToggleDock()
+          break
+        case 'plugins':
+          onOpenPlugins()
+          break
+        case 'extension':
+          onOpenExtensionView(item.action.extensionId, item.action.viewId)
+          break
+        case 'settings':
+          onOpenSettings()
+          break
+        case 'session':
+          onSelectSession(item.action.sessionId)
+          break
+        case 'file':
+          void openFile(item.action.sessionId, item.action.path)
+          break
+        case 'command':
+          onRunCommand(item.action.commandName)
+          break
+      }
+    },
+    [
+      close,
+      onNewConversation,
+      onOpenExtensionView,
+      onOpenPlugins,
+      onOpenSettings,
+      onRunCommand,
+      onSelectSession,
+      onToggleDock,
+      openFile,
+    ]
+  )
+
   const clampedIndex =
     items.length === 0 ? 0 : Math.min(selectedIndex, items.length - 1)
+
+  useEffect(() => {
+    if (!isOpen) return
+    const activeEl = listRef.current?.querySelector<HTMLElement>(
+      '[data-palette-active="true"]'
+    )
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [clampedIndex, isOpen])
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent) => {
@@ -301,13 +338,13 @@ export default function CommandPalette({
         )
         return
       }
-      if (event.key === 'Enter') {
+      if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
         event.preventDefault()
         const target = items[clampedIndex]
-        target?.onSelect()
+        if (target) selectItem(target)
       }
     },
-    [clampedIndex, close, items]
+    [clampedIndex, close, items, selectItem]
   )
 
   if (!isOpen) return null
@@ -355,7 +392,10 @@ export default function CommandPalette({
           )}
         </div>
 
-        <div className="max-h-[min(56vh,420px)] overflow-y-auto p-1.5">
+        <div
+          ref={listRef}
+          className="max-h-[min(56vh,420px)] overflow-y-auto p-1.5"
+        >
           {items.length === 0 ? (
             <div className="px-3 py-8 text-center text-[13px] text-text-muted">
               未找到匹配结果
@@ -367,6 +407,7 @@ export default function CommandPalette({
                 <button
                   key={item.id}
                   type="button"
+                  data-palette-active={active ? 'true' : undefined}
                   className={cn(
                     'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors',
                     active
@@ -374,7 +415,7 @@ export default function CommandPalette({
                       : 'text-text-secondary hover:bg-surface-muted/60 hover:text-text-primary'
                   )}
                   onMouseEnter={() => setSelectedIndex(index)}
-                  onClick={item.onSelect}
+                  onClick={() => selectItem(item)}
                 >
                   {item.filePath ? (
                     <FileTypeBadge path={item.filePath} />

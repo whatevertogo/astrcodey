@@ -58,30 +58,13 @@ struct StreamingState {
     reasoning: String,
 }
 
-#[derive(Clone)]
-enum SessionRoute {
-    Conversation(SessionId),
-    AgentChild(SessionId),
-}
-
-impl SessionRoute {
-    fn root_session_id(&self) -> &SessionId {
-        match self {
-            Self::Conversation(session_id) | Self::AgentChild(session_id) => session_id,
-        }
-    }
-
-    fn forwards_to_root(&self, payload: &EventPayload) -> bool {
-        match self {
-            Self::Conversation(_) => true,
-            Self::AgentChild(_) => agent_session_progress(payload).is_some(),
-        }
-    }
-}
-
 pub struct RuntimeEventBus {
+    /// Lock order invariant: when acquiring both, always lock `conversation_events`
+    /// before `session_routes`.
     conversation_events: Mutex<HashMap<SessionId, broadcast::Sender<Arc<Event>>>>,
-    session_routes: Mutex<HashMap<SessionId, SessionRoute>>,
+    /// Maps non-root child sessions to their root conversation session; root sessions
+    /// are intentionally absent so idle root sessions never retain map entries.
+    session_routes: Mutex<HashMap<SessionId, SessionId>>,
     streaming: Mutex<HashMap<SessionId, Arc<Mutex<StreamingState>>>>,
     downstream_observers: ArcSwap<Vec<Arc<dyn SessionEventObserver>>>,
     all_notifications: broadcast::Sender<Arc<RuntimeNotification>>,
@@ -128,6 +111,7 @@ impl RuntimeEventBus {
         session_id: &SessionId,
     ) -> broadcast::Receiver<Arc<Event>> {
         let mut fanouts = self.conversation_events.lock();
+        self.prune_dead_fanouts_locked(&mut fanouts, Some(session_id));
         fanouts
             .entry(session_id.clone())
             .or_insert_with(|| broadcast::channel(Self::EVENT_CHANNEL_CAPACITY).0)
@@ -144,14 +128,14 @@ impl RuntimeEventBus {
         }
 
         let mut routes = self.session_routes.lock();
-        routes
-            .entry(conversation_session_id.clone())
-            .or_insert_with(|| SessionRoute::Conversation(conversation_session_id.clone()));
+        let root_id = routes
+            .get(conversation_session_id)
+            .cloned()
+            .unwrap_or_else(|| conversation_session_id.clone());
         for child_id in child_sessions {
-            routes.insert(
-                child_id.clone(),
-                SessionRoute::AgentChild(conversation_session_id.clone()),
-            );
+            if child_id != &root_id {
+                routes.insert(child_id.clone(), root_id.clone());
+            }
         }
     }
 
@@ -252,10 +236,32 @@ impl RuntimeEventBus {
 
     fn forget_session_routes(&self, session_id: &SessionId) {
         self.streaming.lock().remove(session_id);
-        self.conversation_events.lock().remove(session_id);
-        self.session_routes.lock().retain(|session, route| {
-            session != session_id && route.root_session_id() != session_id
+        let mut fanouts = self.conversation_events.lock();
+        fanouts.remove(session_id);
+        self.session_routes
+            .lock()
+            .retain(|child, root| child != session_id && root != session_id);
+    }
+
+    fn prune_dead_fanouts_locked(
+        &self,
+        fanouts: &mut HashMap<SessionId, broadcast::Sender<Arc<Event>>>,
+        keep: Option<&SessionId>,
+    ) {
+        let mut pruned_roots = Vec::new();
+        fanouts.retain(|session_id, sender| {
+            if Some(session_id) != keep && sender.receiver_count() == 0 {
+                pruned_roots.push(session_id.clone());
+                false
+            } else {
+                true
+            }
         });
+        if !pruned_roots.is_empty() {
+            self.session_routes.lock().retain(|child, root| {
+                !pruned_roots.contains(child) && !pruned_roots.contains(root)
+            });
+        }
     }
 
     pub fn streaming_snapshot(&self, session_id: &SessionId) -> Option<StreamingSnapshot> {
@@ -276,16 +282,46 @@ impl RuntimeEventBus {
             .then_some(snapshot)
     }
 
+    #[cfg(test)]
     fn existing_conversation_fanout(
         &self,
         session_id: &SessionId,
     ) -> Option<broadcast::Sender<Arc<Event>>> {
-        self.conversation_events.lock().get(session_id).cloned()
+        self.conversation_events
+            .lock()
+            .get(session_id)
+            .filter(|sender| sender.receiver_count() > 0)
+            .cloned()
     }
 
     fn send_to_existing_conversation_fanout(&self, session_id: &SessionId, event: Arc<Event>) {
-        if let Some(fanout) = self.existing_conversation_fanout(session_id) {
-            let _ = fanout.send(event);
+        let fanout = {
+            let mut fanouts = self.conversation_events.lock();
+            match fanouts.get(session_id) {
+                Some(sender) if sender.receiver_count() > 0 => Some(sender.clone()),
+                Some(_) => {
+                    fanouts.remove(session_id);
+                    self.session_routes
+                        .lock()
+                        .retain(|child, root| child != session_id && root != session_id);
+                    None
+                },
+                None => None,
+            }
+        };
+        if let Some(fanout) = fanout
+            && fanout.send(event).is_err()
+        {
+            let mut fanouts = self.conversation_events.lock();
+            if fanouts
+                .get(session_id)
+                .is_some_and(|sender| sender.receiver_count() == 0)
+            {
+                fanouts.remove(session_id);
+                self.session_routes
+                    .lock()
+                    .retain(|child, root| child != session_id && root != session_id);
+            }
         }
     }
 
@@ -293,55 +329,52 @@ impl RuntimeEventBus {
         let mut routes = self.session_routes.lock();
         match &event.payload {
             EventPayload::Durable(DurableEventPayload::SessionStarted(started)) => {
-                let route = match &started.parent {
-                    None => SessionRoute::Conversation(event.session_id.clone()),
-                    Some(parent) => {
-                        let root_id = match routes.get(&parent.session_id) {
-                            Some(parent_route) => parent_route.root_session_id().clone(),
-                            None => parent.session_id.clone(),
-                        };
-                        SessionRoute::AgentChild(root_id)
+                match &started.parent {
+                    None => {
+                        routes.remove(&event.session_id);
+                        None
                     },
-                };
-                let forward_root = (route.root_session_id() != &event.session_id
-                    && route.forwards_to_root(&event.payload))
-                .then(|| route.root_session_id().clone());
-                routes.insert(event.session_id.clone(), route);
-                forward_root
+                    Some(parent) => {
+                        let root_id = routes
+                            .get(&parent.session_id)
+                            .cloned()
+                            .unwrap_or_else(|| parent.session_id.clone());
+                        let forward_root = (root_id != event.session_id
+                            && agent_session_progress(&event.payload).is_some())
+                        .then(|| root_id.clone());
+                        if root_id != event.session_id {
+                            routes.insert(event.session_id.clone(), root_id);
+                        }
+                        forward_root
+                    },
+                }
             },
             EventPayload::Durable(DurableEventPayload::AgentSessionSpawned {
                 child_session_id,
                 ..
             }) => {
-                let root_id = if let Some(existing) = routes.get(&event.session_id) {
-                    existing.root_session_id().clone()
-                } else {
-                    let route = SessionRoute::Conversation(event.session_id.clone());
-                    routes.insert(event.session_id.clone(), route);
-                    event.session_id.clone()
-                };
-                routes.insert(child_session_id.clone(), SessionRoute::AgentChild(root_id));
-                None
-            },
-            _ => {
-                if let Some(existing) = routes.get(&event.session_id) {
-                    return match existing {
-                        SessionRoute::Conversation(_) => None,
-                        SessionRoute::AgentChild(root_id)
-                            if root_id != &event.session_id
-                                && existing.forwards_to_root(&event.payload) =>
-                        {
-                            Some(root_id.clone())
-                        },
-                        SessionRoute::AgentChild(_) => None,
-                    };
+                let root_id = routes
+                    .get(&event.session_id)
+                    .cloned()
+                    .unwrap_or_else(|| event.session_id.clone());
+                if child_session_id != &root_id {
+                    routes.insert(child_session_id.clone(), root_id);
                 }
-                routes.insert(
-                    event.session_id.clone(),
-                    SessionRoute::Conversation(event.session_id.clone()),
-                );
                 None
             },
+            EventPayload::Durable(DurableEventPayload::AgentSessionRecycled {
+                child_session_id,
+            }) => {
+                routes.remove(child_session_id);
+                None
+            },
+            _ => routes
+                .get(&event.session_id)
+                .filter(|root_id| {
+                    *root_id != &event.session_id
+                        && agent_session_progress(&event.payload).is_some()
+                })
+                .cloned(),
         }
     }
 
@@ -784,6 +817,55 @@ mod tests {
                 event_type,
                 ..
             }) if *sid == session_id && extension_id == "questions" && event_type == "question.pending"
+        ));
+    }
+
+    #[test]
+    fn dead_conversation_fanouts_and_stale_routes_are_pruned() {
+        let bus = RuntimeEventBus::new();
+        let root_a = SessionId::new("root-a");
+        let child_a = SessionId::new("child-a");
+        let root_b = SessionId::new("root-b");
+        let child_b = SessionId::new("child-b");
+        let unsubscribed = SessionId::new("unsubscribed");
+
+        // Publishing on an unsubscribed root session must not retain a route entry.
+        bus.publish_event(turn_started(&unsubscribed));
+        assert!(bus.conversation_events.lock().is_empty());
+        assert!(bus.session_routes.lock().is_empty());
+
+        // Dropping the last subscriber prunes both fanout and child routes on publish.
+        bus.register_conversation_children(&root_a, std::slice::from_ref(&child_a));
+        let rx_a = bus.subscribe_conversation_events(&root_a);
+        assert_eq!(bus.conversation_events.lock().len(), 1);
+        assert_eq!(bus.session_routes.lock().len(), 1);
+        drop(rx_a);
+
+        bus.publish_event(turn_started(&root_a));
+        assert!(bus.conversation_events.lock().is_empty());
+        assert!(bus.session_routes.lock().is_empty());
+
+        // Subscribing to another session also prunes dead fanouts and their child routes.
+        bus.register_conversation_children(&root_a, std::slice::from_ref(&child_a));
+        let rx_a = bus.subscribe_conversation_events(&root_a);
+        drop(rx_a);
+        bus.register_conversation_children(&root_b, std::slice::from_ref(&child_b));
+        let _rx_b = bus.subscribe_conversation_events(&root_b);
+        assert!(!bus.conversation_events.lock().contains_key(&root_a));
+        assert!(!bus.session_routes.lock().contains_key(&child_a));
+        assert!(bus.conversation_events.lock().contains_key(&root_b));
+        assert_eq!(bus.session_routes.lock().get(&child_b), Some(&root_b));
+
+        // Re-registering children right before re-subscribing to the same dead session preserves
+        // the newly registered child routes.
+        drop(_rx_b);
+        bus.register_conversation_children(&root_b, std::slice::from_ref(&child_b));
+        let mut rx_b = bus.subscribe_conversation_events(&root_b);
+        assert_eq!(bus.session_routes.lock().get(&child_b), Some(&root_b));
+        bus.publish_event(turn_started(&child_b));
+        assert!(matches!(
+            rx_b.try_recv(),
+            Ok(event) if event.session_id == child_b
         ));
     }
 }

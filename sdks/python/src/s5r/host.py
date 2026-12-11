@@ -14,15 +14,19 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Mapping
 
 from .errors import ErrorPayload, S5rError, WireErrorCode
 from .protocol import TERMINAL_STREAM_EVENTS
 
+if TYPE_CHECKING:
+    from .service import ServiceKey
+
 
 class HostOperation:
-    SERVICE_INVOKE = "astrcode.service.invoke"
     """Stable wire names of every host operation (the handshake catalog)."""
+
+    SERVICE_INVOKE = "astrcode.service.invoke"
 
     EVENT_EMIT = "astrcode.event.emit"
     EXTENSION_HTTP_PUBLIC = "astrcode.extension.http.public"
@@ -140,6 +144,17 @@ def _open_stream(
     return binding.invoke_stream(operation, dict(request) if request is not None else {})
 
 
+def _ensure_mapping(operation: str, output: Any) -> Mapping[str, Any]:
+    if not isinstance(output, Mapping):
+        raise S5rError(
+            ErrorPayload(
+                WireErrorCode.INVALID_RESPONSE,
+                f"invalid {operation} response: expected a JSON object",
+            )
+        )
+    return output
+
+
 def _ensure_ack(operation: str, output: Any) -> None:
     """Validate an `Acknowledgement` response (mirrors `invoke_ack`)."""
     if not isinstance(output, Mapping) or set(output) != {"ok"} or output["ok"] is not True:
@@ -167,14 +182,19 @@ async def _dispose_root(
 
 async def _collect(stream: AsyncIterator[dict[str, Any]]) -> Any:
     output = None
-    async for event in stream:
-        event_type = event.get("type")
-        if event_type not in TERMINAL_STREAM_EVENTS:
-            continue
-        if event_type == "completed":
-            output = event.get("output")
-        else:
-            raise S5rError(ErrorPayload.from_json(event["error"]))
+    try:
+        async for event in stream:
+            event_type = event.get("type")
+            if event_type not in TERMINAL_STREAM_EVENTS:
+                continue
+            if event_type == "completed":
+                output = event.get("output")
+            else:
+                raise S5rError(ErrorPayload.from_json(event["error"]))
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if aclose is not None:
+            await aclose()
     return output
 
 
@@ -222,10 +242,7 @@ class _RootSessionClientBase:
     def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]]):
         self._invoke = invoke
 
-    async def list_models(self) -> Any:
-        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
-
-    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+    async def configure_root_model(self, request: Mapping[str, Any]) -> Any:
         return await self._invoke(
             HostOperation.SESSION_ROOT_CONFIGURE_MODEL, dict(request)
         )
@@ -282,9 +299,6 @@ class _RootSessionClientBase:
 class SessionControlClient(_RootSessionClientBase):
     def __init__(self) -> None:
         super().__init__(_call)
-
-    async def configure_root_model(self, request: Mapping[str, Any]) -> Any:
-        return await super().configure_model(request)
 
     async def inject_or_start(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_CONTROL_INJECT_OR_START, request)
@@ -366,29 +380,57 @@ class StorageClient:
         self._invoke = invoke
 
     async def get(self, key: str) -> Any:
-        output = await self._invoke(HostOperation.STORAGE_GET, {"key": key})
-        return output.get("value")
+        output = _ensure_mapping(
+            HostOperation.STORAGE_GET,
+            await self._invoke(HostOperation.STORAGE_GET, {"key": key}),
+        )
+        if "value" not in output:
+            raise S5rError(
+                ErrorPayload(
+                    WireErrorCode.INVALID_RESPONSE,
+                    f"invalid {HostOperation.STORAGE_GET} response: missing 'value' field",
+                )
+            )
+        return output["value"]
 
     async def set(self, key: str, value: Any) -> None:
         result = await self._invoke(
             HostOperation.STORAGE_SET, {"key": key, "value": value}
         )
-        if not isinstance(result, Mapping) or result.get("ok") is not True:
-            raise S5rError.of(
-                WireErrorCode.INVALID_RESPONSE,
-                f"{HostOperation.STORAGE_SET} returned unexpected acknowledgement {result!r}",
-            )
+        _ensure_ack(HostOperation.STORAGE_SET, result)
 
     async def delete(self, key: str) -> bool:
-        output = await self._invoke(HostOperation.STORAGE_DELETE, {"key": key})
-        return bool(output.get("deleted"))
+        output = _ensure_mapping(
+            HostOperation.STORAGE_DELETE,
+            await self._invoke(HostOperation.STORAGE_DELETE, {"key": key}),
+        )
+        deleted = output.get("deleted")
+        if not isinstance(deleted, bool):
+            raise S5rError(
+                ErrorPayload(
+                    WireErrorCode.INVALID_RESPONSE,
+                    f"invalid {HostOperation.STORAGE_DELETE} response: expected boolean 'deleted'",
+                )
+            )
+        return deleted
 
     async def list(self, prefix: str | None = None) -> list[str]:
         request: dict[str, Any] = {}
         if prefix is not None:
             request["prefix"] = prefix
-        output = await self._invoke(HostOperation.STORAGE_LIST, request)
-        return list(output.get("keys", ()))
+        output = _ensure_mapping(
+            HostOperation.STORAGE_LIST,
+            await self._invoke(HostOperation.STORAGE_LIST, request),
+        )
+        keys = output.get("keys")
+        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+            raise S5rError(
+                ErrorPayload(
+                    WireErrorCode.INVALID_RESPONSE,
+                    f"invalid {HostOperation.STORAGE_LIST} response: expected string list 'keys'",
+                )
+            )
+        return list(keys)
 
 
 class SessionInspectClient:
@@ -474,14 +516,19 @@ class NetworkClient:
 
 
 class ServiceClient:
-    def __init__(self, invoke=_call):
+    def __init__(
+        self, invoke: Callable[[str, Any], Awaitable[Any]] = _call
+    ) -> None:
         self._invoke = invoke
 
-    async def invoke(self, service, input: Any) -> Any:
-        from .service import ServiceKey
-        if not isinstance(service, ServiceKey):
+    async def invoke(self, service: ServiceKey, input: Any) -> Any:
+        from .service import ServiceKey as _ServiceKey
+
+        if not isinstance(service, _ServiceKey):
             raise TypeError("service must be a ServiceKey")
-        return await self._invoke(HostOperation.SERVICE_INVOKE, {"service": str(service), "input": input})
+        return await self._invoke(
+            HostOperation.SERVICE_INVOKE, {"service": str(service), "input": input}
+        )
 
 
 class ExtensionHttpClient:
@@ -526,6 +573,12 @@ class BackgroundHost:
 
 class BackgroundRootSessionClient(_RootSessionClientBase):
     """Root-session domain of `BackgroundHost` (no session-scoped methods)."""
+
+    async def list_models(self) -> Any:
+        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
+
+    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+        return await self.configure_root_model(request)
 
 
 _EVENTS = EventClient()

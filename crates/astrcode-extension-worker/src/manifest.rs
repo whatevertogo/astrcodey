@@ -98,6 +98,11 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
             .map(|sub| sub.subscription().clone())
             .collect(),
         workbench_views: registrations.workbench_views().to_vec(),
+        // `Extension::config_view` and `apply_config_update` are default-impl async methods that
+        // cannot be detected at compile time; leave `has_config_view`/`has_config_update` false
+        // so hosts without `config_api_v1` (e.g. `s5r-conformance`) accept the manifest, while
+        // hosts that negotiate `config_api_v1` route via `supports_config_api()` and treat
+        // `UnknownCapability` as `None`.
         ..InitializeManifest::default()
     };
 

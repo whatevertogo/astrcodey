@@ -146,17 +146,9 @@ impl TurnLoop {
             session.clone(),
             runtime_generation.max_parallel_tool_calls(),
         );
-        let context_settings = &runtime_generation.effective().context;
         session
             .runtime()
-            .compact_circuit_breaker()
-            .lock()
-            .configure(
-                context_settings.compact_circuit_breaker_threshold,
-                std::time::Duration::from_secs(
-                    context_settings.compact_circuit_breaker_cooldown_secs,
-                ),
-            );
+            .configure_compact_circuit_breaker(&runtime_generation.effective().context);
         Ok(Self {
             session,
             llm,
@@ -229,27 +221,12 @@ impl TurnLoop {
             .await?;
 
         let mut state = {
-            let initial_model = publisher.snapshot_model().await;
-            let state = TurnState::new(
+            let initial_model = publisher.snapshot_model().await?;
+            TurnState::new(
                 all_tools,
-                initial_model
-                    .as_ref()
-                    .ok()
-                    .and_then(|model| model.execution.active_step.as_ref()),
-                initial_model
-                    .as_ref()
-                    .ok()
-                    .map(|model| model.model_context.activated_deferred_tools.as_slice())
-                    .unwrap_or(&[]),
-            );
-            if let Err(error) = &initial_model {
-                // 拿不到快照就丢失 active_step 恢复信息,必须可观测。
-                tracing::warn!(
-                    error = %error,
-                    "failed to snapshot model at turn start; resuming without active step state"
-                );
-            }
-            state
+                initial_model.execution.active_step.as_ref(),
+                &initial_model.model_context.activated_deferred_tools,
+            )
         };
 
         // Step
@@ -593,13 +570,34 @@ impl TurnLoop {
         let mut response = StreamResponse::empty(new_message_id());
         let mut candidate_models: Option<Vec<ConfiguredModelInfo>> = None;
         let mut retry_counts: Option<Arc<Mutex<HashMap<String, u32>>>> = None;
+        let mut hydrated_messages: Option<Vec<Arc<LlmMessage>>> = None;
         let mut attempt = 1u32;
         let result = loop {
+            let send_messages = match &hydrated_messages {
+                Some(cached) => cached.clone(),
+                None => match self
+                    .session
+                    .hydrate_messages_for_provider(prepared.messages.clone())
+                    .await
+                {
+                    Ok(hydrated) => {
+                        hydrated_messages = Some(hydrated.clone());
+                        hydrated
+                    },
+                    Err(error) => {
+                        break Err(Box::new(StreamFailure {
+                            response,
+                            error: error.into(),
+                            emitted_output: false,
+                        }));
+                    },
+                },
+            };
             let model_context_window = prepared.llm.model_limits().max_input_tokens;
             let attempt_result = match self
                 .start_provider_stream(
                     &prepared.llm,
-                    prepared.messages.clone(),
+                    send_messages,
                     &prepared.tools,
                     &prepared.deferred_catalog,
                     prepared.max_output_tokens,
@@ -631,21 +629,18 @@ impl TurnLoop {
             let Err(mut failure) = attempt_result else {
                 break attempt_result;
             };
-            let retryable_pre_output = !failure.emitted_output
-                && attempt <= MAX_PROVIDER_ERROR_HOOK_ATTEMPTS
-                && matches!(
-                    &failure.error,
-                    TurnError::Llm(err)
-                        if !matches!(
+            let llm_err = match &failure.error {
+                TurnError::Llm(err)
+                    if !failure.emitted_output
+                        && attempt <= MAX_PROVIDER_ERROR_HOOK_ATTEMPTS
+                        && !matches!(
                             err,
                             LlmError::ContextWindowExceeded { .. } | LlmError::Interrupted
-                        )
-                );
-            if !retryable_pre_output {
-                break Err(failure);
-            }
-            let TurnError::Llm(ref llm_err) = failure.error else {
-                unreachable!("guarded by retryable_pre_output above");
+                        ) =>
+                {
+                    err
+                },
+                _ => break Err(failure),
             };
             let models =
                 candidate_models.get_or_insert_with(|| self.runtime_generation.candidate_models());
@@ -654,11 +649,14 @@ impl TurnLoop {
                 .try_recover_provider_error(prepared, attempt, llm_err, models, counts)
                 .await
             {
-                Ok(true) => {
+                Ok(ProviderErrorRecovery::Retry { messages_changed }) => {
+                    if messages_changed {
+                        hydrated_messages = None;
+                    }
                     attempt = attempt.saturating_add(1);
                     response = StreamResponse::empty(new_message_id());
                 },
-                Ok(false) => break Err(failure),
+                Ok(ProviderErrorRecovery::Fail) => break Err(failure),
                 Err(error) => {
                     failure.error = error;
                     break Err(failure);
@@ -676,12 +674,13 @@ impl TurnLoop {
                         },
                     )
                 } else {
+                    let usage_messages = hydrated_messages.as_deref().unwrap_or(&prepared.messages);
                     (
                         self.with_usage_fallback(
                             outcome,
                             prepared.llm.as_ref(),
                             &prepared.model,
-                            &prepared.messages,
+                            usage_messages,
                             &prepared.tools,
                             prepared.tools_token_estimate,
                         )
@@ -735,8 +734,9 @@ impl TurnLoop {
 
     /// 对零输出前的 provider 失败触发 `provider_request_error` 决策。
     ///
-    /// 返回 `Ok(true)` 表示已就地更新 `prepared`（或直接重试）并应继续下一轮尝试；
-    /// 返回 `Ok(false)` 表示维持原错误退出；返回 `Err(error)` 表示钩子自身失败或阻断。
+    /// 返回 `Ok(ProviderErrorRecovery::Retry { .. })` 表示已就地更新 `prepared`（或直接重试）
+    /// 并应继续下一轮尝试；返回 `Ok(ProviderErrorRecovery::Fail)` 表示维持原错误退出；
+    /// 返回 `Err(error)` 表示钩子自身失败或阻断。
     async fn try_recover_provider_error(
         &self,
         prepared: &mut PreparedProviderRequest,
@@ -744,7 +744,7 @@ impl TurnLoop {
         llm_err: &LlmError,
         candidate_models: &[ConfiguredModelInfo],
         retry_counts: &Arc<Mutex<HashMap<String, u32>>>,
-    ) -> Result<bool, TurnError> {
+    ) -> Result<ProviderErrorRecovery, TurnError> {
         let summary = LlmErrorSummary::from_llm_error(llm_err);
         let err_ctx = self
             .shared()
@@ -763,18 +763,26 @@ impl TurnLoop {
             .emit_provider_request_error(err_ctx)
             .await?
         {
-            ProviderRequestErrorEffect::Fail => Ok(false),
-            ProviderRequestErrorEffect::Retry => Ok(true),
+            ProviderRequestErrorEffect::Fail => Ok(ProviderErrorRecovery::Fail),
+            ProviderRequestErrorEffect::Retry => Ok(ProviderErrorRecovery::Retry {
+                messages_changed: false,
+            }),
             ProviderRequestErrorEffect::RetryWithEffect(effect) => {
                 let mut retry_chain = ProviderRequestChain::default();
                 retry_chain.fold_effect(effect);
-                Ok(self.apply_chain_to_prepared(
+                let messages_changed = retry_chain.messages_rewrite.is_some();
+                match self.apply_chain_to_prepared(
                     prepared,
                     retry_chain,
                     None,
                     None,
                     ModelOverridePolicy::RejectUnresolved,
-                )? == ApplyChainOutcome::Applied)
+                )? {
+                    ApplyChainOutcome::Applied => {
+                        Ok(ProviderErrorRecovery::Retry { messages_changed })
+                    },
+                    ApplyChainOutcome::UnresolvedModelOverride => Ok(ProviderErrorRecovery::Fail),
+                }
             },
         }
     }
@@ -982,6 +990,30 @@ impl TurnLoop {
             return Err(TurnError::ProviderBlocked { reason });
         }
 
+        // 先校验并解析 model_override，避免 `RejectUnresolved` 时留下已被部分改写的 `prepared`。
+        let resolved_model_override = if let Some((profile_name, model_id)) = chain.model_override {
+            match self
+                .runtime_generation
+                .resolve_model_or_preference(&profile_name, &model_id)
+            {
+                Ok(resolved) => Some(resolved),
+                Err(error) => {
+                    tracing::warn!(
+                        profile_name = %profile_name,
+                        model_id = %model_id,
+                        %error,
+                        "Provider request OverrideModel target not resolved"
+                    );
+                    if model_policy == ModelOverridePolicy::RejectUnresolved {
+                        return Ok(ApplyChainOutcome::UnresolvedModelOverride);
+                    }
+                    None
+                },
+            }
+        } else {
+            None
+        };
+
         let mut needs_budget_recompute = baseline_max_output_tokens.is_none();
 
         if let Some(rewrite) = chain.messages_rewrite {
@@ -1020,28 +1052,10 @@ impl TurnLoop {
             }
         }
 
-        if let Some((profile_name, model_id)) = chain.model_override {
-            match self
-                .runtime_generation
-                .resolve_model_or_preference(&profile_name, &model_id)
-            {
-                Ok((llm, selection)) => {
-                    prepared.llm = llm;
-                    prepared.model = selection;
-                    needs_budget_recompute = true;
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        profile_name = %profile_name,
-                        model_id = %model_id,
-                        %error,
-                        "Provider request OverrideModel target not resolved"
-                    );
-                    if model_policy == ModelOverridePolicy::RejectUnresolved {
-                        return Ok(ApplyChainOutcome::UnresolvedModelOverride);
-                    }
-                },
-            }
+        if let Some((llm, selection)) = resolved_model_override {
+            prepared.llm = llm;
+            prepared.model = selection;
+            needs_budget_recompute = true;
         }
 
         if let Some(requested_tools) = chain.tools_override {
@@ -1091,18 +1105,14 @@ impl TurnLoop {
     async fn start_provider_stream(
         &self,
         llm: &Arc<dyn LlmProvider>,
-        send_messages: Vec<Arc<LlmMessage>>,
+        hydrated_messages: Vec<Arc<LlmMessage>>,
         tools: &Arc<[ToolDefinition]>,
         deferred_catalog: &Arc<[ToolDefinition]>,
         max_output_tokens: usize,
         cache_policy: LlmCachePolicy,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, TurnError> {
-        let send_messages = self
-            .session
-            .hydrate_messages_for_provider(send_messages)
-            .await?;
         let (eager_tools, deferred_tools) = if llm.supports_native_deferred_tools() {
-            split_native_deferred_tools(tools, deferred_catalog, &send_messages)
+            split_native_deferred_tools(tools, deferred_catalog, &hydrated_messages)
         } else {
             (Arc::clone(tools), Arc::from([]))
         };
@@ -1110,7 +1120,7 @@ impl TurnLoop {
             biased;
             _ = self.cancellation_token.cancelled() => return Err(TurnError::Aborted),
             result = llm.generate_request(
-                LlmRequest::new(send_messages, eager_tools)
+                LlmRequest::new(hydrated_messages, eager_tools)
                     .with_deferred_tools(deferred_tools)
                     .with_max_output_tokens(max_output_tokens)
                     .with_cache_policy(cache_policy)
@@ -1249,6 +1259,12 @@ impl TurnLoop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderErrorRecovery {
+    Fail,
+    Retry { messages_changed: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelOverridePolicy {
     KeepCurrentOnUnresolved,
     RejectUnresolved,
@@ -1353,5 +1369,276 @@ fn cache_policy_for_prefix(durable_prefix_len: usize, total_len: usize) -> LlmCa
         }
     } else {
         LlmCachePolicy::FullConversation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use astrcode_core::{
+        blob::InlineOrBlob,
+        hooks::{ProviderRequestEffect, RuntimeProviderRequestErrorContext},
+        llm::{LlmContent, LlmRole, ModelLimits, ProviderInputTokenCount},
+        runtime_ports::RuntimePortError,
+    };
+    use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
+
+    use super::*;
+    use crate::{
+        session::{Session, SessionCreateParams},
+        session_runtime::SessionRuntimeState,
+        test_support::test_runtime_services_with_hooks,
+        tool_registry::ToolRegistry,
+    };
+
+    struct RetryOnceAndCountHydratedLlm {
+        generate_calls: AtomicUsize,
+        count_calls: AtomicUsize,
+        saw_blob_in_count: Mutex<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RetryOnceAndCountHydratedLlm {
+        async fn generate_request(
+            &self,
+            request: LlmRequest,
+        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+            assert!(
+                request.messages.iter().all(|m| {
+                    m.content.iter().all(|c| match c {
+                        LlmContent::Image { source, .. } => !source.is_blob(),
+                        LlmContent::Attachment { .. } => false,
+                        _ => true,
+                    })
+                }),
+                "outbound request must carry hydrated messages"
+            );
+            let call = self.generate_calls.fetch_add(1, Ordering::AcqRel);
+            if call == 0 {
+                return Err(LlmError::transport("transient failure"));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(LlmEvent::ContentDelta { delta: "ok".into() });
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "stop".into(),
+            });
+            Ok(rx)
+        }
+
+        async fn count_input_tokens(
+            &self,
+            messages: Vec<Arc<LlmMessage>>,
+            _tools: Arc<[ToolDefinition]>,
+        ) -> Result<ProviderInputTokenCount, LlmError> {
+            self.count_calls.fetch_add(1, Ordering::AcqRel);
+            let has_unhydrated = messages.iter().any(|m| {
+                m.content.iter().any(|c| match c {
+                    LlmContent::Image { source, .. } => source.is_blob(),
+                    LlmContent::Attachment { .. } => true,
+                    _ => false,
+                })
+            });
+            *self.saw_blob_in_count.lock().unwrap() = has_unhydrated;
+            Ok(ProviderInputTokenCount::provider_count(123))
+        }
+
+        fn model_limits(&self) -> ModelLimits {
+            ModelLimits::testing(8192)
+        }
+    }
+
+    struct RetryOnceHook;
+
+    #[async_trait::async_trait]
+    impl TurnHooks for RetryOnceHook {
+        async fn emit_provider_request_error(
+            &self,
+            _ctx: RuntimeProviderRequestErrorContext,
+        ) -> Result<ProviderRequestErrorEffect, RuntimePortError> {
+            Ok(ProviderRequestErrorEffect::Retry)
+        }
+    }
+
+    async fn build_turn_loop(
+        store: Arc<dyn SessionStore>,
+        llm: Arc<dyn LlmProvider>,
+        hooks: Arc<dyn TurnHooks>,
+    ) -> (TurnLoop, Session) {
+        let services = test_runtime_services_with_hooks(Arc::clone(&hooks));
+        let runtime = Arc::new(SessionRuntimeState::new(new_session_id(), store));
+        let session = Session::create_with_params(SessionCreateParams {
+            working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            model_id: "mock-model".into(),
+            model_override: None,
+            parent_session_id: None,
+            tool_selection: None,
+            source_extension: None,
+            extra_system_prompt: None,
+            initial_system_prompt: None,
+            runtime,
+            runtime_services: Arc::clone(&services),
+        })
+        .await
+        .unwrap();
+        let (runtime_generation, _) = services.pin_turn_generation().await.unwrap();
+        let turn = TurnToolContext::for_turn(
+            &session,
+            &runtime_generation,
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            Arc::clone(&llm),
+            ModelSelection::simple("mock-model"),
+            new_turn_id(),
+            Default::default(),
+            None,
+            CancellationToken::new(),
+        );
+        let agent = TurnLoop::new_with_llm(
+            session.clone(),
+            llm,
+            turn,
+            Arc::new(ToolRegistry::new()),
+            hooks,
+            runtime_generation,
+        )
+        .unwrap();
+        (agent, session)
+    }
+
+    #[tokio::test]
+    async fn apply_chain_validates_model_override_before_mutating_prepared_messages() {
+        let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+        let llm: Arc<dyn LlmProvider> =
+            Arc::new(astrcode_core::llm::testing::NeverLlm::new("unused"));
+        let hooks: Arc<dyn TurnHooks> = Arc::new(astrcode_core::runtime_ports::NoopRuntimePorts);
+        let (agent, _session) = build_turn_loop(store, Arc::clone(&llm), hooks).await;
+
+        let original_messages = vec![Arc::new(LlmMessage::user("keep me intact"))];
+        let mut prepared = PreparedProviderRequest {
+            request_id: ProviderRequestId::new("req-1"),
+            messages: original_messages.clone(),
+            cache_policy: LlmCachePolicy::ConversationPrefix {
+                durable_prefix_len: 1,
+            },
+            tools: Arc::from([]),
+            deferred_catalog: Arc::from([]),
+            tools_token_estimate: 0,
+            llm,
+            model: ModelSelection::simple("mock-model"),
+            max_output_tokens: 512,
+            max_output_tokens_override: None,
+            acknowledgements: Default::default(),
+        };
+
+        let mut chain = ProviderRequestChain::default();
+        chain.fold_effect(ProviderRequestEffect::ReplaceMessages {
+            messages: vec![LlmMessage::user("should never be applied")],
+        });
+        chain.fold_effect(ProviderRequestEffect::OverrideModel {
+            profile_name: "missing-profile".into(),
+            model_id: "missing-model".into(),
+        });
+
+        let outcome = agent
+            .apply_chain_to_prepared(
+                &mut prepared,
+                chain,
+                None,
+                None,
+                ModelOverridePolicy::RejectUnresolved,
+            )
+            .unwrap();
+        assert_eq!(outcome, ApplyChainOutcome::UnresolvedModelOverride);
+        assert_eq!(prepared.messages.len(), 1);
+        assert_eq!(
+            prepared.messages[0].joined_display_text(""),
+            original_messages[0].joined_display_text("")
+        );
+        assert_eq!(
+            prepared.cache_policy,
+            LlmCachePolicy::ConversationPrefix {
+                durable_prefix_len: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn process_prompt_propagates_initial_snapshot_error() {
+        let store = Arc::new(InMemoryEventStore::new());
+        let store_port: Arc<dyn SessionStore> = store.clone();
+        let llm: Arc<dyn LlmProvider> =
+            Arc::new(astrcode_core::llm::testing::NeverLlm::new("unused"));
+        let hooks: Arc<dyn TurnHooks> = Arc::new(astrcode_core::runtime_ports::NoopRuntimePorts);
+        let (mut agent, session) = build_turn_loop(store_port, llm, hooks).await;
+
+        // Delete the session from storage so the initial `snapshot_model()` fails.
+        store.delete_session(session.id()).await.unwrap();
+
+        let publisher = Arc::new(TurnEvents::new(session, new_turn_id()));
+        let mut step_count = 0;
+        let err = agent
+            .process_prompt_inner(&publisher, &mut step_count)
+            .await
+            .unwrap_err();
+        assert_eq!(step_count, 0, "must fail before entering step 0");
+        assert!(matches!(err, TurnError::Session(_)));
+    }
+
+    #[tokio::test]
+    async fn llm_stage_hydrates_once_across_retries_and_passes_hydrated_messages_to_usage_fallback()
+    {
+        let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+        let llm = Arc::new(RetryOnceAndCountHydratedLlm {
+            generate_calls: AtomicUsize::new(0),
+            count_calls: AtomicUsize::new(0),
+            saw_blob_in_count: Mutex::new(true),
+        });
+        let llm_port: Arc<dyn LlmProvider> = llm.clone();
+        let hooks: Arc<dyn TurnHooks> = Arc::new(RetryOnceHook);
+        let (agent, session) = build_turn_loop(store, Arc::clone(&llm_port), hooks).await;
+
+        let blob = session
+            .write_session_blob(b"png-bytes".to_vec())
+            .await
+            .unwrap();
+        let mut prepared = PreparedProviderRequest {
+            request_id: ProviderRequestId::new("req-hydrate"),
+            messages: vec![Arc::new(LlmMessage {
+                role: LlmRole::User,
+                content: vec![LlmContent::Image {
+                    media_type: "image/png".into(),
+                    source: InlineOrBlob::Blob(blob),
+                    filename: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            })],
+            cache_policy: LlmCachePolicy::FullConversation,
+            tools: Arc::from([]),
+            deferred_catalog: Arc::from([]),
+            tools_token_estimate: 0,
+            llm: llm_port,
+            model: ModelSelection::simple("mock-model"),
+            max_output_tokens: 512,
+            max_output_tokens_override: None,
+            acknowledgements: Default::default(),
+        };
+        let publisher = TurnEvents::new(session, new_turn_id());
+        let mut state = TurnState::new(Vec::new(), None, &[]);
+
+        let outcome = agent
+            .llm_stage(&mut prepared, &publisher, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(llm.generate_calls.load(Ordering::Acquire), 2);
+        assert_eq!(llm.count_calls.load(Ordering::Acquire), 1);
+        assert!(
+            !*llm.saw_blob_in_count.lock().unwrap(),
+            "fallback_token_usage must receive hydrated messages"
+        );
+        assert_eq!(
+            outcome.response.usage.and_then(|u| u.input_tokens),
+            Some(123)
+        );
     }
 }

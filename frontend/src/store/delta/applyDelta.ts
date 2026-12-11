@@ -6,7 +6,7 @@ import type {
   PendingAskUserQuestion,
 } from '../../services/types'
 import { toolCallIsTerminal } from '../../services/types'
-import { decodePendingAskUserQuestion } from '../../services/protocol'
+import { decodeAskUserCustomEvent } from '../../services/protocol'
 import type { AppState } from '../types'
 import { applyAgentSessionUpdate, upsertBlock } from './blockHelpers'
 import {
@@ -24,19 +24,38 @@ function isWorkspaceMutatingTool(name: string): boolean {
   )
 }
 
+function findBlockIndexFromTail(
+  blocks: ConversationBlock[],
+  blockId: string
+): number {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    if (blocks[i].id === blockId) return i
+  }
+  return -1
+}
+
+function findToolCallIndexFromTail(
+  blocks: ConversationBlock[],
+  callId: string
+): number {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i]
+    if (block.kind === 'toolCall' && block.id === callId) return i
+  }
+  return -1
+}
+
 function isNewlySettledToolCall(
   blocks: ConversationBlock[],
-  block: ConversationBlock
-): block is Extract<ConversationBlock, { kind: 'toolCall' }> {
-  if (block.kind !== 'toolCall' || !toolCallIsTerminal(block.status)) {
+  block: Extract<ConversationBlock, { kind: 'toolCall' }>
+): boolean {
+  if (!toolCallIsTerminal(block.status)) {
     return false
   }
-  return !blocks.some(
-    (existing) =>
-      existing.kind === 'toolCall' &&
-      existing.id === block.id &&
-      toolCallIsTerminal(existing.status)
-  )
+  const existingIdx = findToolCallIndexFromTail(blocks, block.id)
+  if (existingIdx === -1) return true
+  const existing = blocks[existingIdx]
+  return existing.kind !== 'toolCall' || !toolCallIsTerminal(existing.status)
 }
 
 export type ConversationRenderState = Pick<
@@ -140,9 +159,7 @@ function updateToolCall(
     block: Extract<ConversationBlock, { kind: 'toolCall' }>
   ) => Extract<ConversationBlock, { kind: 'toolCall' }>
 ): ConversationBlock[] {
-  const index = blocks.findIndex(
-    (block) => block.kind === 'toolCall' && block.id === blockId
-  )
+  const index = findToolCallIndexFromTail(blocks, blockId)
   if (index === -1) return blocks
 
   const block = blocks[index]
@@ -163,13 +180,15 @@ function updateToolCall(
 export function reduceConversationDeltas(
   current: ConversationRenderState,
   deltas: ConversationDelta[],
-  cursor?: string | null
+  cursor?: string | null,
+  nowMs: number = performance.now()
 ): ConversationRenderPatch {
   let blocks = current.blocks
   const initialSettledToolCount = current.settledToolCount ?? 0
   let settledToolCount = initialSettledToolCount
   const initialSettledMutationCount = current.settledMutationCount ?? 0
   let settledMutationCount = initialSettledMutationCount
+  const detachedToolNames = new Map<string, string>()
   const recordSettledTool = (name: string) => {
     settledToolCount += 1
     if (isWorkspaceMutatingTool(name)) {
@@ -238,33 +257,55 @@ export function reduceConversationDeltas(
         break
 
       case 'toolCallSettled': {
-        if (!updateVisibleBlocks) break
-        const existingTool = blocks.find(
-          (block): block is Extract<ConversationBlock, { kind: 'toolCall' }> =>
-            block.kind === 'toolCall' && block.id === delta.callId
-        )
-        if (
-          existingTool &&
-          !toolCallIsTerminal(existingTool.status) &&
-          toolCallIsTerminal(delta.status)
-        ) {
-          recordSettledTool(existingTool.name)
+        const existingIndex = findToolCallIndexFromTail(blocks, delta.callId)
+        if (existingIndex !== -1) {
+          const existingTool = blocks[existingIndex]
+          if (existingTool.kind === 'toolCall') {
+            if (
+              !toolCallIsTerminal(existingTool.status) &&
+              toolCallIsTerminal(delta.status)
+            ) {
+              recordSettledTool(existingTool.name)
+            }
+            if (updateVisibleBlocks) {
+              const next = [...blocks]
+              next[existingIndex] = {
+                ...existingTool,
+                status: delta.status,
+                text: delta.text,
+                metadata: delta.metadata,
+                approval: undefined,
+              }
+              blocks = next
+              promoteTransientBlock(delta.callId)
+            }
+          }
+        } else if (!updateVisibleBlocks && toolCallIsTerminal(delta.status)) {
+          const detachedName = detachedToolNames.get(delta.callId)
+          if (detachedName !== undefined) {
+            recordSettledTool(detachedName)
+            detachedToolNames.delete(delta.callId)
+          } else {
+            // While detached, the start block may not be in the visible window;
+            // bump both counters conservatively so workspace refresh stays fresh.
+            settledToolCount += 1
+            settledMutationCount += 1
+          }
         }
-        blocks = updateToolCall(blocks, delta.callId, (block) => ({
-          ...block,
-          status: delta.status,
-          text: delta.text,
-          metadata: delta.metadata,
-          approval: undefined,
-        }))
-        promoteTransientBlock(delta.callId)
         break
       }
       case 'appendBlock': {
-        if (!updateVisibleBlocks) break
-        if (isNewlySettledToolCall(blocks, delta.block)) {
-          recordSettledTool(delta.block.name)
+        if (delta.block.kind === 'toolCall') {
+          if (isNewlySettledToolCall(blocks, delta.block)) {
+            recordSettledTool(delta.block.name)
+          } else if (
+            !updateVisibleBlocks &&
+            !toolCallIsTerminal(delta.block.status)
+          ) {
+            detachedToolNames.set(delta.block.id, delta.block.name)
+          }
         }
+        if (!updateVisibleBlocks) break
         const baseBlocks =
           delta.block.kind === 'compactSummary'
             ? blocks.filter((block) => block.kind !== 'compactSummary')
@@ -275,8 +316,18 @@ export function reduceConversationDeltas(
       }
 
       case 'appendTransientBlock': {
-        if (!updateVisibleBlocks) break
-        const existing = blocks.find((block) => block.id === delta.block.id)
+        if (!updateVisibleBlocks) {
+          if (
+            delta.block.kind === 'toolCall' &&
+            !toolCallIsTerminal(delta.block.status)
+          ) {
+            detachedToolNames.set(delta.block.id, delta.block.name)
+          }
+          break
+        }
+        const existingIndex = findBlockIndexFromTail(blocks, delta.block.id)
+        const existing =
+          existingIndex !== -1 ? blocks[existingIndex] : undefined
         if (
           existing?.kind === 'toolCall' &&
           toolCallIsTerminal(existing.status)
@@ -306,10 +357,13 @@ export function reduceConversationDeltas(
       }
 
       case 'finalizeBlock':
-        if (!updateVisibleBlocks) break
-        if (isNewlySettledToolCall(blocks, delta.block)) {
+        if (
+          delta.block.kind === 'toolCall' &&
+          isNewlySettledToolCall(blocks, delta.block)
+        ) {
           recordSettledTool(delta.block.name)
         }
+        if (!updateVisibleBlocks) break
         blocks = upsertBlock(blocks, delta.block)
         promoteTransientBlock(delta.block.id)
         break
@@ -360,9 +414,15 @@ export function reduceConversationDeltas(
 
       case 'customEvent': {
         if (delta.extensionId !== 'astrcode-ask-user') break
-        if (delta.eventType === 'ask_user.pending') {
-          try {
-            const pending = decodePendingAskUserQuestion(delta.payload)
+        try {
+          const decoded = decodeAskUserCustomEvent(
+            delta.eventType,
+            delta.payload,
+            nowMs
+          )
+          if (!decoded) break
+          if (decoded.kind === 'pending') {
+            const pending = decoded.question
             const key = pendingAskUserKey(pending.sessionId, pending.callId)
             if (pendingAskUserQuestions[key]) {
               break
@@ -377,25 +437,10 @@ export function reduceConversationDeltas(
               [key]: pending,
             }
             askUserEventRevision += 1
-          } catch (error) {
-            console.warn('Ignoring invalid ask-user pending event', error)
-          }
-          break
-        }
-        if (delta.eventType === 'ask_user.resolved') {
-          if (
-            typeof delta.payload !== 'object' ||
-            delta.payload === null ||
-            Array.isArray(delta.payload)
-          ) {
             break
           }
-          const payload = delta.payload as Record<string, unknown>
-          const sessionId = payload.sessionId
-          const callId = payload.callId
-          if (typeof sessionId !== 'string' || typeof callId !== 'string') {
-            break
-          }
+
+          const { sessionId, callId } = decoded
           const key = pendingAskUserKey(sessionId, callId)
           const wasPending = pendingAskUserQuestions[key] !== undefined
           const trackResolution = current.pendingAskUserRefreshInFlight
@@ -417,6 +462,8 @@ export function reduceConversationDeltas(
             }
           }
           askUserEventRevision += 1
+        } catch (error) {
+          console.warn('Ignoring invalid ask-user event', error)
         }
         break
       }
@@ -491,12 +538,13 @@ export function applyDeltasToState(
   set: (
     partial: Partial<AppState> | ((current: AppState) => Partial<AppState>)
   ) => void,
-  cursor?: string | null
+  cursor?: string | null,
+  nowMs: number = performance.now()
 ): void {
   if (deltas.length === 0 && cursor === undefined) return
 
   set((current) => {
-    const patch = reduceConversationDeltas(current, deltas, cursor)
+    const patch = reduceConversationDeltas(current, deltas, cursor, nowMs)
     return Object.keys(patch).length > 0 ? patch : current
   })
   applyConversationDeltaEffects(deltas, get)

@@ -81,10 +81,20 @@ impl AgentShared {
         }
     }
 
-    fn get_or_discover(&self, working_dir: Option<&str>) -> Vec<agent::AgentConfig> {
-        self.cache.get_or_discover(working_dir.unwrap_or(""), || {
-            agent::discover_agents(working_dir)
+    async fn get_or_discover(
+        self: &Arc<Self>,
+        working_dir: Option<String>,
+    ) -> Result<Vec<agent::AgentConfig>, ExtensionError> {
+        let shared = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            shared
+                .cache
+                .get_or_discover(working_dir.as_deref().unwrap_or(""), || {
+                    agent::discover_agents(working_dir.as_deref())
+                })
         })
+        .await
+        .map_err(|error| ExtensionError::Internal(format!("agent discovery task failed: {error}")))
     }
 }
 
@@ -101,21 +111,60 @@ const AGENT_TOOL_DESCRIPTION: &str =
      execution\n- `forkContext` (default false): inherit the parent's completed conversation \
      prefix (shares provider KV cache) for deep follow-up without re-reading context\n- \
      `isolation`: set to `\"worktree\"` to run a write-capable subagent in its own detached Git \
-     worktree so parallel edits cannot collide\n- `outputSchema`: optional JSON Schema string for \
-     validated JSON output from synchronous subagents\n- `waitForResult` (default true): when \
-     false, the agent runs in the background and completion arrives as \
-     `<background-agent-notification>` with `<output>` in a later turn (do not poll or re-run the \
-     task)";
+     worktree so parallel edits cannot collide (requires `waitForResult=true`)\n- `outputSchema`: \
+     optional JSON Schema string for validated JSON output from synchronous subagents\n- \
+     `waitForResult` (default true): when false, the agent runs in the background and completion \
+     arrives as `<background-agent-notification>` with `<output>` in a later turn (do not poll or \
+     re-run the task)";
 
-const AGENT_TOOL_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string","description":"3-5 word task summary."},"prompt":{"type":"string","description":"Focused task packet: objective, scope, constraints, acceptance criteria, and known file/symbol anchors. Omit parent transcript and already-visible generic instructions."},"subagentType":{"type":"string","description":"Agent name from [Agents] section."},"model":{"type":"string","description":"Optional model override ('profile/model' or unambiguous model id). Omit to inherit the parent session model."},"waitForResult":{"type":"boolean","default":true,"description":"true: block until done. false: run in background, continue immediately."},"forkContext":{"type":"boolean","default":false,"description":"true: inherit the parent's completed conversation prefix (shares provider KV cache)."},"isolation":{"type":"string","enum":["none","worktree"],"description":"Optional workspace isolation: 'worktree' creates an isolated detached Git worktree for this subagent."},"outputSchema":{"type":"string","description":"Optional JSON-encoded JSON Schema object; validates the subagent's final JSON response (requires waitForResult=true)."}},"required":["prompt","description"],"additionalProperties":false}"#;
 const AGENT_TOOL_NAME: &str = "agent";
 
 fn agent_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: AGENT_TOOL_NAME.into(),
         description: AGENT_TOOL_DESCRIPTION.into(),
-        parameters: serde_json::from_str(AGENT_TOOL_PARAMETERS)
-            .unwrap_or_else(|_| json!({ "type": "object", "properties": {} })),
+        parameters: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "3-5 word task summary."
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Focused task packet: objective, scope, constraints, acceptance criteria, and known file/symbol anchors. Omit parent transcript and already-visible generic instructions."
+                },
+                "subagentType": {
+                    "type": "string",
+                    "description": "Agent name from [Agents] section."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override ('profile/model' or unambiguous model id). Omit to inherit the parent session model."
+                },
+                "waitForResult": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "true: block until done. false: run in background, continue immediately."
+                },
+                "forkContext": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "true: inherit the parent's completed conversation prefix (shares provider KV cache)."
+                },
+                "isolation": {
+                    "type": "string",
+                    "enum": ["none", "worktree"],
+                    "description": "Optional workspace isolation: 'worktree' creates an isolated detached Git worktree for this subagent (requires waitForResult=true)."
+                },
+                "outputSchema": {
+                    "type": "string",
+                    "description": "Optional JSON-encoded JSON Schema object; validates the subagent's final JSON response (requires waitForResult=true)."
+                }
+            },
+            "required": ["prompt", "description"]
+        }),
         strict: true,
         origin: ToolOrigin::Bundled,
     }
@@ -184,8 +233,18 @@ impl ToolHandler for AgentToolHandler {
         }
 
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
-        let agents = self.shared.get_or_discover(Some(&working_dir));
         let args: AgentArgs = ctx.arguments()?;
+
+        if args.isolation == AgentIsolation::Worktree && !args.wait_for_result {
+            return Err(ExtensionError::invalid_input(
+                "isolation='worktree' requires waitForResult=true",
+                Some(
+                    "set waitForResult=true when using worktree isolation so the worktree can be \
+                     inspected and cleaned up on completion"
+                        .into(),
+                ),
+            ));
+        }
 
         let parsed_output_schema = match &args.output_schema {
             Some(raw) => {
@@ -209,26 +268,36 @@ impl ToolHandler for AgentToolHandler {
             None => None,
         };
 
-        let matched = match args.subagent_type.as_deref() {
-            None => {
-                return Err(ExtensionError::Internal(format!(
-                    "subagentType is required.\n\n{}",
-                    format_agents_for_model(&agents)
-                )));
-            },
-            Some("") => agents
-                .first()
-                .ok_or_else(|| ExtensionError::Internal("no agents configured".into()))?,
-            Some(name) => agents
-                .iter()
-                .find(|a| a.name == name || a.id == name)
-                .ok_or_else(|| {
-                    ExtensionError::Internal(format!(
-                        "agent '{name}' not found.\n\n{}",
+        let agents = self
+            .shared
+            .get_or_discover(Some(working_dir.clone()))
+            .await?;
+        let requested_type = args
+            .subagent_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                ExtensionError::invalid_input(
+                    format!(
+                        "subagentType is required.\n\n{}",
                         format_agents_for_model(&agents)
-                    ))
-                })?,
-        };
+                    ),
+                    Some("pass one of the available agent names from [Agents]".into()),
+                )
+            })?;
+        let matched = agents
+            .iter()
+            .find(|a| a.name == requested_type || a.id == requested_type)
+            .ok_or_else(|| {
+                ExtensionError::invalid_input(
+                    format!(
+                        "agent '{requested_type}' not found.\n\n{}",
+                        format_agents_for_model(&agents)
+                    ),
+                    Some("pick a valid agent name from [Agents]".into()),
+                )
+            })?;
 
         let model_preference = args
             .model
@@ -363,9 +432,11 @@ impl ToolHandler for AgentToolHandler {
                     None
                 };
 
-                if let Some(wt) = active_worktree {
-                    finalize_worktree(wt, &ctx, &mut content, &mut metadata).await;
-                }
+                let worktree_finalize_error = if let Some(wt) = active_worktree {
+                    finalize_worktree(wt, &ctx, &mut content, &mut metadata).await
+                } else {
+                    None
+                };
 
                 if let Some(error) = schema_validation_error {
                     metadata.insert("schema_validation_error".into(), serde_json::json!(error));
@@ -374,6 +445,13 @@ impl ToolHandler for AgentToolHandler {
                          response:\n\n{content}"
                     ))
                     .with_metadata(metadata);
+                    result.is_error = true;
+                    result.error = Some(error);
+                    return Ok(result.into());
+                }
+
+                if let Some(error) = worktree_finalize_error {
+                    let mut result = ToolResult::success(content).with_metadata(metadata);
                     result.is_error = true;
                     result.error = Some(error);
                     return Ok(result.into());
@@ -515,7 +593,8 @@ async fn finalize_worktree(
     ctx: &ToolContext,
     content: &mut String,
     metadata: &mut std::collections::BTreeMap<String, serde_json::Value>,
-) {
+) -> Option<String> {
+    let wt_path = wt.path().to_owned();
     match wt.finalize(ctx).await {
         Ok(outcome) => {
             metadata.insert("worktree_path".into(), serde_json::json!(outcome.path));
@@ -532,9 +611,23 @@ async fn finalize_worktree(
                     content.push_str(&format!("\nDiff stat:\n{}", outcome.diff_stat));
                 }
             }
+            None
         },
         Err(error) => {
-            tracing::warn!(%error, "failed to finalize subagent git worktree");
+            let message = format!("failed to finalize git worktree `{wt_path}`: {error}");
+            tracing::warn!(
+                worktree_path = %wt_path,
+                %error,
+                "failed to finalize subagent git worktree"
+            );
+            metadata.insert("worktree_path".into(), serde_json::json!(wt_path));
+            metadata.insert("worktree_removed_clean".into(), serde_json::json!(false));
+            metadata.insert(
+                "worktree_finalize_error".into(),
+                serde_json::json!(&message),
+            );
+            content.push_str(&format!("\n\n---\nWorktree finalization error: {message}"));
+            Some(message)
         },
     }
 }
@@ -645,8 +738,8 @@ fn truncate_agent_result(content: &str, max_chars: usize) -> String {
 #[async_trait::async_trait]
 impl PromptBuildHandler for AgentPromptBuildHandler {
     async fn handle(&self, ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
-        let working_dir = ctx.working_dir().to_string_lossy();
-        let agents = self.shared.get_or_discover(Some(&working_dir));
+        let working_dir = ctx.working_dir().to_string_lossy().into_owned();
+        let agents = self.shared.get_or_discover(Some(working_dir)).await?;
         Ok(PromptContributions {
             agents: vec![format_agents_for_model(&agents)],
             ..Default::default()
@@ -807,5 +900,48 @@ mod tests {
         .expect("agent results contribute compact status");
         assert!(status.contains("inspect compact flow: running"));
         assert!(status.contains("agent task: failed"));
+    }
+
+    #[tokio::test]
+    async fn rejects_background_worktree_and_invalid_or_empty_subagent_type() {
+        use astrcode_extension_sdk::testing::ToolContextBuilder;
+
+        let handler = AgentToolHandler {
+            shared: Arc::new(AgentShared::new()),
+        };
+
+        // waitForResult: false + isolation: "worktree" must fail with InvalidInput.
+        let bg_wt_ctx = ToolContextBuilder::new("astrcode-agent-tools", AGENT_TOOL_NAME)
+            .arguments(json!({
+                "description": "background worktree",
+                "prompt": "do work",
+                "subagentType": "explore",
+                "waitForResult": false,
+                "isolation": "worktree"
+            }))
+            .build();
+        let err = handler.execute(bg_wt_ctx).await.unwrap_err();
+        assert!(
+            matches!(err, ExtensionError::InvalidInput { ref message, .. } if message.contains("worktree")),
+            "expected InvalidInput for waitForResult=false + worktree, got {err:?}"
+        );
+
+        // Empty / whitespace subagentType must fail with InvalidInput instead of picking first
+        // agent.
+        for bad_args in [
+            json!({ "description": "empty type", "prompt": "do work", "subagentType": "" }),
+            json!({ "description": "blank type", "prompt": "do work", "subagentType": "   " }),
+            json!({ "description": "missing type", "prompt": "do work" }),
+            json!({ "description": "unknown type", "prompt": "do work", "subagentType": "no-such-agent" }),
+        ] {
+            let ctx = ToolContextBuilder::new("astrcode-agent-tools", AGENT_TOOL_NAME)
+                .arguments(bad_args)
+                .build();
+            let err = handler.execute(ctx).await.unwrap_err();
+            assert!(
+                matches!(err, ExtensionError::InvalidInput { .. }),
+                "expected InvalidInput for invalid subagentType, got {err:?}"
+            );
+        }
     }
 }

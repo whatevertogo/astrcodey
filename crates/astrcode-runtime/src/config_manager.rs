@@ -31,7 +31,7 @@ use astrcode_session::{SessionExtensionPorts, SessionRuntimeServices};
 use futures_util::FutureExt;
 use parking_lot::RwLock;
 use tokio::sync::oneshot;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::runtime_event_bus::RuntimeEventBus;
@@ -122,7 +122,7 @@ pub struct ConfigManager {
     remote_refresh_shutdown: Arc<RwLock<Option<CancellationToken>>>,
     remote_refresh_tasks: Arc<crate::task_utils::OwnedTaskSet>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
-    transactions: TaskTracker,
+    transactions: Arc<crate::task_utils::OwnedTaskSet>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -430,7 +430,7 @@ impl ConfigManager {
             remote_refresh_shutdown: Arc::new(RwLock::new(None)),
             remote_refresh_tasks: crate::task_utils::OwnedTaskSet::new(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
-            transactions: TaskTracker::new(),
+            transactions: crate::task_utils::OwnedTaskSet::new(),
         };
         Ok((manager, runtime_services))
     }
@@ -456,7 +456,7 @@ impl ConfigManager {
             remote_refresh_shutdown: Arc::new(RwLock::new(None)),
             remote_refresh_tasks: crate::task_utils::OwnedTaskSet::new(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
-            transactions: TaskTracker::new(),
+            transactions: crate::task_utils::OwnedTaskSet::new(),
         }
     }
 
@@ -759,7 +759,7 @@ impl ConfigManager {
             .map_err(ConfigUpdateError::Mutation)?;
         let prepared = self.prepare(candidate)?;
         let publication =
-            self.start_publication_transaction(update_guard, prepared, ConfigPersistence::Save);
+            self.start_publication_transaction(update_guard, prepared, ConfigPersistence::Save)?;
         Self::await_publication(publication).await?;
         Ok(result)
     }
@@ -769,7 +769,11 @@ impl ConfigManager {
         update: tokio::sync::OwnedMutexGuard<()>,
         prepared: PreparedConfig,
         persistence: ConfigPersistence,
-    ) -> oneshot::Receiver<Result<(), ConfigPublicationError>> {
+    ) -> Result<oneshot::Receiver<Result<(), ConfigPublicationError>>, ConfigTransactionError> {
+        let admission = self
+            .transactions
+            .admit()
+            .map_err(|_| ConfigTransactionError::RuntimeStopped)?;
         let config_store = Arc::clone(&self.config_store);
         let raw_config = Arc::clone(&self.raw_config);
         let runtime_services = Arc::clone(&self.runtime_services);
@@ -779,7 +783,8 @@ impl ConfigManager {
         let extension_working_dir = self.extension_working_dir.clone();
         let transport_profile = self.transport_profile.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        self.transactions.spawn(
+        admission.spawn_named(
+            "config.publication",
             async move {
                 let _update = update;
                 let extension_candidate = AssertUnwindSafe(Self::prepare_extension_candidate(
@@ -865,7 +870,7 @@ impl ConfigManager {
             }
             .instrument(tracing::info_span!("config.publication")),
         );
-        result_rx
+        Ok(result_rx)
     }
 
     fn report_publication_result(
@@ -914,7 +919,7 @@ impl ConfigManager {
             update,
             prepared,
             ConfigPersistence::AlreadyPersisted,
-        );
+        )?;
         Self::await_publication(publication).await
     }
 
@@ -1025,12 +1030,11 @@ impl ConfigManager {
         if let Some(shutdown) = self.remote_refresh_shutdown.read().as_ref() {
             shutdown.cancel();
         }
-        self.remote_refresh_tasks.wait_for_admissions().await;
         self.remote_refresh_tasks.close_and_wait().await;
 
+        self.transactions.stop_accepting();
         let _update = Arc::clone(&self.update_lock).lock_owned().await;
-        self.transactions.close();
-        self.transactions.wait().await;
+        self.transactions.close_and_wait().await;
     }
 }
 

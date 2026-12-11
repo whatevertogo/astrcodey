@@ -1,6 +1,6 @@
-//! 内置轻量级权限策略：工具选择边界、Yolo 放行、不透明资源审批与兜底放行。
+//! 内置轻量级权限策略：工具选择边界、不透明资源审批与兜底放行。
 
-use astrcode_core::{permission::ApprovalMode, tool::access::ResourceAccess};
+use astrcode_core::tool::access::ResourceAccess;
 
 use super::{PermissionContext, PermissionPolicy, PolicyDecision};
 
@@ -19,18 +19,6 @@ impl PermissionPolicy for SessionToolSelectionPolicy {
                 "Tool '{}' is outside this session's selection",
                 ctx.tool_name
             ),
-        }
-    }
-}
-
-pub(super) struct YoloModeApprovePolicy;
-
-impl PermissionPolicy for YoloModeApprovePolicy {
-    fn evaluate(&self, ctx: &PermissionContext<'_>) -> PolicyDecision {
-        if ctx.approval_mode == ApprovalMode::Yolo {
-            PolicyDecision::Allow
-        } else {
-            PolicyDecision::Pass
         }
     }
 }

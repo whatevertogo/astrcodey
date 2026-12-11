@@ -306,6 +306,10 @@ pub(crate) fn inbound_message(
     })
 }
 
+fn is_username_boundary(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 fn extract_bot_mention(
     raw_text: &str,
     chat_kind: ChatKind,
@@ -319,7 +323,6 @@ fn extract_bot_mention(
         return (false, raw_text.to_owned());
     };
 
-    let mention_tag = format!("@{username}");
     let first_token = raw_text.split_whitespace().next().unwrap_or("");
     let command_targets_bot = first_token.starts_with('/')
         && first_token
@@ -330,21 +333,101 @@ fn extract_bot_mention(
     }
 
     let mut mentioned = false;
-    let mut kept_tokens = Vec::new();
-    for token in raw_text.split_whitespace() {
-        if token.eq_ignore_ascii_case(&mention_tag) {
+    let mut out = String::with_capacity(raw_text.len());
+    let mut rest = raw_text;
+
+    while let Some(at_idx) = rest.find('@') {
+        let before = &rest[..at_idx];
+        let prev_char = before
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back());
+        let after_at = &rest[at_idx + 1..];
+        let matched = prev_char.is_none_or(|ch| is_username_boundary(ch) && ch != '.')
+            && after_at.len() >= username.len()
+            && after_at.is_char_boundary(username.len())
+            && after_at[..username.len()].eq_ignore_ascii_case(username)
+            && after_at[username.len()..]
+                .chars()
+                .next()
+                .is_none_or(is_username_boundary);
+
+        if matched {
             mentioned = true;
             if chat_kind == ChatKind::Group {
+                out.push_str(before);
+                let mut next = &after_at[username.len()..];
+                if out.is_empty() || out.ends_with(['\n', '\r']) {
+                    next = next.trim_start_matches([' ', '\t']);
+                    if out.is_empty() {
+                        next = next
+                            .strip_prefix("\r\n")
+                            .or_else(|| next.strip_prefix('\n'))
+                            .unwrap_or(next);
+                    }
+                } else if out.ends_with([' ', '\t']) {
+                    next = next.trim_start_matches([' ', '\t']);
+                }
+                rest = next;
                 continue;
             }
         }
-        kept_tokens.push(token);
+
+        out.push_str(before);
+        out.push('@');
+        rest = after_at;
+    }
+
+    if !rest.is_empty() {
+        out.push_str(rest);
     }
 
     let cleaned = if chat_kind == ChatKind::Group && mentioned {
-        kept_tokens.join(" ")
+        out.trim_end().to_owned()
     } else {
         raw_text.to_owned()
     };
     (mentioned, cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_bot_mention;
+    use crate::origin::ChatKind;
+
+    #[test]
+    fn extract_bot_mention_preserves_newlines_indentation_and_punctuation() {
+        let (mentioned, text) = extract_bot_mention(
+            "@AstrBot check this:\n    fn main() {\n        println!(\"hi\");\n    }",
+            ChatKind::Group,
+            Some("astrbot"),
+        );
+        assert!(mentioned);
+        assert_eq!(
+            text,
+            "check this:\n    fn main() {\n        println!(\"hi\");\n    }"
+        );
+
+        let (mentioned, text) = extract_bot_mention(
+            "@AstrBot\n    indented_line_1\n        indented_line_2",
+            ChatKind::Group,
+            Some("astrbot"),
+        );
+        assert!(mentioned);
+        assert_eq!(text, "    indented_line_1\n        indented_line_2");
+
+        let (mentioned, text) =
+            extract_bot_mention("@AstrBot, please review", ChatKind::Group, Some("astrbot"));
+        assert!(mentioned);
+        assert_eq!(text, ", please review");
+
+        // Must not match email addresses or longer usernames.
+        let (mentioned, text) = extract_bot_mention(
+            "contact user@astrbot.example or @astrbot_dev",
+            ChatKind::Group,
+            Some("astrbot"),
+        );
+        assert!(!mentioned);
+        assert_eq!(text, "contact user@astrbot.example or @astrbot_dev");
+    }
 }

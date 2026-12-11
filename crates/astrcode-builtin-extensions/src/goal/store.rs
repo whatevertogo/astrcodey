@@ -23,7 +23,6 @@ pub(crate) enum GoalStatus {
     Active,
     Paused,
     Blocked,
-    UsageLimited,
     BudgetLimited,
     Complete,
 }
@@ -42,7 +41,6 @@ impl GoalStatus {
             Self::Active => "active",
             Self::Paused => "paused",
             Self::Blocked => "blocked",
-            Self::UsageLimited => "usage_limited",
             Self::BudgetLimited => "budget_limited",
             Self::Complete => "complete",
         }
@@ -189,7 +187,7 @@ impl GoalState {
             },
             GoalAction::Resume => {
                 match self.status {
-                    GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::UsageLimited => {},
+                    GoalStatus::Paused | GoalStatus::Blocked => {},
                     GoalStatus::BudgetLimited => {
                         return Err(io::Error::other(
                             "raise the exhausted budget with /goal budget <new_total_budget>",

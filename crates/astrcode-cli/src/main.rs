@@ -114,19 +114,15 @@ enum Commands {
     Version,
 }
 
-async fn bootstrap_server_app(transport_profile: TransportProfile) -> Arc<ServerApp> {
-    match bootstrap_with(BootstrapOptions {
+async fn bootstrap_server_app(
+    transport_profile: TransportProfile,
+) -> Result<Arc<ServerApp>, astrcode_runtime::BootstrapError> {
+    bootstrap_with(BootstrapOptions {
         transport_profile,
         ..BootstrapOptions::default()
     })
     .await
-    {
-        Ok(runtime) => ServerApp::new(Arc::new(runtime)),
-        Err(e) => {
-            tracing::error!("Bootstrap failed: {e}");
-            std::process::exit(1);
-        },
-    }
+    .map(|runtime| ServerApp::new(Arc::new(runtime)))
 }
 
 #[tokio::main]
@@ -190,9 +186,17 @@ async fn main() -> ExitCode {
             startup_grace_ms,
             runtime_dir,
         } => {
-            let server_app =
-                bootstrap_server_app(TransportProfile::new([TransportFeature::AuthenticatedHttp]))
-                    .await;
+            let server_app = match bootstrap_server_app(TransportProfile::new([
+                TransportFeature::AuthenticatedHttp,
+            ]))
+            .await
+            {
+                Ok(app) => app,
+                Err(e) => {
+                    tracing::error!("Bootstrap failed: {e}");
+                    return ExitCode::from(1);
+                },
+            };
             spawn_shutdown_signal_listener(Arc::clone(&server_app));
             let options = DaemonServerOptions {
                 addr,
@@ -211,7 +215,13 @@ async fn main() -> ExitCode {
         },
         Commands::Daemon { action } => return daemon::run(action).await,
         Commands::Acp => {
-            let server_app = bootstrap_server_app(TransportProfile::default()).await;
+            let server_app = match bootstrap_server_app(TransportProfile::default()).await {
+                Ok(app) => app,
+                Err(e) => {
+                    tracing::error!("Bootstrap failed: {e}");
+                    return ExitCode::from(1);
+                },
+            };
             if let Err(e) = astrcode_server::acp::run_acp_server(server_app).await {
                 tracing::error!("ACP server failed: {e}");
                 return ExitCode::from(1);

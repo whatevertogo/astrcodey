@@ -1,6 +1,6 @@
 """Service declarations, wire compatibility and trusted handler context."""
 import unittest
-from s5r import Worker, ServiceKey, DependencyKind, S5rError
+from s5r import Worker, ServiceKey, DependencyKind, S5rError, WireErrorCode
 from test_worker import FakeHost, EXT_ID
 
 
@@ -40,6 +40,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         old_host = FakeHost(old_worker)
         rejected = await old_host.initialize(supported=["nested_invoke_v1"], required=["nested_invoke_v1"])
         self.assertFalse(rejected.is_success)
+        self.assertEqual(rejected.error.code, WireErrorCode.UNSUPPORTED_FEATURE)
         self.assertIn("extension_services_v1", rejected.error.message)
         with self.assertRaises(S5rError):
             await old_host.worker_task

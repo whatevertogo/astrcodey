@@ -299,6 +299,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.19",
  "tokio",
  "tokio-util",
@@ -365,6 +366,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -397,6 +399,7 @@ version = "0.4.1"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
+ "base64 0.22.1",
  "regex",
  "serde",
  "serde_json",
@@ -430,6 +433,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -446,6 +450,7 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -456,7 +461,6 @@ dependencies = [
  "async-trait",
  "futures-util",
  "jiff",
- "libc",
  "parking_lot",
  "reqwest 0.12.28",
  "rusqlite",

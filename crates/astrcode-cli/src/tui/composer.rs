@@ -39,6 +39,7 @@ pub(crate) struct Composer {
     workspace_files: Vec<String>,
     workspace_root_cached: String,
     pub(crate) mention_selected: usize,
+    mention_dismissed_at: Option<usize>,
 }
 
 impl Composer {
@@ -67,12 +68,14 @@ impl Composer {
         self.text = value;
         self.history_pos = None;
         self.mention_selected = 0;
+        self.mention_dismissed_at = None;
     }
 
     pub(crate) fn take_text(&mut self) -> String {
         self.cursor = 0;
         self.history_pos = None;
         self.mention_selected = 0;
+        self.mention_dismissed_at = None;
         std::mem::take(&mut self.text)
     }
 
@@ -102,6 +105,7 @@ impl Composer {
         self.cursor += ch.len_utf8();
         self.history_pos = None;
         self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn insert_str(&mut self, s: &str) {
@@ -111,6 +115,7 @@ impl Composer {
         self.cursor += normalized.len();
         self.history_pos = None;
         self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn backspace(&mut self) {
@@ -122,6 +127,7 @@ impl Composer {
         self.cursor = prev;
         self.history_pos = None;
         self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn delete(&mut self) {
@@ -132,6 +138,7 @@ impl Composer {
         self.text.drain(self.cursor..next);
         self.history_pos = None;
         self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn delete_before_cursor(&mut self) {
@@ -144,6 +151,8 @@ impl Composer {
             self.cursor = 0;
         }
         self.history_pos = None;
+        self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn delete_after_cursor(&mut self) {
@@ -155,6 +164,8 @@ impl Composer {
             self.text.drain(self.cursor..next);
         }
         self.history_pos = None;
+        self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn delete_previous_word(&mut self) {
@@ -185,6 +196,8 @@ impl Composer {
         self.text.drain(pos..self.cursor);
         self.cursor = pos;
         self.history_pos = None;
+        self.mention_selected = 0;
+        self.sync_mention_dismissal();
     }
 
     pub(crate) fn move_left(&mut self) {
@@ -340,8 +353,7 @@ impl Composer {
         }
     }
 
-    /// Detects an active `@file` mention token ending at the current cursor.
-    pub(crate) fn active_mention(&self) -> Option<ActiveMention> {
+    fn raw_active_mention(&self) -> Option<ActiveMention> {
         let before = self.text.get(..self.cursor)?;
         let at_pos = before.rfind('@')?;
         // Must be at start of input or preceded by whitespace.
@@ -363,13 +375,48 @@ impl Composer {
         })
     }
 
-    /// Refreshes the cached workspace file index when `working_dir` changes.
-    pub(crate) fn ensure_workspace_files(&mut self, working_dir: &str) {
-        if working_dir.is_empty() || self.workspace_root_cached == working_dir {
-            return;
+    /// Detects an active `@file` mention token ending at the current cursor, unless the user
+    /// explicitly dismissed the popup for this `@` token with `Esc`.
+    pub(crate) fn active_mention(&self) -> Option<ActiveMention> {
+        let mention = self.raw_active_mention()?;
+        if self.mention_dismissed_at == Some(mention.start_byte) {
+            return None;
         }
-        self.workspace_root_cached = working_dir.to_string();
-        self.workspace_files = scan_workspace_files(Path::new(working_dir));
+        Some(mention)
+    }
+
+    /// Dismisses the `@file` popup for the current `@` token without modifying the text buffer.
+    pub(crate) fn dismiss_mention(&mut self) {
+        self.mention_dismissed_at = self.raw_active_mention().map(|mention| mention.start_byte);
+        self.mention_selected = 0;
+    }
+
+    fn sync_mention_dismissal(&mut self) {
+        if let Some(dismissed_at) = self.mention_dismissed_at {
+            let still_same_token = self
+                .raw_active_mention()
+                .is_some_and(|mention| mention.start_byte == dismissed_at);
+            if !still_same_token {
+                self.mention_dismissed_at = None;
+            }
+        }
+    }
+
+    /// Clears the cached workspace file index so the next `@` mention triggers a fresh lazy scan.
+    pub(crate) fn invalidate_workspace_files(&mut self) {
+        self.workspace_root_cached.clear();
+        self.workspace_files.clear();
+    }
+
+    /// Returns `true` when `working_dir` has not yet been indexed for `@file` completion.
+    pub(crate) fn needs_workspace_scan(&self, working_dir: &str) -> bool {
+        !working_dir.is_empty() && self.workspace_root_cached != working_dir
+    }
+
+    /// Installs the workspace file list produced by a background scan.
+    pub(crate) fn set_workspace_files(&mut self, working_dir: String, files: Vec<String>) {
+        self.workspace_root_cached = working_dir;
+        self.workspace_files = files;
     }
 
     /// Returns matching relative file paths for the active `@file` query.
@@ -402,6 +449,7 @@ impl Composer {
             .replace_range(mention.start_byte..mention.end_byte, &replacement);
         self.cursor = mention.start_byte + replacement.len();
         self.mention_selected = 0;
+        self.mention_dismissed_at = None;
         true
     }
 
@@ -514,7 +562,7 @@ fn byte_offset_for_display_col(text: &str, start: usize, end: usize, target_col:
     end
 }
 
-fn scan_workspace_files(root: &Path) -> Vec<String> {
+pub(crate) fn scan_workspace_files(root: &Path) -> Vec<String> {
     let mut results = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -597,6 +645,14 @@ mod tests {
         assert!(c.accept_mention("src/main.rs"));
         assert_eq!(c.text(), "check @src/main.rs ");
         assert!(c.active_mention().is_none());
+
+        c.insert_str("@lib");
+        assert!(c.active_mention().is_some());
+        c.dismiss_mention();
+        assert!(c.active_mention().is_none());
+        assert_eq!(c.text(), "check @src/main.rs @lib");
+        c.insert_str(" @new");
+        assert_eq!(c.active_mention().unwrap().query, "new");
     }
 
     #[test]

@@ -152,8 +152,23 @@ async fn durable_with_retry(
     publisher: &TurnEvents,
     payload: DurableEventPayload,
 ) -> Result<StoredEventReceipt, TurnError> {
-    for attempt in 1..DURABLE_PUBLISH_MAX_ATTEMPTS {
-        match publisher.persist_durable(payload.clone()).await {
+    for attempt in 1..=DURABLE_PUBLISH_MAX_ATTEMPTS {
+        let attempt_payload = if attempt < DURABLE_PUBLISH_MAX_ATTEMPTS {
+            payload.clone()
+        } else {
+            return match publisher.persist_durable(payload).await {
+                Ok(stored) => Ok(stored),
+                Err(error) => {
+                    tracing::error!(
+                        error = %error,
+                        attempt,
+                        "turn event ingress durable publish failed"
+                    );
+                    Err(TurnEvents::durable_failed(publisher, error))
+                },
+            };
+        };
+        match publisher.persist_durable(attempt_payload).await {
             Ok(stored) => return Ok(stored),
             Err(error) if durable_publish_error_is_retryable(&error) => {
                 tracing::warn!(
@@ -177,18 +192,11 @@ async fn durable_with_retry(
             },
         }
     }
-
-    match publisher.persist_durable(payload).await {
-        Ok(stored) => Ok(stored),
-        Err(error) => {
-            tracing::error!(
-                error = %error,
-                attempt = DURABLE_PUBLISH_MAX_ATTEMPTS,
-                "turn event ingress durable publish failed"
-            );
-            Err(TurnEvents::durable_failed(publisher, error))
-        },
-    }
+    // `DURABLE_PUBLISH_MAX_ATTEMPTS >= 1`，最后一次尝试必定在循环内 return。
+    Err(TurnEvents::durable_failed(
+        publisher,
+        TurnError::EventIngress("durable publish retry loop exited unexpectedly".into()),
+    ))
 }
 
 fn durable_publish_error_is_retryable(error: &TurnError) -> bool {
@@ -302,8 +310,18 @@ impl EventPublisher for TurnEventPublisher {
 /// 单 FIFO worker：turn 内唯一的 hook/工具事件 ingress。
 pub(crate) struct TurnEventIngress {
     command_tx: mpsc::Sender<IngressCommand>,
-    worker: tokio::task::JoinHandle<()>,
+    worker: Option<tokio::task::JoinHandle<()>>,
     publisher: Arc<TurnEvents>,
+}
+
+impl Drop for TurnEventIngress {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            // 未经 `shutdown` 直接析构（如 turn task 被 force_kill 中止）时立即中止 worker，
+            // 避免残留的 `TurnEventTx` 克隆导致后台任务泄漏。
+            worker.abort();
+        }
+    }
 }
 
 impl TurnEventIngress {
@@ -334,15 +352,26 @@ impl TurnEventIngress {
                 match command {
                     IngressCommand::Publish { payload, reply } => {
                         let result = dispatch_payload(&publisher_for_worker, *payload).await;
-                        if let Err(error) = &result {
-                            publisher_for_worker.record_ingress_error(error);
-                        }
-                        if let Some(reply) = reply {
-                            // 与 `session_runtime.rs` 的 `map_event_publish_error` 互指：
-                            // `TurnError` 不带 Closed/Full 语义，统一折叠为 PublishFailed。
-                            let result = result
-                                .map_err(|error| EventSendError::PublishFailed(error.to_string()));
-                            let _ = reply.send(result);
+                        match reply {
+                            Some(reply) => {
+                                // `send_confirmed` 的错误由调用方显式接收处理，不污染整轮 turn；
+                                // 与 `session_runtime.rs` 的 `map_event_publish_error` 互指：
+                                // `TurnError` 不带 Closed/Full 语义，统一折叠为 PublishFailed。
+                                let mapped = result.map_err(|error| {
+                                    EventSendError::PublishFailed(error.to_string())
+                                });
+                                if let Err(Err(send_err)) = reply.send(mapped) {
+                                    tracing::warn!(
+                                        error = %send_err,
+                                        "turn event send_confirmed caller dropped before observing error"
+                                    );
+                                }
+                            },
+                            None => {
+                                if let Err(error) = &result {
+                                    publisher_for_worker.record_ingress_error(error);
+                                }
+                            },
                         }
                     },
                     IngressCommand::Flush(ack) => {
@@ -363,7 +392,7 @@ impl TurnEventIngress {
             sender,
             Self {
                 command_tx,
-                worker,
+                worker: Some(worker),
                 publisher,
             },
         )
@@ -377,7 +406,7 @@ impl TurnEventIngress {
         self.shutdown_worker().await
     }
 
-    async fn shutdown_worker(self) -> Result<(), TurnError> {
+    async fn shutdown_worker(mut self) -> Result<(), TurnError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.command_tx
             .send(IngressCommand::Shutdown(ack_tx))
@@ -386,9 +415,11 @@ impl TurnEventIngress {
         ack_rx
             .await
             .map_err(|_| TurnError::EventIngress("turn event shutdown was dropped".into()))?;
-        self.worker
-            .await
-            .map_err(|error| TurnError::EventIngress(format!("worker panicked: {error}")))?;
+        if let Some(worker) = self.worker.take() {
+            worker
+                .await
+                .map_err(|error| TurnError::EventIngress(format!("worker panicked: {error}")))?;
+        }
         self.publisher.ingress_result()
     }
 }
@@ -859,7 +890,7 @@ mod tests {
         let session = test_session().await;
         let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));
 
-        let (sender, ingress) = TurnEventIngress::start_worker(Arc::clone(&publisher));
+        let (sender, mut ingress) = TurnEventIngress::start_worker(Arc::clone(&publisher));
         let retained_tx = sender.event_tx();
 
         let mut workers = Vec::new();
@@ -900,7 +931,7 @@ mod tests {
             .await
             .expect("parallel ingress flush timed out")
             .unwrap();
-        ingress.worker.await.unwrap();
+        ingress.worker.take().unwrap().await.unwrap();
         ingress.publisher.ingress_result().unwrap();
         assert!(
             retained_tx
@@ -922,6 +953,51 @@ mod tests {
                 })
                 .count(),
             9
+        );
+    }
+
+    #[tokio::test]
+    async fn send_confirmed_error_does_not_poison_turn_ingress_and_drop_aborts_worker() {
+        let session = test_session().await;
+        let duplicate_session_started = session
+            .runtime
+            .store()
+            .replay_events(session.id())
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .event
+            .payload;
+        let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));
+        let (sender, ingress) = TurnEventIngress::start_worker(publisher);
+
+        let send_error = sender
+            .event_tx()
+            .send_confirmed(EventPayload::Durable(duplicate_session_started))
+            .await
+            .unwrap_err();
+        assert!(matches!(send_error, EventSendError::PublishFailed(_)));
+
+        // Caller observed the send_confirmed error directly; turn ingress must remain healthy.
+        sender.flush().await.unwrap();
+        drop(sender);
+        ingress.shutdown_worker().await.unwrap();
+
+        // Dropping TurnEventIngress without shutdown must abort the worker even if a sender clone
+        // outlives it.
+        let publisher = Arc::new(TurnEvents::new(session, new_turn_id()));
+        let (sender, ingress) = TurnEventIngress::start_worker(publisher);
+        let leaked_tx = sender.event_tx();
+        drop(sender);
+        drop(ingress);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            leaked_tx
+                .send_confirmed(EventPayload::Live(LiveEventPayload::AgentRunStarted))
+                .await,
+            Err(EventSendError::Closed)
         );
     }
 }

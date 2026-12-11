@@ -230,12 +230,12 @@ impl CustomEventEmitter {
                 message: error.to_string(),
             }
         })?;
-        let payload_bytes = serde_json::to_vec(&payload)
-            .map_err(|error| CustomEventEmitError::InvalidPayload {
+        let payload_bytes = crate::serialized_json_len(&payload).map_err(|error| {
+            CustomEventEmitError::InvalidPayload {
                 event_type: event_type.to_owned(),
                 message: error.to_string(),
-            })?
-            .len();
+            }
+        })?;
         if payload_bytes > declaration.max_payload_bytes {
             return Err(CustomEventEmitError::PayloadTooLarge {
                 event_type: event_type.to_owned(),

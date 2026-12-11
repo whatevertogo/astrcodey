@@ -262,12 +262,29 @@ pub async fn run_internal_benchmarks(
     let summary = recorder.format_summary(&env);
     let budget_violations = recorder.budget_violations();
     let artifacts = recorder.write_artifacts(&config.report_dir, env)?;
+    enforce_budget_policy(config.enforce_budgets, &artifacts, &budget_violations)?;
 
     Ok(InternalBenchRunResult {
         summary,
         artifacts,
         budget_violations,
     })
+}
+
+fn enforce_budget_policy(
+    enforce_budgets: bool,
+    artifacts: &BenchReportArtifacts,
+    budget_violations: &[String],
+) -> Result<(), EvalError> {
+    if !enforce_budgets || budget_violations.is_empty() {
+        return Ok(());
+    }
+    Err(EvalError::Other(format!(
+        "performance budget enforcement failed ({} violation(s); report: {}):\n  - {}",
+        budget_violations.len(),
+        artifacts.report_path.display(),
+        budget_violations.join("\n  - "),
+    )))
 }
 
 #[cfg(test)]
@@ -383,6 +400,24 @@ mod tests {
         assert!(html.contains("reference-m4-pro"));
         assert!(!html.contains("<script> escaping"));
         assert!(html.contains("\\u003cscript> escaping"));
+    }
+
+    #[test]
+    fn enforce_budget_policy_fails_only_when_enabled_and_violations_exist() {
+        let artifacts = BenchReportArtifacts {
+            results_path: PathBuf::from("results.jsonl"),
+            env_path: PathBuf::from("environment.json"),
+            report_path: PathBuf::from("report.html"),
+        };
+        let violations = vec!["test/case slow_op exceeded 50 ms budget".to_owned()];
+
+        assert!(enforce_budget_policy(false, &artifacts, &violations).is_ok());
+        assert!(enforce_budget_policy(true, &artifacts, &[]).is_ok());
+        let err = enforce_budget_policy(true, &artifacts, &violations).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("1 violation(s)"));
+        assert!(message.contains("slow_op"));
+        assert!(message.contains("report.html"));
     }
 
     #[tokio::test]

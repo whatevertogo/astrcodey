@@ -189,6 +189,9 @@ pub fn validate_workbench_view(view: &WorkbenchView) -> Result<(), String> {
             "workbench view id must be 1..={MAX_WORKBENCH_ID_LEN} ASCII characters"
         ));
     }
+    if matches!(id, "." | "..") {
+        return Err(format!("workbench view id `{id}` is not allowed"));
+    }
     if !id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -232,7 +235,7 @@ pub fn validate_workbench_asset(asset: &WorkbenchAsset) -> Result<(), String> {
     validate_safe_relative_route(&asset.path, "workbench asset path")?;
     if asset.content_type.trim().is_empty() {
         return Err(format!(
-            "workbench asset `{}` requires a non-empty contentType",
+            "workbench asset `{}` requires a non-empty content_type",
             asset.path
         ));
     }
@@ -277,6 +280,8 @@ mod tests {
     fn validate_workbench_view_and_asset_reject_invalid_inputs() {
         for bad in [
             WorkbenchView::webview("", "Title", "/index.html"),
+            WorkbenchView::webview(".", "Title", "/index.html"),
+            WorkbenchView::webview("..", "Title", "/index.html"),
             WorkbenchView::webview("bad id", "Title", "/index.html"),
             WorkbenchView::webview("ok", "", "/index.html"),
             WorkbenchView::webview("ok", "Title", "/"),
@@ -299,7 +304,9 @@ mod tests {
         assert!(
             validate_workbench_asset(&WorkbenchAsset::html("/../bad.html", "<h1>no</h1>")).is_err()
         );
-        assert!(validate_workbench_asset(&WorkbenchAsset::bytes("/a.bin", "", vec![1])).is_err());
+        let empty_ct_err =
+            validate_workbench_asset(&WorkbenchAsset::bytes("/a.bin", "", vec![1])).unwrap_err();
+        assert!(empty_ct_err.contains("content_type"));
         assert!(
             validate_workbench_asset(&WorkbenchAsset::bytes(
                 "/big.bin",

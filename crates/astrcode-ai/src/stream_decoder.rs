@@ -229,12 +229,13 @@ fn debug_utf8_bytes(bytes: &[u8], valid_up_to: usize, invalid_len: Option<usize>
         if i > 0 {
             out.push(' ');
         }
-        if start + i == valid_up_to {
-            let _ = write!(out, "[{b:02x}");
-        } else if invalid_len.is_some_and(|len| start + i == valid_up_to + len - 1) {
-            let _ = write!(out, "{b:02x}]");
-        } else {
-            let _ = write!(out, "{b:02x}");
+        let pos = start + i;
+        if pos == valid_up_to {
+            out.push('[');
+        }
+        let _ = write!(out, "{b:02x}");
+        if invalid_len.is_some_and(|len| len > 0 && pos == valid_up_to + len - 1) {
+            out.push(']');
         }
     }
     out
@@ -361,5 +362,18 @@ mod tests {
             decoder.push(&chunk),
             Err(StreamDecoderError::BufferOverflow)
         );
+    }
+
+    #[test]
+    fn debug_utf8_bytes_closes_bracket_for_single_and_multi_byte_invalid_runs() {
+        assert_eq!(
+            debug_utf8_bytes(&[0x41, 0xff, 0x42], 1, Some(1)),
+            "41 [ff] 42"
+        );
+        assert_eq!(
+            debug_utf8_bytes(&[0x41, 0xe4, 0xbd, 0x42], 1, Some(2)),
+            "41 [e4 bd] 42"
+        );
+        assert_eq!(debug_utf8_bytes(&[0x41, 0xe4, 0xbd], 1, None), "41 [e4 bd");
     }
 }

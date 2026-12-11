@@ -1,5 +1,5 @@
-import React, { memo, useCallback, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react'
+import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   codeBlockContent,
@@ -13,22 +13,95 @@ import { useAppStore } from '../../store/conversation'
 import { FileChip } from '../ui/FileChip'
 import { Icon } from '../ui/Icon'
 
+const BLOCKED_PROTOCOL_PATTERN = /^(?:javascript|vbscript|data):/i
+const SAFE_LINK_PROTOCOL_PATTERN = /^(?:https?|mailto):/i
+const SAFE_SRC_PROTOCOL_PATTERN = /^https?:/i
+const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[/\\]/
+const WORKSPACE_FILE_LINE_REF_PATTERN = /^[^:?#]+:\d+(?:-\d+)?$/
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function transformMarkdownUrl(url: string, key: string): string {
+  const trimmed = url.trim()
+  if (!trimmed || hasControlChars(trimmed)) return ''
+  if (BLOCKED_PROTOCOL_PATTERN.test(trimmed)) return ''
+
+  const colon = trimmed.indexOf(':')
+  const slash = trimmed.indexOf('/')
+  const backslash = trimmed.indexOf('\\')
+  const questionMark = trimmed.indexOf('?')
+  const numberSign = trimmed.indexOf('#')
+
+  const colonAfterDelimiter =
+    (slash !== -1 && colon > slash) ||
+    (backslash !== -1 && colon > backslash) ||
+    (questionMark !== -1 && colon > questionMark) ||
+    (numberSign !== -1 && colon > numberSign)
+
+  if (colon === -1 || colonAfterDelimiter) {
+    return url
+  }
+
+  if (key !== 'href') {
+    return SAFE_SRC_PROTOCOL_PATTERN.test(trimmed) ? url : ''
+  }
+
+  if (
+    SAFE_LINK_PROTOCOL_PATTERN.test(trimmed) ||
+    /^file:\/\//i.test(trimmed) ||
+    WINDOWS_DRIVE_PATH_PATTERN.test(trimmed) ||
+    WORKSPACE_FILE_LINE_REF_PATTERN.test(trimmed)
+  ) {
+    return url
+  }
+
+  return ''
+}
+
 function CopyButton({ code }: { code: string }) {
   const [copied, setCopied] = useState(false)
-  const handleCopy = useCallback(() => {
-    void navigator.clipboard.writeText(code).then(() => {
+  const resetTimerRef = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = null
+      }
+    },
+    []
+  )
+
+  const handleCopy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(code)
       setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
-    })
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
+      }
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null
+        setCopied(false)
+      }, 2000)
+    } catch {
+      // Clipboard API may be unavailable or denied in restricted contexts.
+    }
   }, [code])
 
   return (
     <button
+      type="button"
       className={cn(
         ghostIconButton,
-        'h-7 gap-1.5 rounded px-2 text-[13px] opacity-0 translate-y-0.5 group-hover:translate-y-0 group-hover:opacity-100'
+        'h-7 gap-1.5 rounded px-2 text-[13px] opacity-0 translate-y-0.5 group-hover:translate-y-0 group-hover:opacity-100 focus-visible:translate-y-0 focus-visible:opacity-100'
       )}
-      onClick={handleCopy}
+      onClick={() => void handleCopy()}
       title="复制代码"
     >
       {copied ? (
@@ -46,23 +119,17 @@ function CopyButton({ code }: { code: string }) {
   )
 }
 
-interface CodeBlockRendererProps extends React.ComponentPropsWithoutRef<'code'> {
-  node?: { parent?: { tagName?: string } }
-  inline?: boolean
-}
-
 function CodeBlockRenderer({
   node,
   className,
   children,
   ...props
-}: CodeBlockRendererProps) {
-  const match = /language-(\w+)/.exec(className || '')
+}: React.ComponentPropsWithoutRef<'code'> & ExtraProps) {
+  void node
+  const match = /language-([^\s]+)/.exec(className || '')
   const language = match ? match[1] : ''
-  const isInline =
-    !match &&
-    !String(children).includes('\n') &&
-    node?.parent?.tagName !== 'pre'
+  const rawText = String(children ?? '')
+  const isInline = !match && !rawText.includes('\n')
 
   if (isInline) {
     return (
@@ -72,27 +139,29 @@ function CodeBlockRenderer({
     )
   }
 
-  const codeText = String(children).trim()
+  const codeText = rawText.replace(/\n$/, '')
   return (
     <div className={codeBlockShell}>
       <div className={codeBlockHeader}>
         <span className="text-xs lowercase">{language || 'text'}</span>
         <CopyButton code={codeText} />
       </div>
-      <pre
-        className={codeBlockContent}
-        {...props}
-        children={<code className={className}>{codeText}</code>}
-      />
+      <pre className={codeBlockContent}>
+        <code className={className} {...props}>
+          {codeText}
+        </code>
+      </pre>
     </div>
   )
 }
 
 function ExternalLink({
+  node,
   href,
   children,
   ...rest
-}: React.ComponentPropsWithoutRef<'a'>) {
+}: React.ComponentPropsWithoutRef<'a'> & ExtraProps) {
+  void node
   const workingDir = useAppStore((s) => s.workingDir)
   if (!href) return <span>{children}</span>
   const isExternal = /^https?:\/\//i.test(href)
@@ -112,6 +181,15 @@ function ExternalLink({
         />
       )
     }
+    if (
+      /^file:/i.test(href) ||
+      WINDOWS_DRIVE_PATH_PATTERN.test(href) ||
+      (href.includes(':') &&
+        !SAFE_LINK_PROTOCOL_PATTERN.test(href) &&
+        !/^[^:]*[/\\?#]/.test(href))
+    ) {
+      return <span>{children}</span>
+    }
   }
   return (
     <a
@@ -126,19 +204,39 @@ function ExternalLink({
   )
 }
 
-const markdownComponents = {
-  pre: ({ children }: React.PropsWithChildren) => <>{children}</>,
-  code: CodeBlockRenderer as React.ComponentType<
-    React.ComponentPropsWithoutRef<'code'>
-  >,
+function MarkdownImage({
+  node,
+  src,
+  alt,
+  ...rest
+}: React.ComponentPropsWithoutRef<'img'> & ExtraProps) {
+  void node
+  if (!src) return null
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      {...rest}
+    />
+  )
+}
+
+const markdownComponents: Components = {
+  pre: ({ children }) => <>{children}</>,
+  code: CodeBlockRenderer,
   a: ExternalLink,
-  img: ({ src, alt, ...rest }: React.ComponentPropsWithoutRef<'img'>) =>
-    src ? <img src={src} alt={alt} {...rest} /> : null,
+  img: MarkdownImage,
 }
 
 function MarkdownRenderer({ text }: { text: string }) {
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={markdownComponents}
+      urlTransform={transformMarkdownUrl}
+    >
       {text}
     </ReactMarkdown>
   )

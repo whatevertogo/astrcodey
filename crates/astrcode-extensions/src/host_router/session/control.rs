@@ -35,6 +35,7 @@ pub(super) async fn create_session(
     ctx: &InvokeContext,
 ) -> Result<HostCreateSessionOutput, ErrorPayload> {
     let ops = required_session_ops(ctx)?;
+    let extension_id = ctx.require_extension_id()?;
     let parent = ctx.require_session_id(operation)?.to_owned();
     let request = CreateSessionRequest {
         name: wire_request.name,
@@ -44,7 +45,7 @@ pub(super) async fn create_session(
             .tool_selection
             .map(|selection| map_tool_selection(selection, "tool_selection"))
             .transpose()?,
-        source_extension: Some(ctx.extension_id.clone()),
+        source_extension: Some(extension_id.to_owned()),
         ephemeral: wire_request.ephemeral,
         tool_call_id: ctx.tool_call_id.clone(),
         fork_context: wire_request.fork_context,
@@ -100,10 +101,10 @@ pub(super) async fn submit_turn(
 ) -> Result<HostSubmitTurnOutput, ErrorPayload> {
     reject_wait_for_result_on_peer_thread(wire_request.wait_for_result, ctx)?;
     let ops = required_session_ops(ctx)?;
-    let caller = ctx.require_session_id(operation)?.to_owned();
+    let access = session_access_from_id(operation, wire_request.target_session_id, ctx)?;
     let request = SubmitTurnRequest::for_child(
-        caller,
-        wire_request.target_session_id,
+        access.caller_session_id,
+        access.target_session_id,
         wire_request.user_prompt,
     )
     .wait_for_result(wire_request.wait_for_result)
@@ -198,7 +199,7 @@ pub(super) async fn dispose_session(
     ctx: &InvokeContext,
 ) -> Result<Acknowledgement, ErrorPayload> {
     let ops = required_session_ops(ctx)?;
-    let access = SessionAccessPair::new(ctx.require_session_id(operation)?, request.session_id);
+    let access = session_access_from_id(operation, request.session_id, ctx)?;
     ops.recycle_session(access.as_access())
         .await
         .map_err(wire_payload)?;

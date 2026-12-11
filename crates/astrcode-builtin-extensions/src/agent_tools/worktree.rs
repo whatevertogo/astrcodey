@@ -62,7 +62,7 @@ impl SubagentWorktree {
         }
 
         let worktree_base = worktree_base_dir(ctx);
-        let worktree_dir = worktree_base.join(format!("agent-{}", unique_worktree_suffix()));
+        let worktree_dir = worktree_base.join(format!("agent-{}", uuid::Uuid::new_v4()));
         let worktree_path = worktree_dir.to_string_lossy().into_owned();
 
         let add = run_git(
@@ -129,11 +129,17 @@ impl SubagentWorktree {
                 &self.repo_root,
                 ["worktree", "remove", "--force", &self.path],
             )
-            .await;
-            let removed_clean = remove.is_ok_and(|out| out.success);
+            .await?;
+            if !remove.success {
+                return Err(ExtensionError::Internal(format!(
+                    "git worktree remove failed for {}: {}",
+                    self.path,
+                    remove.combined.trim()
+                )));
+            }
             return Ok(WorktreeOutcome {
                 path: self.path,
-                removed_clean,
+                removed_clean: true,
                 status: String::new(),
                 diff_stat: String::new(),
             });
@@ -207,14 +213,4 @@ fn worktree_base_dir(ctx: &ToolContext) -> PathBuf {
         return session_dir.join("worktrees");
     }
     std::env::temp_dir().join("astrcode-worktrees")
-}
-
-fn unique_worktree_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    format!("{}-{}-{seq}", std::process::id(), nanos)
 }

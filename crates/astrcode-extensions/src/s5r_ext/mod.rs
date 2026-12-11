@@ -96,7 +96,19 @@ pub(crate) fn parse_command(
         return Err("'command' must contain at least the executable path".into());
     }
     let program = manifest.command[0].clone();
+    if program.trim().is_empty() {
+        return Err("'command[0]' must not be empty".into());
+    }
     let program_path = Path::new(&program);
+    if program_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+        || program.split(['/', '\\']).any(|segment| segment == "..")
+    {
+        return Err(format!(
+            "'command[0]' must not contain parent-directory traversal ('..'): {program}"
+        ));
+    }
     let program = if program_path.is_absolute() {
         program
     } else if program.contains('/') || program.contains('\\') {
@@ -296,7 +308,19 @@ impl Extension for S5rExtension {
     }
 
     async fn config_view(&self, raw: &Value, enabled: bool) -> Option<Value> {
-        if !self.session.registration().has_config_view && !self.session.supports_config_api() {
+        if !self.session.supports_config_api() {
+            return None;
+        }
+        let registration = self.session.registration();
+        // Workers that explicitly declare either config hook flag advertise their exact hook
+        // surface; workers leaving both false (e.g. Rust trait default-impl workers) probe once
+        // until UnknownCapability.
+        let should_invoke = if registration.has_config_view || registration.has_config_update {
+            registration.has_config_view
+        } else {
+            self.session.may_support_config_view()
+        };
+        if !should_invoke {
             return None;
         }
         match self.session.config_view(raw, enabled).await {
@@ -305,6 +329,7 @@ impl Extension for S5rExtension {
                 if host.code_enum()
                     == Some(astrcode_extension_sdk::WireErrorCode::UnknownCapability) =>
             {
+                self.session.mark_config_view_unsupported();
                 None
             },
             Err(error) => {
@@ -324,7 +349,16 @@ impl Extension for S5rExtension {
         patch: &Value,
         currently_enabled: bool,
     ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
-        if !self.session.registration().has_config_update && !self.session.supports_config_api() {
+        if !self.session.supports_config_api() {
+            return None;
+        }
+        let registration = self.session.registration();
+        let should_invoke = if registration.has_config_view || registration.has_config_update {
+            registration.has_config_update
+        } else {
+            self.session.may_support_config_update()
+        };
+        if !should_invoke {
             return None;
         }
         match self
@@ -336,6 +370,7 @@ impl Extension for S5rExtension {
                 if host.code_enum()
                     == Some(astrcode_extension_sdk::WireErrorCode::UnknownCapability) =>
             {
+                self.session.mark_config_update_unsupported();
                 None
             },
             other => Some(other),
@@ -1055,17 +1090,55 @@ impl astrcode_extension_sdk::extension::ServiceHandler for S5rServiceHandler {
             .session
             .invoke_sequential(&id, event, &invoke_context, DEFAULT_INVOKE_TIMEOUT)
             .await
-            .map_err(|e| match e {
-                ExtensionError::Host(error) => error,
-                other => HostError::new(WireErrorCode::DispatchFailed, other.to_string()),
-            })?;
+            .map_err(extension_error_to_service_host_error)?;
         if result.effect != HandlerEffect::Ok {
             return Err(HostError::new(
-                WireErrorCode::InvalidInput,
+                WireErrorCode::InvalidResponse,
                 "invalid service handler result",
             ));
         }
         Ok(result.data)
+    }
+}
+
+fn extension_error_to_service_host_error(
+    error: ExtensionError,
+) -> astrcode_extension_sdk::host::HostError {
+    use astrcode_extension_sdk::{host::HostError, wire::WireErrorCode};
+
+    match error {
+        ExtensionError::Host(host) => host,
+        ExtensionError::Timeout(ms) => HostError::new(
+            WireErrorCode::Timeout,
+            format!("service invocation timed out after {ms}ms"),
+        )
+        .retryable(true),
+        ExtensionError::Cancelled => {
+            HostError::new(WireErrorCode::Cancelled, "service invocation cancelled")
+        },
+        ExtensionError::Draining { extension_id } => HostError::new(
+            WireErrorCode::ExtensionDraining,
+            format!("service provider {extension_id} is draining"),
+        )
+        .retryable(true),
+        ExtensionError::InvalidInput {
+            code,
+            message,
+            hint,
+        } => HostError {
+            code,
+            message,
+            hint,
+            retryable: false,
+            details: None,
+        },
+        ExtensionError::Blocked { reason } => {
+            HostError::new(WireErrorCode::PermissionDenied, reason)
+        },
+        ExtensionError::NotFound(message) => {
+            HostError::new(WireErrorCode::BackendUnavailable, message)
+        },
+        other => HostError::new(WireErrorCode::DispatchFailed, other.to_string()),
     }
 }
 
@@ -1166,5 +1239,73 @@ mod tests {
         let err = parse_before_provider_request_effect(&rewrite_response, false).unwrap_err();
         assert!(err.to_string().contains("provider_rewrite_v1"));
         assert!(parse_before_provider_request_effect(&rewrite_response, true).is_ok());
+    }
+
+    #[test]
+    fn parse_command_rejects_parent_directory_traversal() {
+        let ext_dir = Path::new("/extensions/demo");
+        for bad in ["", "   ", "../evil", "bin/../../evil", r"bin\..\evil"] {
+            let manifest: ExtensionPackageManifest = serde_json::from_value(json!({
+                "extension_id": "demo",
+                "protocol": { "s5r": "3.0" },
+                "command": [bad]
+            }))
+            .unwrap();
+            assert!(
+                parse_command(&manifest, ext_dir).is_err(),
+                "command {bad:?} must be rejected"
+            );
+        }
+
+        let valid: ExtensionPackageManifest = serde_json::from_value(json!({
+            "extension_id": "demo",
+            "protocol": { "s5r": "3.0" },
+            "command": ["./bin/worker", "--flag"]
+        }))
+        .unwrap();
+        let (program, args) = parse_command(&valid, ext_dir).expect("valid relative command");
+        assert!(program.ends_with("worker"), "{program}");
+        assert_eq!(args, vec!["--flag"]);
+    }
+
+    #[test]
+    fn service_host_error_preserves_structured_extension_error_codes() {
+        use astrcode_extension_sdk::wire::WireErrorCode;
+
+        assert_eq!(
+            extension_error_to_service_host_error(ExtensionError::Timeout(250)).code_enum(),
+            Some(WireErrorCode::Timeout)
+        );
+        assert_eq!(
+            extension_error_to_service_host_error(ExtensionError::Cancelled).code_enum(),
+            Some(WireErrorCode::Cancelled)
+        );
+        assert_eq!(
+            extension_error_to_service_host_error(ExtensionError::Draining {
+                extension_id: "ext".into(),
+            })
+            .code_enum(),
+            Some(WireErrorCode::ExtensionDraining)
+        );
+        assert_eq!(
+            extension_error_to_service_host_error(ExtensionError::invalid_input(
+                "bad field",
+                Some("fix it".into()),
+            ))
+            .code_enum(),
+            Some(WireErrorCode::InvalidInput)
+        );
+        assert_eq!(
+            extension_error_to_service_host_error(ExtensionError::Blocked {
+                reason: "denied".into(),
+            })
+            .code_enum(),
+            Some(WireErrorCode::PermissionDenied)
+        );
+        assert_eq!(
+            extension_error_to_service_host_error(ExtensionError::NotFound("gone".into()))
+                .code_enum(),
+            Some(WireErrorCode::BackendUnavailable)
+        );
     }
 }

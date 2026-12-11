@@ -1,12 +1,43 @@
 //! Markdown- and code-fence-aware reply splitting.
 
 const MIN_FENCE_AWARE_CHARS: usize = 32;
-const CLOSING_FENCE_CHARS: usize = 4; // "\n```"
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenFence {
+    ticks: usize,
+    lang: String,
+}
+
+impl OpenFence {
+    fn opening_prefix(&self) -> String {
+        let mut out = String::with_capacity(self.ticks + self.lang.len() + 1);
+        for _ in 0..self.ticks {
+            out.push('`');
+        }
+        out.push_str(&self.lang);
+        out.push('\n');
+        out
+    }
+
+    fn closing_suffix(&self) -> String {
+        let mut out = String::with_capacity(self.ticks + 1);
+        out.push('\n');
+        for _ in 0..self.ticks {
+            out.push('`');
+        }
+        out
+    }
+
+    const fn closing_chars(&self) -> usize {
+        1 + self.ticks
+    }
+}
 
 /// Split `text` into chunks each containing at most `max_chars` Unicode scalar values.
 ///
 /// When `max_chars >= 32`, splits prefer paragraph/line boundaries and automatically close and
-/// reopen triple-backtick Markdown code blocks across chunk boundaries.
+/// reopen backtick Markdown code blocks (preserving fence length and indentation) across chunk
+/// boundaries.
 pub(crate) fn split_reply(text: &str, max_chars: usize) -> Vec<String> {
     let limit = max_chars.max(1);
     if text.is_empty() {
@@ -21,10 +52,10 @@ pub(crate) fn split_reply(text: &str, max_chars: usize) -> Vec<String> {
 
     let mut chunks = Vec::new();
     let mut remaining = text;
-    let mut open_fence: Option<String> = None;
+    let mut open_fence: Option<OpenFence> = None;
 
     while !remaining.is_empty() {
-        let prefix = opening_prefix(open_fence.as_deref());
+        let prefix = opening_prefix(open_fence.as_ref());
         let prefix_chars = prefix.chars().count();
         if prefix_chars + remaining.chars().count() <= limit {
             chunks.push(format!("{prefix}{remaining}"));
@@ -35,8 +66,8 @@ pub(crate) fn split_reply(text: &str, max_chars: usize) -> Vec<String> {
             let raw_body = remaining[..split.byte_end].trim_end_matches(['\r', '\n']);
             if !raw_body.is_empty() {
                 let mut chunk = format!("{prefix}{raw_body}");
-                if split.fence_after.is_some() {
-                    chunk.push_str("\n```");
+                if let Some(ref fence) = split.fence_after {
+                    chunk.push_str(&fence.closing_suffix());
                 }
                 chunks.push(chunk);
             }
@@ -45,29 +76,33 @@ pub(crate) fn split_reply(text: &str, max_chars: usize) -> Vec<String> {
             continue;
         }
 
-        let closing_reserve = if open_fence.is_some() {
-            CLOSING_FENCE_CHARS
-        } else {
-            0
-        };
+        let closing_reserve = open_fence.as_ref().map_or(0, OpenFence::closing_chars);
         let avail_chars = limit.saturating_sub(prefix_chars + closing_reserve).max(1);
         let mut split_byte = find_inline_split(remaining, avail_chars);
-        let mut fence_after = scan_fence_state(open_fence.as_deref(), &remaining[..split_byte]);
-        if open_fence.is_none() && fence_after.is_some() {
+        let mut fence_after = scan_fence_state(open_fence.as_ref(), &remaining[..split_byte]);
+        if open_fence.is_none()
+            && let Some(ref next_fence) = fence_after
+        {
             let avail_with_closing = limit
-                .saturating_sub(prefix_chars + CLOSING_FENCE_CHARS)
+                .saturating_sub(prefix_chars + next_fence.closing_chars())
                 .max(1);
             split_byte = find_inline_split(remaining, avail_with_closing);
-            fence_after = scan_fence_state(open_fence.as_deref(), &remaining[..split_byte]);
+            fence_after = scan_fence_state(open_fence.as_ref(), &remaining[..split_byte]);
         }
         let raw_body = &remaining[..split_byte];
         let mut chunk = format!("{prefix}{raw_body}");
-        if fence_after.is_some() {
-            chunk.push_str("\n```");
+        if let Some(ref fence) = fence_after {
+            chunk.push_str(&fence.closing_suffix());
         }
         chunks.push(chunk);
+        let inside_code_after = fence_after.is_some();
         open_fence = fence_after;
-        remaining = remaining[split_byte..].trim_start_matches(' ');
+        // Preserve leading indentation spaces when continuing inside a fenced code block.
+        remaining = if inside_code_after {
+            &remaining[split_byte..]
+        } else {
+            remaining[split_byte..].trim_start_matches(' ')
+        };
     }
 
     if chunks.is_empty() {
@@ -78,21 +113,18 @@ pub(crate) fn split_reply(text: &str, max_chars: usize) -> Vec<String> {
 
 struct LineSplit {
     byte_end: usize,
-    fence_after: Option<String>,
+    fence_after: Option<OpenFence>,
 }
 
-fn opening_prefix(open_fence: Option<&str>) -> String {
-    match open_fence {
-        Some(fence) => format!("{fence}\n"),
-        None => String::new(),
-    }
+fn opening_prefix(open_fence: Option<&OpenFence>) -> String {
+    open_fence.map_or_else(String::new, OpenFence::opening_prefix)
 }
 
 fn find_line_split(
     text: &str,
     prefix_chars: usize,
     limit: usize,
-    initial_fence: Option<String>,
+    initial_fence: Option<OpenFence>,
 ) -> Option<LineSplit> {
     let mut fence = initial_fence;
     let mut consumed_bytes = 0usize;
@@ -106,12 +138,8 @@ fn find_line_split(
         }
         let line_chars = line.chars().count();
         let next_chars = consumed_chars + line_chars;
-        let next_fence = advance_fence_state(fence.as_deref(), line);
-        let closing_chars = if next_fence.is_some() {
-            CLOSING_FENCE_CHARS
-        } else {
-            0
-        };
+        let next_fence = advance_fence_state(fence.as_ref(), line);
+        let closing_chars = next_fence.as_ref().map_or(0, OpenFence::closing_chars);
         if prefix_chars + next_chars + closing_chars > limit {
             break;
         }
@@ -159,23 +187,26 @@ fn find_inline_split(text: &str, max_chars: usize) -> usize {
     last_space_byte.unwrap_or(hard_byte).max(min_byte)
 }
 
-fn scan_fence_state(initial: Option<&str>, text: &str) -> Option<String> {
-    let mut fence = initial.map(str::to_owned);
+fn scan_fence_state(initial: Option<&OpenFence>, text: &str) -> Option<OpenFence> {
+    let mut fence = initial.cloned();
     for line in text.lines() {
-        fence = advance_fence_state(fence.as_deref(), line);
+        fence = advance_fence_state(fence.as_ref(), line);
     }
     fence
 }
 
-fn advance_fence_state(current_fence: Option<&str>, line: &str) -> Option<String> {
+fn advance_fence_state(current_fence: Option<&OpenFence>, line: &str) -> Option<OpenFence> {
     let trimmed = line.trim_start();
     let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
     if ticks < 3 {
-        return current_fence.map(str::to_owned);
+        return current_fence.cloned();
     }
     let after_ticks = trimmed[ticks..].trim();
     match current_fence {
         None => {
+            if after_ticks.contains('`') {
+                return None;
+            }
             let lang: String = after_ticks
                 .split_whitespace()
                 .next()
@@ -183,10 +214,10 @@ fn advance_fence_state(current_fence: Option<&str>, line: &str) -> Option<String
                 .chars()
                 .take(12)
                 .collect();
-            Some(format!("```{lang}"))
+            Some(OpenFence { ticks, lang })
         },
-        Some(_) if after_ticks.is_empty() => None,
-        Some(existing) => Some(existing.to_owned()),
+        Some(existing) if ticks >= existing.ticks && after_ticks.is_empty() => None,
+        Some(existing) => Some(existing.clone()),
     }
 }
 
@@ -254,5 +285,39 @@ mod tests {
                 "unbalanced code fence in chunk: {chunk:?}"
             );
         }
+    }
+
+    #[test]
+    fn split_reply_preserves_four_backtick_fences_and_indentation() {
+        let input = "````markdown\n```rust\n    let x = 1;\n    let y = 2;\n```\n````";
+        let chunks = split_reply(input, 42);
+        assert!(chunks.len() >= 2, "expected multiple chunks: {chunks:?}");
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= 42,
+                "chunk exceeded limit: {chunk:?}"
+            );
+            assert!(
+                chunk.starts_with("````markdown\n") && chunk.ends_with("\n````"),
+                "4-backtick fence not preserved: {chunk:?}"
+            );
+        }
+
+        // Inline split inside a code block landing right before spaces must preserve indentation.
+        let indented_code = format!("```py\n{}    keep_indent()\n```", "x".repeat(32));
+        let chunks = split_reply(&indented_code, 42);
+        let rejoined = chunks
+            .iter()
+            .map(|c| {
+                c.strip_prefix("```py\n")
+                    .unwrap_or(c)
+                    .strip_suffix("\n```")
+                    .unwrap_or(c)
+            })
+            .collect::<String>();
+        assert!(
+            rejoined.contains("    keep_indent()"),
+            "indentation lost across chunks: {chunks:?}"
+        );
     }
 }

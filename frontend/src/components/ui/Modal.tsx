@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { cn } from '../../lib/utils'
 import { dialogSurface, overlay } from '../../lib/styles'
@@ -19,6 +19,7 @@ export function Modal({
   className,
   closeOnOverlay = true,
 }: ModalProps) {
+  const titleId = useId()
   const dialogRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -45,14 +46,14 @@ export function Modal({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="modal-title"
+        aria-labelledby={titleId}
         tabIndex={-1}
         className={cn(dialogSurface, className)}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-[18px] flex items-center justify-between gap-3">
           <h2
-            id="modal-title"
+            id={titleId}
             className="text-[16px] font-semibold text-text-primary"
           >
             {title}

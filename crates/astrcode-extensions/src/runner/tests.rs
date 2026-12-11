@@ -4864,3 +4864,202 @@ async fn extension_tool_workbench_view_is_stamped_and_validated_at_host_boundary
         .unwrap();
     assert_eq!(undeclared.workbench_view(), None);
 }
+
+#[tokio::test]
+async fn durable_custom_event_retry_after_timeout_gets_fresh_cancellation_token() {
+    struct RetryAfterTimeoutExt {
+        attempts: Arc<AtomicUsize>,
+        attempt_cancelled_flags: Arc<Mutex<Vec<bool>>>,
+    }
+
+    struct RetryAfterTimeoutHandler {
+        attempts: Arc<AtomicUsize>,
+        attempt_cancelled_flags: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for RetryAfterTimeoutExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(
+                "retry-consumer",
+                &[ExtensionCapability::ConsumeCustomEvents],
+            )
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_custom_event(
+                CustomEventSubscription::from_extension("producer", "job.retry"),
+                0,
+                Arc::new(RetryAfterTimeoutHandler {
+                    attempts: Arc::clone(&self.attempts),
+                    attempt_cancelled_flags: Arc::clone(&self.attempt_cancelled_flags),
+                }),
+            );
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CustomEventHandler for RetryAfterTimeoutHandler {
+        async fn handle(
+            &self,
+            ctx: CustomEventContext,
+        ) -> Result<CustomEventDisposition, ExtensionError> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let initially_cancelled = ctx.cancellation().is_cancelled();
+            self.attempt_cancelled_flags
+                .lock()
+                .unwrap()
+                .push(initially_cancelled);
+            if attempt == 1 {
+                // Wait for the runner's operation_timeout to cancel attempt 1's token.
+                ctx.cancellation().cancelled().await;
+                return Err(ExtensionError::Cancelled);
+            }
+            assert!(
+                !initially_cancelled,
+                "retry attempt {attempt} must receive a fresh, uncancelled token"
+            );
+            Ok(CustomEventDisposition::Ack)
+        }
+    }
+
+    let runner = ExtensionRunner::new(Duration::from_millis(40));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempt_cancelled_flags = Arc::new(Mutex::new(Vec::new()));
+    runner
+        .register(Arc::new(RetryAfterTimeoutExt {
+            attempts: Arc::clone(&attempts),
+            attempt_cancelled_flags: Arc::clone(&attempt_cancelled_flags),
+        }))
+        .await
+        .unwrap();
+
+    let session_id = SessionId::new("retry-token-session");
+    let store = Arc::new(astrcode_storage::in_memory::InMemoryEventStore::new());
+    store
+        .create_session(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::SessionStarted(SessionStarted {
+                working_dir: "/workspace".into(),
+                model_id: "model".into(),
+                model_override: None,
+                parent: None,
+                tool_selection: SessionToolSelection::default(),
+                source_extension: None,
+                initial_system_prompt: PersistedSystemPrompt {
+                    text: "system".into(),
+                    fingerprint: "fingerprint".into(),
+                    extra_system_prompt: None,
+                    source: SystemPromptSource::Native,
+                },
+            }),
+        ))
+        .await
+        .unwrap();
+    let stored = store
+        .append_event(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::CustomEvent(CustomEventData {
+                extension_id: "producer".into(),
+                event_type: "job.retry".into(),
+                schema_version: 1,
+                audience: astrcode_core::event::CustomEventAudience::Session,
+                causation_id: None,
+                cascade_depth: 0,
+                payload: json!({"jobId": "retry-1"}),
+            }),
+        ))
+        .await
+        .unwrap();
+    let store_port: Arc<dyn SessionStore> = store.clone();
+    let session =
+        CustomEventSession::new(Arc::clone(&store_port), |_| EventSender::new(|_| Ok(())));
+
+    assert!(runner.observe_custom_event(Arc::new(Event::from(stored)), session));
+
+    let consumer_id = "retry-consumer:producer:job.retry:v1";
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store_port
+                .event_consumer_state(&session_id, consumer_id)
+                .await
+                .unwrap()
+                .checkpoint
+                == Some(1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retry attempt must succeed with a fresh token and advance checkpoint");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(*attempt_cancelled_flags.lock().unwrap(), vec![false, false]);
+    assert!(runner.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_unregister_retries_stale_supervisor_generation() {
+    struct SimpleExt {
+        id: &'static str,
+    }
+
+    impl Extension for SimpleExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(self.id, &[])
+        }
+    }
+
+    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
+    let tx1 = runner.begin_source_transaction().await;
+    runner
+        .prepare_source_generation(
+            tx1,
+            vec![SourceGenerationEntry::Start {
+                extension: Arc::new(SimpleExt { id: "cas-ext" }),
+                key: "k".into(),
+                fingerprint: "v1".into(),
+                config: json!({}),
+            }],
+            None,
+        )
+        .await
+        .unwrap()
+        .commit_with(|_| {})
+        .await;
+
+    // Hold a barrier across reload while unregister races the replaced generation's supervisor.
+    let tx2 = runner.begin_source_transaction().await;
+    let candidate = runner
+        .prepare_source_generation(
+            tx2,
+            vec![SourceGenerationEntry::Start {
+                extension: Arc::new(SimpleExt { id: "cas-ext" }),
+                key: "k".into(),
+                fingerprint: "v2".into(),
+                config: json!({}),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let runner_for_unregister = Arc::clone(&runner);
+    let unregister_task = tokio::spawn(async move {
+        runner_for_unregister
+            .unregister_with_retirement("cas-ext", StopReason::Disabled)
+            .await
+    });
+    candidate.commit_with(|_| {}).await;
+
+    let ticket = unregister_task
+        .await
+        .unwrap()
+        .expect("concurrent unregister must retry stale generation instead of failing")
+        .expect("extension should be unregistered cleanly");
+    ticket.wait().await.unwrap();
+    assert!(runner.registered_extension_ids().await.is_empty());
+    assert!(runner.shutdown().await.is_empty());
+}

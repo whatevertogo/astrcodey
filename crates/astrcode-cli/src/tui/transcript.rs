@@ -7,10 +7,7 @@
 
 use std::collections::HashMap;
 
-use astrcode_core::{
-    tool::{ToolPresentation, ToolResult},
-    types::inline_preview,
-};
+use astrcode_core::{tool::ToolResult, types::inline_preview};
 use serde_json::Value;
 
 /// Maximum retained bytes per tool card's live streaming output tail.
@@ -115,14 +112,12 @@ pub(crate) struct ToolCardState {
     pub(crate) tool_name: String,
     pub(crate) display_name: String,
     pub(crate) summary: String,
-    pub(crate) arguments_preview: String,
     pub(crate) status: ToolStatus,
     pub(crate) live_output: String,
     pub(crate) final_content: String,
     pub(crate) error: Option<String>,
     pub(crate) diff: Option<DiffData>,
     pub(crate) plan_content: Option<String>,
-    pub(crate) presentation: Option<ToolPresentation>,
     pub(crate) duration_ms: Option<u64>,
     pub(crate) expanded: Option<bool>,
     pub(crate) child_steps: Vec<ChildAgentStep>,
@@ -136,14 +131,12 @@ impl ToolCardState {
             tool_name,
             display_name,
             summary,
-            arguments_preview: String::new(),
             status: ToolStatus::Preparing,
             live_output: String::new(),
             final_content: String::new(),
             error: None,
             diff: None,
             plan_content: None,
-            presentation: None,
             duration_ms: None,
             expanded: None,
             child_steps: Vec::new(),
@@ -220,13 +213,31 @@ pub(crate) enum TranscriptEntry {
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptStore {
     entries: Vec<TranscriptEntry>,
+    revisions: Vec<u64>,
+    next_revision: u64,
     message_index: HashMap<String, usize>,
     tool_index: HashMap<String, usize>,
 }
 
 impl TranscriptStore {
+    fn bump_next_revision(&mut self) -> u64 {
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.next_revision
+    }
+
+    fn touch_entry(&mut self, idx: usize) {
+        let rev = self.bump_next_revision();
+        if let Some(slot) = self.revisions.get_mut(idx) {
+            *slot = rev;
+        }
+    }
+
     pub(crate) fn entries(&self) -> &[TranscriptEntry] {
         &self.entries
+    }
+
+    pub(crate) fn entry_revision(&self, index: usize) -> u64 {
+        self.revisions.get(index).copied().unwrap_or(0)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -235,13 +246,16 @@ impl TranscriptStore {
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.revisions.clear();
         self.message_index.clear();
         self.tool_index.clear();
     }
 
     pub(crate) fn push_user(&mut self, text: String, attachments: Vec<String>) {
+        let rev = self.bump_next_revision();
         self.entries
             .push(TranscriptEntry::User { text, attachments });
+        self.revisions.push(rev);
     }
 
     pub(crate) fn push_notice(
@@ -250,11 +264,13 @@ impl TranscriptStore {
         body: impl Into<String>,
         tone: NoticeTone,
     ) {
+        let rev = self.bump_next_revision();
         self.entries.push(TranscriptEntry::Notice {
             title: title.into(),
             body: body.into(),
             tone,
         });
+        self.revisions.push(rev);
     }
 
     pub(crate) fn push_completed_assistant(
@@ -264,6 +280,7 @@ impl TranscriptStore {
         text: String,
     ) {
         let idx = self.entries.len();
+        let rev = self.bump_next_revision();
         self.entries
             .push(TranscriptEntry::Assistant(AssistantEntry {
                 message_id: message_id.clone(),
@@ -272,6 +289,7 @@ impl TranscriptStore {
                 streaming: false,
                 reasoning_expanded: None,
             }));
+        self.revisions.push(rev);
         if !message_id.is_empty() {
             self.message_index.insert(message_id, idx);
         }
@@ -283,6 +301,7 @@ impl TranscriptStore {
             Some(i) if matches!(self.entries.get(i), Some(TranscriptEntry::Assistant(_))) => i,
             _ => {
                 let i = self.entries.len();
+                let rev = self.bump_next_revision();
                 self.entries
                     .push(TranscriptEntry::Assistant(AssistantEntry {
                         message_id: message_id.to_string(),
@@ -291,10 +310,12 @@ impl TranscriptStore {
                         streaming: true,
                         reasoning_expanded: None,
                     }));
+                self.revisions.push(rev);
                 self.message_index.insert(message_id.to_string(), i);
                 i
             },
         };
+        self.touch_entry(idx);
         match &mut self.entries[idx] {
             TranscriptEntry::Assistant(entry) => entry,
             _ => unreachable!("verified TranscriptEntry::Assistant at idx"),
@@ -320,6 +341,7 @@ impl TranscriptStore {
             {
                 entry.reasoning = rc.to_string();
             }
+            self.touch_entry(idx);
             return;
         }
 
@@ -345,16 +367,19 @@ impl TranscriptStore {
             Some(i) if matches!(self.entries.get(i), Some(TranscriptEntry::Tool(_))) => i,
             _ => {
                 let i = self.entries.len();
+                let rev = self.bump_next_revision();
                 self.entries
                     .push(TranscriptEntry::Tool(Box::new(ToolCardState::new(
                         call_id.to_string(),
                         tool_name.to_string(),
                         summary,
                     ))));
+                self.revisions.push(rev);
                 self.tool_index.insert(call_id.to_string(), i);
                 i
             },
         };
+        self.touch_entry(idx);
         match &mut self.entries[idx] {
             TranscriptEntry::Tool(card) => card,
             _ => unreachable!("verified TranscriptEntry::Tool at idx"),
@@ -363,9 +388,14 @@ impl TranscriptStore {
 
     pub(crate) fn tool_mut(&mut self, call_id: &str) -> Option<&mut ToolCardState> {
         let &idx = self.tool_index.get(call_id)?;
-        match self.entries.get_mut(idx) {
-            Some(TranscriptEntry::Tool(card)) => Some(card),
-            _ => None,
+        if matches!(self.entries.get(idx), Some(TranscriptEntry::Tool(_))) {
+            self.touch_entry(idx);
+            match self.entries.get_mut(idx) {
+                Some(TranscriptEntry::Tool(card)) => Some(card),
+                _ => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -376,7 +406,7 @@ impl TranscriptStore {
         density: ToolDensity,
         thinking: ThinkingVisibility,
     ) -> bool {
-        match self.entries.get_mut(index) {
+        let changed = match self.entries.get_mut(index) {
             Some(TranscriptEntry::Tool(card)) => {
                 let next = !card.is_expanded(density);
                 card.expanded = Some(next);
@@ -388,7 +418,11 @@ impl TranscriptStore {
                 true
             },
             _ => false,
+        };
+        if changed {
+            self.touch_entry(index);
         }
+        changed
     }
 
     /// Toggles expand/collapse on the most recent tool card (for `Ctrl+O`).

@@ -62,6 +62,7 @@ const BUILTIN_NAMED_RENDERERS: ReadonlyArray<{
     Details: ToolResultDetails,
   },
   { id: 'builtin:grep', names: ['grep'], Details: SearchToolDetails },
+  { id: 'builtin:glob', names: ['glob'], Details: SearchToolDetails },
   { id: 'builtin:find', names: ['find'], Details: SearchToolDetails },
   {
     id: 'builtin:file-change',

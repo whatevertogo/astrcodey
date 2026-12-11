@@ -101,8 +101,20 @@ impl TurnHandle {
 
     /// 等待 turn 结束并返回结果。
     ///
-    /// 后台任务被中止或 panic 时返回 `None`。
+    /// 后台任务被中止或 panic 时记录诊断日志并返回 `None`。
     pub async fn wait(self) -> Option<RunTurnResult> {
-        self.join.await.ok()
+        match self.join.await {
+            Ok(result) => Some(result),
+            Err(error) => {
+                if error.is_panic() {
+                    tracing::error!(%error, "turn task panicked");
+                } else if error.is_cancelled() {
+                    tracing::debug!(%error, "turn task was aborted");
+                } else {
+                    tracing::error!(%error, "turn task failed to join");
+                }
+                None
+            },
+        }
     }
 }

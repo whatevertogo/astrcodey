@@ -6,7 +6,6 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlashCommandSpec {
     pub(crate) name: String,
-    pub(crate) usage: String,
     pub(crate) description: String,
     pub(crate) needs_argument: bool,
     pub(crate) category: &'static str,
@@ -41,91 +40,79 @@ pub(crate) enum SlashCommand {
 /// Built-in TUI slash commands.
 pub(crate) fn builtin_specs() -> Vec<SlashCommandSpec> {
     vec![
-        spec("new", "/new", "Start a fresh session", false, "Session"),
+        spec("new", "Start a fresh session", false, "Session"),
         spec(
             "resume",
-            "/resume [id]",
             "Open session picker or resume by ID",
             false,
             "Session",
         ),
         spec(
             "fork",
-            "/fork",
             "Fork current session into a new branch",
             false,
             "Session",
         ),
         spec(
             "model",
-            "/model",
             "Switch active session or global default model",
             false,
             "Config",
         ),
         spec(
             "theme",
-            "/theme",
             "Toggle Grok Night (dark) / Grok Day (light)",
             false,
             "View",
         ),
         spec(
             "tools",
-            "/tools",
             "Cycle tool card density (Compact / Detailed / Minimal)",
             false,
             "View",
         ),
         spec(
             "thinking",
-            "/thinking",
             "Cycle thinking visibility (Collapsed / Expanded / Hidden)",
             false,
             "View",
         ),
         spec(
             "settings",
-            "/settings",
             "Open view & interaction settings (F2)",
             false,
             "View",
         ),
         spec(
             "copy",
-            "/copy",
             "Copy the latest assistant response to clipboard",
             false,
             "Transcript",
         ),
         spec(
             "clear",
-            "/clear",
             "Clear local transcript viewport (keeps session)",
             false,
             "Transcript",
         ),
         spec(
             "help",
-            "/help",
             "Show keyboard shortcuts and commands",
             false,
             "Help",
         ),
-        spec("quit", "/quit", "Exit astrcode TUI", false, "Session"),
+        spec("quit", "Exit astrcode TUI", false, "Session"),
     ]
 }
 
 fn spec(
     name: &str,
-    usage: &str,
     description: &str,
     needs_argument: bool,
     category: &'static str,
 ) -> SlashCommandSpec {
     SlashCommandSpec {
         name: name.to_string(),
-        usage: usage.to_string(),
         description: description.to_string(),
         needs_argument,
         category,
@@ -263,14 +250,8 @@ mod tests {
     #[test]
     fn filter_prioritizes_prefix_matches_and_deduplicates() {
         let ext = vec![
-            spec("compact", "/compact", "Compact context", false, "Runtime"),
-            spec(
-                "model",
-                "/model",
-                "Duplicate should be skipped",
-                false,
-                "Runtime",
-            ),
+            spec("compact", "Compact context", false, "Runtime"),
+            spec("model", "Duplicate should be skipped", false, "Runtime"),
         ];
         let results = filter_commands("mo", &ext);
         assert_eq!(results.len(), 1);

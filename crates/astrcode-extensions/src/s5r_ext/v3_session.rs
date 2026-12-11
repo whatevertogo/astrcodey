@@ -3,10 +3,11 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    pin::Pin,
     process::Stdio,
-    sync::{Arc, atomic::AtomicU32},
-    task::{Context, Poll},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,21 +22,20 @@ use astrcode_s5r_runtime::{
     PeerHandle, PeerInvokeHandler,
     wire::{
         ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest, ConfigViewResponse,
-        ErrorPayload, FeatureName, HandlerId, HandlerResult, ModelStreamEvent, PeerInfo,
-        StdioFrameTransport,
+        ErrorPayload, FeatureName, HandlerId, HandlerResult, PeerInfo, StdioFrameTransport,
         protocol::{
             CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK,
         },
     },
 };
-use futures_util::Stream;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::{process::Command, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use super::session_support::{
-    HostInvokeState, ReentrancyGuard, StderrTaskGuard, drain_stderr, prepare_host_invoke,
+    ActiveInvokeContext, HostInvokeState, StderrTaskGuard, current_call_chain_depth, drain_stderr,
+    prepare_host_invoke, with_call_chain_depth,
 };
 use crate::{
     extension_manifest::{registration_from_s5r_manifest, validate_registration_features},
@@ -45,22 +45,23 @@ use crate::{
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const MAX_PARALLEL_INVOKES: u32 = 8;
 
 struct InvokeContextGuard<'a> {
     id: String,
-    contexts: &'a RwLock<HashMap<String, InvokeContext>>,
+    contexts: &'a RwLock<HashMap<String, ActiveInvokeContext>>,
 }
 
 impl<'a> InvokeContextGuard<'a> {
     fn insert(
         id: String,
-        context: InvokeContext,
-        contexts: &'a RwLock<HashMap<String, InvokeContext>>,
+        entry: ActiveInvokeContext,
+        contexts: &'a RwLock<HashMap<String, ActiveInvokeContext>>,
     ) -> Self {
-        contexts.write().insert(id.clone(), context);
+        contexts.write().insert(id.clone(), entry);
         Self { id, contexts }
     }
 }
@@ -75,62 +76,68 @@ struct V3HostInvokeHandler {
     state: Arc<HostInvokeState>,
 }
 
-struct GuardedModelStream {
-    stream: astrcode_s5r_runtime::ModelEventStream,
-    _reentrancy: ReentrancyGuard,
-}
-
-impl Stream for GuardedModelStream {
-    type Item = ModelStreamEvent;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.stream.as_mut().poll_next(context)
-    }
-}
-
 #[async_trait::async_trait]
 impl PeerInvokeHandler for V3HostInvokeHandler {
     async fn invoke(&self, invocation: InboundInvoke) -> Result<InvocationResponse, ErrorPayload> {
         let request = invocation.request;
-        let (reentrancy, context) = prepare_host_invoke(
+        let (call_depth, context) = prepare_host_invoke(
             &self.state,
             &request.operation,
             request.parent_invoke_id.as_deref(),
             &invocation.cancellation,
         )?;
         if request.stream {
-            let stream = self
-                .state
-                .router
-                .invoke_event_stream(&request.operation, request.input, &context)
-                .await?;
-            return Ok(InvocationResponse::Stream(Box::pin(GuardedModelStream {
-                stream,
-                _reentrancy: reentrancy,
-            })));
-        }
-        let output = self
-            .state
-            .router
-            .invoke(&request.operation, request.input, &context)
+            let stream = with_call_chain_depth(
+                call_depth,
+                self.state
+                    .router
+                    .invoke_event_stream(&request.operation, request.input, &context),
+            )
             .await?;
-        drop(reentrancy);
+            return Ok(InvocationResponse::Stream(stream));
+        }
+        let output = with_call_chain_depth(
+            call_depth,
+            self.state
+                .router
+                .invoke(&request.operation, request.input, &context),
+        )
+        .await?;
         Ok(InvocationResponse::Unary(output))
     }
 }
 
+struct SessionResources {
+    child: SupervisedChild,
+    stderr_task: JoinHandle<()>,
+}
+
+enum SessionState {
+    Initialized {
+        peer: Peer<StdioFrameTransport, HostInitialized>,
+        resources: SessionResources,
+    },
+    Activating {
+        resources: SessionResources,
+    },
+    Active {
+        handle: PeerHandle,
+        driver_task: JoinHandle<Result<(), astrcode_s5r_runtime::PeerError>>,
+        resources: SessionResources,
+    },
+    Stopped,
+}
+
 /// One S5R 3.0 process generation.
 pub(crate) struct S5rV3Session {
-    child: Mutex<Option<SupervisedChild>>,
-    stderr_task: Mutex<Option<JoinHandle<()>>>,
-    driver_task: Mutex<Option<JoinHandle<Result<(), astrcode_s5r_runtime::PeerError>>>>,
+    state: Mutex<SessionState>,
     driver_shutdown: CancellationToken,
     failure: tokio::sync::watch::Sender<Option<String>>,
     negotiated_features: BTreeSet<FeatureName>,
-    initialized_peer: Mutex<Option<Peer<StdioFrameTransport, HostInitialized>>>,
-    handle: RwLock<Option<PeerHandle>>,
     host_invoke: Arc<HostInvokeState>,
     admission: Arc<tokio::sync::Semaphore>,
+    config_view_unsupported: AtomicBool,
+    config_update_unsupported: AtomicBool,
 }
 
 impl S5rV3Session {
@@ -203,6 +210,8 @@ impl S5rV3Session {
             }) {
             Ok(registration) => registration,
             Err(error) => {
+                // Drop `peer` before terminating so child stdin/stdout pipes close promptly.
+                drop(peer);
                 terminate_failed_start(&mut child, stderr_task).await;
                 return Err(error);
             },
@@ -210,23 +219,23 @@ impl S5rV3Session {
         let host_invoke = Arc::new(HostInvokeState {
             router,
             registration,
-            reentrancy: Arc::new(AtomicU32::new(0)),
             invoke_contexts: RwLock::new(HashMap::new()),
             detached_invoke_context: RwLock::new(None),
         });
         let driver_shutdown = CancellationToken::new();
 
         Ok(Arc::new(Self {
-            child: Mutex::new(Some(child)),
-            stderr_task: Mutex::new(Some(stderr_task)),
-            driver_task: Mutex::new(None),
+            state: Mutex::new(SessionState::Initialized {
+                peer,
+                resources: SessionResources { child, stderr_task },
+            }),
             driver_shutdown,
             failure: tokio::sync::watch::channel(None).0,
             negotiated_features,
-            initialized_peer: Mutex::new(Some(peer)),
-            handle: RwLock::new(None),
             host_invoke,
             admission: Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_INVOKES as usize)),
+            config_view_unsupported: AtomicBool::new(false),
+            config_update_unsupported: AtomicBool::new(false),
         }))
     }
 
@@ -237,6 +246,23 @@ impl S5rV3Session {
     pub(crate) fn supports_config_api(&self) -> bool {
         self.negotiated_features
             .contains(&FeatureName::config_api_v1())
+    }
+
+    pub(crate) fn may_support_config_view(&self) -> bool {
+        !self.config_view_unsupported.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_config_view_unsupported(&self) {
+        self.config_view_unsupported.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn may_support_config_update(&self) -> bool {
+        !self.config_update_unsupported.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_config_update_unsupported(&self) {
+        self.config_update_unsupported
+            .store(true, Ordering::Release);
     }
 
     pub(crate) fn supports_provider_rewrite(&self) -> bool {
@@ -253,32 +279,60 @@ impl S5rV3Session {
     }
 
     pub(crate) async fn activate(&self, config: Value) -> Result<(), ExtensionError> {
-        let peer = self.initialized_peer.lock().take().ok_or_else(|| {
-            ExtensionError::Internal("S5R 3.0 session is not awaiting activation".into())
-        })?;
-        let peer = match tokio::time::timeout(ACTIVATE_TIMEOUT, peer.activate("activate-1", config))
-            .await
-        {
-            Ok(Ok(peer)) => peer,
-            Ok(Err(error)) => {
-                self.shutdown().await;
-                return Err(ExtensionError::Internal(format!(
-                    "S5R 3.0 activate: {error}"
-                )));
-            },
-            Err(_) => {
-                self.shutdown().await;
-                return Err(ExtensionError::Timeout(ACTIVATE_TIMEOUT.as_millis() as u64));
+        let peer = {
+            let mut state = self.state.lock();
+            match std::mem::replace(&mut *state, SessionState::Stopped) {
+                SessionState::Initialized { peer, resources } => {
+                    *state = SessionState::Activating { resources };
+                    peer
+                },
+                other => {
+                    *state = other;
+                    return Err(ExtensionError::Internal(
+                        "S5R 3.0 session is not awaiting activation".into(),
+                    ));
+                },
+            }
+        };
+        let active_peer =
+            match tokio::time::timeout(ACTIVATE_TIMEOUT, peer.activate("activate-1", config)).await
+            {
+                Ok(Ok(peer)) => peer,
+                Ok(Err(error)) => {
+                    self.shutdown().await;
+                    return Err(ExtensionError::Internal(format!(
+                        "S5R 3.0 activate: {error}"
+                    )));
+                },
+                Err(_) => {
+                    self.shutdown().await;
+                    return Err(ExtensionError::Timeout(ACTIVATE_TIMEOUT.as_millis() as u64));
+                },
+            };
+
+        let mut state = self.state.lock();
+        if self.driver_shutdown.is_cancelled() {
+            drop(active_peer);
+            return Err(self.draining_error());
+        }
+        let resources = match std::mem::replace(&mut *state, SessionState::Stopped) {
+            SessionState::Activating { resources } => resources,
+            other => {
+                *state = other;
+                drop(active_peer);
+                return Err(self.draining_error());
             },
         };
-        let (handle, driver) = peer.into_runtime();
-        *self.handle.write() = Some(handle);
-        let state = Arc::clone(&self.host_invoke);
+        let (handle, driver) = active_peer.into_runtime();
+        let host_state = Arc::clone(&self.host_invoke);
         let shutdown = self.driver_shutdown.clone();
         let failure = self.failure.clone();
         let driver_task = tokio::spawn(async move {
             let result = driver
-                .run_until(Arc::new(V3HostInvokeHandler { state }), shutdown.clone())
+                .run_until(
+                    Arc::new(V3HostInvokeHandler { state: host_state }),
+                    shutdown.clone(),
+                )
                 .await;
             if !shutdown.is_cancelled() {
                 let message = match &result {
@@ -290,15 +344,21 @@ impl S5rV3Session {
             }
             result
         });
-        *self.driver_task.lock() = Some(driver_task);
+        *state = SessionState::Active {
+            handle,
+            driver_task,
+            resources,
+        };
         Ok(())
     }
 
     fn active_handle(&self) -> Result<PeerHandle, ExtensionError> {
-        self.handle
-            .read()
-            .clone()
-            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))
+        match &*self.state.lock() {
+            SessionState::Active { handle, .. } => Ok(handle.clone()),
+            _ => Err(ExtensionError::Internal(
+                "S5R 3.0 session is not active".into(),
+            )),
+        }
     }
 
     async fn invoke_config_hook<Req, Resp>(
@@ -319,7 +379,7 @@ impl S5rV3Session {
         let output = run_with_cancellation(
             handle.invoke(capability, input),
             None,
-            None,
+            Some(&self.driver_shutdown),
             Some(CONFIG_HOOK_TIMEOUT),
         )
         .await
@@ -330,10 +390,13 @@ impl S5rV3Session {
 
     pub(crate) async fn ping(&self) -> Result<(), ExtensionError> {
         let handle = self.active_handle()?;
-        let output = handle
-            .invoke(CAP_RUNTIME_PING, Value::Null)
-            .await
-            .map_err(|error| ExtensionError::Internal(error.to_string()))?;
+        let output = run_with_cancellation(
+            handle.invoke(CAP_RUNTIME_PING, Value::Null),
+            None,
+            Some(&self.driver_shutdown),
+            Some(PING_TIMEOUT),
+        )
+        .await?;
         if output == json!({ "ok": true }) {
             Ok(())
         } else {
@@ -404,6 +467,42 @@ impl S5rV3Session {
         .await
     }
 
+    async fn acquire_admission(
+        &self,
+        permits: u32,
+        cancellation: Option<&CancellationToken>,
+        extension_cancellation: Option<&CancellationToken>,
+        timeout: Option<Duration>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ExtensionError> {
+        if self.driver_shutdown.is_cancelled() {
+            return Err(self.draining_error());
+        }
+        if cancellation.is_some_and(CancellationToken::is_cancelled)
+            || extension_cancellation.is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ExtensionError::Cancelled);
+        }
+        let acquire = async {
+            tokio::select! {
+                biased;
+                () = self.driver_shutdown.cancelled() => Err(self.draining_error()),
+                () = wait_cancelled(cancellation, extension_cancellation) => {
+                    Err(ExtensionError::Cancelled)
+                },
+                permit = Arc::clone(&self.admission).acquire_many_owned(permits) => {
+                    permit.map_err(|_| self.draining_error())
+                },
+            }
+        };
+        if let Some(timeout) = timeout {
+            tokio::time::timeout(timeout, acquire).await.map_err(|_| {
+                ExtensionError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+            })?
+        } else {
+            acquire.await
+        }
+    }
+
     pub(crate) async fn invoke_handler(
         &self,
         handler_id: &HandlerId,
@@ -412,16 +511,29 @@ impl S5rV3Session {
         execution_mode: ExecutionMode,
         timeout: Option<Duration>,
     ) -> Result<HandlerResult, ExtensionError> {
+        let extension_cancellation = invoke_context
+            .tasks
+            .as_ref()
+            .map(astrcode_extension_sdk::extension::ExtensionTasks::cancellation);
         let permits = invocation_permit_count(execution_mode);
-        let _permit = Arc::clone(&self.admission)
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|_| self.draining_error())?;
+        let started = tokio::time::Instant::now();
+        let _permit = self
+            .acquire_admission(
+                permits,
+                invoke_context.cancel_token.as_ref(),
+                extension_cancellation.as_ref(),
+                timeout,
+            )
+            .await?;
+        let remaining_timeout = timeout.map(|total| total.saturating_sub(started.elapsed()));
         let handle = self.active_handle()?;
         let request_id = handle.allocate_request_id();
         let _context = InvokeContextGuard::insert(
             request_id.clone(),
-            invoke_context.clone(),
+            ActiveInvokeContext {
+                context: invoke_context.clone(),
+                depth: current_call_chain_depth(),
+            },
             &self.host_invoke.invoke_contexts,
         );
         let mut payload = serde_json::Map::with_capacity(2);
@@ -431,17 +543,19 @@ impl S5rV3Session {
         );
         payload.insert("event".into(), event);
         let invoke = handle.invoke_with_id(request_id, CAP_HANDLER_INVOKE, Value::Object(payload));
-        let extension_cancellation = invoke_context
-            .tasks
-            .as_ref()
-            .map(astrcode_extension_sdk::extension::ExtensionTasks::cancellation);
         let output = run_with_cancellation(
             invoke,
             invoke_context.cancel_token.as_ref(),
             extension_cancellation.as_ref(),
-            timeout,
+            remaining_timeout,
         )
-        .await?;
+        .await
+        .map_err(|error| match (error, timeout) {
+            (ExtensionError::Timeout(_), Some(total)) => {
+                ExtensionError::Timeout(u64::try_from(total.as_millis()).unwrap_or(u64::MAX))
+            },
+            (other, _) => other,
+        })?;
         serde_json::from_value(output)
             .map_err(|error| ExtensionError::Internal(format!("parse HandlerResult: {error}")))
     }
@@ -455,40 +569,54 @@ impl S5rV3Session {
         *self.host_invoke.detached_invoke_context.write() = None;
         self.admission.close();
         self.driver_shutdown.cancel();
-        self.initialized_peer.lock().take();
-        self.handle.write().take();
-        let driver_task = self.driver_task.lock().take();
-        if let Some(mut driver_task) = driver_task {
-            match tokio::time::timeout(Duration::from_secs(2), &mut driver_task).await {
-                Ok(Ok(Err(error))) => tracing::debug!(%error, "S5R 3.0 peer driver stopped"),
-                Ok(Err(error)) if !error.is_cancelled() => {
-                    tracing::warn!(%error, "S5R 3.0 peer driver task failed");
-                },
-                Err(_) => {
-                    tracing::warn!(
-                        "S5R 3.0 peer driver did not stop within reap timeout; aborting driver \
-                         task"
-                    );
-                    driver_task.abort();
-                    let _ = driver_task.await;
-                },
-                _ => {},
-            }
+        let previous = std::mem::replace(&mut *self.state.lock(), SessionState::Stopped);
+        let resources = match previous {
+            SessionState::Initialized { peer, resources } => {
+                drop(peer);
+                resources
+            },
+            SessionState::Activating { resources } => resources,
+            SessionState::Active {
+                handle,
+                mut driver_task,
+                resources,
+            } => {
+                drop(handle);
+                match tokio::time::timeout(Duration::from_secs(2), &mut driver_task).await {
+                    Ok(Ok(Err(error))) => {
+                        tracing::debug!(%error, "S5R 3.0 peer driver stopped");
+                    },
+                    Ok(Err(error)) if !error.is_cancelled() => {
+                        tracing::warn!(%error, "S5R 3.0 peer driver task failed");
+                    },
+                    Err(_) => {
+                        tracing::warn!(
+                            "S5R 3.0 peer driver did not stop within reap timeout; aborting \
+                             driver task"
+                        );
+                        driver_task.abort();
+                        let _ = driver_task.await;
+                    },
+                    _ => {},
+                }
+                resources
+            },
+            SessionState::Stopped => return,
+        };
+        let SessionResources {
+            mut child,
+            stderr_task,
+        } = resources;
+        // stdin 随 peer/driver 结束而关闭;先给 worker 一个窗口自愿退出(运行其 shutdown
+        // 钩子),超时后再 terminate 整个进程树。
+        let voluntary_exit = matches!(
+            tokio::time::timeout(PROCESS_TERMINATION_GRACE, child.wait()).await,
+            Ok(Ok(_))
+        );
+        if !voluntary_exit && let Err(error) = child.terminate(PROCESS_TERMINATION_GRACE).await {
+            tracing::warn!(%error, "failed to terminate S5R 3.0 process tree");
         }
-        let mut child = self.child.lock().take();
-        if let Some(child) = &mut child {
-            // stdin 随 driver 结束而关闭;先给 worker 一个窗口自愿退出(运行其 shutdown
-            // 钩子),超时后再 terminate 整个进程树。
-            let voluntary_exit = matches!(
-                tokio::time::timeout(PROCESS_TERMINATION_GRACE, child.wait()).await,
-                Ok(Ok(_))
-            );
-            if !voluntary_exit && let Err(error) = child.terminate(PROCESS_TERMINATION_GRACE).await
-            {
-                tracing::warn!(%error, "failed to terminate S5R 3.0 process tree");
-            }
-        }
-        let mut stderr_task = StderrTaskGuard::new(self.stderr_task.lock().take());
+        let mut stderr_task = StderrTaskGuard::new(Some(stderr_task));
         stderr_task.wait().await;
     }
 }
@@ -502,15 +630,30 @@ fn invocation_permit_count(execution_mode: ExecutionMode) -> u32 {
 
 impl Drop for S5rV3Session {
     fn drop(&mut self) {
+        self.admission.close();
         self.driver_shutdown.cancel();
-        self.initialized_peer.lock().take();
-        self.handle.write().take();
-        if let Some(task) = self.driver_task.lock().take() {
-            task.abort();
-        }
-        drop(self.child.lock().take());
-        if let Some(task) = self.stderr_task.lock().take() {
-            task.abort();
+        let previous = std::mem::replace(&mut *self.state.lock(), SessionState::Stopped);
+        match previous {
+            SessionState::Initialized { peer, resources } => {
+                drop(peer);
+                drop(resources.child);
+                resources.stderr_task.abort();
+            },
+            SessionState::Activating { resources } => {
+                drop(resources.child);
+                resources.stderr_task.abort();
+            },
+            SessionState::Active {
+                handle,
+                driver_task,
+                resources,
+            } => {
+                drop(handle);
+                driver_task.abort();
+                drop(resources.child);
+                resources.stderr_task.abort();
+            },
+            SessionState::Stopped => {},
         }
     }
 }

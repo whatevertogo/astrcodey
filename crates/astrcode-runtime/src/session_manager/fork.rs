@@ -1,17 +1,15 @@
 //! Fork preparation and compensation before publishing the new session.
 
-use std::sync::Arc;
-
 use astrcode_core::{
     config::SessionModelOverride,
     event::{PersistedSystemPrompt, SystemPromptSource},
-    llm::TranscriptMessage,
     tool::SessionToolSelection,
     types::{Cursor, SessionId},
 };
 use astrcode_session::{ChildForkSeed, Session, SessionCreateParams};
 
 use super::{SessionManager, SessionManagerError};
+use crate::child_session::completed_fork_prefix;
 
 struct ForkCreationInput {
     session_id: SessionId,
@@ -44,7 +42,7 @@ impl SessionManager {
 
         let fork_cursor = at_cursor.cloned().unwrap_or_else(|| source_model.cursor());
 
-        let (transcript_messages, first_user_message, activated_deferred_tools, input_token_anchor) =
+        let (raw_messages, first_user_message, activated_deferred_tools, candidate_token_anchor) =
             if at_cursor.is_some() {
                 let events = self.event_store.replay_events(source_id).await?;
                 let truncated_seq: u64 = fork_cursor
@@ -89,6 +87,13 @@ impl SessionManager {
                 )
             };
 
+        let fork_messages = completed_fork_prefix(&raw_messages);
+        let input_token_anchor = if fork_messages.len() == raw_messages.len() {
+            candidate_token_anchor
+        } else {
+            None
+        };
+
         let input = ForkCreationInput {
             session_id: astrcode_core::types::new_session_id(),
             working_dir: source_model.identity.working_dir.clone(),
@@ -99,7 +104,7 @@ impl SessionManager {
                 text: source_model.system_prompt.text.clone(),
                 fingerprint: source_model.system_prompt.fingerprint.clone(),
                 extra_system_prompt: source_model.system_prompt.extra.clone(),
-                source: if transcript_messages.is_empty() {
+                source: if fork_messages.is_empty() {
                     SystemPromptSource::Native
                 } else {
                     SystemPromptSource::Inherited
@@ -111,13 +116,7 @@ impl SessionManager {
                 first_user_message,
                 activated_deferred_tools,
                 input_token_anchor,
-                messages: transcript_messages
-                    .into_iter()
-                    .map(|entry| TranscriptMessage {
-                        message: Arc::unwrap_or_clone(entry.message),
-                        origin: entry.origin,
-                    })
-                    .collect(),
+                messages: fork_messages,
             },
             source_extension: source_extension.map(str::to_owned),
         };

@@ -21,7 +21,7 @@ pub(crate) fn validate_fetch_url(raw: &str) -> Result<Url, UrlGuardError> {
     if trimmed.is_empty() {
         return Err(UrlGuardError::Empty);
     }
-    if trimmed.len() > MAX_URL_LENGTH {
+    if trimmed.chars().count() > MAX_URL_LENGTH {
         return Err(UrlGuardError::TooLong);
     }
 

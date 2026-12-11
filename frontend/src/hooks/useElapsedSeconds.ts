@@ -3,6 +3,12 @@ import { useEffect, useState } from 'react'
 /** 从 active 变为 true 起每秒递增，active 为 false 时归零。 */
 export function useElapsedSeconds(active: boolean): number {
   const [elapsed, setElapsed] = useState(0)
+  const [prevActive, setPrevActive] = useState(active)
+
+  if (prevActive !== active) {
+    setPrevActive(active)
+    setElapsed(0)
+  }
 
   useEffect(() => {
     if (!active) {

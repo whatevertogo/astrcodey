@@ -6,7 +6,7 @@ import TopBar from './TopBar'
 import { ChangedFilesBar } from './ChangedFilesBar'
 import { PendingAskUserBanner } from './PendingAskUserBanner'
 import { useKeybindings } from '../../hooks/useKeybindings'
-import { projectNameFromDir } from '../../lib/utils'
+import { cn, projectNameFromDir } from '../../lib/utils'
 import { getHostBridge } from '../../lib/hostBridge'
 import { Button, Icon } from '../ui'
 import NewProjectModal from '../Sidebar/NewProjectModal'
@@ -21,24 +21,12 @@ export default function ChatView({
   isSidebarOpen,
   onToggleSidebar,
 }: ChatViewProps) {
-  const blocks = useAppStore((s) => s.blocks)
+  const hasBlocks = useAppStore((s) => s.blocks.length > 0)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const workingDir = useAppStore((s) => s.workingDir)
-  const sessions = useAppStore((s) => s.sessions)
+  const recentSessionId = useAppStore((s) => s.sessions[0]?.sessionId ?? null)
   const createSession = useAppStore((s) => s.createSession)
   const switchSession = useAppStore((s) => s.switchSession)
-  const timelineHasOlder = useAppStore((s) => s.timelineHasOlder)
-  const timelineLoading = useAppStore((s) => s.timelineLoading)
-  const timelineDetachedFromLatest = useAppStore(
-    (s) => s.timelineDetachedFromLatest
-  )
-  const timelinePageBlockIds = useAppStore((s) => s.timelinePageBlockIds)
-  const loadOlderConversationItems = useAppStore(
-    (s) => s.loadOlderConversationItems
-  )
-  const returnToLatestConversation = useAppStore(
-    (s) => s.returnToLatestConversation
-  )
   const compactSubmitting = useAppStore((s) => s.compactSubmitting)
   const phase = useAppStore((state) =>
     effectiveConversationPhase(state.control, state.compactSubmitting)
@@ -48,7 +36,7 @@ export default function ChatView({
 
   useKeybindings()
   const showHeroComposer =
-    activeSessionId !== null && blocks.length === 0 && phase === 'idle'
+    activeSessionId !== null && !hasBlocks && phase === 'idle'
 
   const handleCreateProject = async (dir: string) => {
     await createSession(dir)
@@ -80,10 +68,10 @@ export default function ChatView({
                 <Icon name="folder" size={15} />
                 <span>选择项目并开始</span>
               </Button>
-              {sessions.length > 0 && (
+              {recentSessionId && (
                 <Button
                   variant="secondary"
-                  onClick={() => void switchSession(sessions[0].sessionId)}
+                  onClick={() => void switchSession(recentSessionId)}
                 >
                   继续最近会话
                 </Button>
@@ -91,10 +79,16 @@ export default function ChatView({
             </div>
           </div>
         </div>
-      ) : showHeroComposer ? (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-[var(--layout-page-padding-x)] pb-12 pt-6">
-          <div className="mx-auto flex w-full max-w-[var(--layout-hero-composer-max-width)] flex-col items-center gap-7">
-            <div className="flex flex-col items-center">
+      ) : (
+        <div
+          className={cn(
+            'flex min-h-0 flex-1 flex-col',
+            showHeroComposer &&
+              'items-center justify-center px-[var(--layout-page-padding-x)] pb-12 pt-6'
+          )}
+        >
+          {showHeroComposer ? (
+            <div className="mx-auto mb-7 flex w-full max-w-[var(--layout-hero-composer-max-width)] flex-col items-center">
               <Icon
                 name="spark"
                 size={44}
@@ -108,26 +102,18 @@ export default function ChatView({
                 内开发什么？
               </h1>
             </div>
-            <InputBar presentation="hero" />
-          </div>
+          ) : (
+            <>
+              <MessageList
+                sessionId={activeSessionId}
+                isCompacting={phase === 'compacting'}
+                manualCompact={compactSubmitting}
+              />
+              <ChangedFilesBar sessionId={activeSessionId} />
+            </>
+          )}
+          <InputBar presentation={showHeroComposer ? 'hero' : 'docked'} />
         </div>
-      ) : (
-        <>
-          <MessageList
-            blocks={blocks}
-            sessionId={activeSessionId}
-            isCompacting={phase === 'compacting'}
-            manualCompact={compactSubmitting}
-            hasOlderHistory={timelineHasOlder}
-            historyLoading={timelineLoading}
-            detachedFromLatest={timelineDetachedFromLatest}
-            historyPageBlockIds={timelinePageBlockIds}
-            onLoadOlderHistory={loadOlderConversationItems}
-            onReturnToLatest={returnToLatestConversation}
-          />
-          <ChangedFilesBar sessionId={activeSessionId} />
-          <InputBar presentation="docked" />
-        </>
       )}
       {showNewProject && (
         <NewProjectModal

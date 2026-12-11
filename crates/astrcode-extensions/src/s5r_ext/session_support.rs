@@ -1,11 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use astrcode_s5r_runtime::{
     InvocationCancellation,
@@ -18,9 +11,24 @@ use crate::{
     host_router::{HostRouter, InvokeContext, decls_to_map},
 };
 
-const MAX_REENTRANCY: u32 = 8;
+pub(super) const MAX_REENTRANCY: u32 = 8;
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_TAIL_BYTES: usize = 16 * 1024;
+
+tokio::task_local! {
+    static CALL_CHAIN_DEPTH: u32;
+}
+
+pub(super) fn current_call_chain_depth() -> u32 {
+    CALL_CHAIN_DEPTH.try_with(|depth| *depth).unwrap_or(0)
+}
+
+pub(super) async fn with_call_chain_depth<F: std::future::Future>(
+    depth: u32,
+    future: F,
+) -> F::Output {
+    CALL_CHAIN_DEPTH.scope(depth, future).await
+}
 
 pub(super) struct StderrTaskGuard {
     task: Option<tokio::task::JoinHandle<()>>,
@@ -59,38 +67,17 @@ impl Drop for StderrTaskGuard {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ActiveInvokeContext {
+    pub(super) context: InvokeContext,
+    pub(super) depth: u32,
+}
+
 pub(super) struct HostInvokeState {
     pub(super) router: Arc<HostRouter>,
     pub(super) registration: ExtensionRegistration,
-    pub(super) reentrancy: Arc<AtomicU32>,
-    pub(super) invoke_contexts: RwLock<HashMap<String, InvokeContext>>,
+    pub(super) invoke_contexts: RwLock<HashMap<String, ActiveInvokeContext>>,
     pub(super) detached_invoke_context: RwLock<Option<InvokeContext>>,
-}
-
-pub(super) struct ReentrancyGuard {
-    counter: Arc<AtomicU32>,
-}
-
-impl ReentrancyGuard {
-    fn enter(counter: &Arc<AtomicU32>) -> Result<Self, ErrorPayload> {
-        let depth = counter.fetch_add(1, Ordering::SeqCst);
-        if depth >= MAX_REENTRANCY {
-            counter.fetch_sub(1, Ordering::SeqCst);
-            return Err(ErrorPayload::new(
-                WireErrorCode::ReentrancyExceeded,
-                "reentrancy depth exceeded",
-            ));
-        }
-        Ok(Self {
-            counter: Arc::clone(counter),
-        })
-    }
-}
-
-impl Drop for ReentrancyGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 pub(super) fn prepare_host_invoke(
@@ -98,7 +85,7 @@ pub(super) fn prepare_host_invoke(
     operation: &str,
     parent_invoke_id: Option<&str>,
     cancellation: &InvocationCancellation,
-) -> Result<(ReentrancyGuard, InvokeContext), ErrorPayload> {
+) -> Result<(u32, InvokeContext), ErrorPayload> {
     if cancellation.is_cancelled() {
         return Err(ErrorPayload::new(
             WireErrorCode::Cancelled,
@@ -111,14 +98,20 @@ pub(super) fn prepare_host_invoke(
             format!("host does not provide capability {operation}"),
         ));
     }
-    let reentrancy = ReentrancyGuard::enter(&state.reentrancy)?;
-    let parent_context =
+    let parent_entry =
         parent_invoke_id.and_then(|parent_id| state.invoke_contexts.read().get(parent_id).cloned());
-    let mut context = resolve_host_invoke_context(
+    let (parent_depth, mut context) = resolve_host_invoke_context(
         parent_invoke_id,
-        parent_context,
+        parent_entry,
         state.detached_invoke_context.read().clone(),
     )?;
+    let call_depth = parent_depth.saturating_add(1);
+    if call_depth > MAX_REENTRANCY {
+        return Err(ErrorPayload::new(
+            WireErrorCode::ReentrancyExceeded,
+            "reentrancy depth exceeded",
+        ));
+    }
     context.extension_id = state.registration.extension_id.clone();
     context.declared_capabilities = state.registration.capabilities.clone();
     context.event_declarations = decls_to_map(&state.registration.custom_events);
@@ -127,22 +120,24 @@ pub(super) fn prepare_host_invoke(
     // 无父调用 ⇒ 来自扩展后台任务,不持有 permit,允许同步等待。
     context.on_peer_io_thread = parent_invoke_id.is_some();
     context.cancel_token = Some(cancellation.cancellation_token());
-    Ok((reentrancy, context))
+    Ok((call_depth, context))
 }
 
 fn resolve_host_invoke_context(
     parent_invoke_id: Option<&str>,
-    parent_context: Option<InvokeContext>,
+    parent_entry: Option<ActiveInvokeContext>,
     detached_context: Option<InvokeContext>,
-) -> Result<InvokeContext, ErrorPayload> {
+) -> Result<(u32, InvokeContext), ErrorPayload> {
     match parent_invoke_id {
-        Some(parent_id) => parent_context.ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::UnknownParentInvoke,
-                format!("parent invoke {parent_id} is no longer active"),
-            )
-        }),
-        None => detached_context.ok_or_else(|| {
+        Some(parent_id) => parent_entry
+            .map(|entry| (entry.depth, entry.context))
+            .ok_or_else(|| {
+                ErrorPayload::new(
+                    WireErrorCode::UnknownParentInvoke,
+                    format!("parent invoke {parent_id} is no longer active"),
+                )
+            }),
+        None => detached_context.map(|context| (0, context)).ok_or_else(|| {
             ErrorPayload::new(
                 WireErrorCode::BackendUnavailable,
                 "extension host context is not ready until startup completes",
@@ -213,7 +208,6 @@ mod tests {
                 has_config_view: false,
                 has_config_update: false,
             },
-            reentrancy: Arc::new(AtomicU32::new(0)),
             invoke_contexts: RwLock::new(HashMap::new()),
             detached_invoke_context: RwLock::new(Some(InvokeContext::default())),
         }
@@ -224,28 +218,104 @@ mod tests {
         let state = test_state();
         let cancellation = InvocationCancellation::default();
 
-        let (_guard, context) =
+        let (depth, context) =
             prepare_host_invoke(&state, "astrcode.session.root.state", None, &cancellation)
                 .expect("detached invoke");
+        assert_eq!(depth, 1);
         assert!(
             !context.on_peer_io_thread,
             "background invoke holds no admission permit"
         );
 
-        state
-            .invoke_contexts
-            .write()
-            .insert("parent-1".into(), InvokeContext::default());
-        let (_guard, context) = prepare_host_invoke(
+        state.invoke_contexts.write().insert(
+            "parent-1".into(),
+            ActiveInvokeContext {
+                context: InvokeContext::default(),
+                depth: 0,
+            },
+        );
+        let (depth, context) = prepare_host_invoke(
             &state,
             "astrcode.session.root.state",
             Some("parent-1"),
             &cancellation,
         )
         .expect("nested invoke");
+        assert_eq!(depth, 1);
         assert!(
             context.on_peer_io_thread,
             "handler invoke may hold an admission permit"
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_host_invokes_succeed_while_reentrant_chain_enforces_depth_limit() {
+        let state = test_state();
+        let cancellation = InvocationCancellation::default();
+
+        state.invoke_contexts.write().insert(
+            "root-call".into(),
+            ActiveInvokeContext {
+                context: InvokeContext::default(),
+                depth: 0,
+            },
+        );
+
+        // Many parallel non-reentrant host calls from the same handler or background tasks
+        // all execute at depth 1 and must not falsely trip `ReentrancyExceeded`.
+        for _ in 0..(MAX_REENTRANCY * 3) {
+            let (depth, _) = prepare_host_invoke(
+                &state,
+                "astrcode.session.root.state",
+                Some("root-call"),
+                &cancellation,
+            )
+            .expect("parallel handler host calls must not be rejected");
+            assert_eq!(depth, 1);
+
+            let (detached_depth, _) =
+                prepare_host_invoke(&state, "astrcode.session.root.state", None, &cancellation)
+                    .expect("parallel detached host calls must not be rejected");
+            assert_eq!(detached_depth, 1);
+        }
+
+        // True reentrant call chain propagates depth through task-local scope and rejects
+        // exceeding MAX_REENTRANCY.
+        assert_eq!(current_call_chain_depth(), 0);
+        let propagated = with_call_chain_depth(3, async { current_call_chain_depth() }).await;
+        assert_eq!(propagated, 3);
+
+        state.invoke_contexts.write().insert(
+            "depth-max-minus-1".into(),
+            ActiveInvokeContext {
+                context: InvokeContext::default(),
+                depth: MAX_REENTRANCY - 1,
+            },
+        );
+        let (depth, _) = prepare_host_invoke(
+            &state,
+            "astrcode.session.root.state",
+            Some("depth-max-minus-1"),
+            &cancellation,
+        )
+        .expect("call at MAX_REENTRANCY depth must still be admitted");
+        assert_eq!(depth, MAX_REENTRANCY);
+
+        state.invoke_contexts.write().insert(
+            "depth-at-max".into(),
+            ActiveInvokeContext {
+                context: InvokeContext::default(),
+                depth: MAX_REENTRANCY,
+            },
+        );
+        let err = prepare_host_invoke(
+            &state,
+            "astrcode.session.root.state",
+            Some("depth-at-max"),
+            &cancellation,
+        )
+        .err()
+        .expect("reentrant chain exceeding MAX_REENTRANCY must be rejected");
+        assert_eq!(err.code, WireErrorCode::ReentrancyExceeded.as_str());
     }
 }

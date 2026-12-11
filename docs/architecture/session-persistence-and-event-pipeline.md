@@ -250,7 +250,7 @@ actor 或工具请求即使在 `.await` 期间被取消，task 仍会完成 even
 | `SessionStateSource` 有多个实现，因此保留 trait | 不照搬；AstrCode 应用层只有一个 adapter，具体端口对象更直接 |
 | projection memoize `Arc<ReadModel>` | 采用原则；storage 用 copy-on-write `Arc` 共享不可变快照，不在 turn 中维护可变副本 |
 | `EventPayload::is_durable()` 运行时判断 | 不照搬；AstrCode 的 `DurableEvent` / `LiveEvent` 类型分离更强 |
-| sink 对同批 durable 做 batch append | 暂不照搬；AstrCode 每次 append 同步更新 storage projection，批处理会扩大原子提交语义 |
+| sink 对同批 durable 做 batch append | 采用（有界合并）；`SessionEventSink` 在单 session lane 中对连续同类型 durable 写入（`Append` 或 `AppendAndSync`，`Create` 除外）最多合并 32 条做批量提交，遇到异类/live/sync/shutdown 命令即截断，同时通过 storage `commit_lane` 保持逐批预校验与 projection 原子归约 |
 
 `RuntimeEventBus`（位于 `astrcode-runtime`）也没有并入 `SessionEventSink`。前者负责 child 到 root conversation 的进度路由、
 streaming snapshot、全局通知和下游 observer 分发；`SessionEventSink` 只负责单 session 的提交顺序与批量写盘。

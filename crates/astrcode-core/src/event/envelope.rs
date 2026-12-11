@@ -119,6 +119,7 @@ impl Serialize for StoredEvent {
 impl<'de> Deserialize<'de> for StoredEvent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct StoredEventWire {
             format_version: u32,
             seq: u64,
@@ -182,16 +183,49 @@ impl Deref for StoredEvent {
 ///
 /// storage 和 projection 不使用这个类型；它们只接受 [`DurableEvent`] /
 /// [`StoredEvent`]。
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Event {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     pub id: EventId,
     pub session_id: SessionId,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
     pub timestamp: Timestamp,
     pub payload: EventPayload,
+}
+
+impl Serialize for Event {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct EventRef<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            seq: Option<u64>,
+            id: &'a EventId,
+            session_id: &'a SessionId,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            turn_id: Option<&'a TurnId>,
+            timestamp: Timestamp,
+            payload: &'a EventPayload,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            input_token_anchor: Option<&'a ContextTokenAnchor>,
+        }
+        let input_token_anchor = match &self.payload {
+            EventPayload::Durable(DurableEventPayload::SessionForked {
+                input_token_anchor,
+                ..
+            }) => input_token_anchor.as_ref(),
+            _ => None,
+        };
+        EventRef {
+            seq: self.seq,
+            id: &self.id,
+            session_id: &self.session_id,
+            turn_id: self.turn_id.as_ref(),
+            timestamp: self.timestamp,
+            payload: &self.payload,
+            input_token_anchor,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -240,10 +274,12 @@ impl<'de> Deserialize<'de> for Event {
             turn_id: Option<TurnId>,
             timestamp: Timestamp,
             payload: serde_json::Value,
+            #[serde(default)]
+            input_token_anchor: Option<ContextTokenAnchor>,
         }
 
         let event = WireEvent::deserialize(deserializer)?;
-        let payload = if event.seq.is_some() {
+        let mut payload = if event.seq.is_some() {
             serde_json::from_value(event.payload)
                 .map(EventPayload::Durable)
                 .map_err(D::Error::custom)?
@@ -252,6 +288,21 @@ impl<'de> Deserialize<'de> for Event {
                 .map(EventPayload::Live)
                 .map_err(D::Error::custom)?
         };
+
+        match &mut payload {
+            EventPayload::Durable(DurableEventPayload::SessionForked {
+                input_token_anchor,
+                ..
+            }) => {
+                *input_token_anchor = event.input_token_anchor;
+            },
+            _ if event.input_token_anchor.is_some() => {
+                return Err(D::Error::custom(
+                    "input_token_anchor requires a session_forked event",
+                ));
+            },
+            _ => {},
+        }
 
         Ok(Self {
             seq: event.seq,

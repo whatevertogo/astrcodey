@@ -116,7 +116,6 @@ impl TurnScheduler {
                     &failure.error,
                     TurnScheduleError::Turn(astrcode_session::TurnError::InputBlocked { .. })
                 ) {
-                    self.queue_drains.clear_session(&session_id);
                     drop(failure);
                     self.schedule_queue_retry(session_id);
                     return Ok(None);

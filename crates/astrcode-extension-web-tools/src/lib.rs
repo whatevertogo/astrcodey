@@ -20,7 +20,7 @@ use astrcode_extension_sdk::{
         ExtensionError, ExtensionManifest, ExtensionStartContext, Registrar, ToolContext,
         ToolHandler, ToolPlanContext, WorkbenchAsset, WorkbenchView,
     },
-    host::{HOST_NETWORK_MAX_TIMEOUT_MS, ModelClient, NetworkClient},
+    host::HOST_NETWORK_MAX_TIMEOUT_MS,
     tool::{
         HostResource, ResourceAccess, ToolDefinition, ToolExecutionPolicy, ToolOrigin, ToolPlan,
         ToolResult, tool_metadata,
@@ -35,21 +35,17 @@ use crate::{
     fetch_url::{
         FetchUrlArgs, FetchUrlResult, render_fetch_content, render_fetch_redirect, run_fetch_url,
     },
-    web_search::{WebSearchArgs, render_search_results, run_web_search},
+    url_guard::validate_fetch_url,
+    web_search::{WebSearchArgs, render_search_results, run_web_search, validate_search_args},
 };
 
-fn web_search_description() -> String {
-    let current_month_year = web_search::current_month_year();
-    format!(
-        "Search the public web for current information.\n\nWhen NOT to use:\n- Questions \
-         answerable from the local workspace\n- Known URLs you can fetch directly with \
-         `fetch-url`\n\nTips:\n- Prefer specific queries with product names, versions, or \
-         dates\n- Follow up interesting hits with `fetch-url` for full page content\n- Use \
-         `allowedDomains` or `blockedDomains` to narrow results\n\nIMPORTANT:\n- After answering, \
-         include a Sources section with markdown hyperlinks to relevant URLs\n- The current month \
-         is {current_month_year}; include this year in queries about recent docs or events"
-    )
-}
+const WEB_SEARCH_DESCRIPTION: &str =
+    "Search the public web for current information.\n\nWhen NOT to use:\n- Questions answerable \
+     from the local workspace\n- Known URLs you can fetch directly with `fetch-url`\n\nTips:\n- \
+     Prefer specific queries with product names, versions, or dates\n- Follow up interesting hits \
+     with `fetch-url` for full page content\n- Use `allowedDomains` or `blockedDomains` to narrow \
+     results\n\nIMPORTANT:\n- After answering, include a Sources section with markdown hyperlinks \
+     to relevant URLs\n- Include the current year in queries about recent docs or events";
 
 fn host_timeout_ms(timeout: Duration) -> u64 {
     timeout
@@ -78,8 +74,6 @@ struct WebToolsExtension {
 
 struct WebToolsShared {
     config: WebToolsConfig,
-    llm: Option<ModelClient>,
-    outbound_network: Option<NetworkClient>,
     fetch_cache: Arc<Mutex<FetchUrlCache>>,
 }
 
@@ -93,8 +87,6 @@ impl Default for WebToolsShared {
                 config.fetch.cache_max_bytes,
             ))),
             config,
-            llm: None,
-            outbound_network: None,
         }
     }
 }
@@ -152,13 +144,8 @@ impl Extension for WebToolsExtension {
     }
 
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        let network = ctx.host().network()?;
-        let models = ctx.host().models()?;
-        let llm = models.available()?.then_some(models);
-        let mut shared = self.shared.write();
-        shared.update_config(load_config(ctx.config())?);
-        shared.llm = llm;
-        shared.outbound_network = Some(network);
+        let config = load_config(ctx.config())?;
+        self.shared.write().update_config(config);
         Ok(())
     }
 
@@ -195,7 +182,10 @@ struct WebSearchToolHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for WebSearchToolHandler {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+    async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+        let args = ctx.arguments::<WebSearchArgs>()?;
+        validate_search_args(&args)
+            .map_err(|error| ExtensionError::invalid_input(error.to_string(), None))?;
         Ok(ToolPlan::host(HostResource::Network))
     }
 
@@ -210,15 +200,10 @@ impl ToolHandler for WebSearchToolHandler {
 
         let args = ctx.arguments::<WebSearchArgs>()?;
         let query = args.query.trim().to_string();
-        let (config, network) = {
-            let shared = self.shared.read();
-            (
-                shared.config.search.clone(),
-                shared.outbound_network.clone().ok_or_else(|| {
-                    ExtensionError::Internal("outbound network service is unavailable".into())
-                })?,
-            )
-        };
+        let config = self.shared.read().config.search.clone();
+        // Acquire NetworkClient per tool call so Host ResourceLease, session attribution,
+        // and turn cancellation are enforced on every outbound request.
+        let network = ctx.host().network()?;
 
         match run_web_search(&config, network, args).await {
             Ok(outcome) => {
@@ -250,7 +235,10 @@ struct FetchUrlToolHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for FetchUrlToolHandler {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+    async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+        let args = ctx.arguments::<FetchUrlArgs>()?;
+        validate_fetch_url(&args.url)
+            .map_err(|error| ExtensionError::invalid_input(error.to_string(), None))?;
         Ok(ToolPlan::new([
             ResourceAccess::host(HostResource::Network),
             ResourceAccess::host(HostResource::Model),
@@ -269,18 +257,17 @@ impl ToolHandler for FetchUrlToolHandler {
         let args = ctx.arguments::<FetchUrlArgs>()?;
         let requested_url = args.url.trim().to_string();
         let prompt = args.prompt.trim().to_string();
-        let (config, cache, network, fallback_llm) = {
+        let (config, cache) = {
             let shared = self.shared.read();
-            (
-                shared.config.fetch.clone(),
-                Arc::clone(&shared.fetch_cache),
-                shared.outbound_network.clone().ok_or_else(|| {
-                    ExtensionError::Internal("outbound network service is unavailable".into())
-                })?,
-                shared.llm.clone(),
-            )
+            (shared.config.fetch.clone(), Arc::clone(&shared.fetch_cache))
         };
-        let llm = ctx.host().models().ok().or(fallback_llm);
+        // Acquire NetworkClient and ModelClient per tool call so Host ResourceLease,
+        // cancellation, and live model availability (no-LLM raw fallback) stay accurate.
+        let network = ctx.host().network()?;
+        let llm = match ctx.host().models() {
+            Ok(models) => models.available()?.then_some(models),
+            Err(_) => None,
+        };
 
         match run_fetch_url(&config, &cache, network, llm, args).await {
             Ok(FetchUrlResult::Content(outcome)) => {
@@ -329,7 +316,7 @@ impl ToolHandler for FetchUrlToolHandler {
 fn web_search_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: config::WEB_SEARCH_TOOL_NAME.into(),
-        description: web_search_description(),
+        description: WEB_SEARCH_DESCRIPTION.into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
@@ -429,5 +416,81 @@ mod tests {
                 .iter()
                 .any(|asset| asset.path == "/app.js")
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_url_uses_per_call_host_and_falls_back_when_model_unavailable() {
+        use std::collections::BTreeMap;
+
+        use astrcode_extension_sdk::{
+            host::{
+                HostError, HostNetworkRequest, HostNetworkResponse, HostOperation,
+                internal::{HostInvoker, HostScope, extension_host},
+            },
+            testing::ToolContextBuilder,
+            tool::ToolExecutionResult,
+        };
+        use serde_json::Value;
+
+        struct MockNetworkOnlyHost;
+
+        #[async_trait::async_trait]
+        impl HostInvoker for MockNetworkOnlyHost {
+            async fn invoke(
+                &self,
+                operation: HostOperation,
+                input: Value,
+            ) -> Result<Value, HostError> {
+                assert_eq!(operation, HostOperation::NetworkClient);
+                let req: HostNetworkRequest = serde_json::from_value(input).unwrap();
+                Ok(serde_json::to_value(HostNetworkResponse {
+                    final_url: req.url,
+                    status: 200,
+                    headers: BTreeMap::from([("content-type".into(), "text/plain".into())]),
+                    body: b"plain body text".to_vec(),
+                })
+                .unwrap())
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        // Grant Model capability, but do NOT expose LlmChat operation so models.available() ==
+        // false.
+        let host = extension_host(
+            Arc::new(MockNetworkOnlyHost),
+            HostScope::new(
+                [
+                    ExtensionCapability::NetworkClient,
+                    ExtensionCapability::Model,
+                ],
+                [HostOperation::NetworkClient],
+                true,
+                true,
+            ),
+        );
+        let handler = FetchUrlToolHandler {
+            shared: Arc::new(RwLock::new(WebToolsShared::default())),
+        };
+        let ctx = ToolContextBuilder::new(config::EXTENSION_ID, config::FETCH_URL_TOOL_NAME)
+            .host(host)
+            .arguments(json!({
+                "url": "https://example.com/article",
+                "prompt": "summarize"
+            }))
+            .build();
+        let output = handler.execute(ctx).await.unwrap();
+        let ToolExecutionResult::Completed(result) = output else {
+            panic!("expected completed tool result");
+        };
+        assert!(
+            !result.is_error,
+            "expected raw fallback, got: {}",
+            result.content
+        );
+        assert!(result.content.contains("plain body text"));
+        assert!(result.content.contains("Model provider is not configured"));
     }
 }

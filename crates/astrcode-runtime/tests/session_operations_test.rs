@@ -2590,14 +2590,22 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
         "test requires a finished task that is still registered active"
     );
 
-    ops.inject_message(
-        SessionAccess::same(session_id.as_str()),
-        "late injected user message".into(),
-    )
-    .await
-    .unwrap();
+    let outcome = ops
+        .inject_message(
+            SessionAccess::same(session_id.as_str()),
+            "late injected user message".into(),
+        )
+        .await
+        .unwrap();
     assert!(
-        finish_and_watch_next_for_test(
+        matches!(
+            outcome,
+            SessionDeliveryOutcome::Started { ref turn_id } if turn_id != first_turn_id.as_str()
+        ),
+        "injecting after a finished turn must settle it and start a fresh turn, got {outcome:?}"
+    );
+    assert!(
+        !finish_and_watch_next_for_test(
             ops.scheduler.as_ref(),
             &session_id,
             &first_turn_id,
@@ -2605,7 +2613,8 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
         )
         .await
         .unwrap(),
-        "the original completion owner should settle the turn"
+        "late completion owner settle should be an idempotent Stale no-op after delivery settled \
+         it"
     );
 
     for _ in 0..100 {

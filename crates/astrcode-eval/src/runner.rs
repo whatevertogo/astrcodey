@@ -269,9 +269,11 @@ async fn run_instance_case(case: &EvalCase, config: &crate::SweBenchInstanceConf
                 error.to_string(),
                 started.elapsed().as_millis() as u64,
             );
-            let model_name_or_path =
-                swebench_instance::prediction_model_name(&config.server_config)
-                    .unwrap_or_else(|_| "astrcode-eval".to_string());
+            let model_name_or_path = swebench_instance::prediction_model_name(
+                &config.server_config,
+                &config.provider_gateway_container,
+            )
+            .unwrap_or_else(|_| "astrcode-eval".to_string());
             result.swe_bench_prediction = Some(swebench_instance::prediction(
                 case.id.clone(),
                 model_name_or_path,

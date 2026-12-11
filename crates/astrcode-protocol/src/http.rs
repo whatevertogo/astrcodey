@@ -151,16 +151,27 @@ pub struct PromptAttachmentDto {
     pub media_type: String,
 }
 
-impl From<MessageAttachment> for PromptAttachmentDto {
-    fn from(attachment: MessageAttachment) -> Self {
+impl PromptAttachmentDto {
+    /// Construct a wire attachment with explicitly resolved content.
+    pub fn from_message_attachment_with_content(
+        attachment: &MessageAttachment,
+        content: String,
+    ) -> Self {
         Self {
-            filename: attachment.filename,
-            content: match attachment.data {
-                astrcode_core::blob::InlineOrBlob::Inline(content) => content,
-                astrcode_core::blob::InlineOrBlob::Blob(_) => String::new(),
-            },
-            media_type: attachment.media_type,
+            filename: attachment.filename.clone(),
+            content,
+            media_type: attachment.media_type.clone(),
         }
+    }
+
+    /// Project a [`MessageAttachment`] prior to blob hydration, leaving externalized
+    /// blob payloads empty until hydrated at the response boundary.
+    pub fn unhydrated_from(attachment: &MessageAttachment) -> Self {
+        let content = match &attachment.data {
+            astrcode_core::blob::InlineOrBlob::Inline(content) => content.clone(),
+            astrcode_core::blob::InlineOrBlob::Blob(_) => String::new(),
+        };
+        Self::from_message_attachment_with_content(attachment, content)
     }
 }
 
@@ -631,6 +642,7 @@ pub enum ConversationDeltaDto {
         call_id: String,
         status: ToolCallStatusDto,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<serde_json::Value>,
     },
     ToolOutput {
@@ -863,7 +875,11 @@ pub struct WorkbenchViewDto {
 /// 扩展工作台视图的渲染表面契约。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum WorkbenchViewSurfaceDto {
     Webview { entry: String },
     RenderSpec { path: String },
@@ -1403,7 +1419,11 @@ pub enum ExtensionDependencyKindDto {
 }
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ExtensionServiceBlockDto {
     MissingService {
         service: String,

@@ -9,6 +9,7 @@ const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ToolSearchArgs {
     pub(crate) query: String,
     #[serde(default = "default_max_results")]
