@@ -680,7 +680,6 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "globset",
- "jiff",
  "parking_lot",
  "serde",
  "serde_json",
