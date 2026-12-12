@@ -329,6 +329,8 @@ jobs:
         working-directory: frontend
       - run: npm run test:settings-model-options
         working-directory: frontend
+      - run: npm run test:external-links
+        working-directory: frontend
       - run: npm run build
         working-directory: frontend
 

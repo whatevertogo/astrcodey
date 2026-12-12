@@ -18,6 +18,8 @@
     "withGlobalTauri": false,
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "AstrCode",
         "width": 1200,
         "height": 800,

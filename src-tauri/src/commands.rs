@@ -506,6 +506,13 @@ pub async fn select_directory(app: AppHandle) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = crate::external_url::ValidatedExternalUrl::parse(&url)
+        .map_err(|error| error.to_string())?;
+    crate::external_url::open_url_async(validated).await
+}
+
+#[tauri::command]
 pub fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
 }

@@ -8,8 +8,11 @@ import {
   ghostIconButton,
 } from '../../lib/styles'
 import { cn } from '../../lib/utils'
+import { classifyExternalLink } from '../../lib/externalLinks'
+import { getHostBridge } from '../../lib/hostBridge'
 import { parseWorkspaceFileRef } from '../../lib/workspacePaths'
 import { useAppStore } from '../../store/conversation'
+import { useExternalLinkOverlayStore } from '../../store/externalLinkOverlay'
 import { FileChip } from '../ui/FileChip'
 import { Icon } from '../ui/Icon'
 
@@ -159,45 +162,187 @@ function ExternalLink({
   node,
   href,
   children,
+  className,
+  onClick,
+  onMouseDown,
+  onAuxClick,
+  onContextMenu,
+  onMouseEnter,
+  onMouseLeave,
+  onFocus,
+  onBlur,
   ...rest
 }: React.ComponentPropsWithoutRef<'a'> & ExtraProps) {
   void node
   const workingDir = useAppStore((s) => s.workingDir)
   if (!href) return <span>{children}</span>
-  const isExternal = /^https?:\/\//i.test(href)
-  if (!isExternal) {
-    const fileRef = parseWorkspaceFileRef(href, workingDir)
-    if (fileRef) {
-      const textLabel =
-        typeof children === 'string' && children.trim()
-          ? children.trim()
-          : undefined
-      return (
-        <FileChip
-          path={fileRef.relativePath}
-          label={textLabel}
-          lineStart={fileRef.lineStart}
-          lineEnd={fileRef.lineEnd}
-        />
-      )
+
+  const externalInfo = classifyExternalLink(href)
+  if (externalInfo) {
+    const childList = React.Children.toArray(children)
+    const isImageOnly =
+      childList.length === 1 &&
+      React.isValidElement(childList[0]) &&
+      childList[0].type === MarkdownImage
+
+    const openInDesktopHost = () => {
+      const overlay = useExternalLinkOverlayStore.getState()
+      overlay.closeContextMenu()
+      void overlay.openExternalLink(externalInfo)
     }
-    if (
-      /^file:/i.test(href) ||
-      WINDOWS_DRIVE_PATH_PATTERN.test(href) ||
-      (href.includes(':') &&
-        !SAFE_LINK_PROTOCOL_PATTERN.test(href) &&
-        !/^[^:]*[/\\?#]/.test(href))
-    ) {
-      return <span>{children}</span>
+
+    const handleClick: React.MouseEventHandler<HTMLAnchorElement> = (event) => {
+      onClick?.(event)
+      if (event.defaultPrevented || !getHostBridge().isDesktopHost) return
+      const selection = window.getSelection()
+      if (selection && !selection.isCollapsed) return
+      event.preventDefault()
+      openInDesktopHost()
     }
+
+    const handleMouseDown: React.MouseEventHandler<HTMLAnchorElement> = (
+      event
+    ) => {
+      onMouseDown?.(event)
+      // Suppress WebView2 middle-click autoscroll so auxclick cleanly opens the link.
+      if (
+        !event.defaultPrevented &&
+        getHostBridge().isDesktopHost &&
+        event.button === 1
+      ) {
+        event.preventDefault()
+      }
+    }
+
+    const handleAuxClick: React.MouseEventHandler<HTMLAnchorElement> = (
+      event
+    ) => {
+      onAuxClick?.(event)
+      if (
+        event.defaultPrevented ||
+        !getHostBridge().isDesktopHost ||
+        event.button !== 1
+      ) {
+        return
+      }
+      event.preventDefault()
+      openInDesktopHost()
+    }
+
+    const handleContextMenu: React.MouseEventHandler<HTMLAnchorElement> = (
+      event
+    ) => {
+      onContextMenu?.(event)
+      if (event.defaultPrevented || !getHostBridge().isDesktopHost) return
+      event.preventDefault()
+      event.stopPropagation()
+      const label = event.currentTarget.textContent?.trim() || undefined
+      useExternalLinkOverlayStore.getState().openContextMenu({
+        link: externalInfo,
+        label,
+        x: event.clientX,
+        y: event.clientY,
+      })
+    }
+
+    const handleMouseEnter: React.MouseEventHandler<HTMLAnchorElement> = (
+      event
+    ) => {
+      onMouseEnter?.(event)
+      if (!getHostBridge().isDesktopHost) return
+      useExternalLinkOverlayStore.getState().setHoveredLink(externalInfo)
+    }
+
+    const handleMouseLeave: React.MouseEventHandler<HTMLAnchorElement> = (
+      event
+    ) => {
+      onMouseLeave?.(event)
+      if (!getHostBridge().isDesktopHost) return
+      useExternalLinkOverlayStore.getState().clearHoveredLink(externalInfo.href)
+    }
+
+    const handleFocus: React.FocusEventHandler<HTMLAnchorElement> = (event) => {
+      onFocus?.(event)
+      if (!getHostBridge().isDesktopHost) return
+      useExternalLinkOverlayStore.getState().setHoveredLink(externalInfo)
+    }
+
+    const handleBlur: React.FocusEventHandler<HTMLAnchorElement> = (event) => {
+      onBlur?.(event)
+      if (!getHostBridge().isDesktopHost) return
+      useExternalLinkOverlayStore.getState().clearHoveredLink(externalInfo.href)
+    }
+
+    return (
+      <a
+        href={externalInfo.href}
+        className={cn('group/ext-link', className)}
+        onClick={handleClick}
+        onMouseDown={handleMouseDown}
+        onAuxClick={handleAuxClick}
+        onContextMenu={handleContextMenu}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        onFocus={handleFocus}
+        onBlur={handleBlur}
+        {...rest}
+        {...(externalInfo.kind === 'web'
+          ? { target: '_blank', rel: 'noopener noreferrer' }
+          : undefined)}
+      >
+        {children}
+        {!isImageOnly && (
+          <Icon
+            name={externalInfo.kind === 'mailto' ? 'mail' : 'external-link'}
+            size={11.5}
+            className="ml-1 inline-block align-[-0.1em] opacity-55 transition-[opacity,transform] duration-150 group-hover/ext-link:translate-x-[1px] group-hover/ext-link:-translate-y-[1px] group-hover/ext-link:opacity-95"
+          />
+        )}
+      </a>
+    )
+  }
+
+  if (SAFE_LINK_PROTOCOL_PATTERN.test(href.trim())) {
+    return <span>{children}</span>
+  }
+
+  const fileRef = parseWorkspaceFileRef(href, workingDir)
+  if (fileRef) {
+    const textLabel =
+      typeof children === 'string' && children.trim()
+        ? children.trim()
+        : undefined
+    return (
+      <FileChip
+        path={fileRef.relativePath}
+        label={textLabel}
+        lineStart={fileRef.lineStart}
+        lineEnd={fileRef.lineEnd}
+      />
+    )
+  }
+  if (
+    /^file:/i.test(href) ||
+    WINDOWS_DRIVE_PATH_PATTERN.test(href) ||
+    (href.includes(':') &&
+      !SAFE_LINK_PROTOCOL_PATTERN.test(href) &&
+      !/^[^:]*[/\\?#]/.test(href))
+  ) {
+    return <span>{children}</span>
   }
   return (
     <a
       href={href}
+      className={className}
+      onClick={onClick}
+      onMouseDown={onMouseDown}
+      onAuxClick={onAuxClick}
+      onContextMenu={onContextMenu}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onFocus={onFocus}
+      onBlur={onBlur}
       {...rest}
-      {...(isExternal
-        ? { target: '_blank', rel: 'noopener noreferrer' }
-        : undefined)}
     >
       {children}
     </a>

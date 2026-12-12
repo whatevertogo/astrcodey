@@ -4,6 +4,7 @@
 )]
 
 mod commands;
+mod external_url;
 mod instance;
 #[cfg(target_os = "macos")]
 mod startup;
@@ -52,6 +53,52 @@ fn wait_for_dev_server() {
     }
 }
 
+fn build_main_window(app: &tauri::App) -> tauri::Result<tauri::WebviewWindow> {
+    let main_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or_else(|| {
+            tauri::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "main window config not found in tauri.conf.json",
+            ))
+        })?;
+
+    tauri::WebviewWindowBuilder::from_config(app.handle(), main_config)?
+        .on_new_window(|url, _features| {
+            match external_url::classify_new_window(&url) {
+                external_url::NewWindowDecision::OpenExternal(validated) => {
+                    external_url::open_url_in_background(validated, "new_window");
+                },
+                external_url::NewWindowDecision::Deny => {
+                    tracing::debug!(
+                        scheme = url.scheme(),
+                        "blocked disallowed WebView new-window request"
+                    );
+                },
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_navigation(|url| match external_url::classify_navigation(url) {
+            external_url::NavigationDecision::AllowInWebview => true,
+            external_url::NavigationDecision::OpenExternal(validated) => {
+                external_url::open_url_in_background(validated, "navigation");
+                false
+            },
+            external_url::NavigationDecision::Block => {
+                tracing::warn!(
+                    scheme = url.scheme(),
+                    "blocked disallowed WebView navigation"
+                );
+                false
+            },
+        })
+        .build()
+}
+
 fn run() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     startup::normalize_tmp_launch()?;
@@ -85,29 +132,23 @@ fn run() -> anyhow::Result<()> {
             }
         })
         .setup(move |app| {
+            let main_window = build_main_window(app)?;
             coord_setup.attach_app_handle(app.handle().clone());
             tray_setup.setup(app.handle());
 
             #[cfg(debug_assertions)]
             {
                 let coord_win = Arc::clone(&coord_setup);
-                if let Some(window) = app.get_webview_window("main") {
-                    std::thread::spawn(move || {
-                        wait_for_dev_server();
-                        let _ = window.show();
-                        coord_win.mark_main_window_ready();
-                    });
-                } else {
-                    tracing::warn!("main window not found in debug setup");
+                std::thread::spawn(move || {
+                    wait_for_dev_server();
+                    let _ = main_window.show();
                     coord_win.mark_main_window_ready();
-                }
+                });
             }
 
             #[cfg(not(debug_assertions))]
             {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                }
+                let _ = main_window.show();
                 let coord_win = Arc::clone(&coord_setup);
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -120,6 +161,7 @@ fn run() -> anyhow::Result<()> {
         .invoke_handler(tauri::generate_handler![
             commands::start_server,
             commands::select_directory,
+            commands::open_external_url,
             commands::minimize_window,
             commands::maximize_window,
             commands::close_window,
@@ -191,5 +233,22 @@ mod tests {
             "font-src missing 'self': {csp}"
         );
         assert!(font_src.contains(&"data:"), "font-src missing data:: {csp}");
+    }
+
+    #[test]
+    fn tauri_main_window_defers_creation_to_setup_handlers() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = config["app"]["windows"].as_array().unwrap();
+        let main = windows
+            .iter()
+            .find(|window| window["label"].as_str() == Some("main"))
+            .expect("tauri.conf.json must explicitly declare the `main` window");
+        assert_eq!(
+            main["create"].as_bool(),
+            Some(false),
+            "main window must set `create: false` so `build_main_window` attaches external-link \
+             handlers"
+        );
     }
 }

@@ -16,6 +16,7 @@ import NewProjectModal from './components/Sidebar/NewProjectModal'
 import ChatView from './components/Chat/ChatView'
 import ConnectingScreen from './components/ConnectingScreen'
 import ErrorBoundary from './components/ErrorBoundary'
+import ExternalLinkOverlay from './components/Chat/ExternalLinkOverlay'
 import TransientHintDialog from './components/TransientHintDialog'
 import CommandPalette from './components/CommandPalette/CommandPalette'
 import { WindowTitleBar } from './components/layout/WindowTitleBar'
@@ -417,6 +418,7 @@ export default function App() {
           )}
 
           <TransientHintDialog />
+          <ExternalLinkOverlay />
 
           {showNewProjectModal && (
             <NewProjectModal

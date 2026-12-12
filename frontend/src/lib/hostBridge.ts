@@ -5,6 +5,7 @@ export interface HostBridge {
   canSelectDirectory: boolean
   canControlWindow: boolean
   selectDirectory(): Promise<string | null>
+  openExternalUrl(url: string): Promise<void>
   minimizeWindow(): Promise<void>
   toggleMaximizeWindow(): Promise<void>
   closeWindow(): Promise<void>
@@ -20,6 +21,11 @@ function desktopBridge(): HostBridge {
       await waitForTauriEnvironment()
       const { invoke } = await import('@tauri-apps/api/core')
       return invoke<string | null>('select_directory')
+    },
+    async openExternalUrl(url: string) {
+      await waitForTauriEnvironment()
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke<void>('open_external_url', { url })
     },
     async minimizeWindow() {
       await waitForTauriEnvironment()
@@ -49,6 +55,17 @@ function browserBridge(): HostBridge {
     canControlWindow: false,
     selectDirectory() {
       return Promise.resolve(null)
+    },
+    openExternalUrl(url: string) {
+      if (/^mailto:/i.test(url)) {
+        window.location.assign(url)
+        return Promise.resolve()
+      }
+      const opened = window.open(url, '_blank', 'noopener,noreferrer')
+      if (!opened) {
+        return Promise.reject(new Error('浏览器拦截了新标签页弹窗'))
+      }
+      return Promise.resolve()
     },
     minimizeWindow() {
       return Promise.resolve()

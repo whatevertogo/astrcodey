@@ -42,6 +42,9 @@ export type IconName =
   | 'file-text'
   | 'clock'
   | 'compact'
+  | 'external-link'
+  | 'link'
+  | 'mail'
 
 type IconProps = SVGProps<SVGSVGElement> & {
   name: IconName
@@ -359,6 +362,34 @@ const icons: Record<
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
       <polyline points="7 4 12 9 17 4" strokeWidth="1.85" />
       <polyline points="7 20 12 15 17 20" strokeWidth="1.85" />
+    </svg>
+  ),
+  'external-link': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path
+        d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+        strokeWidth="2"
+      />
+      <polyline points="15 3 21 3 21 9" strokeWidth="2" />
+      <line x1="10" y1="14" x2="21" y2="3" strokeWidth="2" />
+    </svg>
+  ),
+  link: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path
+        d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
+        strokeWidth="2"
+      />
+      <path
+        d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+        strokeWidth="2"
+      />
+    </svg>
+  ),
+  mail: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <rect x="2" y="4" width="20" height="16" rx="2" strokeWidth="2" />
+      <path d="m22 7-10 6L2 7" strokeWidth="2" />
     </svg>
   ),
 }

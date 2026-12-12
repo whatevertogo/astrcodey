@@ -89,6 +89,7 @@ anyhow = "1.0.104"
 tauri = { version = "2.11.2", features = [] }
 tauri-build = { version = "2.6.2", features = [] }
 tauri-plugin-dialog = "2.7.1"
+open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 scraper = "0.27.0"
 html2text = "0.17.1"
 url = "2.5.9"
