@@ -71,9 +71,7 @@ fn run() -> anyhow::Result<()> {
     let tray_run = Arc::clone(&tray_controller);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_http::init())
         .manage(Arc::new(commands::DaemonConnectionState::new()))
         .manage(tray_controller)
         .on_window_event(move |window, event| {
@@ -149,4 +147,34 @@ fn run() -> anyhow::Result<()> {
         });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tauri_csp_allows_framing_local_extension_workbenches() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+
+        let frame_src_sources: Vec<&str> = csp
+            .split(';')
+            .map(str::trim)
+            .find_map(|directive| directive.strip_prefix("frame-src "))
+            .expect(
+                "tauri.conf.json CSP must define frame-src so extension webviews are not blocked \
+                 by default-src 'self'",
+            )
+            .split_whitespace()
+            .collect();
+
+        assert!(
+            frame_src_sources.contains(&"'self'"),
+            "frame-src missing 'self': {csp}"
+        );
+        assert!(
+            frame_src_sources.contains(&"http://127.0.0.1:*/api/extensions/"),
+            "frame-src missing local extension workbench source: {csp}"
+        );
+    }
 }

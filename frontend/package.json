@@ -50,7 +50,6 @@
     "@lezer/highlight": "^1.2.5",
     "@tanstack/react-virtual": "^3.14.8",
     "@tauri-apps/api": "^2",
-    "@tauri-apps/plugin-http": "^2.5.9",
     "clsx": "^2.1.1",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",

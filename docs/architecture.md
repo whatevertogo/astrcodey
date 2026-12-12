@@ -308,7 +308,7 @@ Mode 扩展通过 `Registrar` 注册 `/mode` 斜杠命令、`Shift+Tab` 快捷�
 - **共享后台服务与多前台订阅**：桌面端、Web 浏览器多标签页、外部 ACP 客户端、Eval 与 CLI 共用按数据目录作用域隔离的本地后台服务（OS 临时运行时目录下的 `daemon.lock` + `bootstrap.lock` + 原子 `endpoint.json`）
 - **优先连接再启动 + 连接租约自动关闭**：客户端先探测 `daemon.lock` 与 `endpoint.json` 并尝试复用已有服务，仅无存活实例时经 `bootstrap.lock` 双检锁拉起 detached 后台 `astrcode-http-server --auto-shutdown`；每个前台客户端通过 WebSocket `/api/daemon/lease`（以及 SSE `/api/sessions/{id}/stream`、WebSocket `/api/acp`）持有连接级租约，最后一个客户端断开并越过空闲宽限期后服务端自动原子关机；显式 `astrcode server` / `astrcode daemon start` 则以 `Pinned` 模式常驻后台
 - **跨平台系统后台可见**：Tauri v2 启用系统托盘（Windows 系统托盘、macOS 菜单栏、Linux AppIndicator），关闭主窗口默认隐藏到托盘继续后台常驻，托盘菜单实时显示连接状态与退出/停服入口；CLI 提供 `astrcode daemon {status,start,stop,install,uninstall}` 管理用户级后台服务（Linux `systemd --user`、macOS `LaunchAgent`、Windows `HKCU\...\Run`）
-- **通信方式**：HTTP API + SSE + WebSocket（`/api/daemon/lease`、`/api/acp`，loopback `Host` 头校验防 DNS Rebinding），前端通过 `tauri-plugin-http` 绕过 webkit2gtk 网络栈
+- **通信方式**：HTTP API + SSE + WebSocket（`/api/daemon/lease`、`/api/acp`，loopback `Host` 头校验防 DNS Rebinding），前端统一通过 WebView `fetch` 经受控 Tauri origin CORS 访问本地 `127.0.0.1` 服务
 - **技术栈**：Tauri v2 + React 19 + TypeScript + Tailwind CSS v4
 - **状态管理**：Zustand
 

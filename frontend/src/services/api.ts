@@ -1,5 +1,4 @@
 import { getHostBridge } from '../lib/hostBridge'
-import { isTauriEnvironment } from '../lib/tauri'
 import type { RenderSpec } from '../types/render-spec'
 import {
   decodeConversationItemsPage,
@@ -53,23 +52,6 @@ import type {
 } from './types'
 
 let baseUrl = ''
-
-let _tauriFetchPromise: Promise<typeof window.fetch> | null = null
-
-function resolveFetch(): Promise<typeof window.fetch> {
-  if (!isTauriEnvironment()) {
-    return Promise.resolve(window.fetch)
-  }
-  if (!_tauriFetchPromise) {
-    _tauriFetchPromise = import('@tauri-apps/plugin-http')
-      .then(({ fetch }) => fetch as unknown as typeof window.fetch)
-      .catch((error) => {
-        _tauriFetchPromise = null
-        throw error
-      })
-  }
-  return _tauriFetchPromise
-}
 
 export function setServerPort(port: number): void {
   baseUrl = `http://127.0.0.1:${port}`
@@ -131,7 +113,6 @@ function parseRequestError(response: Response, body: string): Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const fetchFn = await resolveFetch()
   const method = (init?.method ?? 'GET').toUpperCase()
   const hasBody = init?.body !== undefined && init?.body !== null
   const shouldSetJsonContentType =
@@ -145,7 +126,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     : Object.keys(headers).length > 0
       ? headers
       : undefined
-  const response = await fetchFn(`${baseUrl}${path}`, {
+  const response = await window.fetch(`${baseUrl}${path}`, {
     ...init,
     ...(mergedHeaders ? { headers: mergedHeaders } : {}),
   })
@@ -234,8 +215,7 @@ export async function getConversationItems(
 /**
  * 打开 conversation SSE。
  *
- * Tauri plugin-http 会缓冲响应体直到连接结束，因此流式连接必须使用 WebView fetch。
- * URL、鉴权和平台差异仍由 service 边界统一管理，store 不接触这些细节。
+ * URL、鉴权和平台差异由 service 边界统一管理，store 不接触这些细节。
  */
 export function openConversationStream(
   sessionId: string,

@@ -1,6 +1,7 @@
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -11,7 +12,7 @@ use astrcode_infra::daemon::{
 };
 use serde::Deserialize;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_shell::ShellExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::tray::TrayController;
 
@@ -21,6 +22,8 @@ const BOOTSTRAP_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTACH_MAX_ATTEMPTS: usize = 3;
+const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_millis(800);
+const MAX_STATUS_RESPONSE_BYTES: usize = 64 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(700);
 
 #[derive(Debug, Deserialize)]
@@ -69,14 +72,9 @@ impl DaemonConnectionState {
     /// for the lifetime of this desktop process.
     pub async fn attach_or_spawn(&self, app: &AppHandle) -> Result<StartServerResponse, String> {
         let _guard = self.attach_lock.lock().await;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(800))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
 
         if let Some((port, addr)) = self.current_live_target()
-            && let Some(status) = fetch_daemon_status(&client, &addr).await
+            && let Some(status) = fetch_daemon_status(&addr).await
         {
             if let Some(tray) = app.try_state::<Arc<TrayController>>() {
                 tray.set_connected(
@@ -96,7 +94,7 @@ impl DaemonConnectionState {
 
         // Fast path: probe and attach directly without taking bootstrap.lock.
         if let Some((endpoint, lease)) = try_probe_and_lease(app, &paths, &client_id).await {
-            return Ok(self.install_attached(app, &client, endpoint, lease).await);
+            return Ok(self.install_attached(app, endpoint, lease).await);
         }
 
         // Slow path: serialize attach-or-spawn across concurrent clients using bootstrap.lock.
@@ -122,10 +120,10 @@ impl DaemonConnectionState {
             // Double-check after acquiring bootstrap.lock in case another client just started it.
             if let Some((endpoint, lease)) = try_probe_and_lease(app, &paths, &client_id).await {
                 drop(bootstrap_guard);
-                return Ok(self.install_attached(app, &client, endpoint, lease).await);
+                return Ok(self.install_attached(app, endpoint, lease).await);
             }
 
-            if let Err(err) = spawn_detached_daemon(app, &paths) {
+            if let Err(err) = spawn_detached_daemon(&paths) {
                 mark_tray_disconnected(app, "后台服务: 启动失败");
                 return Err(err);
             }
@@ -150,7 +148,7 @@ impl DaemonConnectionState {
             drop(bootstrap_guard);
 
             if let Some((endpoint, lease)) = acquired {
-                return Ok(self.install_attached(app, &client, endpoint, lease).await);
+                return Ok(self.install_attached(app, endpoint, lease).await);
             }
 
             tracing::warn!(
@@ -227,7 +225,6 @@ impl DaemonConnectionState {
     async fn install_attached(
         &self,
         app: &AppHandle,
-        client: &reqwest::Client,
         endpoint: DaemonEndpoint,
         lease: DaemonLeaseHandle,
     ) -> StartServerResponse {
@@ -252,7 +249,7 @@ impl DaemonConnectionState {
             let _ = self.on_lease_disconnected(&endpoint.instance_id);
             mark_tray_disconnected(app, "后台服务: 已断开");
         } else if let Some(tray) = app.try_state::<Arc<TrayController>>() {
-            if let Some(status) = fetch_daemon_status(client, &addr).await {
+            if let Some(status) = fetch_daemon_status(&addr).await {
                 tray.set_connected(
                     &status.addr,
                     mode_label(status.mode),
@@ -338,20 +335,56 @@ async fn connect_desktop_lease(
     .await
 }
 
-fn spawn_detached_daemon(app: &AppHandle, paths: &DaemonPaths) -> Result<(), String> {
-    let sidecar_cmd = app
-        .shell()
-        .sidecar(SIDECAR_NAME)
-        .map_err(|e| format!("Failed to resolve sidecar `{SIDECAR_NAME}`: {e}"))?
-        .args([
-            "--addr",
-            "127.0.0.1:0",
-            "--auto-shutdown",
-            "--runtime-dir",
-            &paths.root().to_string_lossy(),
-        ]);
+fn resolve_sidecar_path(program: &str) -> Result<PathBuf, String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    sidecar_path_from_exe(&exe_path, program)
+}
 
-    let mut std_cmd: std::process::Command = sidecar_cmd.into();
+fn sidecar_path_from_exe(exe_path: &Path, program: &str) -> Result<PathBuf, String> {
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| "Current executable has no parent directory".to_owned())?;
+    // Tauri places sidecars beside the main executable (or one level above `deps` in tests).
+    let base_dir = if exe_dir.ends_with("deps") {
+        exe_dir.parent().unwrap_or(exe_dir)
+    } else {
+        exe_dir
+    };
+    let mut path = base_dir.join(program);
+    #[cfg(windows)]
+    {
+        let already_exe = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !already_exe {
+            path.as_mut_os_string().push(".exe");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            path.set_extension("");
+        }
+    }
+    Ok(path)
+}
+
+fn spawn_detached_daemon(paths: &DaemonPaths) -> Result<(), String> {
+    let sidecar_path = resolve_sidecar_path(SIDECAR_NAME)
+        .map_err(|e| format!("Failed to resolve sidecar `{SIDECAR_NAME}`: {e}"))?;
+    let mut std_cmd = std::process::Command::new(sidecar_path);
+    std_cmd.args([
+        "--addr",
+        "127.0.0.1:0",
+        "--auto-shutdown",
+        "--runtime-dir",
+        &paths.root().to_string_lossy(),
+    ]);
+
     let pid = spawn_detached_command(&mut std_cmd)
         .map_err(|e| format!("Failed to spawn detached `{SIDECAR_NAME}` daemon: {e}"))?;
     tracing::info!(
@@ -362,16 +395,71 @@ fn spawn_detached_daemon(app: &AppHandle, paths: &DaemonPaths) -> Result<(), Str
     Ok(())
 }
 
-async fn fetch_daemon_status(client: &reqwest::Client, addr: &str) -> Option<DaemonStatusSnapshot> {
-    let response = client
-        .get(format!("http://{addr}/api/daemon/status"))
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
+async fn fetch_daemon_status(addr: &str) -> Option<DaemonStatusSnapshot> {
+    let socket_addr: SocketAddr = addr.parse().ok()?;
+    tokio::time::timeout(STATUS_REQUEST_TIMEOUT, async move {
+        let mut stream = tokio::net::TcpStream::connect(socket_addr).await.ok()?;
+        let request =
+            format!("GET /api/daemon/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+
+        let mut raw = Vec::new();
+        let limit = (MAX_STATUS_RESPONSE_BYTES as u64).saturating_add(1);
+        stream.take(limit).read_to_end(&mut raw).await.ok()?;
+        if raw.len() > MAX_STATUS_RESPONSE_BYTES {
+            return None;
+        }
+        parse_http_json_response(&raw)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn parse_http_json_response<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Option<T> {
+    let header_end = raw.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let headers = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let mut lines = headers.split("\r\n");
+    let status_line = lines.next()?;
+    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status_code) {
         return None;
     }
-    response.json::<DaemonStatusSnapshot>().await.ok()
+
+    let is_chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+
+    let body = &raw[header_end + 4..];
+    if is_chunked {
+        let decoded = decode_chunked_body(body)?;
+        serde_json::from_slice(&decoded).ok()
+    } else {
+        serde_json::from_slice(body).ok()
+    }
+}
+
+fn decode_chunked_body(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = rest.windows(2).position(|window| window == b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..crlf]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        rest = &rest[crlf + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
 }
 
 fn mode_label(mode: DaemonMode) -> &'static str {
@@ -527,5 +615,83 @@ mod tests {
             .unwrap();
         let probe = rt.block_on(probe_live_endpoint_async(&paths));
         assert_eq!(probe, Some(LiveEndpointProbe::NotRunning));
+    }
+
+    #[test]
+    fn sidecar_path_resolves_beside_executable_and_steps_out_of_deps() {
+        let normal =
+            sidecar_path_from_exe(Path::new("/app/bin/astrcode-desktop"), SIDECAR_NAME).unwrap();
+        let from_deps = sidecar_path_from_exe(
+            Path::new("/target/debug/deps/astrcode-desktop-abc"),
+            SIDECAR_NAME,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        {
+            assert_eq!(normal, Path::new("/app/bin/astrcode-http-server.exe"));
+            assert_eq!(
+                from_deps,
+                Path::new("/target/debug/astrcode-http-server.exe")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normal, Path::new("/app/bin/astrcode-http-server"));
+            assert_eq!(from_deps, Path::new("/target/debug/astrcode-http-server"));
+        }
+    }
+
+    #[test]
+    fn fetch_daemon_status_parses_plain_and_chunked_responses_and_rejects_errors() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let body = r#"{"addr":"127.0.0.1:3847","mode":"pinned","activeLeases":3}"#;
+        let plain = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+             {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: \
+             close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let server_err =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        rt.block_on(async {
+            for (raw_resp, expect_ok) in [
+                (plain, true),
+                (chunked, true),
+                (server_err.to_owned(), false),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut req_buf = [0u8; 512];
+                    let _ = socket.read(&mut req_buf).await;
+                    socket.write_all(raw_resp.as_bytes()).await.unwrap();
+                    let _ = socket.shutdown().await;
+                });
+
+                let parsed = fetch_daemon_status(&addr).await;
+                server.await.unwrap();
+                if expect_ok {
+                    let snap = parsed.expect("expected valid status snapshot");
+                    assert_eq!(snap.addr, "127.0.0.1:3847");
+                    assert_eq!(snap.mode, DaemonMode::Pinned);
+                    assert_eq!(snap.active_leases, 3);
+                } else {
+                    assert!(parsed.is_none());
+                }
+            }
+        });
     }
 }

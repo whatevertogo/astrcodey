@@ -620,7 +620,7 @@ Feature：
 
 - 通过 OS 运行时目录的双锁（`daemon.lock` / `bootstrap.lock`）和 `endpoint.json` 优先复用已有后台服务，无存活实例时以 detached 模式拉起 `astrcode-http-server --auto-shutdown`，并由 Rust 壳持有 WebSocket `ClientLease`。
 - 关闭主窗口默认隐藏到系统托盘继续后台常驻；通过托盘「退出 AstrCode」仅释放本客户端租约，若无其他前台订阅则由托管 daemon 自动关机。
-- 前端通过 HTTP API + SSE 与后端通信，并使用 `tauri-plugin-http` 绕过平台 webview 网络栈差异。
+- 前端统一通过 WebView `fetch`（经服务端受控 Tauri origin CORS 放行）以 HTTP API + SSE 与本地后端通信。
 
 依赖边界：workspace 内仅依赖 `astrcode-infra`（启用 `log`、`daemon` feature）解析运行时目录与双锁原语；通过共享后台进程与 HTTP/WS 协议交互。
 

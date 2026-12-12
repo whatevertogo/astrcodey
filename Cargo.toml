@@ -55,7 +55,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tracing-appender = "0.2.5"
 dirs = "6.0.0"
 futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
-tokio-tungstenite = "0.30.0"
+tokio-tungstenite = "0.29.0"
 parking_lot = "0.12.5"
 process-wrap = { version = "9.1.0", default-features = false }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
@@ -88,16 +88,14 @@ unicode-width = "0.2.2"
 anyhow = "1.0.104"
 tauri = { version = "2.11.2", features = [] }
 tauri-build = { version = "2.6.2", features = [] }
-tauri-plugin-shell = "2.3.5"
 tauri-plugin-dialog = "2.7.1"
-tauri-plugin-http = "2.5.9"
 scraper = "0.27.0"
 html2text = "0.17.1"
 url = "2.5.9"
 ts-rs = { version = "12.0.1", features = ["no-serde-warnings", "serde-json-impl"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
-zstd = "0.13"
+zstd = { version = "0.13", default-features = false }
 
 # --- Profiles ---
 
@@ -111,7 +109,7 @@ debug = true
 opt-level = 2
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true

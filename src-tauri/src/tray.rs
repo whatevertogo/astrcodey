@@ -7,7 +7,6 @@ use std::sync::{
 
 use tauri::{
     AppHandle, Emitter, Manager, Wry,
-    image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
@@ -156,9 +155,7 @@ impl TrayController {
             builder = builder.show_menu_on_left_click(false);
         }
 
-        if let Ok(icon) = Image::from_bytes(include_bytes!("../icons/icon.png")) {
-            builder = builder.icon(icon);
-        } else if let Some(icon) = app.default_window_icon().cloned() {
+        if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon);
         }
 
