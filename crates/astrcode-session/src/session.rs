@@ -150,14 +150,6 @@ impl Session {
             .await?)
     }
 
-    pub(crate) async fn read_session_blob(&self, blob_id: &str) -> Result<Vec<u8>, SessionError> {
-        Ok(self
-            .runtime
-            .store()
-            .read_session_blob(self.id(), blob_id)
-            .await?)
-    }
-
     /// Externalize eligible attachments in `input` into `<session>/blobs/` before durable logging.
     pub async fn externalize_user_input(
         &self,
@@ -327,6 +319,34 @@ pub async fn emit_lifecycle_for_read_model(
         .await?
         .turn_hooks()
         .emit_lifecycle(event, ctx)
+        .await?;
+    Ok(())
+}
+
+/// 发射 `ProjectDeleted` 生命周期事件，通知订阅扩展清理项目级状态。
+pub async fn emit_project_deleted(
+    runtime_services: &SessionRuntimeServices,
+    working_dir: &str,
+    project_key: &str,
+) -> Result<(), SessionError> {
+    let model_id = runtime_services.read_effective().llm.model_id.clone();
+    let ctx = HookInput::new(
+        astrcode_core::hooks::RuntimeHookCallContext::new(
+            format!("project:{project_key}"),
+            working_dir,
+            astrcode_core::config::ModelSelection::simple(model_id),
+            None,
+        ),
+        LifecyclePayload::new(None).with_metadata(serde_json::json!({
+            "workingDir": working_dir,
+            "projectKey": project_key,
+        })),
+    );
+    runtime_services
+        .pin_extension_view()
+        .await?
+        .turn_hooks()
+        .emit_lifecycle(LifecycleEvent::ProjectDeleted, ctx)
         .await?;
     Ok(())
 }

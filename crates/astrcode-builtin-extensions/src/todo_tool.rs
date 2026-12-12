@@ -23,8 +23,7 @@ use serde_json::json;
 
 const TODO_WRITE_TOOL_NAME: &str = "todoWrite";
 
-const TODO_WRITE_DESCRIPTION: &str =
-    "Update the session todo list to track multi-step task progress.\n\nWhen NOT to use:\n- \
+const TODO_WRITE_DESCRIPTION: &str = "Update the session todo list to track multi-step task progress.\n\nWhen NOT to use:\n- \
      Simple Q&A or single straightforward task\n- One file, one edit, no progress tracking \
      needed\n\nTips:\n- Multi-step work, task lists, or when progress tracking helps\n- Every \
      item must declare `executor`: `self` (main agent does it directly) or `agent` (delegate; \

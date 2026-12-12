@@ -236,7 +236,6 @@ pub enum DurableEventPayload {
     LegacyCustomEvent(LegacyCustomEventData),
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "delta", rename_all = "snake_case")]
 pub enum AssistantDelta {
@@ -299,7 +298,6 @@ pub enum LiveEventPayload {
         recoverable: bool,
     },
 }
-
 
 #[cfg(test)]
 mod tests {

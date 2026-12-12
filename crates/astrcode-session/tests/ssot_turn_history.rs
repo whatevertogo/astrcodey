@@ -119,7 +119,6 @@ async fn ssot_tool_loop_projection_matches_provider_messages() {
     );
 }
 
-
 #[tokio::test]
 async fn repeated_provider_ids_have_distinct_runtime_calls_and_one_settlement_each() {
     let call = || {

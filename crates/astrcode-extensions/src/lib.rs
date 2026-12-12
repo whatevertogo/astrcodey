@@ -14,5 +14,6 @@ pub mod testing;
 
 pub use astrcode_extension_sdk::extension::Extension;
 pub use host_router::{
-    HostBackends, HostRouter, PublicHttpDispatcher, build_host_router_with_public_http_dispatcher,
+    HostBackends, HostRouter, PreparedSessionPrefix, PublicHttpDispatcher, SessionPrefixError,
+    SessionPrefixResolver, build_host_router_with_public_http_dispatcher,
 };

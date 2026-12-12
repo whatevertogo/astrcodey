@@ -36,7 +36,10 @@ pub(crate) mod turn_publish;
 pub(crate) mod turn_runner;
 pub(crate) mod turn_stages;
 
-pub use session::{Session, SessionCreateParams, emit_lifecycle_for_read_model};
+pub use session::{
+    Session, SessionCreateParams, emit_lifecycle_for_read_model, emit_project_deleted,
+};
+pub use session_blobs::hydrate_messages_for_store;
 pub use session_error::SessionError;
 pub use session_event_sink::{
     SessionEventObserver, SessionEventPublicationGuard, SessionEventPublishError, SessionEventSink,
@@ -44,6 +47,7 @@ pub use session_event_sink::{
 };
 pub use session_extension_ports::SessionExtensionPorts;
 pub use session_lifecycle::{ChildForkSeed, SpawnChildParams};
+pub use session_prompt::resolve_session_tools_for_provider;
 pub use session_resource_store::SessionResourceStore;
 pub use session_runtime::{
     SessionCreationFailed, SessionCreationGuard, SessionRuntimeState,

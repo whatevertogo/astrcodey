@@ -42,21 +42,43 @@ impl SessionGroup {
         request: HostSessionEventsPageRequest,
         ctx: &InvokeContext,
     ) -> Result<HostSessionEventsPageOutput, ErrorPayload> {
+        let caller_session_id = required_history_context(operation, ctx)?;
+        let access = SessionAccessPair::new(caller_session_id, &request.session_id);
+        authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
+        self.read_events_page_unchecked(operation, request).await
+    }
+
+    pub(super) async fn inspect_events_page(
+        &self,
+        operation: HostOperation,
+        request: HostSessionEventsPageRequest,
+    ) -> Result<HostSessionEventsPageOutput, ErrorPayload> {
+        // Authorized upfront by `ExtensionCapability::SessionInspect` in `HostRouter::invoke_spec`.
+        self.read_events_page_unchecked(operation, request).await
+    }
+
+    async fn read_events_page_unchecked(
+        &self,
+        operation: HostOperation,
+        request: HostSessionEventsPageRequest,
+    ) -> Result<HostSessionEventsPageOutput, ErrorPayload> {
         let reader = self
             .event_reader
             .as_ref()
             .ok_or_else(|| backend_unavailable("session_read not configured"))?;
+        if request.session_id.trim().is_empty() {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                "session_id must not be empty",
+            ));
+        }
         if !(1..=MAX_READ_EVENTS_LIMIT).contains(&request.limit) {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
                 format!("limit must be between 1 and {MAX_READ_EVENTS_LIMIT}"),
             ));
         }
-        let caller_session_id = required_history_context(operation, ctx)?;
-        let access = SessionAccessPair::new(caller_session_id, &request.session_id);
-        authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
-
-        let session_id = SessionId::new(&access.target_session_id);
+        let session_id = SessionId::new(&request.session_id);
         let mut events = match request.cursor.as_ref() {
             Some(cursor) => {
                 storage_call(

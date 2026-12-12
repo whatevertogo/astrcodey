@@ -11,6 +11,7 @@ from s5r.protocol import (
     FEATURE_MODEL_STREAM_V1,
     FEATURE_NESTED_INVOKE_V1,
     FEATURE_PROVIDER_REWRITE_V1,
+    FEATURE_SESSION_CONTEXT_V1,
     decode_message,
     encode_message,
     validate_stream_event,
@@ -23,6 +24,7 @@ ALL_FEATURES = [
     FEATURE_MODEL_STREAM_V1,
     FEATURE_EXTENSION_SERVICES_V1,
     FEATURE_PROVIDER_REWRITE_V1,
+    FEATURE_SESSION_CONTEXT_V1,
 ]
 EXT_ID = "test-extension"
 
@@ -138,6 +140,13 @@ class HandshakeTest(unittest.IsolatedAsyncioTestCase):
             {"type": "tool_call_delta", "tool_call_id": "c1", "delta": "x"},
             {"type": "tool_call_completed", "tool_call_id": "c1"},
             {"type": "usage", "input_tokens": 10, "output_tokens": 20},
+            {
+                "type": "usage",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cached_input_tokens": 80,
+                "cache_creation_input_tokens": 5,
+            },
             {"type": "completed", "output": {"ok": True}},
             {"type": "failed", "error": {"code": "internal_error", "message": "boom"}},
         ):
@@ -160,6 +169,7 @@ class HandshakeTest(unittest.IsolatedAsyncioTestCase):
             {"type": "tool_call_completed", "tool_call_id": None},
             {"type": "usage", "input_tokens": True, "output_tokens": 5},
             {"type": "usage", "input_tokens": 5, "output_tokens": -1},
+            {"type": "usage", "input_tokens": 5, "output_tokens": 1, "cached_input_tokens": -1},
         ):
             with self.subTest(event=invalid):
                 with self.assertRaises(ProtocolError):

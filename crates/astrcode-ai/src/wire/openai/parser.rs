@@ -41,6 +41,9 @@ struct OpenAiUsageWire {
     prompt_tokens_details: Option<CachedTokensDetails>,
     #[serde(default, deserialize_with = "deserialize_opt_object")]
     input_tokens_details: Option<CachedTokensDetails>,
+    /// DeepSeek Chat Completions top-level cache hit counter fallback.
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    prompt_cache_hit_tokens: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     completion_tokens: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
@@ -60,7 +63,8 @@ impl OpenAiUsageWire {
             cached_input_tokens: self
                 .prompt_tokens_details
                 .and_then(|d| d.cached_tokens)
-                .or_else(|| self.input_tokens_details.and_then(|d| d.cached_tokens)),
+                .or_else(|| self.input_tokens_details.and_then(|d| d.cached_tokens))
+                .or(self.prompt_cache_hit_tokens),
             cache_creation_input_tokens: None,
             input_accounting: Some(astrcode_core::llm::LlmInputTokenAccounting::Inclusive),
             output_tokens: self.completion_tokens.or(self.output_tokens),
@@ -1907,5 +1911,39 @@ mod accumulator_tests {
             }),
             &tx,
         ));
+    }
+
+    #[test]
+    fn deepseek_responses_completed_envelope_emits_usage_and_cached_tokens() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        let created = r#"data: {"type":"response.created","response":{"id":"e9cbb766","object":"response","created_at":1797107821,"status":"in_progress","error":null,"usage":null}}"#;
+        let completed = r#"data: {"type":"response.completed","response":{"id":"e9cbb766","object":"response","created_at":1797107821,"status":"completed","background":false,"completed_at":1797107821,"content_filters":null,"error":null,"frequency_penalty":0.0,"incomplete_details":null,"instructions":"Reply OK.","max_output_tokens":256,"max_tool_calls":null,"model":"deepseek-flash","moderation":null,"output":[{"type":"message","id":"f096","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":"Hi!\nOK"}],"phase":"final_answer","role":"assistant"}],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":null,"reasoning":{"effort":null,"summary":null},"safety_identifier":null,"service_tier":"default","store":false,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":null},"tool_choice":"auto","tools":[],"top_logprobs":0,"top_p":1.0,"truncation":"disabled","usage":{"input_tokens":655,"input_tokens_details":{"cached_tokens":512},"output_tokens":183,"output_tokens_details":{"reasoning_tokens":153},"total_tokens":838},"user":null,"metadata":{}},"sequence_number":13}"#;
+        assert!(process_sse_line(
+            created,
+            &mut acc,
+            OpenAiApiMode::Responses,
+            &tx
+        ));
+        assert!(process_sse_line(
+            completed,
+            &mut acc,
+            OpenAiApiMode::Responses,
+            &tx
+        ));
+        let events = drain_events(&mut rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    LlmEvent::Usage { usage },
+                    LlmEvent::Done { finish_reason },
+                ] if usage.input_tokens == Some(655)
+                    && usage.cached_input_tokens == Some(512)
+                    && usage.output_tokens == Some(183)
+                    && finish_reason == "stop"
+            ),
+            "unexpected events: {events:?}"
+        );
     }
 }

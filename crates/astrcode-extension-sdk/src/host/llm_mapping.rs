@@ -10,9 +10,27 @@ pub(crate) async fn collect_model_stream(
     mut stream: ModelStream,
 ) -> Result<HostLlmChatOutput, ErrorPayload> {
     let mut streamed_content = String::new();
+    let mut usage: Option<HostLlmUsage> = None;
+    let mut has_tool_calls = false;
     while let Some(event) = stream.next().await {
         match event {
             ModelStreamEvent::ContentDelta { content } => streamed_content.push_str(&content),
+            ModelStreamEvent::ToolCallStart { .. } => {
+                has_tool_calls = true;
+            },
+            ModelStreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                cache_creation_input_tokens,
+            } => {
+                usage = Some(HostLlmUsage {
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    cache_creation_input_tokens,
+                });
+            },
             ModelStreamEvent::Completed { output } => {
                 let model = output
                     .get("model")
@@ -29,7 +47,12 @@ pub(crate) async fn collect_model_stream(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or(streamed_content);
-                return Ok(HostLlmChatOutput { content, model });
+                return Ok(HostLlmChatOutput {
+                    content,
+                    model,
+                    usage,
+                    has_tool_calls,
+                });
             },
             ModelStreamEvent::Failed { error } => return Err(error),
             _ => {},

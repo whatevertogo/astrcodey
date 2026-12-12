@@ -171,6 +171,7 @@ mod tests {
             HostOperation::SessionInspectSnapshot,
             HostOperation::SessionInspectReadModel,
             HostOperation::SessionInspectProviderMessages,
+            HostOperation::SessionInspectEventsPage,
         ];
         let covered = expected_operations.iter().copied().collect::<HashSet<_>>();
         let expected = crate::host::internal::HOST_OPERATION_SPECS
@@ -442,6 +443,12 @@ mod tests {
             host.session_inspect()
                 .unwrap()
                 .provider_messages("session-1"),
+        )
+        .await;
+        expect_backend_error(
+            host.session_inspect()
+                .unwrap()
+                .events_page(HostSessionEventsPageRequest::new("session-1")),
         )
         .await;
 

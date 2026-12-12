@@ -4,8 +4,7 @@ use super::SystemPromptInput;
 
 const TOOL_GUIDANCE_BASE: &str = "Read before you write; search before you ask.\nMatching \
                                   workflow → `Skill` | Substantial independent subtask → `agent`";
-const TOOL_GUIDANCE_WITH_DEFERRED_MCP: &str =
-    "Read before you write; search before you ask.\nMatching workflow → `Skill` | Deferred MCP → \
+const TOOL_GUIDANCE_WITH_DEFERRED_MCP: &str = "Read before you write; search before you ask.\nMatching workflow → `Skill` | Deferred MCP → \
      `tool_search_tool` (not for local tools) | Substantial independent subtask → `agent`";
 const TOOL_SECTION_BUILTIN: &str = "Built-in Tools";
 const TOOL_SECTION_AGENT_COLLABORATION: &str = "Agent Collaboration Tools";

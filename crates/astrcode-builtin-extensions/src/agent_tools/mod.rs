@@ -102,8 +102,7 @@ impl AgentShared {
 //
 // 定义 → 参数 → 构建逻辑 → 渲染 → Handler，自上而下阅读即可理解完整流程。
 
-const AGENT_TOOL_DESCRIPTION: &str =
-    "Launch a specialized subagent. Types: [Agents].\n\nWhen NOT to use:\n- Simple or needle \
+const AGENT_TOOL_DESCRIPTION: &str = "Launch a specialized subagent. Types: [Agents].\n\nWhen NOT to use:\n- Simple or needle \
      tasks; known path → `read`; symbol/pattern → `grep`/`glob`; few direct tool calls \
      enough\n\nTips:\n- One focused subtask per call; pass the objective, scope, constraints, \
      acceptance criteria, and known anchors — do not copy the parent transcript\n- Multiple \
@@ -486,7 +485,6 @@ impl ToolHandler for AgentToolHandler {
         }
     }
 }
-
 
 // ─── Agent Execute 辅助 ───────────────────────────────────────────────
 

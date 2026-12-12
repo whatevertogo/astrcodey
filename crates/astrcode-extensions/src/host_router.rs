@@ -4,6 +4,7 @@ mod capability;
 mod context;
 mod extension_http;
 mod llm;
+pub use llm::{PreparedSessionPrefix, SessionPrefixError, SessionPrefixResolver};
 mod network;
 mod path;
 mod process;
@@ -414,6 +415,7 @@ impl InvokeContext {
 pub struct HostBackends {
     pub default_llm: Option<Arc<dyn LlmProvider>>,
     pub model_resolver: Option<Arc<dyn ModelProviderResolver>>,
+    pub session_prefix: Option<Arc<dyn SessionPrefixResolver>>,
     pub event_reader: Option<Arc<dyn EventReader>>,
     pub session_reader: Option<Arc<dyn SessionReader>>,
     pub default_working_dir: Option<String>,
@@ -447,6 +449,7 @@ impl HostRouter {
         let HostBackends {
             default_llm,
             model_resolver,
+            session_prefix,
             event_reader,
             session_reader,
             default_working_dir,
@@ -454,7 +457,12 @@ impl HostRouter {
             outbound_network,
         } = backends;
         Self {
-            llm: LlmGroup::new(default_llm, model_resolver),
+            llm: LlmGroup::new(
+                default_llm,
+                model_resolver,
+                session_prefix,
+                session_reader.clone(),
+            ),
             session: SessionGroup::new(event_reader, session_reader),
             global_store_dir,
             session_state_writes: context::SessionStateWriteGates::default(),
@@ -498,17 +506,7 @@ impl HostRouter {
         context: &InvokeContext,
     ) -> Result<HostPayload, ErrorPayload> {
         match group {
-            HostOperationGroup::Llm => {
-                self.llm
-                    .invoke(
-                        operation,
-                        input,
-                        context.llm_provider.as_ref(),
-                        context.model_id.as_deref(),
-                        context.cancel_token.as_ref(),
-                    )
-                    .await
-            },
+            HostOperationGroup::Llm => self.llm.invoke(operation, input, context).await,
             HostOperationGroup::Session => self.session.invoke(operation, input, context).await,
             HostOperationGroup::Context => {
                 context::invoke(operation, input, context, &self.session_state_writes).await
@@ -664,13 +662,7 @@ impl HostRouter {
         match spec.group {
             HostOperationGroup::Llm => {
                 self.llm
-                    .invoke_event_stream(
-                        spec.operation,
-                        input,
-                        context.llm_provider.as_ref(),
-                        context.model_id.as_deref(),
-                        context.cancel_token.as_ref(),
-                    )
+                    .invoke_event_stream(spec.operation, input, context)
                     .await
             },
             _ => Err(ErrorPayload::new(

@@ -9,7 +9,6 @@ pub const HOST_NETWORK_MAX_TIMEOUT_MS: u64 = 60_000;
 pub(crate) const HOST_NETWORK_MAX_REQUEST_BODY_WIRE_CHARS: usize =
     HOST_NETWORK_MAX_REQUEST_BODY_BYTES.div_ceil(3) * 4;
 
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

@@ -11,7 +11,6 @@ pub use astrcode_infra::paths::{
     default_workspace_dir, extension_data_dir, strip_windows_verbatim_prefix, user_home_dir,
 };
 
-
 // ── 配置文件版本与默认选项 ──────────────────────────────────────────────
 
 /// 配置文件格式的默认版本号。

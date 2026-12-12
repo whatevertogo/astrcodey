@@ -696,3 +696,145 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
         .collect();
     assert_eq!(refs, vec!["mcp__demo__zeta", "mcp__demo__alpha"]);
 }
+
+#[tokio::test]
+async fn prompt_build_receives_source_extension_and_parent_session_id() {
+    #[derive(Default)]
+    struct CapturingContributor {
+        seen: Mutex<Vec<(Option<String>, Option<SessionId>)>>,
+    }
+    #[async_trait::async_trait]
+    impl PromptContributor for CapturingContributor {
+        async fn collect_prompt_contributions(
+            &self,
+            ctx: RuntimePromptBuildContext,
+        ) -> Result<PromptContributions, RuntimePortError> {
+            self.seen.lock().unwrap().push((
+                ctx.payload().source_extension().map(str::to_owned),
+                ctx.payload().parent_session_id().cloned(),
+            ));
+            Ok(PromptContributions::default())
+        }
+    }
+
+    let contributor = Arc::new(CapturingContributor::default());
+    let store = Arc::new(InMemoryEventStore::new());
+    let parent = TestSessionBuilder::new(never_llm())
+        .store(Arc::clone(&store))
+        .build()
+        .await;
+    let parent_id = parent.id().clone();
+    let _channel_session = TestSessionBuilder::new(never_llm())
+        .store(store)
+        .source_extension("astrcode-channels")
+        .parent_session_id(parent_id.clone())
+        .prompt_contributor(contributor.clone())
+        .build()
+        .await;
+
+    let seen = contributor.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.as_deref(), Some("astrcode-channels"));
+    assert_eq!(seen[0].1.as_ref(), Some(&parent_id));
+}
+
+#[tokio::test]
+async fn inherited_prompt_unlocks_and_refreshes_after_compaction() {
+    struct StaticPromptContributor(&'static str);
+    #[async_trait::async_trait]
+    impl PromptContributor for StaticPromptContributor {
+        async fn collect_prompt_contributions(
+            &self,
+            _ctx: RuntimePromptBuildContext,
+        ) -> Result<PromptContributions, RuntimePortError> {
+            Ok(PromptContributions {
+                additional_instructions: vec![self.0.to_owned()],
+                ..Default::default()
+            })
+        }
+    }
+
+    let inherited = PersistedSystemPrompt {
+        text: "[Identity]\n  stale-inherited".into(),
+        fingerprint: "inherited-fp".into(),
+        extra_system_prompt: None,
+        source: SystemPromptSource::Inherited,
+    };
+    let llm = RecordingLlm::new(None, false);
+    let session = TestSessionBuilder::new(llm.clone())
+        .initial_system_prompt(inherited)
+        .prompt_contributor(Arc::new(StaticPromptContributor("FRESH-POST-COMPACT")))
+        .build()
+        .await;
+
+    // Before compaction, Inherited stays frozen even across turns.
+    let handle = session
+        .submit(
+            astrcode_core::user_input::UserInput::text_only("turn before compact"),
+            new_turn_id(),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = handle.wait().await;
+    assert_eq!(
+        session.read_model().await.unwrap().system_prompt.source,
+        SystemPromptSource::Inherited
+    );
+
+    // Emit a compaction rewrite so prompt_locked unlocks and compactions is non-empty.
+    let model = session.read_model().await.unwrap();
+    let source_seq = model.stats.last_seq;
+    let prefix = astrcode_core::llm::provider_transcript_shared(
+        model
+            .model_context
+            .messages
+            .iter()
+            .map(|m| Arc::clone(&m.message))
+            .collect(),
+    );
+    let fp =
+        astrcode_core::event::transcript_prefix_fingerprint(&model.system_prompt.text, &prefix)
+            .unwrap();
+    session
+        .emit_durable(
+            None,
+            astrcode_core::event::DurableEventPayload::TranscriptRewritten {
+                source_seq,
+                source_fingerprint: fp,
+                messages: vec![astrcode_core::llm::TranscriptMessage {
+                    message: astrcode_core::llm::LlmMessage::user("compacted summary"),
+                    message_id: None,
+                    origin: None,
+                }],
+                reason: astrcode_core::event::TranscriptRewriteReason::Compaction(
+                    astrcode_core::event::CompactionDetails {
+                        trigger: "manual".into(),
+                        pre_tokens: 100,
+                        post_tokens: 20,
+                        summary: "compacted summary".into(),
+                        transcript_path: None,
+                        strategy: astrcode_core::compaction::CompactStrategy::Manual {
+                            keep_recent_turns: None,
+                        },
+                    },
+                ),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Next turn refreshes system prompt from PromptContributor.
+    let handle = session
+        .submit(
+            astrcode_core::user_input::UserInput::text_only("turn after compact"),
+            new_turn_id(),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = handle.wait().await;
+    let updated = session.read_model().await.unwrap();
+    assert_eq!(updated.system_prompt.source, SystemPromptSource::Native);
+    assert!(updated.system_prompt.text.contains("FRESH-POST-COMPACT"));
+}

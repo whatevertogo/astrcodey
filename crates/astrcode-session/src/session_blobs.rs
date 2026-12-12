@@ -112,8 +112,43 @@ pub(crate) async fn hydrate_messages_for_provider(
     session: &Session,
     messages: Vec<Arc<LlmMessage>>,
 ) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
-    hydrate_messages_for_provider_with_image_limit(session, messages, MAX_INLINE_HISTORY_IMAGES)
-        .await
+    hydrate_messages_for_store_with_image_limit(
+        session.runtime().store().as_ref(),
+        session.id(),
+        messages,
+        MAX_INLINE_HISTORY_IMAGES,
+    )
+    .await
+}
+
+/// Hydrate blob references for any session stored in `store` without requiring a live `Session`.
+pub async fn hydrate_messages_for_store(
+    store: &dyn astrcode_storage::SessionStore,
+    session_id: &astrcode_core::types::SessionId,
+    messages: Vec<Arc<LlmMessage>>,
+) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
+    hydrate_messages_for_store_with_image_limit(
+        store,
+        session_id,
+        messages,
+        MAX_INLINE_HISTORY_IMAGES,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn hydrate_messages_for_provider_with_image_limit(
+    session: &Session,
+    messages: Vec<Arc<LlmMessage>>,
+    max_inline_images: usize,
+) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
+    hydrate_messages_for_store_with_image_limit(
+        session.runtime().store().as_ref(),
+        session.id(),
+        messages,
+        max_inline_images,
+    )
+    .await
 }
 
 enum HydrationTarget {
@@ -134,8 +169,9 @@ struct HydrationOp {
     target: HydrationTarget,
 }
 
-async fn hydrate_messages_for_provider_with_image_limit(
-    session: &Session,
+async fn hydrate_messages_for_store_with_image_limit(
+    store: &dyn astrcode_storage::SessionStore,
+    session_id: &astrcode_core::types::SessionId,
     mut messages: Vec<Arc<LlmMessage>>,
     max_inline_images: usize,
 ) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
@@ -200,9 +236,16 @@ async fn hydrate_messages_for_provider_with_image_limit(
     while let Some(first_op) = ops_iter.next() {
         let msg_idx = first_op.msg_idx;
         let mut next = (*messages[msg_idx]).clone();
-        apply_hydration_op(session, &mut next, first_op, offload_before_ordinal).await?;
+        apply_hydration_op(
+            store,
+            session_id,
+            &mut next,
+            first_op,
+            offload_before_ordinal,
+        )
+        .await?;
         while let Some(op) = ops_iter.next_if(|op| op.msg_idx == msg_idx) {
-            apply_hydration_op(session, &mut next, op, offload_before_ordinal).await?;
+            apply_hydration_op(store, session_id, &mut next, op, offload_before_ordinal).await?;
         }
         messages[msg_idx] = Arc::new(next);
     }
@@ -210,7 +253,8 @@ async fn hydrate_messages_for_provider_with_image_limit(
 }
 
 async fn apply_hydration_op(
-    session: &Session,
+    store: &dyn astrcode_storage::SessionStore,
+    session_id: &astrcode_core::types::SessionId,
     message: &mut LlmMessage,
     op: HydrationOp,
     offload_before_ordinal: usize,
@@ -230,7 +274,9 @@ async fn apply_hydration_op(
                         text: format_offloaded_image_notice(&blob_ref.blob_id, media_type, false),
                     };
                 } else {
-                    let raw_bytes = session.read_session_blob(&blob_ref.blob_id).await?;
+                    let raw_bytes = store
+                        .read_session_blob(session_id, &blob_ref.blob_id)
+                        .await?;
                     *source = InlineOrBlob::Inline(BASE64_STANDARD.encode(&raw_bytes));
                 }
             }
@@ -242,7 +288,7 @@ async fn apply_hydration_op(
                 filename,
             } = block
             {
-                let raw_bytes = session.read_session_blob(&blob.blob_id).await?;
+                let raw_bytes = store.read_session_blob(session_id, &blob.blob_id).await?;
                 let name = filename.as_deref().unwrap_or(blob.blob_id.as_str());
                 let text = String::from_utf8_lossy(&raw_bytes);
                 *block = LlmContent::Text {
@@ -259,7 +305,9 @@ async fn apply_hydration_op(
                 if image_ordinal < offload_before_ordinal {
                     *content = format_offloaded_image_notice(&blob_ref.blob_id, &media_type, true);
                 } else {
-                    let raw_bytes = session.read_session_blob(&blob_ref.blob_id).await?;
+                    let raw_bytes = store
+                        .read_session_blob(session_id, &blob_ref.blob_id)
+                        .await?;
                     let base64 = BASE64_STANDARD.encode(&raw_bytes);
                     *content = ReadToolInlinePayload::image(media_type, base64)
                         .to_content_string()

@@ -48,7 +48,7 @@ thiserror = "2.0.18"
 async-trait = "0.1.89"
 arc-swap = "1.9.1"
 bytes = "1.12.1"
-uuid = { version = "1.23.1", features = ["v4"] }
+uuid = { version = "1.23.1", features = ["v4", "v7"] }
 jiff = { version = "1.0.1", features = ["serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

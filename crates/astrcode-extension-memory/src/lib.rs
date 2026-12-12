@@ -1,30 +1,34 @@
 #![forbid(unsafe_code)]
 
-//! astrcode-extension-memory — Multi-user, reusable Personal & Coding Agent memory infrastructure.
+//! `astrcode-extension-memory` (v2) — Unified memory extension for Personal & Coding Agents.
 //!
-//! - Single-file SQLite authoritative storage (`memory.db`) with in-memory multi-view indexes
-//!   (code-aware BM25, compact u32 CJK2 bigrams, model-isolated vector space, bi-temporal graph
-//!   PPR)
-//! - First-class objects: Soul, Profile (safety-isolated + snapshots/rollback), Semantic slots,
-//!   Episodic timeline with Index-to-Raw pointers, Reflective lessons, and cross-session Memos
-//! - Pluggable dual-route Embeddings (OpenAI-compatible/Ollama API + pure-Rust local `potion-i8`)
-//! - Reusable versioned Plugin Services (`memory.*@1`) for downstream group/personal plugins
-//! - 6-tab self-hosted Workbench Memory Console + Recall Debugger
+//! Architecture:
+//! - `store/`: per-DB SQLite storage (`memory.db` global + lazy `projects/<key>/memory.db`),
+//!   forward-only migrations (`PRAGMA user_version`), single-writer queues with OCC, audit log,
+//!   hard forget (`PRAGMA secure_delete = ON`), and JSONL export/import.
+//! - `embedding/`: pluggable OpenAI/Ollama API + pure-Rust local int8 `potion-multilingual-128M`.
+//! - `retrieval/`: two-column FTS5 (`bi` + `uni`, `contentless_delete = 1`, `fts5vocab('col')`),
+//!   lazy in-memory int8 `VectorCache`, absolute gating (per-model cosine OR smoothed IDF coverage
+//!   with IDF floor), RRF ranking, time-range filtering, and bi-temporal history chains.
+//! - `access/`: fail-closed session lineage (`PromptBuild` + lazy `session_inspect.snapshot`),
+//!   per-session tool policy, and `ServiceContext` scope ACL.
+//! - `pipeline/`: per-scope canonical locking, coalescing extraction + reconciliation, H1
+//!   `session_prefix` prompt-cache reuse, idle dream consolidation, and M6 code-ref verification.
+//! - `policy/`: deterministic sectioned profiles (`manual` read-only), L1/L1.5/L2 formatting,
+//!   and prompts.
+//! - `surface/`: LLM tools, hooks, `memory.*@2` plugin services, and Workbench HTTP console.
 
+mod access;
 mod config;
-mod consolidation;
-mod db;
 mod embedding;
-mod engine;
-mod handlers;
-mod http_api;
-mod memory_index;
+#[cfg(feature = "eval")]
+pub mod eval;
 mod model;
-mod profile;
-mod prompts;
-mod service;
-mod tokenizer;
-mod workers;
+mod pipeline;
+mod policy;
+mod retrieval;
+mod store;
+mod surface;
 
 use std::sync::Arc;
 
@@ -32,46 +36,50 @@ use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
         Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate,
-        ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest,
-        ExtensionStartContext, ExtensionStopContext, HookMode, LifecycleEvent, Registrar,
-        WorkbenchAsset, WorkbenchView,
+        ExtensionError, ExtensionManifest, ExtensionStartContext, ExtensionStopContext, HookMode,
+        LifecycleEvent, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
-use engine::MemoryEngine;
-use handlers::{
-    MemoryDeleteHandler, MemoryMemoHandler, MemoryPostCompactHandler, MemoryPreCompactHandler,
-    MemoryPromptBuildHandler, MemoryRealtimeRecallProvider, MemorySaveHandler, MemorySearchHandler,
-    MemorySessionDeletedHandler, MemorySessionStartHandler, MemorySoulHandler,
-    MemoryTraceRawHandler, MemoryTurnEndHandler,
-};
-use http_api::MemoryHttpHandler;
 use parking_lot::RwLock;
 use serde_json::Value;
 
-use crate::config::MemoryConfig;
+use crate::{
+    config::MemoryConfig,
+    pipeline::MemoryRuntime,
+    surface::{
+        hooks::{
+            MemoryBeforeProviderRequestHandler, MemoryPostCompactHandler,
+            MemoryProjectDeletedHandler, MemoryPromptBuildHandler,
+            MemoryProviderContributionHandler, MemorySessionDeletedHandler,
+            MemorySessionShutdownHandler, MemoryTurnEndHandler,
+        },
+        http_api::{MemoryHttpHandler, console_routes},
+        service::{ALL_V2_SERVICES, MemoryV2Service},
+        tools::{
+            HistorySearchHandler, MemoryForgetHandler, MemorySaveHandler, MemorySearchHandler,
+            history_search_definition, memory_forget_definition, memory_save_definition,
+            memory_search_definition,
+        },
+    },
+};
 
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
 const UI_APP_JS: &str = include_str!("../ui/app.js");
 
-/// Returns the memory extension; host capabilities are bound during `start()`.
+/// Returns the Memory v2 extension; storage and workers bind during `start()`.
 pub fn extension() -> Arc<dyn Extension> {
     let config = Arc::new(RwLock::new(MemoryConfig::default()));
-    let engine = Arc::new(MemoryEngine::new(Arc::clone(&config)));
-    Arc::new(MemoryExtension {
-        engine,
-        workers: Arc::new(workers::MemoryWorkers::default()),
-        config,
-    })
+    let runtime = Arc::new(MemoryRuntime::new(Arc::clone(&config)));
+    Arc::new(MemoryExtension { runtime, config })
 }
 
-/// Validates a candidate configuration without constructing extension runtime state.
+/// Validates candidate configuration without constructing runtime state.
 pub fn validate_config(config: &ExtensionConfig) -> Result<(), ExtensionError> {
     MemoryConfig::from_extension_config(config).map(|_| ())
 }
 
 struct MemoryExtension {
-    engine: Arc<MemoryEngine>,
-    workers: Arc<workers::MemoryWorkers>,
+    runtime: Arc<MemoryRuntime>,
     config: Arc<RwLock<MemoryConfig>>,
 }
 
@@ -122,109 +130,72 @@ impl Extension for MemoryExtension {
             ));
         }
         *self.config.write() = MemoryConfig::from_extension_config(ctx.config())?;
-        let data_root = data_dir.to_path_buf();
-        let host = ctx.host().clone();
-        self.engine
-            .run_blocking(move |eng| eng.initialize(data_root, Some(host)))
-            .await?;
-        self.workers.start(
-            ctx.tasks(),
-            Arc::clone(&self.engine),
-            ctx.host().clone(),
-            Arc::clone(&self.config),
-        )?;
+        self.runtime
+            .start(data_dir.to_path_buf(), ctx.host().clone(), ctx.tasks())?;
         Ok(())
     }
 
     async fn stop(&self, _ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        self.workers.stop();
-        self.engine.shutdown();
+        self.runtime.stop().await;
         Ok(())
     }
 
     fn register(&self, reg: &mut Registrar) {
-        // ─── Plugin Services (Reusable `memory.*@1`) ────────────────────
-        for key in [
-            service::SVC_NAMESPACE_ENSURE,
-            service::SVC_SESSION_BIND,
-            service::SVC_RECORD_UPSERT,
-            service::SVC_RECORD_DELETE,
-            service::SVC_RECORD_RESTORE,
-            service::SVC_RECORD_SET_STATUS,
-            service::SVC_RECALL,
-            service::SVC_RAW_TRACE,
-            service::SVC_PROFILE_COMPILE,
-            service::SVC_PROFILE_SNAPSHOTS,
-            service::SVC_PROFILE_ROLLBACK,
-            service::SVC_SOUL_GET,
-            service::SVC_SOUL_UPDATE,
-            service::SVC_MEMO_UPSERT,
-            service::SVC_MEMO_LIST,
-            service::SVC_MEMO_SET_STATUS,
-            service::SVC_CONSOLIDATE_RUN,
-        ] {
+        // ─── Versioned Plugin Services (`memory.*@2`) ───────────────────
+        for &key in ALL_V2_SERVICES {
             reg.service(
                 key,
-                Arc::new(service::MemoryInfraService {
+                Arc::new(MemoryV2Service {
                     key,
-                    engine: Arc::clone(&self.engine),
-                    workers: Arc::clone(&self.workers),
+                    runtime: Arc::clone(&self.runtime),
                 }),
             );
         }
 
         // ─── LLM Tools ──────────────────────────────────────────────────
         reg.tool(
-            handlers::memory_save_definition(),
+            memory_save_definition(),
             Arc::new(MemorySaveHandler {
-                engine: Arc::clone(&self.engine),
-                workers: Arc::clone(&self.workers),
-                config: Arc::clone(&self.config),
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.tool(
-            handlers::memory_delete_definition(),
-            Arc::new(MemoryDeleteHandler {
-                engine: Arc::clone(&self.engine),
-            }),
-        );
-        reg.tool(
-            handlers::memory_search_definition(),
+            memory_search_definition(),
             Arc::new(MemorySearchHandler {
-                engine: Arc::clone(&self.engine),
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.tool(
-            handlers::memory_trace_raw_definition(),
-            Arc::new(MemoryTraceRawHandler {
-                engine: Arc::clone(&self.engine),
+            memory_forget_definition(),
+            Arc::new(MemoryForgetHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.tool(
-            handlers::memory_soul_definition(),
-            Arc::new(MemorySoulHandler {
-                engine: Arc::clone(&self.engine),
-            }),
-        );
-        reg.tool(
-            handlers::memory_memo_definition(),
-            Arc::new(MemoryMemoHandler {
-                engine: Arc::clone(&self.engine),
+            history_search_definition(),
+            Arc::new(HistorySearchHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
 
-        // ─── Lifecycle & Prompt/Provider Hooks ──────────────────────────
+        // ─── Prompt / Provider / Lifecycle Hooks ────────────────────────
         reg.on_prompt_build(
             0,
             Arc::new(MemoryPromptBuildHandler {
-                engine: Arc::clone(&self.engine),
+                runtime: Arc::clone(&self.runtime),
+            }),
+        );
+        reg.on_before_provider_request(
+            HookMode::Blocking,
+            10,
+            Arc::new(MemoryBeforeProviderRequestHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.on_provider_contribution(
             40,
-            Arc::new(MemoryRealtimeRecallProvider {
-                engine: Arc::clone(&self.engine),
-                config: Arc::clone(&self.config),
+            Arc::new(MemoryProviderContributionHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.on_lifecycle(
@@ -232,19 +203,21 @@ impl Extension for MemoryExtension {
             HookMode::NonBlocking,
             0,
             Arc::new(MemoryTurnEndHandler {
-                engine: Arc::clone(&self.engine),
-                workers: Arc::clone(&self.workers),
-                config: Arc::clone(&self.config),
+                runtime: Arc::clone(&self.runtime),
+            }),
+        );
+        reg.on_post_compact(
+            0,
+            Arc::new(MemoryPostCompactHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.on_lifecycle(
-            LifecycleEvent::SessionStart,
+            LifecycleEvent::SessionShutdown,
             HookMode::NonBlocking,
             0,
-            Arc::new(MemorySessionStartHandler {
-                engine: Arc::clone(&self.engine),
-                workers: Arc::clone(&self.workers),
-                config: Arc::clone(&self.config),
+            Arc::new(MemorySessionShutdownHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
         reg.on_lifecycle(
@@ -252,162 +225,25 @@ impl Extension for MemoryExtension {
             HookMode::NonBlocking,
             0,
             Arc::new(MemorySessionDeletedHandler {
-                engine: Arc::clone(&self.engine),
+                runtime: Arc::clone(&self.runtime),
             }),
         );
-        reg.on_pre_compact(
+        reg.on_lifecycle(
+            LifecycleEvent::ProjectDeleted,
+            HookMode::NonBlocking,
             0,
-            Arc::new(MemoryPreCompactHandler {
-                workers: Arc::clone(&self.workers),
-                config: Arc::clone(&self.config),
-            }),
-        );
-        reg.on_post_compact(
-            0,
-            Arc::new(MemoryPostCompactHandler {
-                engine: Arc::clone(&self.engine),
+            Arc::new(MemoryProjectDeletedHandler {
+                runtime: Arc::clone(&self.runtime),
             }),
         );
 
-        // ─── Self-Hosted Authenticated HTTP Console Routes ──────────────
+        // ─── Authenticated HTTP Console Routes ──────────────────────────
         let http: Arc<dyn astrcode_extension_sdk::extension::ExtensionHttpHandler> =
             Arc::new(MemoryHttpHandler {
-                engine: Arc::clone(&self.engine),
-                workers: Arc::clone(&self.workers),
+                runtime: Arc::clone(&self.runtime),
             });
-        for (method, path, desc) in [
-            (
-                ExtensionHttpMethod::Get,
-                "/overview",
-                "Memory stats and embedding status",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/models",
-                "List available host models for helper selection",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/namespaces",
-                "List memory namespaces",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/namespaces",
-                "Ensure a memory namespace",
-            ),
-            (ExtensionHttpMethod::Get, "/records", "List memory records"),
-            (
-                ExtensionHttpMethod::Post,
-                "/records",
-                "Create or upsert a memory record",
-            ),
-            (
-                ExtensionHttpMethod::Patch,
-                "/records",
-                "Update a memory record",
-            ),
-            (
-                ExtensionHttpMethod::Delete,
-                "/records",
-                "Soft-delete memory records",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/records/restore",
-                "Restore a soft-deleted batch",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/records/status",
-                "Change memory governance status",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/trash",
-                "List undoable deletion batches",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/soul",
-                "Read Soul document for namespace",
-            ),
-            (
-                ExtensionHttpMethod::Put,
-                "/soul",
-                "Update Soul document for namespace",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/profile",
-                "Compile profile and list version snapshots",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/profile/rebuild",
-                "Rebuild and snapshot profile",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/profile/rollback",
-                "Rollback profile to a prior version",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/memos",
-                "List memos for namespace",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/memos",
-                "Create or update a memo",
-            ),
-            (ExtensionHttpMethod::Patch, "/memos", "Change memo status"),
-            (
-                ExtensionHttpMethod::Post,
-                "/debug/recall",
-                "Run 4-signal recall debugger",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/embedding/status",
-                "Inspect active embedding backend",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/embedding/test",
-                "Test API embedding connectivity",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/embedding/download",
-                "Download and build local potion caches",
-            ),
-            (
-                ExtensionHttpMethod::Delete,
-                "/embedding/local",
-                "Delete local potion model caches and free disk",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/embedding/reindex",
-                "Queue vector backfill",
-            ),
-            (
-                ExtensionHttpMethod::Post,
-                "/consolidate",
-                "Queue incremental consolidation sweep",
-            ),
-            (
-                ExtensionHttpMethod::Get,
-                "/export",
-                "Export memories as Markdown or JSONL",
-            ),
-        ] {
-            reg.http_route(
-                ExtensionHttpRoute::authenticated(method, path).description(desc),
-                Arc::clone(&http),
-            );
+        for route in console_routes() {
+            reg.http_route(route, Arc::clone(&http));
         }
 
         // ─── Workbench Console View & Assets ────────────────────────────
@@ -428,24 +264,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_extension_registers_workbench_view_services_and_routes() {
+    fn memory_v2_extension_registers_services_tools_hooks_routes_and_workbench() {
         let ext = extension();
         let mut registrar = Registrar::new();
         ext.register(&mut registrar);
         let (_, registrations) = registrar.finish(ext.manifest()).unwrap();
+
+        assert_eq!(registrations.services().len(), 5);
+        assert_eq!(registrations.tools().len(), 4);
         assert_eq!(registrations.workbench_views().len(), 1);
         assert_eq!(registrations.workbench_views()[0].id, "memory");
         assert!(
             registrations
                 .workbench_assets()
                 .iter()
-                .any(|asset| asset.path == "/index.html")
+                .any(|a| a.path == "/index.html")
         );
         assert!(
             registrations
                 .workbench_assets()
                 .iter()
-                .any(|asset| asset.path == "/app.js")
+                .any(|a| a.path == "/app.js")
         );
         assert!(registrations.http_routes().len() >= 20);
     }

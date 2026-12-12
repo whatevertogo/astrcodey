@@ -42,8 +42,7 @@ const UPDATE_GOAL_TOOL_NAME: &str = "updateGoal";
 const CONTINUATION_PROMPT_TEMPLATE: &str = include_str!("templates/continuation.md");
 const BUDGET_LIMIT_PROMPT_TEMPLATE: &str = include_str!("templates/budget_limit.md");
 
-const CREATE_GOAL_DESCRIPTION: &str =
-    "Create a session goal for multi-turn autonomous work. Call this only when the user or \
+const CREATE_GOAL_DESCRIPTION: &str = "Create a session goal for multi-turn autonomous work. Call this only when the user or \
      system/developer instructions explicitly request a concrete objective requiring work across \
      multiple turns—never infer goals from ordinary single-turn tasks. Only one unfinished goal \
      can exist at a time. Set tokenBudget only when an explicit token budget is requested; it \
@@ -54,8 +53,7 @@ const GET_GOAL_DESCRIPTION: &str = "Return the current session goal, status, con
                                     before deciding whether an existing goal is active, paused, \
                                     blocked, or budget-limited.";
 
-const UPDATE_GOAL_DESCRIPTION: &str =
-    "Update the status of the current session goal. Use paused only when the user explicitly asks \
+const UPDATE_GOAL_DESCRIPTION: &str = "Update the status of the current session goal. Use paused only when the user explicitly asks \
      to pause. Use complete only when all requirements of the objective are verified complete and \
      no required work remains. Use blocked only after the same blocking condition repeats across \
      at least three consecutive goal turns and progress requires user input or an external \

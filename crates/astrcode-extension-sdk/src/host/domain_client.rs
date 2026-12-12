@@ -246,6 +246,7 @@ impl StorageClient {
 
 host_op_methods!(SessionInspectClient {
     list() -> SessionInspectListOutput => operations::SessionInspectList,
+    events_page(HostSessionEventsPageRequest) -> HostSessionEventsPageOutput => operations::SessionInspectEventsPage,
 });
 
 impl SessionInspectClient {

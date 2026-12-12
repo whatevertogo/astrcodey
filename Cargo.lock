@@ -445,6 +445,7 @@ version = "0.5.1"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
+ "clap",
  "futures-util",
  "jiff",
  "parking_lot",
@@ -457,7 +458,9 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tokio-util",
+ "toml 1.1.4+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]

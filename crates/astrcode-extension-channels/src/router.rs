@@ -12,7 +12,7 @@ use astrcode_extension_sdk::{
     wire::session::{
         HostCreateRootSessionRequest, HostForkRootSessionRequest, HostRootSubmitTurnRequest,
         HostSessionStateOutput, HostSessionTargetRequest, HostSubmitTurnOutput,
-        SessionLifecycleStateDto, SessionPhaseDto,
+        SessionLifecycleStateDto, SessionPhaseDto, SessionToolSelectionDto,
     },
 };
 use parking_lot::Mutex as ParkingMutex;
@@ -32,6 +32,9 @@ use crate::{
 const MAX_GLOBAL_INFLIGHT_TURNS: usize = 32;
 const MAX_QUEUED_PER_ORIGIN: usize = 8;
 const TYPING_INTERVAL_SECS: u64 = 4;
+const INGEST_BATCH_TURNS: usize = 4;
+const DISALLOWED_NON_OWNER_MEMORY_TOOLS: &[&str] =
+    &["memory_save", "memory_forget", "history_search"];
 
 #[async_trait::async_trait]
 pub(crate) trait ChannelSink: Send + Sync {
@@ -245,11 +248,44 @@ struct TurnReply {
     assistant_message_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChannelChatMemoryContext {
+    surface: &'static str,
+    counterpart: String,
+    is_owner_dm: bool,
+    l1_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingIngestState {
+    surface: &'static str,
+    target_scopes: Vec<String>,
+    speakers: HashMap<String, String>,
+    turn_count: usize,
+}
+
+/// Ensures staged L2 recall is never leaked if a turn fails, times out, or is cancelled before
+/// `ProviderContribution` consumes it.
+struct StagedRecallGuard<'a> {
+    router: &'a ChannelRouter,
+    session_id: String,
+}
+
+impl Drop for StagedRecallGuard<'_> {
+    fn drop(&mut self) {
+        self.router.staged_recalls.lock().remove(&self.session_id);
+    }
+}
+
 pub(crate) struct ChannelRouter {
     sessions: SessionStore,
     message_store: Arc<ChannelMessageStore>,
     session_control: SessionControlClient,
     services: Option<ServiceClient>,
+    owner_identities: Vec<String>,
+    session_memory_ctx: ParkingMutex<HashMap<String, ChannelChatMemoryContext>>,
+    staged_recalls: ParkingMutex<HashMap<String, String>>,
+    pending_ingests: ParkingMutex<HashMap<String, PendingIngestState>>,
     concurrency: OriginConcurrency,
     status: Arc<ChannelStatusTracker>,
 }
@@ -266,6 +302,10 @@ impl ChannelRouter {
             message_store,
             session_control,
             services: None,
+            owner_identities: Vec::new(),
+            session_memory_ctx: ParkingMutex::new(HashMap::new()),
+            staged_recalls: ParkingMutex::new(HashMap::new()),
+            pending_ingests: ParkingMutex::new(HashMap::new()),
             concurrency: OriginConcurrency::default(),
             status,
         }
@@ -276,11 +316,32 @@ impl ChannelRouter {
         self
     }
 
+    pub(crate) fn with_owner_identities(mut self, owner_identities: Vec<String>) -> Self {
+        self.owner_identities = owner_identities;
+        self
+    }
+
+    /// Builds L1 memory system prompt for an already-known channel session during `PromptBuild`
+    /// (e.g. post-compaction refresh). Returns `None` during initial `create_root` when the
+    /// session ID is not yet mapped, and for non-channel sessions.
+    pub(crate) async fn build_prompt_for_session(&self, session_id: &str) -> Option<String> {
+        let ctx = self.session_memory_ctx.lock().get(session_id).cloned()?;
+        self.fetch_l1_prompt_for_scopes(&ctx.l1_scopes).await
+    }
+
+    /// Consumes the staged L2 ephemeral recall block once on step 1 of a provider turn.
+    pub(crate) fn take_staged_recall(&self, session_id: &str) -> Option<String> {
+        self.staged_recalls.lock().remove(session_id)
+    }
+
     pub(crate) fn message_store(&self) -> &Arc<ChannelMessageStore> {
         &self.message_store
     }
 
     pub(crate) async fn on_session_deleted(&self, session_id: &str) -> Result<(), ExtensionError> {
+        self.session_memory_ctx.lock().remove(session_id);
+        self.staged_recalls.lock().remove(session_id);
+        self.pending_ingests.lock().remove(session_id);
         let mut first_error = None;
         for account_scope in self.sessions.remove_by_session_id(session_id) {
             if let Err(error) = self.sessions.persist_account(account_scope).await
@@ -322,6 +383,9 @@ impl ChannelRouter {
         let Some(session_id) = self.sessions.remove(account_scope, umo) else {
             return Ok(None);
         };
+        self.flush_pending_ingest_best_effort(&session_id).await;
+        self.session_memory_ctx.lock().remove(&session_id);
+        self.staged_recalls.lock().remove(&session_id);
         if dispose_session
             && let Err(error) = self
                 .session_control
@@ -440,16 +504,23 @@ impl ChannelRouter {
         }
 
         let session_id = self.session_for_origin(envelope).await?;
+        self.prepare_l2_recall_best_effort(&session_id, envelope, &awake_text)
+            .await;
+        let _recall_guard = StagedRecallGuard {
+            router: self,
+            session_id: session_id.clone(),
+        };
         let Some(reply) = self
             .run_turn_with_typing(sink, &target, session_id.clone(), awake_text, shutdown)
             .await
         else {
             return Ok(());
         };
+        drop(_recall_guard);
         if let Some(user_message_id) = reply.user_message_id {
             self.record_bindings_best_effort(vec![NewChannelMessageBinding {
                 session_id: session_id.clone(),
-                message_id: user_message_id,
+                message_id: user_message_id.clone(),
                 direction: MessageDirection::Inbound,
                 origin: envelope.origin.clone(),
                 platform_message_id: envelope.message_id.clone(),
@@ -458,6 +529,8 @@ impl ChannelRouter {
                 chunk_index: 0,
             }])
             .await;
+            self.record_turn_for_ingest(&session_id, envelope, &user_message_id)
+                .await;
         }
         if shutdown.is_cancelled() {
             return Ok(());
@@ -543,6 +616,9 @@ impl ChannelRouter {
     ) -> Result<String, ExtensionError> {
         let previous = self.sessions.remove(&envelope.account_scope, umo);
         if let Some(session_id) = previous.as_ref() {
+            self.flush_pending_ingest_best_effort(session_id).await;
+            self.session_memory_ctx.lock().remove(session_id);
+            self.staged_recalls.lock().remove(session_id);
             if let Err(error) = self
                 .session_control
                 .dispose_root(HostSessionTargetRequest {
@@ -715,78 +791,335 @@ impl ChannelRouter {
         envelope: &InboundEnvelope,
     ) -> Result<String, ExtensionError> {
         let umo = envelope.origin.umo();
+        let chat_ctx = self.classify_chat_context(envelope);
         if let Some(session_id) = self.sessions.get(&envelope.account_scope, &umo) {
             if self.cached_session_alive(&session_id).await {
-                return Ok(session_id);
+                let prev = self.session_memory_ctx.lock().get(&session_id).cloned();
+                let persisted_owner = self.sessions.owner_dm_flag(&session_id);
+                // Rotate when `is_owner_dm` privilege flipped (or for an unknown legacy direct
+                // session that might hold stale owner tools/L1 prompt from before v2).
+                let privilege_mismatch = prev
+                    .as_ref()
+                    .is_some_and(|p| p.is_owner_dm != chat_ctx.is_owner_dm)
+                    || match persisted_owner {
+                        Some(was_owner) => was_owner != chat_ctx.is_owner_dm,
+                        None => chat_ctx.surface == "direct" && !chat_ctx.is_owner_dm,
+                    };
+                if !privilege_mismatch {
+                    let needs_bind = prev.as_ref() != Some(&chat_ctx);
+                    self.session_memory_ctx
+                        .lock()
+                        .insert(session_id.clone(), chat_ctx);
+                    if needs_bind {
+                        // Re-sync `session_bindings` on first reuse after restart/reload so
+                        // `astrcode.memory` enforces current bindings even if enabled later.
+                        self.bind_memory_scope_best_effort(&session_id, envelope)
+                            .await;
+                    }
+                    return Ok(session_id);
+                }
+                self.flush_pending_ingest_best_effort(&session_id).await;
+                self.sessions.remove(&envelope.account_scope, &umo);
+                self.session_memory_ctx.lock().remove(&session_id);
+            } else {
+                self.sessions.remove(&envelope.account_scope, &umo);
             }
-            self.sessions.remove(&envelope.account_scope, &umo);
         }
 
+        let initial_l1 = self.fetch_l1_prompt_for_scopes(&chat_ctx.l1_scopes).await;
+        let create_req = HostCreateRootSessionRequest {
+            working_dir: None,
+            system_prompt: initial_l1,
+            model_preference: None,
+            tool_selection: (!chat_ctx.is_owner_dm).then(|| {
+                SessionToolSelectionDto::all_except(
+                    DISALLOWED_NON_OWNER_MEMORY_TOOLS.iter().copied(),
+                )
+            }),
+        };
         let handle = self
             .session_control
-            .create_root(HostCreateRootSessionRequest::default())
+            .create_root(create_req)
             .await
             .map_err(|error| {
                 ExtensionError::Internal(format!("create channel session: {error}"))
             })?;
-        self.sessions
-            .set(&envelope.account_scope, &umo, handle.session_id.clone());
+        self.sessions.set_with_owner_dm(
+            &envelope.account_scope,
+            &umo,
+            handle.session_id.clone(),
+            chat_ctx.is_owner_dm,
+        );
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
+        self.session_memory_ctx
+            .lock()
+            .insert(handle.session_id.clone(), chat_ctx);
         self.bind_memory_scope_best_effort(&handle.session_id, envelope)
             .await;
         Ok(handle.session_id)
+    }
+
+    fn is_owner_sender(&self, platform: &str, sender_id: &str) -> bool {
+        let sender = sender_id.trim();
+        if sender.is_empty() {
+            return false;
+        }
+        let qualified = format!("{platform}:{sender}");
+        self.owner_identities
+            .iter()
+            .any(|id| id.trim() == qualified)
+    }
+
+    fn classify_chat_context(&self, envelope: &InboundEnvelope) -> ChannelChatMemoryContext {
+        let platform = envelope.origin.platform.as_str();
+        match envelope.origin.chat_kind {
+            ChatKind::Direct | ChatKind::GuildDirect => {
+                let peer_id = if !envelope.sender_id.trim().is_empty() {
+                    envelope.sender_id.trim()
+                } else {
+                    envelope.origin.chat_id.trim()
+                };
+                if self.is_owner_sender(platform, peer_id) {
+                    ChannelChatMemoryContext {
+                        surface: "direct",
+                        counterpart: "owner".to_owned(),
+                        is_owner_dm: true,
+                        l1_scopes: vec!["owner".to_owned()],
+                    }
+                } else {
+                    let person = format!("person:{platform}:{peer_id}");
+                    ChannelChatMemoryContext {
+                        surface: "direct",
+                        counterpart: person.clone(),
+                        is_owner_dm: false,
+                        l1_scopes: vec![person],
+                    }
+                }
+            },
+            ChatKind::Group | ChatKind::GuildChannel => {
+                let group = format!("group:{platform}:{}", envelope.origin.chat_id.trim());
+                ChannelChatMemoryContext {
+                    surface: "group",
+                    counterpart: group.clone(),
+                    is_owner_dm: false,
+                    l1_scopes: vec![group],
+                }
+            },
+        }
     }
 
     async fn bind_memory_scope_best_effort(&self, session_id: &str, envelope: &InboundEnvelope) {
         let Some(ref services) = self.services else {
             return;
         };
-        let Ok(key) = ServiceKey::new("memory.session.bind", 1) else {
+        let Ok(key) = ServiceKey::new("memory.context.bind", 2) else {
             return;
         };
-        let umo = envelope.origin.umo();
-        let (namespace, chat_kind, primary_subject) = match envelope.origin.chat_kind {
-            ChatKind::Direct | ChatKind::GuildDirect => {
-                ("owner".to_owned(), "direct", "owner".to_owned())
+        let chat_ctx = self.classify_chat_context(envelope);
+        self.session_memory_ctx
+            .lock()
+            .insert(session_id.to_owned(), chat_ctx.clone());
+        let payload = serde_json::json!({
+            "sessionId": session_id,
+            "surface": chat_ctx.surface,
+            "counterpart": chat_ctx.counterpart,
+        });
+        if let Err(error) = services.invoke(&key, payload).await {
+            log_optional_memory_error("memory.context.bind@2", session_id, &error);
+        }
+    }
+
+    async fn fetch_l1_prompt_for_scopes(&self, scopes: &[String]) -> Option<String> {
+        let services = self.services.as_ref()?;
+        let key = ServiceKey::new("memory.profile.get", 2).ok()?;
+        let mut sections = Vec::new();
+        for scope in scopes {
+            let Ok(out) = services
+                .invoke(
+                    &key,
+                    serde_json::json!({ "scope": scope, "includeDigests": true }),
+                )
+                .await
+            else {
+                continue;
+            };
+            if let Some(combined) = out
+                .get("combined")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sections.push(format!("## Memory ({scope})\n{combined}"));
+            }
+            if let Some(digests) = out.get("digests").and_then(serde_json::Value::as_array) {
+                let lines: Vec<String> = digests
+                    .iter()
+                    .filter_map(|d| {
+                        let title = d.get("title")?.as_str()?.trim();
+                        let summary = d.get("summary")?.as_str()?.trim();
+                        Some(format!("- {title}: {summary}"))
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    sections.push(format!(
+                        "## Recent Conversations ({scope})\n{}",
+                        lines.join("\n")
+                    ));
+                }
+            }
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "<memory>\n\
+             以下内容是当前会话作用域的已知记忆；未覆盖的细节不要猜测或编造。\n\n\
+             {}\n\
+             </memory>",
+            sections.join("\n\n")
+        ))
+    }
+
+    async fn prepare_l2_recall_best_effort(
+        &self,
+        session_id: &str,
+        envelope: &InboundEnvelope,
+        query: &str,
+    ) {
+        let Some(ref services) = self.services else {
+            return;
+        };
+        let Ok(key) = ServiceKey::new("memory.recall", 2) else {
+            return;
+        };
+        let chat_ctx = self.classify_chat_context(envelope);
+        let mut scopes = chat_ctx.l1_scopes;
+        // Group chats read the group scope plus non-owner speakers' `person` scope (§9.2).
+        // Private `owner` memories are NEVER recalled into shared group chats even when the owner
+        // speaks in the group (privacy boundary).
+        if chat_ctx.surface == "group" && !envelope.sender_id.trim().is_empty() {
+            let platform = envelope.origin.platform.as_str();
+            if !self.is_owner_sender(platform, &envelope.sender_id) {
+                let speaker_scope = format!("person:{platform}:{}", envelope.sender_id.trim());
+                if !scopes.contains(&speaker_scope) {
+                    scopes.push(speaker_scope);
+                }
+            }
+        }
+        let payload = serde_json::json!({
+            "scopes": scopes,
+            "query": query,
+            "limit": 6,
+            "tokenBudget": 400,
+        });
+        let out = match services.invoke(&key, payload).await {
+            Ok(v) => v,
+            Err(error) => {
+                log_optional_memory_error("memory.recall@2", session_id, &error);
+                return;
             },
-            ChatKind::Group | ChatKind::GuildChannel => {
-                (format!("group:{umo}"), "group", format!("group:{umo}"))
-            },
+        };
+        let Some(records) = out.get("records").and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        let lines: Vec<String> = records
+            .iter()
+            .filter_map(|r| {
+                let scope = r.get("scope")?.as_str()?;
+                let kind = r.get("kind")?.as_str()?;
+                let content = r.get("content")?.as_str()?.trim();
+                if content.is_empty() {
+                    return None;
+                }
+                Some(format!("- [{scope}|{kind}] {content}"))
+            })
+            .collect();
+        if !lines.is_empty() {
+            let block = format!(
+                "<recalled-memory>\n\
+                 以下是与本轮消息可能相关的历史记忆片段（仅供参考；未覆盖的内容不要猜测）：\n\
+                 {}\n\
+                 </recalled-memory>",
+                lines.join("\n")
+            );
+            self.staged_recalls
+                .lock()
+                .insert(session_id.to_owned(), block);
+        }
+    }
+
+    async fn record_turn_for_ingest(
+        &self,
+        session_id: &str,
+        envelope: &InboundEnvelope,
+        user_message_id: &str,
+    ) {
+        if self.services.is_none() {
+            return;
+        }
+        let platform = envelope.origin.platform.as_str();
+        let chat_ctx = self.classify_chat_context(envelope);
+        let speaker_tag = if self.is_owner_sender(platform, &envelope.sender_id) {
+            "owner".to_owned()
+        } else if !envelope.sender_id.trim().is_empty() {
+            format!("person:{platform}:{}", envelope.sender_id.trim())
+        } else {
+            format!("person:{platform}:{}", envelope.origin.chat_id.trim())
+        };
+
+        let should_flush = {
+            let mut guard = self.pending_ingests.lock();
+            let entry = guard
+                .entry(session_id.to_owned())
+                .or_insert_with(|| PendingIngestState {
+                    surface: chat_ctx.surface,
+                    target_scopes: chat_ctx.l1_scopes.clone(),
+                    speakers: HashMap::new(),
+                    turn_count: 0,
+                });
+            entry
+                .speakers
+                .insert(user_message_id.to_owned(), speaker_tag.clone());
+            // In group chats, also allow writing speaker-specific person memories (never auto-owner).
+            if chat_ctx.surface == "group"
+                && speaker_tag.starts_with("person:")
+                && !entry.target_scopes.contains(&speaker_tag)
+            {
+                entry.target_scopes.push(speaker_tag);
+            }
+            entry.turn_count += 1;
+            entry.turn_count >= INGEST_BATCH_TURNS
+        };
+
+        if should_flush {
+            self.flush_pending_ingest_best_effort(session_id).await;
+        }
+    }
+
+    async fn flush_pending_ingest_best_effort(&self, session_id: &str) {
+        let Some(ref services) = self.services else {
+            return;
+        };
+        let Some(pending) = self.pending_ingests.lock().remove(session_id) else {
+            return;
+        };
+        if pending.speakers.is_empty() || pending.target_scopes.is_empty() {
+            return;
+        }
+        let Ok(key) = ServiceKey::new("memory.ingest", 2) else {
+            return;
         };
         let payload = serde_json::json!({
             "sessionId": session_id,
-            "namespace": namespace,
-            "overlayScopes": [],
-            "chatKind": chat_kind,
-            "primarySubject": primary_subject,
+            "speakers": pending.speakers,
+            "targetScopes": pending.target_scopes,
+            "surface": pending.surface,
+            "asyncMode": true,
         });
         if let Err(error) = services.invoke(&key, payload).await {
-            let is_absent = matches!(
-                error.code_enum(),
-                Some(
-                    astrcode_extension_sdk::WireErrorCode::BackendUnavailable
-                        | astrcode_extension_sdk::WireErrorCode::ContextUnavailable
-                        | astrcode_extension_sdk::WireErrorCode::UnknownHandler
-                )
-            );
-            if is_absent {
-                tracing::debug!(
-                    extension_id = EXTENSION_ID,
-                    session_id,
-                    %error,
-                    "optional memory.session.bind@1 skipped"
-                );
-            } else {
-                tracing::warn!(
-                    extension_id = EXTENSION_ID,
-                    session_id,
-                    namespace,
-                    %error,
-                    "memory.session.bind@1 failed"
-                );
-            }
+            log_optional_memory_error("memory.ingest@2", session_id, &error);
         }
     }
 
@@ -874,4 +1207,36 @@ fn format_session_status(session_id: &str, status: &HostSessionStateOutput) -> S
          {}\nMessages: {}",
         status.queued_inputs, status.message_count
     )
+}
+
+fn log_optional_memory_error(
+    service: &str,
+    session_id: &str,
+    error: &astrcode_extension_sdk::host::HostError,
+) {
+    let is_absent = matches!(
+        error.code_enum(),
+        Some(
+            astrcode_extension_sdk::WireErrorCode::BackendUnavailable
+                | astrcode_extension_sdk::WireErrorCode::ContextUnavailable
+                | astrcode_extension_sdk::WireErrorCode::UnknownHandler
+        )
+    );
+    if is_absent {
+        tracing::debug!(
+            extension_id = EXTENSION_ID,
+            service,
+            session_id,
+            %error,
+            "optional memory v2 service skipped"
+        );
+    } else {
+        tracing::warn!(
+            extension_id = EXTENSION_ID,
+            service,
+            session_id,
+            %error,
+            "memory v2 service call failed"
+        );
+    }
 }

@@ -170,6 +170,9 @@ impl SessionGroup {
                 )
                 .await
             },
+            SessionInspectEventsPage => operations::SessionInspectEventsPage => |request| {
+                self.inspect_events_page(operation, request)
+            },
         )
     }
 

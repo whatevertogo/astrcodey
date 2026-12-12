@@ -1181,13 +1181,18 @@ async fn memory_extension_config_and_ui_routes_work() {
 
     let mem_initial: Value = get_json(&app, cfg_uri).await;
     assert_eq!(mem_initial["enabled"], false);
-    assert_eq!(mem_initial["autoRecallMaxItems"], 3);
-    assert_eq!(mem_initial["minProjectMemoryScore"], 0.35);
+    assert_eq!(mem_initial["extractionModel"], "session");
+    assert_eq!(mem_initial["l2TokenBudget"], 400);
+    assert!(
+        (mem_initial["covThreshold"].as_f64().unwrap_or_default() - 0.28).abs() < 1e-5,
+        "unexpected default covThreshold: {:?}",
+        mem_initial["covThreshold"]
+    );
 
     for invalid in [
-        r#"{"autoRecallMaxItems":0}"#,
-        r#"{"autoRecallMaxChars":50}"#,
-        r#"{"minProjectMemoryScore":1.5}"#,
+        r#"{"idleExtractSecs":1}"#,
+        r#"{"l2TokenBudget":32}"#,
+        r#"{"covThreshold":1.5}"#,
         r#"{"unknownField":true}"#,
     ] {
         let resp = post_json(&app, cfg_uri, invalid).await;
@@ -1198,12 +1203,12 @@ async fn memory_extension_config_and_ui_routes_work() {
         post_json(
             &app,
             cfg_uri,
-            r#"{"autoRecallMaxItems":5,"autoExtract":false}"#,
+            r#"{"l2TokenBudget":600,"autoExtract":false}"#,
         )
         .await,
     )
     .await;
-    assert_eq!(mem_disabled["config"]["autoRecallMaxItems"], 5);
+    assert_eq!(mem_disabled["config"]["l2TokenBudget"], 600);
     assert_eq!(mem_disabled["config"]["autoExtract"], false);
     assert!(
         mem_disabled["warning"]
@@ -1215,15 +1220,15 @@ async fn memory_extension_config_and_ui_routes_work() {
         post_json(
             &app,
             cfg_uri,
-            r#"{"enabled":true,"autoRecallMaxChars":1024}"#,
+            r#"{"enabled":true,"l1OwnerTokenBudget":1800}"#,
         )
         .await,
     )
     .await;
     assert_eq!(mem_partial["config"]["enabled"], true);
-    assert_eq!(mem_partial["config"]["autoRecallMaxItems"], 5);
+    assert_eq!(mem_partial["config"]["l2TokenBudget"], 600);
     assert_eq!(mem_partial["config"]["autoExtract"], false);
-    assert_eq!(mem_partial["config"]["autoRecallMaxChars"], 1024);
+    assert_eq!(mem_partial["config"]["l1OwnerTokenBudget"], 1800);
     assert!(mem_partial.get("warning").is_none());
 
     assert_workbench_ui_assets(&app, "astrcode.memory").await;
