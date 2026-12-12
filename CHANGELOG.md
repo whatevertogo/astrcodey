@@ -5,6 +5,42 @@ All notable changes to AstrCode are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/) (while on `0.x.y`, breaking changes
 bump `minor` and backward-compatible changes bump `patch`).
+## [0.5.0] - 2026-12-12
+
+### ✨ Features
+
+- [**breaking**] 贯通消息锚点与会话删除钩子、瘦身自定义事件并新增频道消息服务 ([fdf8be28](https://github.com/whatevertogo/astrcodey/commit/fdf8be28b1ec23bb2b98a0b3f4997df5e20a0619))
+- **daemon,tray**: Implement daemon reconnect event handling and notify frontend ([1e1a0355](https://github.com/whatevertogo/astrcodey/commit/1e1a035567ad6ccbeba5c13e42f5f1c919cc8ecd))
+- **daemon,server,cli,desktop,frontend**: 引入共享后台服务与多客户端连接租约 ([92ece8f1](https://github.com/whatevertogo/astrcodey/commit/92ece8f16b10ec3bcfeddf5aff8d786510622057))
+- **workspace,workbench,automation,frontend**: 构建三栏暗色 IDE 工作台、工作区读写与定时任务扩展 (#91) ([a530b9fd](https://github.com/whatevertogo/astrcodey/commit/a530b9fdecf5b858a270f4c473da0e834c3933fc))
+- Revamp README_CN.md to enhance clarity and detail on Personal AI Agent capabilities ([a58c4ba0](https://github.com/whatevertogo/astrcodey/commit/a58c4ba05ae3e5bdfdd4370a4e8f27ab7108a385))
+
+### 🐛 Bug Fixes
+
+- 加固全栈安全边界并修复核心运行时、扩展、前端与 SDK 缺陷 ([b7835377](https://github.com/whatevertogo/astrcodey/commit/b7835377378955a4ee3f7dda23939a3d5f613369))
+- **core**: 保证 path_to_access_string 在 Unix 上对 UNC 前缀幂等 ([2397e0fc](https://github.com/whatevertogo/astrcodey/commit/2397e0fcc504bb47d16a0c4c9f77109d3bfcb502))
+- **core**: 防止 Unix 平台将 UNC 前缀路径误匹配为 POSIX 绝对路径 ([957eab4d](https://github.com/whatevertogo/astrcodey/commit/957eab4d211b400afd8d4c93fa9975ed0edc9c61))
+- **session-projection**: 对齐尾部未结算工具调用校验并消除摘要投影深拷贝 ([9f09c7fb](https://github.com/whatevertogo/astrcodey/commit/9f09c7fbe2281e0166b956f4f5978ba8e71aaaae))
+
+### ⚡ Performance
+
+- **ai**: 将全部 Provider SSE 解析器改造为零 Value 树借用反序列化并预计算连接状态 ([2256d49c](https://github.com/whatevertogo/astrcodey/commit/2256d49c50bd32aded1aab1b78bd2f04b8facf6c))
+- **session,context,core**: 消除会话热路径读模型 COW 克隆与重复全历史归一化 (#90) ([74e9bc31](https://github.com/whatevertogo/astrcodey/commit/74e9bc315ea967dfbd12156215cf479647a56f2c))
+
+### ♻️ Refactoring
+
+- [**breaking**] 移除 ask-user 扩展与全栈自定义事件体系并保留 Plan 主动提问引导 ([a5726088](https://github.com/whatevertogo/astrcodey/commit/a5726088363a4f0f8a93b03fce5ac337776bc24c))
+- **python-sdk**: 通过 Mixin 与共享校验辅助精简 S5R Worker 与 Host 客户端 ([ee7ff535](https://github.com/whatevertogo/astrcodey/commit/ee7ff535ed940c0ef64e88c0583d68969d73032f))
+- **frontend**: 精简组件、状态管理与服务层代码并优化渲染与增量更新 ([b7511834](https://github.com/whatevertogo/astrcodey/commit/b7511834feec23560ca8c0074bd039fd85a59f8f))
+- **session,runtime,server,cli,eval,desktop**: 精简核心运行时、服务端、终端与桌面壳重复逻辑 ([efa73359](https://github.com/whatevertogo/astrcodey/commit/efa73359812e43e11068c5fc2e538bdf178b9f93))
+- **extensions**: 精简内置扩展插件实现并优化记忆与检索热路径 ([f1667b92](https://github.com/whatevertogo/astrcodey/commit/f1667b9249820f024b8ad4fcaebe7f3a867df280))
+- **core,ai,storage,s5r,extensions**: 精简基础层、AI、存储与扩展宿主实现并优化热路径 ([e0f2368f](https://github.com/whatevertogo/astrcodey/commit/e0f2368f4829129df67251d9551d1225ee740844))
+- Rename ConversationSnapshotResponseDto to ConversationStateResponseDto and update related code ([f58897cf](https://github.com/whatevertogo/astrcodey/commit/f58897cfcac1c4186ce0457e7b224982dee4b96d))
+
+### 📝 Other
+
+- Clean ([daec4893](https://github.com/whatevertogo/astrcodey/commit/daec4893cdcf5caa0ba218117cced700b8482f4e))
+
 ## [0.4.1] - 2026-12-07
 
 ### ✨ Features
