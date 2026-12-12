@@ -1,6 +1,10 @@
 # Rust 格式化配置
 # 运行: cargo fmt
-# 最新版本: 2024-04
+#
+# 下方多数选项是 nightly-only:stable 下 rustfmt 只打印 warning 并静默忽略,
+# 格式检查会在无提示的情况下退化。CI 的 fmt job 固定到 nightly-2026-07-27
+# (见 .github/workflows/ci.yml);构建与测试仍用 rust-toolchain.toml 的 stable。
+# 校验命令: rustup run nightly-2026-07-27 cargo fmt --all -- --check
 
 edition = "2024"
 style_edition = "2024"
@@ -48,9 +52,3 @@ space_before_colon = false
 type_punctuation_density = "Wide"
 where_single_line = false
 force_explicit_abi = true
-
-# 不稳定的功能（需要 nightly）
-# 如需启用，请使用 nightly 并取消注释
-# unstable_features = true
-# wrap_comments = true
-# format_code_in_doc_comments = true
