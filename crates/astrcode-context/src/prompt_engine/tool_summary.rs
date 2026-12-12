@@ -212,7 +212,6 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
-            current_date: None,
             git_context: None,
             gh_cli_available: false,
             identity: None,

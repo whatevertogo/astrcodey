@@ -316,18 +316,11 @@ async fn build_system_prompt(
         load_git_workspace_context(&working_dir),
         is_gh_cli_available(),
     );
-    let current_date = Some(
-        jiff::tz::TimeZone::UTC
-            .to_datetime(jiff::Timestamp::now())
-            .date()
-            .to_string(),
-    );
     let loaded_rule_paths = prompt_files.loaded_rule_paths;
     let prompt_input = SystemPromptInput {
         working_dir,
         os: std::env::consts::OS.into(),
         shell: resolve_shell().name,
-        current_date,
         git_context,
         gh_cli_available,
         identity: prompt_files.identity,

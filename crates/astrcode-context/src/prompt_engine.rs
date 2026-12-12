@@ -49,7 +49,6 @@ pub struct SystemPromptInput<'a> {
     pub working_dir: String,
     pub os: String,
     pub shell: String,
-    pub current_date: Option<String>,
     pub git_context: Option<GitWorkspaceContext>,
     pub gh_cli_available: bool,
     pub identity: Option<String>,
@@ -253,14 +252,6 @@ fn section_body<'a>(
                 "Working directory: {}\nOS: {}\nShell: {}",
                 input.working_dir, input.os, input.shell
             );
-            if let Some(date) = input
-                .current_date
-                .as_deref()
-                .map(str::trim)
-                .filter(|date| !date.is_empty())
-            {
-                let _ = write!(&mut body, "\nDate: {date}");
-            }
             if input.gh_cli_available {
                 body.push_str("\nGitHub CLI (gh): available");
             }
@@ -376,7 +367,6 @@ mod tests {
             working_dir: env!("CARGO_MANIFEST_DIR").to_string(),
             os: "windows".into(),
             shell: "powershell".into(),
-            current_date: None,
             git_context: None,
             gh_cli_available: false,
             identity: None,
@@ -419,7 +409,6 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
-            current_date: None,
             git_context: None,
             gh_cli_available: false,
             identity: Some("custom identity".into()),
@@ -531,7 +520,6 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
-            current_date: None,
             git_context: None,
             gh_cli_available: false,
             identity: None,
@@ -577,7 +565,6 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
-            current_date: None,
             git_context: None,
             gh_cli_available: false,
             identity: None,
@@ -609,7 +596,6 @@ mod tests {
             working_dir: "/one".into(),
             os: "linux".into(),
             shell: "bash".into(),
-            current_date: None,
             git_context: None,
             gh_cli_available: false,
             identity: Some("stable identity".into()),
@@ -662,9 +648,8 @@ mod tests {
     }
 
     #[test]
-    fn environment_renders_date_git_workspace_and_gh_availability() {
+    fn environment_renders_git_workspace_and_gh_availability() {
         let mut prompt_input = input();
-        prompt_input.current_date = Some("2026-12-07".into());
         prompt_input.gh_cli_available = true;
         prompt_input.git_context = Some(GitWorkspaceContext {
             branch: Some("main".into()),
@@ -673,7 +658,10 @@ mod tests {
         });
 
         let prompt = build_system_prompt(&prompt_input);
-        assert!(prompt.contains("Date: 2026-12-07"));
+        assert!(
+            !prompt.contains("Date:"),
+            "date must stay out of the system prompt"
+        );
         assert!(prompt.contains("Git branch: main (dirty)"));
         assert!(prompt.contains("- ac70941b fix ci"));
         assert!(prompt.contains("GitHub CLI (gh): available"));
