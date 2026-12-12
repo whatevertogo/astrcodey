@@ -7,8 +7,8 @@
 //! 继续 re-export。
 
 pub use astrcode_infra::paths::{
-    astrcode_dir, daemon_runtime_dir, daemon_runtime_dir_for, daemon_scope_id, extension_data_dir,
-    strip_windows_verbatim_prefix, user_home_dir,
+    astrcode_dir, daemon_runtime_dir, daemon_runtime_dir_for, daemon_scope_id,
+    default_workspace_dir, extension_data_dir, strip_windows_verbatim_prefix, user_home_dir,
 };
 
 
@@ -65,6 +65,11 @@ pub const DEFAULT_POST_COMPACT_MAX_TOKENS_PER_FILE: usize = 5_000;
 pub const DEFAULT_AGENT_MAX_DEPTH: usize = 2;
 /// 单轮中允许同时执行的并行工具调用数上限。
 pub const DEFAULT_AGENT_TOOL_MAX_PARALLEL_CALLS: usize = 5;
+
+// ── 工作区默认值 ────────────────────────────────────────────────────────
+
+/// 新建对话是否默认无需选择项目目录。
+pub const DEFAULT_WITHOUT_PROJECT: bool = false;
 
 // ── Serde 默认值函数 ──────────────────────────────────────────────────
 

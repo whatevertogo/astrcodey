@@ -1485,6 +1485,7 @@ mod tests {
             },
             context: Default::default(),
             agent: Default::default(),
+            workspace: Default::default(),
             permissions: Default::default(),
             extensions: ExtensionSettings::default(),
         }

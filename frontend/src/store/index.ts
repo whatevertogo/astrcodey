@@ -157,6 +157,7 @@ export const useAppStore = create<AppState>((set, get) => {
     unsupportedLogCount: 0,
     corruptLogCount: 0,
     ...DEFAULT_SESSION_STATE,
+    workspaceConfig: null,
     modelRefreshKey: 0,
     extensions: [],
     projectFolderOrder: [],
@@ -196,6 +197,7 @@ export const useAppStore = create<AppState>((set, get) => {
                       connectionError: null,
                     })
                     void get().refreshExtensionData()
+                    void get().refreshWorkspaceConfig()
                     void get().refreshSessions()
                     const activeSessionId = get().activeSessionId
                     if (activeSessionId) {
@@ -243,7 +245,10 @@ export const useAppStore = create<AppState>((set, get) => {
         serverInitialized = true
         set({ connectionStatus: 'connected', connectionError: null })
         void get().refreshExtensionData()
-        await get().refreshSessions()
+        await Promise.all([
+          get().refreshWorkspaceConfig(),
+          get().refreshSessions(),
+        ])
       }
 
       initServerPromise = runInit().finally(() => {
@@ -276,7 +281,20 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    createSession: async (workingDir: string) => {
+    refreshWorkspaceConfig: async () => {
+      try {
+        const config = await api.getConfig()
+        set({ workspaceConfig: config.workspace })
+      } catch (err) {
+        console.error('Failed to refresh workspace config:', err)
+      }
+    },
+
+    setWorkspaceConfig: (workspaceConfig) => {
+      set({ workspaceConfig })
+    },
+
+    createSession: async (workingDir?: string | null) => {
       try {
         const response = await api.createSession(workingDir)
         await get().refreshSessions()

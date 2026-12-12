@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react'
+import { getHostBridge } from '../../lib/hostBridge'
 import {
   getStoredTheme,
   setTheme,
@@ -16,6 +23,7 @@ import {
   AppearanceSettingsSection,
   PermissionsSettingsSection,
   SettingsFeedbackView,
+  WorkspaceSettingsSection,
 } from './SettingsPanels'
 import {
   type PendingOperation,
@@ -45,20 +53,33 @@ export default function SettingsPage({
   onOpenPlugins,
 }: SettingsPageProps) {
   const bumpModelRefreshKey = useAppStore((state) => state.bumpModelRefreshKey)
+  const setWorkspaceConfig = useAppStore((state) => state.setWorkspaceConfig)
+  const refreshSessions = useAppStore((state) => state.refreshSessions)
+  const bridge = useMemo(() => getHostBridge(), [])
   const [section, setSection] = useState<SettingsSection>('providers')
   const [configView, setConfigView] = useState<ConfigView | null>(null)
   const [providerCatalog, setProviderCatalog] = useState<ProviderSpecView[]>([])
   const [yoloEnabled, setYoloEnabled] = useState(false)
+  const [defaultWithoutProject, setDefaultWithoutProject] = useState(false)
+  const [defaultWorkspaceDirInput, setDefaultWorkspaceDirInput] = useState('')
   const [themePreference, setThemePreference] =
     useState<ThemePreference>(getStoredTheme)
   const [loading, setLoading] = useState(true)
   const [operation, setOperation] = useState<PendingOperation | null>(null)
   const [feedback, setFeedback] = useState<SettingsFeedback | null>(null)
 
-  const applyConfig = useCallback((config: ConfigView) => {
-    setConfigView(config)
-    setYoloEnabled(config.approvalMode === 'yolo')
-  }, [])
+  const applyConfig = useCallback(
+    (config: ConfigView) => {
+      setConfigView(config)
+      setYoloEnabled(config.approvalMode === 'yolo')
+      setDefaultWithoutProject(config.workspace.defaultWithoutProject)
+      setDefaultWorkspaceDirInput(
+        config.workspace.configuredDefaultWorkspaceDir ?? ''
+      )
+      setWorkspaceConfig(config.workspace)
+    },
+    [setWorkspaceConfig]
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -148,6 +169,43 @@ export default function SettingsPage({
     })
   }, [applyConfig, bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
+  const handleSelectWorkspaceDir = useCallback(async () => {
+    if (!bridge.canSelectDirectory) return
+    try {
+      const selected = await bridge.selectDirectory()
+      if (selected) {
+        setDefaultWorkspaceDirInput(selected)
+        setFeedback(null)
+      }
+    } catch (error) {
+      setFeedback({ kind: 'error', message: errorMessage(error) })
+    }
+  }, [bridge])
+
+  const handleSaveWorkspace = useCallback(async () => {
+    await runOperation({ kind: 'save-workspace' }, async () => {
+      const trimmedDir = defaultWorkspaceDirInput.trim()
+      const res = await api.updateWorkspaceConfig({
+        defaultWithoutProject,
+        defaultWorkspaceDir: trimmedDir || null,
+      })
+      const nextConfig = await api.getConfig()
+      applyConfig(nextConfig)
+      void refreshSessions()
+      setFeedback(
+        res.warning
+          ? { kind: 'warning', message: res.warning }
+          : { kind: 'success', message: '已保存工作区设置' }
+      )
+    })
+  }, [
+    applyConfig,
+    defaultWithoutProject,
+    defaultWorkspaceDirInput,
+    refreshSessions,
+    runOperation,
+  ])
+
   const handleReload = useCallback(async (): Promise<boolean> => {
     const ok = await runOperation({ kind: 'reload' }, async () => {
       await api.reloadConfig()
@@ -187,6 +245,31 @@ export default function SettingsPage({
         onRefreshConfig={refreshConfig}
         onReload={handleReload}
         onBumpModelRefreshKey={bumpModelRefreshKey}
+      />
+    )
+  } else if (section === 'workspace') {
+    sectionContent = (
+      <WorkspaceSettingsSection
+        defaultWithoutProject={defaultWithoutProject}
+        defaultWorkspaceDirInput={defaultWorkspaceDirInput}
+        effectiveDefaultWorkspaceDir={
+          configView?.workspace.effectiveDefaultWorkspaceDir ?? ''
+        }
+        managedDefaultWorkspaceDir={
+          configView?.workspace.managedDefaultWorkspaceDir ?? ''
+        }
+        canBrowse={bridge.canSelectDirectory}
+        operation={operation}
+        onChangeDefaultWithoutProject={(enabled) => {
+          setDefaultWithoutProject(enabled)
+          setFeedback(null)
+        }}
+        onChangeDefaultWorkspaceDir={(value) => {
+          setDefaultWorkspaceDirInput(value)
+          setFeedback(null)
+        }}
+        onSelectDirectory={() => void handleSelectWorkspaceDir()}
+        onSave={() => void handleSaveWorkspace()}
       />
     )
   } else if (section === 'permissions') {

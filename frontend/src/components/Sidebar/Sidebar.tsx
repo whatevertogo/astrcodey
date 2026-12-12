@@ -18,8 +18,8 @@ import {
 import NewProjectModal from './NewProjectModal'
 import { Icon, IconButton } from '../ui'
 import {
-  groupSessionsByWorkingDir,
-  resolveDefaultWorkingDir,
+  partitionSessionsByWorkspace,
+  resolveNewConversationTarget,
 } from './projectFolderOrder'
 import { effectiveConversationPhase } from '../../store/phaseHelpers'
 import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
@@ -29,6 +29,7 @@ import {
 } from '../Workbench/resolveWorkbenchIcon'
 
 const COLLAPSED_PROJECTS_STORAGE_KEY = 'astrcode:collapsedProjectDirs'
+const CONVERSATIONS_COLLAPSED_STORAGE_KEY = 'astrcode:conversationsCollapsed'
 const DEFAULT_VISIBLE_SESSIONS_PER_PROJECT = 5
 
 const PHASE_LABEL: Record<string, string> = {
@@ -68,6 +69,16 @@ function readCollapsedProjectDirs(): Set<string> {
   }
 }
 
+function readConversationsCollapsed(): boolean {
+  try {
+    return (
+      window.localStorage.getItem(CONVERSATIONS_COLLAPSED_STORAGE_KEY) === '1'
+    )
+  } catch {
+    return false
+  }
+}
+
 interface SidebarProps {
   activeView: MainView
   onToggleSidebar: () => void
@@ -100,6 +111,7 @@ export default function Sidebar({
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
   const workingDir = useAppStore((s) => s.workingDir)
+  const workspaceConfig = useAppStore((s) => s.workspaceConfig)
   const createSession = useAppStore((s) => s.createSession)
   const deleteSession = useAppStore((s) => s.deleteSession)
   const deleteProject = useAppStore((s) => s.deleteProject)
@@ -119,6 +131,11 @@ export default function Sidebar({
   const [collapsedProjectDirs, setCollapsedProjectDirs] = useState(
     readCollapsedProjectDirs
   )
+  const [conversationsCollapsed, setConversationsCollapsed] = useState(
+    readConversationsCollapsed
+  )
+  const [conversationsExpandedLimit, setConversationsExpandedLimit] =
+    useState(false)
   const [expandedProjectLimits, setExpandedProjectLimits] = useState<
     Set<string>
   >(() => new Set())
@@ -140,10 +157,33 @@ export default function Sidebar({
   }, [])
 
   const bridge = useMemo(() => getHostBridge(), [])
-  const projectGroups = useMemo(
-    () => groupSessionsByWorkingDir(sessions),
-    [sessions]
+  const defaultWorkspaceDir =
+    workspaceConfig?.effectiveDefaultWorkspaceDir ?? null
+  const { projectlessSessions, projectGroups } = useMemo(
+    () => partitionSessionsByWorkspace(sessions, defaultWorkspaceDir),
+    [sessions, defaultWorkspaceDir]
   )
+  const visibleProjectlessSessions = useMemo(() => {
+    if (conversationsExpandedLimit) return projectlessSessions
+    const slice = projectlessSessions.slice(
+      0,
+      DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
+    )
+    if (
+      activeSessionId &&
+      !slice.some((session) => session.sessionId === activeSessionId)
+    ) {
+      const activeInGroup = projectlessSessions.find(
+        (session) => session.sessionId === activeSessionId
+      )
+      if (activeInGroup) return [...slice, activeInGroup]
+    }
+    return slice
+  }, [activeSessionId, conversationsExpandedLimit, projectlessSessions])
+  const hasProjectlessOverflow =
+    projectlessSessions.length > DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
+  const hiddenProjectlessCount =
+    projectlessSessions.length - visibleProjectlessSessions.length
   const orderedWorkingDirs = useMemo(() => {
     const active = new Set(projectGroups.keys())
     const ordered = projectFolderOrder.filter((dir) => active.has(dir))
@@ -213,6 +253,17 @@ export default function Sidebar({
     }
   }, [visibleCollapsedProjectDirs])
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        CONVERSATIONS_COLLAPSED_STORAGE_KEY,
+        conversationsCollapsed ? '1' : '0'
+      )
+    } catch {
+      // Ignore storage errors (e.g. private mode or quota exceeded).
+    }
+  }, [conversationsCollapsed])
+
   const handleNewProject = useCallback(
     async (dir: string) => {
       const ok = await createSession(dir)
@@ -223,19 +274,41 @@ export default function Sidebar({
     [createSession, onOpenChat]
   )
 
+  const handleStartWithoutProject = useCallback(async () => {
+    const ok = await createSession()
+    if (!ok) return
+    setConversationsCollapsed(false)
+    onOpenChat()
+    setShowNewProject(false)
+  }, [createSession, onOpenChat])
+
   const handleCreateConversation = useCallback(() => {
-    const currentWorkingDir = resolveDefaultWorkingDir(
+    const target = resolveNewConversationTarget({
+      defaultWithoutProject: workspaceConfig?.defaultWithoutProject ?? false,
+      defaultWorkspaceDir,
       sessions,
       workingDir,
-      activeSessionId
-    )
-    if (currentWorkingDir) {
+      activeSessionId,
+    })
+    if (target.kind === 'projectless') {
+      setConversationsCollapsed(false)
       onOpenChat()
-      void createSession(currentWorkingDir)
+      void createSession()
+    } else if (target.kind === 'project') {
+      onOpenChat()
+      void createSession(target.workingDir)
     } else {
       setShowNewProject(true)
     }
-  }, [activeSessionId, createSession, onOpenChat, sessions, workingDir])
+  }, [
+    activeSessionId,
+    createSession,
+    defaultWorkspaceDir,
+    onOpenChat,
+    sessions,
+    workingDir,
+    workspaceConfig?.defaultWithoutProject,
+  ])
 
   const primaryWorkbenchViews = useMemo(
     () => collectActiveWorkbenchViews(extensions, 'primary_nav'),
@@ -365,8 +438,95 @@ export default function Sidebar({
         </div>
       </nav>
 
-      {/* 项目与会话列表 */}
+      {/* 通用对话与项目会话列表 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 pt-1">
+        <div className="mb-3">
+          <div className="mb-1 flex items-center justify-between px-1.5">
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-[11px] font-medium tracking-wide text-text-muted transition-colors hover:text-text-primary"
+              onClick={() => setConversationsCollapsed((prev) => !prev)}
+              aria-expanded={!conversationsCollapsed}
+            >
+              <span>Conversations</span>
+              <Icon
+                name="chevron-down"
+                size={12}
+                className={cn(
+                  'transition-transform duration-150',
+                  conversationsCollapsed && '-rotate-90'
+                )}
+              />
+            </button>
+            <button
+              type="button"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
+              onClick={() => {
+                setConversationsCollapsed(false)
+                onOpenChat()
+                void createSession()
+              }}
+              aria-label="新建无项目对话"
+              title="新建无项目对话"
+            >
+              <Icon name="plus" size={13} />
+            </button>
+          </div>
+
+          {!conversationsCollapsed && (
+            <div className="space-y-px">
+              {visibleProjectlessSessions.map((session) => {
+                const isSessionActive = session.sessionId === activeSessionId
+                const relativeTime = formatRelativeTime(session.updatedAt)
+                const label =
+                  session.firstUserMessage || session.title || '新对话'
+                return (
+                  <button
+                    key={session.sessionId}
+                    type="button"
+                    className={cn(
+                      'grid h-7 w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-md px-2 text-left text-[12.5px] outline-none transition-colors duration-100',
+                      isSessionActive && activeView.kind === 'chat'
+                        ? 'bg-surface-muted font-medium text-text-primary'
+                        : 'text-text-secondary hover:bg-surface-muted/65 hover:text-text-primary'
+                    )}
+                    onClick={() => onSelectSession(session.sessionId)}
+                    onContextMenu={(event) =>
+                      handleSessionContextMenu(event, session.sessionId)
+                    }
+                    title={label}
+                  >
+                    <span className="truncate">{label}</span>
+                    {relativeTime ? (
+                      <span className="shrink-0 font-mono text-[11px] text-text-muted tabular-nums">
+                        {relativeTime}
+                      </span>
+                    ) : null}
+                  </button>
+                )
+              })}
+
+              {hasProjectlessOverflow && (
+                <button
+                  type="button"
+                  className="flex h-6 w-full items-center rounded-md px-2 text-left text-[11.5px] text-text-muted transition-colors hover:bg-surface-muted/50 hover:text-text-secondary"
+                  onClick={() => setConversationsExpandedLimit((prev) => !prev)}
+                >
+                  {hiddenProjectlessCount > 0
+                    ? `Show ${hiddenProjectlessCount} More`
+                    : 'Show Less'}
+                </button>
+              )}
+
+              {projectlessSessions.length === 0 && (
+                <div className="px-2 py-1.5 text-[12px] text-text-muted">
+                  暂无无项目对话
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="mb-1 flex items-center justify-between px-1.5">
           <span className="text-[11px] font-medium tracking-wide text-text-muted">
             Projects
@@ -583,6 +743,7 @@ export default function Sidebar({
       {showNewProject && (
         <NewProjectModal
           onConfirm={handleNewProject}
+          onStartWithoutProject={handleStartWithoutProject}
           onCancel={() => setShowNewProject(false)}
           canBrowse={bridge.canSelectDirectory}
           onSelectDirectory={bridge.selectDirectory}

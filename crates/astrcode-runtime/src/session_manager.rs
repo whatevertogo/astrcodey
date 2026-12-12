@@ -861,6 +861,7 @@ mod tests {
                 llm: llm_settings,
                 context: Default::default(),
                 agent: Default::default(),
+                workspace: Default::default(),
                 permissions: Default::default(),
                 extensions: Default::default(),
             },

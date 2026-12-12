@@ -51,9 +51,12 @@ import type {
   ToolApprovalDto,
   ToolOutputStreamDto,
   UpdateModelOptionsRequest,
+  UpdateWorkspaceConfigRequest,
+  UpdateWorkspaceConfigResponseDto,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
   WorkbenchViewDto,
+  WorkspaceConfigDto,
 } from './generated'
 
 export {
@@ -98,6 +101,8 @@ export type {
   ProfileModelInputDto,
   RemoteModelDto,
   UpdateModelOptionsRequest,
+  UpdateWorkspaceConfigRequest,
+  UpdateWorkspaceConfigResponseDto,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
 }
@@ -280,6 +285,8 @@ export type ProviderAuthScheme = ProviderAuthSchemeDto
 export type PromptCacheRetention = PromptCacheRetentionDto
 
 export type ConfigView = ConfigViewResponseDto
+
+export type WorkspaceConfigView = WorkspaceConfigDto
 
 export type ProviderCatalogView = ProviderCatalogResponseDto
 

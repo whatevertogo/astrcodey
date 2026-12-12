@@ -33,6 +33,11 @@ pub fn astrcode_dir() -> PathBuf {
     user_home_dir().join(".astrcode")
 }
 
+/// Returns AstrCode's managed default workspace directory, `~/.astrcode/workspace` by default.
+pub fn default_workspace_dir() -> PathBuf {
+    astrcode_dir().join("workspace")
+}
+
 /// Returns the volatile OS runtime directory for the current process's daemon scope.
 ///
 /// Honors `ASTRCODE_RUNTIME_DIR` when set; otherwise resolves the platform runtime base

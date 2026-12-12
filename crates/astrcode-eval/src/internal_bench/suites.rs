@@ -1258,6 +1258,7 @@ fn bench_effective_config(tools_per_turn: usize) -> EffectiveConfig {
             approval_mode: ApprovalMode::Yolo,
             ..AgentSettings::default()
         },
+        workspace: Default::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     }

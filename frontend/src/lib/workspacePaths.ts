@@ -8,6 +8,37 @@ function normalizeSlashes(raw: string): string {
   return raw.replace(/\\/g, '/')
 }
 
+function normalizeWorkspaceDirKey(raw: string): string {
+  let normalized = normalizeSlashes(raw.trim())
+  if (normalized.startsWith('//?/UNC/')) {
+    normalized = `//${normalized.slice('//?/UNC/'.length)}`
+  } else if (normalized.startsWith('//?/')) {
+    normalized = normalized.slice('//?/'.length)
+  }
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    if (/^[A-Za-z]:\/$/.test(normalized)) break
+    normalized = normalized.slice(0, -1)
+  }
+  return normalized
+}
+
+/**
+ * 比较两个工作区目录路径是否指向同一目录（归一化斜杠、尾斜杠以及 Windows 盘符大小写）。
+ */
+export function isSameWorkspaceDir(
+  lhs?: string | null,
+  rhs?: string | null
+): boolean {
+  if (!lhs || !rhs) return false
+  const a = normalizeWorkspaceDirKey(lhs)
+  const b = normalizeWorkspaceDirKey(rhs)
+  if (!a || !b) return false
+  const isWindowsPath =
+    (/^[A-Za-z]:(?:\/|$)/.test(a) || a.startsWith('//')) &&
+    (/^[A-Za-z]:(?:\/|$)/.test(b) || b.startsWith('//'))
+  return isWindowsPath ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 function stripLeadingFileScheme(raw: string): string {
   if (!/^file:\/\//i.test(raw)) return raw
   let rest = raw.replace(/^file:\/\//i, '')

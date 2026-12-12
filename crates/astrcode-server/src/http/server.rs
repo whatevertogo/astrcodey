@@ -207,6 +207,10 @@ pub fn router_with_daemon(
             post(config::update_active_selection),
         )
         .route(
+            "/api/config/workspace",
+            post(config::update_workspace_config),
+        )
+        .route(
             "/api/config/model-options",
             post(config::update_model_options),
         )

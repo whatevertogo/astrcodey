@@ -49,6 +49,7 @@ compactKeepRecentTurns = 1
 agentMaxDepth = 2
 agentToolMaxParallelCalls = 5
 approvalMode = "manual"
+defaultWithoutProject = false
 
 [permissions]
 deny = []
@@ -84,7 +85,7 @@ provider = "duckduckgo"
 | `version` | string | 配置格式版本，当前 `"1"` |
 | `activeProfile` | string | 当前 profile 名称 |
 | `activeModel` | string | 当前模型 `id`（须存在于该 profile 的 `models`） |
-| `runtime` | object | 超时、compact、Agent、审批模式、扩展开关，见 §4 |
+| `runtime` | object | 超时、compact、Agent、审批模式、工作区、扩展开关，见 §4 |
 | `permissions` | object | Tool Gate DSL，见 §5 |
 | `profiles` | array | LLM 提供者列表，见 §6 |
 | `extensions` | object | 扩展 id → 扩展自定义配置，见 §8 |
@@ -117,6 +118,8 @@ provider = "duckduckgo"
 | `agentToolMaxParallelCalls` | `5` | 单轮并行工具调用上限 |
 | `allowApiKeyShellCommand` | `false` | 是否允许 `apiKey` 使用 `!command` 从 shell 读取密钥 |
 | `approvalMode` | `"manual"` | **全局**审批模式：`"manual"` 需确认；`"yolo"` 跳过 Ask。对所有 session 生效（每轮 turn 从有效配置读取，非「每个 session 单独记忆」）。Web 设置页保存后写入本字段。CLI/TUI 进程内启动时，若未设置此项则**默认 yolo**；`astrcode tui --manual` / `--yolo` 可强制覆盖。HTTP `server` 子命令未设置时仍为 `manual`。 |
+| `defaultWithoutProject` | `false` | 新建对话时是否默认无需选择项目目录（直接落入当前生效的无项目默认工作区）。可在设置页「工作区」或通过 `POST /api/config/workspace` 更新。 |
+| `defaultWorkspaceDir` | `~/.astrcode/workspace` | 无项目对话（`POST /api/sessions` 省略或留空 `workingDir`）使用的自定义默认工作目录，须为绝对路径或 `~` 前缀路径；留空或省略时自动托管到 `~/.astrcode/workspace`（遵循 `ASTRCODE_HOME_DIR`）并在需要时自动创建，对应会话在前端侧边栏归入 `Conversations` 分组。 |
 | `extensionStates` | `{}` | 扩展启停，见 §7 |
 
 ---

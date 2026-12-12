@@ -7,6 +7,7 @@ import type {
   PromptAttachment,
   SessionListItem,
   SlashCommandInfo,
+  WorkspaceConfigView,
 } from '../services/types'
 import type { SessionStreamStatus } from './sessionStreamController'
 
@@ -39,6 +40,7 @@ export interface AppState {
   activeSessionId: string | null
   activeSessionTitle: string | null
   workingDir: string | null
+  workspaceConfig: WorkspaceConfigView | null
 
   blocks: ConversationBlock[]
   /** 工具调用进入终态时 O(1) 递增，供工作区/扩展面板订阅而不每帧扫描 blocks。 */
@@ -69,7 +71,9 @@ export interface AppState {
 
   initServer: () => Promise<void>
   refreshSessions: () => Promise<void>
-  createSession: (workingDir: string) => Promise<boolean>
+  refreshWorkspaceConfig: () => Promise<void>
+  setWorkspaceConfig: (workspaceConfig: WorkspaceConfigView) => void
+  createSession: (workingDir?: string | null) => Promise<boolean>
   deleteSession: (sessionId: string) => Promise<void>
   forkSession: (sourceSessionId: string, storageSeq?: number) => Promise<void>
   deleteProject: (workingDir: string) => Promise<void>

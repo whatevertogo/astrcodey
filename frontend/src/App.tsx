@@ -21,7 +21,7 @@ import TransientHintDialog from './components/TransientHintDialog'
 import CommandPalette from './components/CommandPalette/CommandPalette'
 import { WindowTitleBar } from './components/layout/WindowTitleBar'
 import { usePaneResize } from './hooks/usePaneResize'
-import { resolveDefaultWorkingDir } from './components/Sidebar/projectFolderOrder'
+import { resolveNewConversationTarget } from './components/Sidebar/projectFolderOrder'
 
 const ExtensionWorkbenchHost = lazy(
   () => import('./components/Workbench/ExtensionWorkbenchHost')
@@ -49,6 +49,7 @@ export default function App() {
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const workingDir = useAppStore((s) => s.workingDir)
+  const workspaceConfig = useAppStore((s) => s.workspaceConfig)
   const settledMutationCount = useAppStore((s) => s.settledMutationCount)
   const phase = useAppStore((s) => s.control?.phase ?? 'idle')
   const switchSession = useAppStore((s) => s.switchSession)
@@ -211,18 +212,32 @@ export default function App() {
   }, [activeSessionId, goForward, switchSession])
 
   const handleCreateConversation = useCallback(() => {
-    const targetDir = resolveDefaultWorkingDir(
+    const target = resolveNewConversationTarget({
+      defaultWithoutProject: workspaceConfig?.defaultWithoutProject ?? false,
+      defaultWorkspaceDir:
+        workspaceConfig?.effectiveDefaultWorkspaceDir ?? null,
       sessions,
       workingDir,
-      activeSessionId
-    )
-    if (targetDir) {
+      activeSessionId,
+    })
+    if (target.kind === 'projectless') {
       openView({ kind: 'chat' })
-      void createSession(targetDir)
+      void createSession()
+    } else if (target.kind === 'project') {
+      openView({ kind: 'chat' })
+      void createSession(target.workingDir)
     } else {
       setShowNewProjectModal(true)
     }
-  }, [activeSessionId, createSession, openView, sessions, workingDir])
+  }, [
+    activeSessionId,
+    createSession,
+    openView,
+    sessions,
+    workingDir,
+    workspaceConfig?.defaultWithoutProject,
+    workspaceConfig?.effectiveDefaultWorkspaceDir,
+  ])
 
   const handleConfirmNewProject = useCallback(
     async (dir: string) => {
@@ -233,6 +248,13 @@ export default function App() {
     },
     [createSession, openView]
   )
+
+  const handleStartWithoutProject = useCallback(async () => {
+    const ok = await createSession()
+    if (!ok) return
+    openView({ kind: 'chat' })
+    setShowNewProjectModal(false)
+  }, [createSession, openView])
 
   const handleOpenPlugins = useCallback(
     () => openView({ kind: 'plugins' }),
@@ -423,6 +445,7 @@ export default function App() {
           {showNewProjectModal && (
             <NewProjectModal
               onConfirm={handleConfirmNewProject}
+              onStartWithoutProject={handleStartWithoutProject}
               onCancel={() => setShowNewProjectModal(false)}
               canBrowse={bridge.canSelectDirectory}
               onSelectDirectory={bridge.selectDirectory}

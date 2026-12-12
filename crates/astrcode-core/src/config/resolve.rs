@@ -481,11 +481,13 @@ impl Config {
             env,
         )?;
         let agent = build_agent_settings(&self.runtime)?;
+        let workspace = build_workspace_settings(&self.runtime)?;
 
         Ok(EffectiveConfig {
             llm,
             context: build_context_settings(&self.runtime),
             agent,
+            workspace,
             permissions: self.permissions.clone().unwrap_or_default(),
             extensions: build_extension_settings(&self.runtime, self.extensions.as_ref()),
         })
@@ -662,6 +664,46 @@ fn build_agent_settings(runtime: &RuntimeSection) -> Result<AgentSettings, Resol
     })
 }
 
+fn build_workspace_settings(runtime: &RuntimeSection) -> Result<WorkspaceSettings, ResolveError> {
+    let default_without_project = runtime
+        .default_without_project
+        .unwrap_or(defaults::DEFAULT_WITHOUT_PROJECT);
+    let configured_default_workspace_dir = runtime
+        .default_workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+
+    let default_workspace_dir = match configured_default_workspace_dir.as_deref() {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "runtime.defaultWorkspaceDir",
+                    value: raw.to_owned(),
+                    expected: "path without NUL bytes",
+                });
+            }
+            let expanded = crate::hostpaths::expand_home_dir(raw);
+            if !expanded.is_absolute() {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "runtime.defaultWorkspaceDir",
+                    value: raw.to_owned(),
+                    expected: "an absolute path or `~`-prefixed path",
+                });
+            }
+            expanded
+        },
+        None => defaults::default_workspace_dir(),
+    };
+
+    Ok(WorkspaceSettings {
+        default_without_project,
+        configured_default_workspace_dir,
+        default_workspace_dir,
+    })
+}
+
 fn build_extension_settings(
     runtime: &RuntimeSection,
     extensions: Option<&BTreeMap<String, ExtensionRawConfig>>,
@@ -769,6 +811,8 @@ fn merge_runtime_section(base: &mut RuntimeSection, overlay: RuntimeSection) {
         agent_tool_max_parallel_calls,
         allow_api_key_shell_command,
         approval_mode,
+        default_without_project,
+        default_workspace_dir,
         extension_states,
     } = overlay;
     macro_rules! merge_field {
@@ -798,6 +842,8 @@ fn merge_runtime_section(base: &mut RuntimeSection, overlay: RuntimeSection) {
     merge_field!(agent_tool_max_parallel_calls);
     merge_field!(allow_api_key_shell_command);
     merge_field!(approval_mode);
+    merge_field!(default_without_project);
+    merge_field!(default_workspace_dir);
     if let Some(states) = extension_states {
         let base_states = base.extension_states.get_or_insert_with(BTreeMap::new);
         for (k, v) in states {
@@ -1481,6 +1527,97 @@ mod tests {
         assert!(
             matches!(err, ResolveError::ApiKeyCommandFailed(ref msg) if msg.contains("timed out")),
             "expected timeout error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_settings_resolve_defaults_and_validate_custom_dir() {
+        let default_effective = Config::default().into_effective().unwrap();
+        assert!(!default_effective.workspace.default_without_project);
+        assert_eq!(
+            default_effective.workspace.configured_default_workspace_dir,
+            None
+        );
+        assert_eq!(
+            default_effective.workspace.default_workspace_dir,
+            defaults::default_workspace_dir()
+        );
+
+        let custom = Config {
+            runtime: RuntimeSection {
+                default_without_project: Some(true),
+                default_workspace_dir: Some("~/custom-scratch".into()),
+                ..RuntimeSection::default()
+            },
+            ..Config::default()
+        };
+        let resolved = custom.into_effective().unwrap();
+        assert!(resolved.workspace.default_without_project);
+        assert_eq!(
+            resolved
+                .workspace
+                .configured_default_workspace_dir
+                .as_deref(),
+            Some("~/custom-scratch")
+        );
+        assert_eq!(
+            resolved.workspace.default_workspace_dir,
+            defaults::user_home_dir().join("custom-scratch")
+        );
+
+        let invalid_relative = Config {
+            runtime: RuntimeSection {
+                default_workspace_dir: Some("relative/workspace".into()),
+                ..RuntimeSection::default()
+            },
+            ..Config::default()
+        };
+        assert!(matches!(
+            invalid_relative.into_effective(),
+            Err(ResolveError::InvalidFieldValue {
+                field: "runtime.defaultWorkspaceDir",
+                ..
+            })
+        ));
+
+        let invalid_nul = Config {
+            runtime: RuntimeSection {
+                default_workspace_dir: Some("/tmp/bad\0dir".into()),
+                ..RuntimeSection::default()
+            },
+            ..Config::default()
+        };
+        assert!(matches!(
+            invalid_nul.into_effective(),
+            Err(ResolveError::InvalidFieldValue {
+                field: "runtime.defaultWorkspaceDir",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn merge_overlay_preserves_and_overrides_workspace_settings() {
+        let base = Config {
+            runtime: RuntimeSection {
+                default_without_project: Some(false),
+                default_workspace_dir: Some("~/base-space".into()),
+                ..RuntimeSection::default()
+            },
+            ..Config::default()
+        };
+        let overlay = ConfigOverlay {
+            runtime: Some(RuntimeSection {
+                default_without_project: Some(true),
+                ..RuntimeSection::default()
+            }),
+            ..ConfigOverlay::default()
+        };
+        let merged = merge_overlay(base, overlay);
+        assert_eq!(merged.runtime.default_without_project, Some(true));
+        assert_eq!(
+            merged.runtime.default_workspace_dir.as_deref(),
+            Some("~/base-space")
         );
     }
 }

@@ -83,6 +83,7 @@ mod tests {
                 tool_max_parallel_calls: 4,
                 approval_mode,
             },
+            workspace: Default::default(),
             permissions: Default::default(),
             extensions: ExtensionSettings::default(),
         }

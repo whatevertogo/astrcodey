@@ -8,7 +8,11 @@ import type {
 import type { ProfileView, ProviderSpecView } from '../../services/types'
 import type { IconName } from '../ui'
 
-export type SettingsSection = 'providers' | 'permissions' | 'appearance'
+export type SettingsSection =
+  | 'providers'
+  | 'workspace'
+  | 'permissions'
+  | 'appearance'
 
 export const SETTINGS_NAV_ITEMS: {
   id: SettingsSection
@@ -21,6 +25,12 @@ export const SETTINGS_NAV_ITEMS: {
     label: '模型与提供商',
     hint: '管理提供商来源、模型列表与全局默认模型',
     icon: 'plug',
+  },
+  {
+    id: 'workspace',
+    label: '工作区',
+    hint: '无项目对话默认行为与默认工作目录',
+    icon: 'folder',
   },
   { id: 'permissions', label: '权限', hint: '工具批准策略', icon: 'shield' },
   { id: 'appearance', label: '外观', hint: '主题显示偏好', icon: 'monitor' },
@@ -204,6 +214,7 @@ export function deriveModelThinkingForm(
 
 export type PendingOperation =
   | { kind: 'save-permissions' }
+  | { kind: 'save-workspace' }
   | { kind: 'reload' }
   | { kind: 'save-profile'; profileName: string }
   | { kind: 'fetch-models'; profileName: string }

@@ -10,14 +10,13 @@ use astrcode_protocol::http::{
 use astrcode_runtime::StreamingSnapshot;
 use astrcode_session_projection::{PendingToolApprovalView, SessionReadModel};
 
-use super::{
-    blocks::streaming_assistant_block, live::control_from_state, session_title_from_working_dir,
-};
+use super::{blocks::streaming_assistant_block, fallback_session_title, live::control_from_state};
 use crate::protocol_mapping::agent_session_link_to_dto;
 
 pub(in crate::http) fn conversation_state_to_dto(
     session: &SessionReadModel,
     streaming: Option<&StreamingSnapshot>,
+    default_workspace_dir: Option<&str>,
 ) -> ConversationStateResponseDto {
     let transient_blocks = if session.execution.unsettled_turn_id.is_some() {
         streaming
@@ -38,7 +37,9 @@ pub(in crate::http) fn conversation_state_to_dto(
         session_title: session
             .first_user_message()
             .map(str::to_owned)
-            .unwrap_or_else(|| session_title_from_working_dir(&session.identity.working_dir)),
+            .unwrap_or_else(|| {
+                fallback_session_title(&session.identity.working_dir, default_workspace_dir)
+            }),
         cursor: ConversationCursorDto {
             value: session.cursor(),
         },
@@ -184,7 +185,7 @@ mod tests {
             reasoning_content: None,
         };
 
-        let dto = conversation_state_to_dto(&session, Some(&streaming));
+        let dto = conversation_state_to_dto(&session, Some(&streaming), None);
 
         assert!(dto.transient_blocks.is_empty());
     }
@@ -236,7 +237,7 @@ mod tests {
         session.execution.phase = astrcode_core::event::Phase::Thinking;
         session.execution.unsettled_turn_id = Some("turn-running".into());
 
-        let state = conversation_state_to_dto(&session, None);
+        let state = conversation_state_to_dto(&session, None, None);
         assert_eq!(state.cursor.value, "9");
         assert_eq!(
             state.control.active_turn_id.as_deref(),
@@ -245,7 +246,7 @@ mod tests {
 
         session.execution.phase = astrcode_core::event::Phase::Idle;
         session.execution.unsettled_turn_id = None;
-        let idle_state = conversation_state_to_dto(&session, None);
+        let idle_state = conversation_state_to_dto(&session, None, None);
         assert!(idle_state.control.active_turn_id.is_none());
     }
 }

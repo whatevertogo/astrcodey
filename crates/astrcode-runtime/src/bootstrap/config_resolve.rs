@@ -57,12 +57,14 @@ async fn resolve_from_last_known_good_or_default(
 fn fallback_default_effective() -> EffectiveConfig {
     use astrcode_core::config::{
         AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings,
+        WorkspaceSettings,
     };
 
     EffectiveConfig {
         llm: LlmSettings::unconfigured(),
         context: ContextSettings::default(),
         agent: AgentSettings::default(),
+        workspace: WorkspaceSettings::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     }

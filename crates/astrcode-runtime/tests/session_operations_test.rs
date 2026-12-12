@@ -511,6 +511,7 @@ fn mock_effective_config() -> EffectiveConfig {
         llm: mock_llm_settings("mock"),
         context: Default::default(),
         agent: Default::default(),
+        workspace: Default::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     }

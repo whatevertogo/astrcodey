@@ -6,6 +6,7 @@ import { useAppStore } from '../../store/conversation'
 import { useNavigationStore } from '../../store/navigation'
 import { useWorkspaceStore } from '../../store/workspace'
 import { cn, formatRelativeTime, projectNameFromDir } from '../../lib/utils'
+import { isSameWorkspaceDir } from '../../lib/workspacePaths'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, type IconName } from '../ui/Icon'
 import {
@@ -56,6 +57,7 @@ export default function CommandPalette({
   const isOpen = useNavigationStore((s) => s.commandPaletteOpen)
   const close = useNavigationStore((s) => s.closeCommandPalette)
   const sessions = useAppStore((s) => s.sessions)
+  const workspaceConfig = useAppStore((s) => s.workspaceConfig)
   const extensions = useAppStore((s) => s.extensions)
   const slashCommands = useAppStore((s) => s.slashCommands)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -135,7 +137,9 @@ export default function CommandPalette({
         id: 'action:new-conversation',
         group: 'action',
         title: '新建对话',
-        subtitle: '在当前项目创建新会话',
+        subtitle: workspaceConfig?.defaultWithoutProject
+          ? '创建无项目对话'
+          : '在当前项目创建新会话',
         icon: 'plus',
         action: { kind: 'new-conversation' },
       },
@@ -205,12 +209,20 @@ export default function CommandPalette({
           })
         : sessions.slice(0, 12))
 
+    const defaultWorkspaceDir =
+      workspaceConfig?.effectiveDefaultWorkspaceDir ?? null
     for (const session of sessionPool.slice(0, 15)) {
+      const isProjectless = isSameWorkspaceDir(
+        session.workingDir,
+        defaultWorkspaceDir
+      )
       list.push({
         id: `session:${session.sessionId}`,
         group: 'session',
         title: session.firstUserMessage || session.title || '新对话',
-        subtitle: projectNameFromDir(session.workingDir),
+        subtitle: isProjectless
+          ? 'Conversations'
+          : projectNameFromDir(session.workingDir),
         meta: formatRelativeTime(session.updatedAt),
         icon: 'chat',
         action: { kind: 'session', sessionId: session.sessionId },
@@ -260,6 +272,7 @@ export default function CommandPalette({
     remoteSessions,
     sessions,
     slashCommands,
+    workspaceConfig,
     workspaceFiles,
   ])
 

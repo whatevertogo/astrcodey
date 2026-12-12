@@ -86,7 +86,9 @@ pub enum DaemonLeaseEventDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionRequest {
-    pub working_dir: String,
+    /// 可选工作目录；省略或为空时自动使用当前生效的无项目默认工作区。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_selection: Option<ToolSelectionDto>,
 }
@@ -692,6 +694,21 @@ pub struct DeleteProjectResponseDto {
 
 // ── Config / Models DTOs ──
 
+/// 工作区默认配置视图（无项目对话与默认工作目录）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceConfigDto {
+    /// 新建对话是否默认无需选择项目目录。
+    pub default_without_project: bool,
+    /// 用户显式配置的默认工作目录；未配置时为 `null`。
+    pub configured_default_workspace_dir: Option<String>,
+    /// 当前生效的无项目默认工作目录（已规范化）。
+    pub effective_default_workspace_dir: String,
+    /// 内置托管默认工作目录（`~/.astrcode/workspace`）。
+    pub managed_default_workspace_dir: String,
+}
+
 /// GET /api/config 响应。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,6 +718,7 @@ pub struct ConfigViewResponseDto {
     pub active_profile: String,
     pub active_model: String,
     pub approval_mode: ApprovalModeDto,
+    pub workspace: WorkspaceConfigDto,
     pub profiles: Vec<ProfileDto>,
     pub warning: Option<String>,
 }
@@ -1219,6 +1237,26 @@ pub struct UpdateActiveSelectionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateActiveSelectionResponseDto {
     pub success: bool,
+    pub warning: Option<String>,
+}
+
+/// POST /api/config/workspace 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWorkspaceConfigRequest {
+    pub default_without_project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_dir: Option<String>,
+}
+
+/// POST /api/config/workspace 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWorkspaceConfigResponseDto {
+    pub success: bool,
+    pub workspace: WorkspaceConfigDto,
     pub warning: Option<String>,
 }
 

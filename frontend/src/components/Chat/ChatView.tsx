@@ -6,6 +6,7 @@ import TopBar from './TopBar'
 import { ChangedFilesBar } from './ChangedFilesBar'
 import { useKeybindings } from '../../hooks/useKeybindings'
 import { cn, projectNameFromDir } from '../../lib/utils'
+import { isSameWorkspaceDir } from '../../lib/workspacePaths'
 import { getHostBridge } from '../../lib/hostBridge'
 import { Button, Icon } from '../ui'
 import NewProjectModal from '../Sidebar/NewProjectModal'
@@ -23,6 +24,7 @@ export default function ChatView({
   const hasBlocks = useAppStore((s) => s.blocks.length > 0)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const workingDir = useAppStore((s) => s.workingDir)
+  const workspaceConfig = useAppStore((s) => s.workspaceConfig)
   const recentSessionId = useAppStore((s) => s.sessions[0]?.sessionId ?? null)
   const createSession = useAppStore((s) => s.createSession)
   const switchSession = useAppStore((s) => s.switchSession)
@@ -31,15 +33,35 @@ export default function ChatView({
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
   const [showNewProject, setShowNewProject] = useState(false)
+  const [startingProjectless, setStartingProjectless] = useState(false)
   const bridge = getHostBridge()
 
   useKeybindings()
   const showHeroComposer =
     activeSessionId !== null && !hasBlocks && phase === 'idle'
+  const defaultWithoutProject = workspaceConfig?.defaultWithoutProject ?? false
+  const isProjectlessSession = isSameWorkspaceDir(
+    workingDir,
+    workspaceConfig?.effectiveDefaultWorkspaceDir
+  )
 
   const handleCreateProject = async (dir: string) => {
-    await createSession(dir)
+    const ok = await createSession(dir)
+    if (!ok) return
     setShowNewProject(false)
+  }
+
+  const handleStartWithoutProject = async () => {
+    if (startingProjectless) return
+    setStartingProjectless(true)
+    try {
+      const ok = await createSession()
+      if (ok) {
+        setShowNewProject(false)
+      }
+    } finally {
+      setStartingProjectless(false)
+    }
   }
 
   return (
@@ -52,23 +74,63 @@ export default function ChatView({
               <Icon name="spark" size={24} />
             </span>
             <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-text-primary">
-              开始新的开发对话
+              开始新的对话
             </h1>
             <p className="mt-2 text-[14px] leading-relaxed text-text-secondary">
-              选择一个本地项目目录创建会话，或从左侧边栏切换已有对话。
+              选择一个本地项目目录创建会话，或直接开始无项目对话。
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-              <Button
-                variant="primary"
-                className="gap-1.5"
-                onClick={() => setShowNewProject(true)}
-              >
-                <Icon name="folder" size={15} />
-                <span>选择项目并开始</span>
-              </Button>
+              {defaultWithoutProject ? (
+                <>
+                  <Button
+                    variant="primary"
+                    className="gap-1.5"
+                    disabled={startingProjectless}
+                    onClick={() => void handleStartWithoutProject()}
+                  >
+                    <Icon name="chat" size={15} />
+                    <span>
+                      {startingProjectless ? '创建中...' : '直接开始对话'}
+                    </span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    className="gap-1.5"
+                    disabled={startingProjectless}
+                    onClick={() => setShowNewProject(true)}
+                  >
+                    <Icon name="folder" size={15} />
+                    <span>选择项目并开始</span>
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    variant="primary"
+                    className="gap-1.5"
+                    disabled={startingProjectless}
+                    onClick={() => setShowNewProject(true)}
+                  >
+                    <Icon name="folder" size={15} />
+                    <span>选择项目并开始</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    className="gap-1.5"
+                    disabled={startingProjectless}
+                    onClick={() => void handleStartWithoutProject()}
+                  >
+                    <Icon name="chat" size={15} />
+                    <span>
+                      {startingProjectless ? '创建中...' : '无需项目，直接开始'}
+                    </span>
+                  </Button>
+                </>
+              )}
               {recentSessionId && (
                 <Button
                   variant="secondary"
+                  disabled={startingProjectless}
                   onClick={() => void switchSession(recentSessionId)}
                 >
                   继续最近会话
@@ -93,11 +155,19 @@ export default function ChatView({
                 className="mb-4 text-text-muted/65"
               />
               <h1 className="text-center text-[clamp(26px,2.4vw,34px)] font-normal leading-tight tracking-[-0.025em] text-text-primary">
-                要在{' '}
-                <span className="decoration-text-muted/60 underline decoration-dotted underline-offset-[6px]">
-                  {workingDir ? projectNameFromDir(workingDir) : 'astrcodey'}
-                </span>{' '}
-                内开发什么？
+                {isProjectlessSession ? (
+                  '今天想聊些什么？'
+                ) : (
+                  <>
+                    要在{' '}
+                    <span className="decoration-text-muted/60 underline decoration-dotted underline-offset-[6px]">
+                      {workingDir
+                        ? projectNameFromDir(workingDir)
+                        : 'astrcodey'}
+                    </span>{' '}
+                    内开发什么？
+                  </>
+                )}
               </h1>
             </div>
           ) : (
@@ -116,6 +186,7 @@ export default function ChatView({
       {showNewProject && (
         <NewProjectModal
           onConfirm={handleCreateProject}
+          onStartWithoutProject={handleStartWithoutProject}
           onCancel={() => setShowNewProject(false)}
           canBrowse={bridge.canSelectDirectory}
           onSelectDirectory={bridge.selectDirectory}

@@ -217,6 +217,11 @@ pub struct RuntimeSection {
     pub allow_api_key_shell_command: Option<bool>,
     /// 工具审批模式：`manual`（默认）或 `yolo`。
     pub approval_mode: Option<String>,
+    // ── Workspace ────────────────────────────────────────────────────
+    /// 新建对话时是否默认无需选择项目目录。
+    pub default_without_project: Option<bool>,
+    /// 无项目对话的自定义默认工作目录（留空时回退 `~/.astrcode/workspace`）。
+    pub default_workspace_dir: Option<String>,
     // ── Extensions ───────────────────────────────────────────────────
     /// 通用扩展启停覆盖。适用于内置扩展和磁盘扩展。
     ///

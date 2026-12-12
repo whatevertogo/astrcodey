@@ -4,4 +4,8 @@ import type { ToolSelectionDto } from "./ToolSelectionDto";
 /**
  * 新建会话请求。
  */
-export type CreateSessionRequest = { workingDir: string, toolSelection?: ToolSelectionDto | null, };
+export type CreateSessionRequest = {
+/**
+ * 可选工作目录；省略或为空时自动使用当前生效的无项目默认工作区。
+ */
+workingDir?: string | null, toolSelection?: ToolSelectionDto | null, };

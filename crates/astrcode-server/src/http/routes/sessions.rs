@@ -30,18 +30,21 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::super::{
-    HttpState, bad_request_response,
-    conversation_timeline::{
-        ConfirmedSessionHead, ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES,
-        MAX_PAGE_ITEMS, PageBudget, TimelineBlockJson, TimelineCursor,
+use super::{
+    super::{
+        HttpState, bad_request_response,
+        conversation_timeline::{
+            ConfirmedSessionHead, ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES,
+            MAX_PAGE_ITEMS, PageBudget, TimelineBlockJson, TimelineCursor,
+        },
+        handler_error_response, internal_error_response, not_found_response,
+        projection::{
+            fallback_session_title,
+            snapshot::{conversation_state_to_dto, decorate_latest_timeline_items},
+        },
+        session_read_error_response,
     },
-    handler_error_response, internal_error_response, not_found_response,
-    projection::{
-        session_title_from_working_dir,
-        snapshot::{conversation_state_to_dto, decorate_latest_timeline_items},
-    },
-    session_read_error_response,
+    filesystem::{ensure_workspace_directory, resolve_display_path},
 };
 use crate::protocol_mapping::{keybinding_to_dto, session_command_entry_to_dto};
 
@@ -136,11 +139,33 @@ pub(in crate::http) async fn create_session(
         Ok(selection) => selection,
         Err(message) => return bad_request_response("invalid_tool_selection", message),
     };
-    tracing::info!(working_dir = %request.working_dir, "POST /api/sessions — create_session");
+    let working_dir = match request
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        Some(explicit) => explicit.to_owned(),
+        None => {
+            let default_dir = state
+                .app
+                .runtime()
+                .config_manager()
+                .read_effective()
+                .workspace
+                .default_workspace_dir
+                .clone();
+            match ensure_workspace_directory(&default_dir).await {
+                Ok(dir) => dir,
+                Err(response) => return *response,
+            }
+        },
+    };
+    tracing::info!(working_dir = %working_dir, "POST /api/sessions — create_session");
     match state
         .app
         .session_commands()
-        .create_session(request.working_dir, tool_selection)
+        .create_session(working_dir, tool_selection)
         .await
     {
         Ok(session_id) => {
@@ -256,10 +281,23 @@ fn normalized_tool_names(names: Vec<String>) -> Result<Vec<String>, String> {
     astrcode_core::tool::validated_tool_names(names).map_err(|error| error.to_string())
 }
 
+async fn effective_default_workspace_dir(state: &HttpState) -> String {
+    let default_dir = state
+        .app
+        .runtime()
+        .config_manager()
+        .read_effective()
+        .workspace
+        .default_workspace_dir
+        .clone();
+    resolve_display_path(&default_dir).await
+}
+
 pub(in crate::http) async fn list_sessions(
     State(state): State<HttpState>,
     Query(params): Query<ListSessionsParams>,
 ) -> Response {
+    let default_workspace_dir = effective_default_workspace_dir(&state).await;
     let manager = state.app.runtime().session_manager();
     let result = match params.into_session_query() {
         Some(query) => manager.query_catalog(&query).await,
@@ -269,7 +307,11 @@ pub(in crate::http) async fn list_sessions(
         Ok(catalog) => Json(SessionListResponseDto {
             total_count: u32::try_from(catalog.total_count).unwrap_or(u32::MAX),
             has_more: catalog.has_more,
-            sessions: catalog.summaries.into_iter().map(summary_to_dto).collect(),
+            sessions: catalog
+                .summaries
+                .into_iter()
+                .map(|summary| summary_to_dto(summary, Some(default_workspace_dir.as_str())))
+                .collect(),
             unsupported_log_count: catalog.unsupported_log_count,
             corrupt_log_count: catalog.corrupt_log_count,
         })
@@ -291,8 +333,14 @@ pub(in crate::http) async fn conversation_state(
         .await
     {
         Ok(snapshot) => {
+            let default_workspace_dir = effective_default_workspace_dir(&state).await;
             let streaming = state.app.event_bus().streaming_snapshot(&session_id);
-            Json(conversation_state_to_dto(&snapshot, streaming.as_ref())).into_response()
+            Json(conversation_state_to_dto(
+                &snapshot,
+                streaming.as_ref(),
+                Some(default_workspace_dir.as_str()),
+            ))
+            .into_response()
         },
         Err(error) => session_read_error_response(error),
     }
@@ -790,11 +838,14 @@ pub(in crate::http) async fn delete_project(
     }
 }
 
-fn summary_to_dto(summary: SessionSummary) -> SessionListItemDto {
+fn summary_to_dto(
+    summary: SessionSummary,
+    default_workspace_dir: Option<&str>,
+) -> SessionListItemDto {
     let title = summary
         .first_user_message
         .clone()
-        .unwrap_or_else(|| session_title_from_working_dir(&summary.working_dir));
+        .unwrap_or_else(|| fallback_session_title(&summary.working_dir, default_workspace_dir));
     SessionListItemDto {
         session_id: summary.session_id.into_string(),
         working_dir: summary.working_dir,

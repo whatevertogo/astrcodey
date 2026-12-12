@@ -5,7 +5,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use astrcode_core::config::defaults::{strip_windows_verbatim_prefix, user_home_dir};
+use astrcode_core::{
+    config::defaults::{strip_windows_verbatim_prefix, user_home_dir},
+    hostpaths::expand_home_dir,
+};
 use astrcode_protocol::http::{
     CreateDirectoryRequest, CreateDirectoryResponseDto, DirectoryEntryDto, DirectoryRootDto,
     ListDirectoriesResponseDto,
@@ -35,7 +38,7 @@ pub(in crate::http) async fn list_directories(
         .as_deref()
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
-        .map(resolve_input_path)
+        .map(expand_home_dir)
     {
         Some(path) => path,
         None => default_browse_dir().await,
@@ -135,7 +138,7 @@ pub(in crate::http) async fn create_directory(
         Err(message) => return bad_request_response("invalid_directory_name", message),
     };
 
-    let parent_input = resolve_input_path(raw_parent);
+    let parent_input = expand_home_dir(raw_parent);
     let canonical_parent = match resolve_existing_directory(
         &parent_input,
         "invalid_parent_directory",
@@ -210,22 +213,78 @@ async fn default_browse_dir() -> PathBuf {
     user_home_dir()
 }
 
-fn resolve_input_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed == "~" {
-        return user_home_dir();
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
-        return user_home_dir().join(rest);
-    }
-    PathBuf::from(trimmed)
-}
-
 fn display_path(path: &Path) -> String {
     strip_windows_verbatim_prefix(&path.to_string_lossy())
+}
+
+pub(in crate::http) async fn resolve_display_path(path: &Path) -> String {
+    match tokio::fs::canonicalize(path).await {
+        Ok(canonical) => display_path(&canonical),
+        Err(_) => display_path(path),
+    }
+}
+
+pub(in crate::http) async fn ensure_workspace_directory(
+    path: &Path,
+) -> Result<String, Box<Response>> {
+    if let Ok(meta) = tokio::fs::metadata(path).await
+        && !meta.is_dir()
+    {
+        return Err(Box::new(bad_request_response(
+            "invalid_workspace_dir",
+            format!("workspace path `{}` is not a directory", display_path(path)),
+        )));
+    }
+    if let Err(error) = tokio::fs::create_dir_all(path).await {
+        return Err(Box::new(bad_request_response(
+            "invalid_workspace_dir",
+            format!(
+                "failed to prepare workspace directory `{}`: {error}",
+                display_path(path)
+            ),
+        )));
+    }
+    match tokio::fs::canonicalize(path).await {
+        Ok(canonical) => Ok(display_path(&canonical)),
+        Err(error) => Err(Box::new(bad_request_response(
+            "invalid_workspace_dir",
+            format!(
+                "failed to resolve workspace directory `{}`: {error}",
+                display_path(path)
+            ),
+        ))),
+    }
+}
+
+pub(in crate::http) fn is_same_workspace_dir(lhs: &str, rhs: &str) -> bool {
+    let left = normalize_workspace_compare_key(lhs);
+    let right = normalize_workspace_compare_key(rhs);
+    if cfg!(windows) || (is_windows_style_path(&left) && is_windows_style_path(&right)) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
+fn normalize_workspace_compare_key(raw: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(raw.trim());
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':'
+        {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized
+}
+
+fn is_windows_style_path(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || normalized.starts_with("//")
 }
 
 fn validate_directory_name(raw: &str) -> Result<&str, &'static str> {

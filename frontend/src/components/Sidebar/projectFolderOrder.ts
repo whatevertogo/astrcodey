@@ -1,4 +1,5 @@
 import type { SessionListItem } from '../../services/types'
+import { isSameWorkspaceDir } from '../../lib/workspacePaths'
 
 function earliestCreatedAt(sessions: SessionListItem[]): string {
   return sessions.reduce(
@@ -73,6 +74,61 @@ export function groupSessionsByWorkingDir(
     group.sort(compareSessionsByLastUsed)
   }
   return groups
+}
+
+/** 将会话划分为无项目通用对话与按目录分组的项目会话。 */
+export function partitionSessionsByWorkspace(
+  sessions: SessionListItem[],
+  defaultWorkspaceDir: string | null
+): {
+  projectlessSessions: SessionListItem[]
+  projectGroups: Map<string, SessionListItem[]>
+} {
+  const projectlessSessions: SessionListItem[] = []
+  const projectSessions: SessionListItem[] = []
+
+  for (const session of sessions) {
+    if (isSameWorkspaceDir(session.workingDir, defaultWorkspaceDir)) {
+      projectlessSessions.push(session)
+    } else {
+      projectSessions.push(session)
+    }
+  }
+
+  projectlessSessions.sort(compareSessionsByLastUsed)
+  return {
+    projectlessSessions,
+    projectGroups: groupSessionsByWorkingDir(projectSessions),
+  }
+}
+
+export type NewConversationTarget =
+  | { kind: 'projectless' }
+  | { kind: 'project'; workingDir: string }
+  | { kind: 'prompt-user' }
+
+export function resolveNewConversationTarget(params: {
+  defaultWithoutProject: boolean
+  defaultWorkspaceDir: string | null
+  sessions: readonly SessionListItem[]
+  workingDir: string | null
+  activeSessionId: string | null
+}): NewConversationTarget {
+  if (params.defaultWithoutProject) {
+    return { kind: 'projectless' }
+  }
+  const inheritedDir = resolveDefaultWorkingDir(
+    params.sessions,
+    params.workingDir,
+    params.activeSessionId
+  )
+  if (!inheritedDir) {
+    return { kind: 'prompt-user' }
+  }
+  if (isSameWorkspaceDir(inheritedDir, params.defaultWorkspaceDir)) {
+    return { kind: 'projectless' }
+  }
+  return { kind: 'project', workingDir: inheritedDir }
 }
 
 export function resolveDefaultWorkingDir(

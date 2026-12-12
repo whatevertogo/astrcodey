@@ -50,7 +50,7 @@ impl EvalClient {
             .http
             .post(format!("{}/api/sessions", self.base_url))
             .json(&CreateSessionRequest {
-                working_dir: working_dir.to_string(),
+                working_dir: Some(working_dir.to_string()),
                 tool_selection: None,
             })
             .send()

@@ -8,6 +8,7 @@ type ModalMode = 'local' | 'manual'
 
 interface NewProjectModalProps {
   onConfirm: (workingDir: string) => Promise<void>
+  onStartWithoutProject?: () => Promise<void>
   onCancel: () => void
   canBrowse: boolean
   onSelectDirectory: () => Promise<string | null>
@@ -15,6 +16,7 @@ interface NewProjectModalProps {
 
 export default function NewProjectModal({
   onConfirm,
+  onStartWithoutProject,
   onCancel,
   canBrowse,
   onSelectDirectory,
@@ -166,6 +168,23 @@ export default function NewProjectModal({
       }
     }
   }, [onConfirm, path, submitting])
+
+  const handleStartWithoutProject = useCallback(async () => {
+    if (!onStartWithoutProject || submitting) return
+    setSubmitting(true)
+    setError(null)
+    try {
+      await onStartWithoutProject()
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(errorMessage(err))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSubmitting(false)
+      }
+    }
+  }, [onStartWithoutProject, submitting])
 
   const filteredEntries = useMemo(() => {
     const entries = listing?.entries ?? []
@@ -574,17 +593,36 @@ export default function NewProjectModal({
           </p>
         )}
 
-        <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
-          <Button variant="secondary" onClick={onCancel} disabled={submitting}>
-            取消
-          </Button>
-          <Button
-            variant="primary"
-            onClick={() => void handleSubmit()}
-            disabled={!selectedTrimmed || submitting}
-          >
-            {submitting ? '创建中...' : '创建项目'}
-          </Button>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+          <div>
+            {onStartWithoutProject && (
+              <Button
+                variant="ghost"
+                className="gap-1.5 px-2.5 text-[12.5px] text-text-secondary hover:text-text-primary"
+                onClick={() => void handleStartWithoutProject()}
+                disabled={submitting}
+              >
+                <Icon name="chat" size={14} />
+                <span>无需项目，直接开始</span>
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              onClick={onCancel}
+              disabled={submitting}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => void handleSubmit()}
+              disabled={!selectedTrimmed || submitting}
+            >
+              {submitting ? '创建中...' : '创建项目'}
+            </Button>
+          </div>
         </div>
       </div>
     </Modal>

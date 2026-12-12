@@ -2,7 +2,7 @@
 //!
 //! 仅包含已实际接入实现的字段。新功能在接入时将其配置添加到此处。
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// 顶层已解析配置。
 #[derive(Debug, Clone)]
@@ -13,6 +13,8 @@ pub struct EffectiveConfig {
     pub context: ContextSettings,
     /// Agent 行为限制（嵌套深度、并行工具调用数等）。
     pub agent: AgentSettings,
+    /// 无项目工作区默认配置。
+    pub workspace: WorkspaceSettings,
     /// 用户权限规则（Tool Gate DSL）。
     pub permissions: crate::permission::PermissionsSection,
     /// 扩展加载设置。
@@ -170,6 +172,29 @@ impl Default for AgentSettings {
             max_depth: super::defaults::DEFAULT_AGENT_MAX_DEPTH,
             tool_max_parallel_calls: super::defaults::DEFAULT_AGENT_TOOL_MAX_PARALLEL_CALLS,
             approval_mode: crate::permission::ApprovalMode::default(),
+        }
+    }
+}
+
+// ─── Workspace Settings ──────────────────────────────────────────────────
+
+/// 已解析的无项目工作区配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSettings {
+    /// 新建对话是否默认直接创建无项目对话。
+    pub default_without_project: bool,
+    /// 用户显式配置的默认工作目录；`None` 表示使用内置托管目录。
+    pub configured_default_workspace_dir: Option<String>,
+    /// 当前生效的无项目默认工作目录路径。
+    pub default_workspace_dir: PathBuf,
+}
+
+impl Default for WorkspaceSettings {
+    fn default() -> Self {
+        Self {
+            default_without_project: super::defaults::DEFAULT_WITHOUT_PROJECT,
+            configured_default_workspace_dir: None,
+            default_workspace_dir: super::defaults::default_workspace_dir(),
         }
     }
 }

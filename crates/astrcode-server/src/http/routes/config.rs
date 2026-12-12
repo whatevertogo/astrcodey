@@ -3,10 +3,12 @@
 use astrcode_core::{
     config::{
         Config, ModelConfig, ModelOptionsConfig, Profile, ProviderAuthScheme, ProviderCapabilities,
-        ProviderSpec, ProviderWireFormat, builtin_provider_catalog,
-        default_supports_prompt_cache_key, profile_has_resolvable_api_key_with_runtime,
-        resolve_model_limits, resolve_thinking_capability,
+        ProviderSpec, ProviderWireFormat, WorkspaceSettings, builtin_provider_catalog,
+        default_supports_prompt_cache_key, defaults::default_workspace_dir,
+        profile_has_resolvable_api_key_with_runtime, resolve_model_limits,
+        resolve_thinking_capability,
     },
+    hostpaths::expand_home_dir,
     llm::thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping, validate_thinking},
     permission::ApprovalMode,
 };
@@ -16,8 +18,9 @@ use astrcode_protocol::http::{
     ProfileModelInputDto, ProviderCatalogResponseDto, ProviderEndpointPresetDto,
     ProviderSpecCapabilitiesDto, ProviderSpecDto, RemoteModelDto, RemoveProfileRequest,
     RemoveProfileResponseDto, UpdateActiveSelectionRequest, UpdateActiveSelectionResponseDto,
-    UpdateModelOptionsRequest, UpdateModelOptionsResponseDto, UpsertProfileRequest,
-    UpsertProfileResponseDto,
+    UpdateModelOptionsRequest, UpdateModelOptionsResponseDto, UpdateWorkspaceConfigRequest,
+    UpdateWorkspaceConfigResponseDto, UpsertProfileRequest, UpsertProfileResponseDto,
+    WorkspaceConfigDto,
 };
 use axum::{
     Json,
@@ -28,7 +31,9 @@ use axum::{
 
 use super::{
     super::{HttpState, bad_request_response, error_response, internal_error_response},
-    ConfigRequestError, prepared_config_error_response, update_config,
+    ConfigRequestError,
+    filesystem::{ensure_workspace_directory, resolve_display_path},
+    prepared_config_error_response, update_config,
 };
 use crate::bootstrap::{self, BootstrapOptions};
 
@@ -83,15 +88,29 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
                 .collect(),
         })
         .collect();
+    let workspace = build_workspace_config_dto(&effective.workspace).await;
     Json(ConfigViewResponseDto {
         config_path,
         active_profile: raw.active_profile.clone(),
         active_model: raw.active_model.clone(),
         approval_mode: effective.agent.approval_mode.into(),
+        workspace,
         profiles,
         warning: None,
     })
     .into_response()
+}
+
+async fn build_workspace_config_dto(workspace: &WorkspaceSettings) -> WorkspaceConfigDto {
+    let effective_default_workspace_dir =
+        resolve_display_path(&workspace.default_workspace_dir).await;
+    let managed_default_workspace_dir = resolve_display_path(&default_workspace_dir()).await;
+    WorkspaceConfigDto {
+        default_without_project: workspace.default_without_project,
+        configured_default_workspace_dir: workspace.configured_default_workspace_dir.clone(),
+        effective_default_workspace_dir,
+        managed_default_workspace_dir,
+    }
 }
 
 pub(in crate::http) async fn get_provider_catalog() -> Response {
@@ -209,6 +228,60 @@ pub(in crate::http) async fn update_active_selection(
 
     Json(UpdateActiveSelectionResponseDto {
         success: true,
+        warning: None,
+    })
+    .into_response()
+}
+
+pub(in crate::http) async fn update_workspace_config(
+    State(state): State<HttpState>,
+    Json(request): Json<UpdateWorkspaceConfigRequest>,
+) -> Response {
+    let normalized_dir = match request
+        .default_workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return bad_request_response(
+                    "invalid_workspace_dir",
+                    "defaultWorkspaceDir must not contain NUL bytes",
+                );
+            }
+            let expanded = expand_home_dir(raw);
+            if !expanded.is_absolute() {
+                return bad_request_response(
+                    "invalid_workspace_dir",
+                    format!(
+                        "defaultWorkspaceDir `{raw}` must be an absolute path or start with `~`"
+                    ),
+                );
+            }
+            match ensure_workspace_directory(&expanded).await {
+                Ok(canonical) => Some(canonical),
+                Err(response) => return *response,
+            }
+        },
+        None => None,
+    };
+
+    let update_result = update_config(&state, |candidate| {
+        candidate.runtime.default_without_project = Some(request.default_without_project);
+        candidate.runtime.default_workspace_dir = normalized_dir;
+        Ok(())
+    })
+    .await;
+    if let Err(error) = update_result {
+        return error.into_response();
+    }
+
+    let effective = state.app.runtime().config_manager().read_effective();
+    let workspace = build_workspace_config_dto(&effective.workspace).await;
+    Json(UpdateWorkspaceConfigResponseDto {
+        success: true,
+        workspace,
         warning: None,
     })
     .into_response()

@@ -71,6 +71,7 @@ pub(crate) fn test_effective_config(context: ContextSettings) -> EffectiveConfig
         llm,
         context,
         agent: AgentSettings::default(),
+        workspace: Default::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     }

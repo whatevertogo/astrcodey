@@ -13,13 +13,27 @@ pub(in crate::http) mod blocks;
 pub(in crate::http) mod live;
 pub(in crate::http) mod snapshot;
 
-pub(in crate::http) fn session_title_from_working_dir(working_dir: &str) -> String {
+const DEFAULT_PROJECTLESS_SESSION_TITLE: &str = "新对话";
+
+fn session_title_from_working_dir(working_dir: &str) -> String {
     std::path::Path::new(working_dir)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or(working_dir)
         .to_string()
+}
+
+pub(in crate::http) fn fallback_session_title(
+    working_dir: &str,
+    default_workspace_dir: Option<&str>,
+) -> String {
+    if default_workspace_dir.is_some_and(|default_dir| {
+        super::routes::filesystem::is_same_workspace_dir(working_dir, default_dir)
+    }) {
+        return DEFAULT_PROJECTLESS_SESSION_TITLE.to_owned();
+    }
+    session_title_from_working_dir(working_dir)
 }
 
 fn metadata_with_duration(

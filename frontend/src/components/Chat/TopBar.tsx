@@ -4,6 +4,7 @@ import { useAppStore } from '../../store/conversation'
 import { useNavigationStore } from '../../store/navigation'
 import type { SessionStreamStatus } from '../../store/sessionStreamController'
 import { cn, projectNameFromDir } from '../../lib/utils'
+import { isSameWorkspaceDir } from '../../lib/workspacePaths'
 import { PHASE_BG_CLASS } from '../../lib/styles'
 import { effectiveConversationPhase } from '../../store/phaseHelpers'
 import { Dropdown, Icon, IconButton } from '../ui'
@@ -55,6 +56,9 @@ export default function TopBar({
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const activeSessionTitle = useAppStore((s) => s.activeSessionTitle)
   const workingDir = useAppStore((s) => s.workingDir)
+  const defaultWorkspaceDir = useAppStore(
+    (s) => s.workspaceConfig?.effectiveDefaultWorkspaceDir ?? null
+  )
   const agentSessions = useAppStore((s) => s.agentSessions)
   const switchSession = useAppStore((s) => s.switchSession)
   const sessionStreamStatus = useAppStore((s) => s.sessionStreamStatus)
@@ -63,6 +67,11 @@ export default function TopBar({
   const toggleDock = useNavigationStore((s) => s.toggleDock)
 
   const [subsessionMenuOpen, setSubsessionMenuOpen] = useState(false)
+  const showProjectPrefix = Boolean(
+    activeSessionId &&
+    workingDir &&
+    !isSameWorkspaceDir(workingDir, defaultWorkspaceDir)
+  )
 
   return (
     <header
@@ -81,7 +90,7 @@ export default function TopBar({
               className="-ml-1 h-7 w-7 shrink-0"
             />
           )}
-          {activeSessionId && workingDir ? (
+          {showProjectPrefix && workingDir ? (
             <span
               className="hidden max-w-[160px] shrink-0 truncate text-[13px] text-text-muted sm:inline"
               title={workingDir}
@@ -89,7 +98,7 @@ export default function TopBar({
               {projectNameFromDir(workingDir)}
             </span>
           ) : null}
-          {activeSessionId && workingDir ? (
+          {showProjectPrefix ? (
             <span className="hidden shrink-0 text-[12px] text-text-muted/60 sm:inline">
               /
             </span>

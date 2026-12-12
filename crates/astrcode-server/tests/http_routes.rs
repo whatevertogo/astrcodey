@@ -973,6 +973,112 @@ async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream
 }
 
 #[tokio::test]
+async fn workspace_config_and_projectless_session_creation_work_end_to_end() {
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+
+    let initial: Value = get_json(&app, "/api/config").await;
+    assert_eq!(initial["workspace"]["defaultWithoutProject"], false);
+    assert!(initial["workspace"]["configuredDefaultWorkspaceDir"].is_null());
+    assert!(
+        initial["workspace"]["effectiveDefaultWorkspaceDir"]
+            .as_str()
+            .is_some_and(|dir| !dir.is_empty())
+    );
+
+    // 相对路径与普通文件路径必须被拒绝。
+    let invalid_relative = post_json_value(
+        &app,
+        "/api/config/workspace",
+        json!({
+            "defaultWithoutProject": true,
+            "defaultWorkspaceDir": "relative/workspace"
+        }),
+    )
+    .await;
+    assert_eq!(invalid_relative.status(), StatusCode::BAD_REQUEST);
+
+    let temp_root = tempfile::tempdir().unwrap();
+    let regular_file = temp_root.path().join("not-a-dir.txt");
+    fs::write(&regular_file, "hello").unwrap();
+    let invalid_file = post_json_value(
+        &app,
+        "/api/config/workspace",
+        json!({
+            "defaultWithoutProject": true,
+            "defaultWorkspaceDir": regular_file.to_string_lossy().to_string()
+        }),
+    )
+    .await;
+    assert_eq!(invalid_file.status(), StatusCode::BAD_REQUEST);
+
+    // 设置自定义无项目默认目录（尚不存在时自动创建），并开启默认无项目。
+    let custom_dir = temp_root.path().join("projectless-space");
+    let updated: Value = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/config/workspace",
+            json!({
+                "defaultWithoutProject": true,
+                "defaultWorkspaceDir": custom_dir.to_string_lossy().to_string()
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(updated["success"], true);
+    assert_eq!(updated["workspace"]["defaultWithoutProject"], true);
+    assert!(custom_dir.is_dir());
+
+    let effective_dir = updated["workspace"]["effectiveDefaultWorkspaceDir"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 省略 workingDir 时自动落到当前生效的无项目默认目录，空会话标题为「新对话」。
+    let created: Value =
+        assert_ok_json(post_json_value(&app, "/api/sessions", json!({})).await).await;
+    let session_id = created["sessionId"].as_str().unwrap();
+
+    let listed: Value = get_json(&app, "/api/sessions").await;
+    let item = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["sessionId"] == session_id)
+        .expect("projectless session should appear in session list");
+    assert_eq!(item["workingDir"], effective_dir);
+    assert_eq!(item["title"], "新对话");
+
+    let state: Value = get_json(
+        &app,
+        &format!("/api/sessions/{session_id}/conversation/state"),
+    )
+    .await;
+    assert_eq!(state["sessionTitle"], "新对话");
+
+    // 清空 defaultWorkspaceDir 恢复托管默认目录。
+    let reset: Value = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/config/workspace",
+            json!({
+                "defaultWithoutProject": false,
+                "defaultWorkspaceDir": null
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(reset["workspace"]["defaultWithoutProject"], false);
+    assert!(reset["workspace"]["configuredDefaultWorkspaceDir"].is_null());
+    assert_eq!(
+        reset["workspace"]["effectiveDefaultWorkspaceDir"],
+        reset["workspace"]["managedDefaultWorkspaceDir"]
+    );
+}
+
+#[tokio::test]
 async fn web_search_config_route_persists_deepseek_and_preserves_fetch_settings() {
     let rt = runtime(Arc::new(immediate_llm())).await;
     let config_path = rt.config_manager().config_store().path().to_path_buf();
@@ -3026,6 +3132,7 @@ async fn runtime_with_event_store(
             post_compact_max_tokens_per_file: 5_000,
         },
         agent: astrcode_core::config::AgentSettings::default(),
+        workspace: Default::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     };

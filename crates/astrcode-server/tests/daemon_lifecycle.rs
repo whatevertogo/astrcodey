@@ -79,6 +79,7 @@ async fn test_server_app() -> Arc<RuntimeApp> {
             post_compact_max_tokens_per_file: 5_000,
         },
         agent: astrcode_core::config::AgentSettings::default(),
+        workspace: Default::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     };

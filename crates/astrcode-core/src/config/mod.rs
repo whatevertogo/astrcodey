@@ -47,6 +47,7 @@ pub mod resolve;
 
 pub use effective::{
     AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings,
+    WorkspaceSettings,
 };
 pub use provider_catalog::{
     ProviderEndpointPreset, ProviderSpec, ProviderSpecCapabilities, builtin_provider_catalog,

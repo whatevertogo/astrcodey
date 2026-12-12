@@ -188,6 +188,7 @@ fn build_scheduler_with_runtime(
         },
         context: Default::default(),
         agent: Default::default(),
+        workspace: Default::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     };

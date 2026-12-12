@@ -142,6 +142,21 @@ pub fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Expand a leading `~`, `~/`, or `~\` prefix against [`user_home_dir`].
+pub fn expand_home_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return user_home_dir();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return user_home_dir().join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
 /// Atomically write `content` to `path`.
 ///
 /// The bytes go to a unique sibling temporary file first, which is flushed and

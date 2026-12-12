@@ -18,6 +18,8 @@ import type {
   UpdateActiveSelectionResponseDto,
   UpdateModelOptionsRequest,
   UpdateModelOptionsResponseDto,
+  UpdateWorkspaceConfigRequest,
+  UpdateWorkspaceConfigResponseDto,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
   WorkspaceChangesResponseDto,
@@ -170,9 +172,13 @@ function postJson<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export async function createSession(
-  workingDir: string
+  workingDir?: string | null
 ): Promise<CreateSessionResponse> {
-  return postJson<CreateSessionResponse>('/api/sessions', { workingDir })
+  const trimmed = workingDir?.trim()
+  return postJson<CreateSessionResponse>(
+    '/api/sessions',
+    trimmed ? { workingDir: trimmed } : {}
+  )
 }
 
 export async function listSessions(
@@ -386,6 +392,12 @@ export async function updateActiveSelection(
     approvalMode,
   }
   return postJson('/api/config/active-selection', body)
+}
+
+export async function updateWorkspaceConfig(
+  requestBody: UpdateWorkspaceConfigRequest
+): Promise<UpdateWorkspaceConfigResponseDto> {
+  return postJson('/api/config/workspace', requestBody)
 }
 
 export async function updateModelOptions(
