@@ -26,7 +26,8 @@ use super::{dir_scan::is_subagent_dir, log_stamp::LogStamp};
 use crate::{
     SessionQuery,
     sqlite_wal::{
-        WalInitOptions, is_recoverable_sqlite_error, open_or_recreate_wal, remove_db_files,
+        WalInitOptions, incremental_vacuum, is_recoverable_sqlite_error, open_or_recreate_wal,
+        remove_db_files,
     },
 };
 
@@ -34,6 +35,7 @@ const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
 const SCHEMA_VERSION: i32 = 2;
 const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
+const INCREMENTAL_VACUUM_PAGES: usize = 64;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -502,8 +504,11 @@ impl SessionIndex {
                 }
                 matched
             };
-            delete_session_ids(&tx, to_delete.iter().map(String::as_str))?;
+            let deleted = delete_session_ids(&tx, to_delete.iter().map(String::as_str))?;
             tx.commit()?;
+            if deleted > 0 {
+                incremental_vacuum(conn, INCREMENTAL_VACUUM_PAGES, "session_index");
+            }
             Ok(())
         });
     }
@@ -515,8 +520,11 @@ impl SessionIndex {
         }
         let _ = self.with_conn("remove sessions", |conn| {
             let tx = conn.transaction()?;
-            delete_session_ids(&tx, session_ids.iter().map(SessionId::as_str))?;
+            let deleted = delete_session_ids(&tx, session_ids.iter().map(SessionId::as_str))?;
             tx.commit()?;
+            if deleted > 0 {
+                incremental_vacuum(conn, INCREMENTAL_VACUUM_PAGES, "session_index");
+            }
             Ok(())
         });
     }
@@ -593,8 +601,12 @@ impl SessionIndex {
                 .collect();
             if !stale_ids.is_empty() {
                 let tx = conn.transaction()?;
-                delete_session_ids(&tx, stale_ids.into_iter().map(SessionId::as_str))?;
+                let deleted =
+                    delete_session_ids(&tx, stale_ids.into_iter().map(SessionId::as_str))?;
                 tx.commit()?;
+                if deleted > 0 {
+                    incremental_vacuum(conn, INCREMENTAL_VACUUM_PAGES, "session_index");
+                }
             }
             let missing: Vec<SessionId> = cold_ids
                 .iter()
@@ -731,12 +743,13 @@ impl SessionIndex {
 fn delete_session_ids<'a>(
     tx: &rusqlite::Transaction<'_>,
     ids: impl IntoIterator<Item = &'a str>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare_cached("DELETE FROM sessions WHERE session_id = ?1")?;
+    let mut deleted = 0usize;
     for id in ids {
-        stmt.execute(params![id])?;
+        deleted = deleted.saturating_add(stmt.execute(params![id])?);
     }
-    Ok(())
+    Ok(deleted)
 }
 
 fn run_cold_query(

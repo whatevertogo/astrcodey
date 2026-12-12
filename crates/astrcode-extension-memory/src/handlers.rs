@@ -37,14 +37,10 @@ use crate::{
 
 pub(crate) const MEMORY_SAVE_TOOL: &str = "memory_save";
 pub(crate) const MEMORY_DELETE_TOOL: &str = "memory_delete";
-pub(crate) const MEMORY_LIST_TOOL: &str = "memory_list";
 pub(crate) const MEMORY_SEARCH_TOOL: &str = "memory_search";
 pub(crate) const MEMORY_TRACE_RAW_TOOL: &str = "memory_trace_raw";
 pub(crate) const MEMORY_SOUL_TOOL: &str = "memory_soul_update";
 pub(crate) const MEMORY_MEMO_TOOL: &str = "memory_memo";
-
-pub(crate) const MEMORY_CREATED_EVENT_TYPE: &str = "memory.created";
-pub(crate) const MEMORY_DELETED_EVENT_TYPE: &str = "memory.deleted";
 
 const MAX_SEARCH_LIMIT: usize = 32;
 const DEFAULT_SEARCH_LIMIT: usize = 16;
@@ -59,7 +55,7 @@ pub(crate) fn memory_save_definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "content": { "type": "string", "description": "Durable fact, preference, experience, or lesson to store" },
-                "category": { "type": "string", "enum": ["user_pref", "project_ctx", "decision", "general", "health", "constraint", "identity", "preference", "relationship"], "description": "Domain/category. Default: general" },
+                "category": { "type": "string", "enum": ["project_ctx", "decision", "general", "health", "constraint", "identity", "preference", "relationship"], "description": "Domain/category. Default: general" },
                 "kind": { "type": "string", "enum": ["semantic", "episodic", "reflective"], "description": "Memory morphology. Default: semantic" },
                 "memory_key": { "type": "string", "description": "Optional canonical dot slot (e.g. health.allergy, preference.coffee, coding.test_runner) for conflict-free overwrite" },
                 "importance": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Importance 1-10 (default 7)" },
@@ -89,9 +85,9 @@ pub(crate) fn memory_delete_definition() -> ToolDefinition {
     }
 }
 
-pub(crate) fn memory_search_definition(name: &str) -> ToolDefinition {
+pub(crate) fn memory_search_definition() -> ToolDefinition {
     ToolDefinition {
-        name: name.to_owned(),
+        name: MEMORY_SEARCH_TOOL.to_owned(),
         description: prompts::SEARCH_TOOL_DESC.to_owned(),
         parameters: json!({
             "type": "object",
@@ -193,7 +189,6 @@ impl ToolHandler for MemorySaveHandler {
     async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
         Ok(ToolPlan::new([
             ResourceAccess::host(HostResource::Session),
-            ResourceAccess::host(HostResource::Event),
             ResourceAccess::host(HostResource::Model),
         ]))
     }
@@ -205,7 +200,12 @@ impl ToolHandler for MemorySaveHandler {
         let args: SaveArgs = ctx.arguments()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let session_id = ctx.session_id().to_string();
-        let domain = MemoryDomain::parse_or_legacy(&args.category);
+        let domain = MemoryDomain::parse_stored(&args.category).ok_or_else(|| {
+            ExtensionError::invalid_input(
+                format!("unknown memory category '{}'", args.category),
+                None,
+            )
+        })?;
         let kind = args
             .kind
             .as_deref()
@@ -221,8 +221,6 @@ impl ToolHandler for MemorySaveHandler {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
 
-        let content_for_emit = args.content.clone();
-        let category_for_emit = args.category.clone();
         let sid_blocking = session_id.clone();
         let wd_blocking = working_dir.clone();
 
@@ -291,16 +289,6 @@ impl ToolHandler for MemorySaveHandler {
 
         if let Some(outcome) = outcome {
             self.workers.request_vector_backfill();
-            let payload = json!({
-                "id": outcome.id,
-                "namespace": target_ns,
-                "category": category_for_emit,
-                "action": outcome.action,
-                "content": content_for_emit,
-            });
-            if let Err(error) = ctx.events().emit(MEMORY_CREATED_EVENT_TYPE, &payload).await {
-                tracing::warn!(%error, "memory creation event was not published");
-            }
             if self.config.read().auto_extract_after_save {
                 self.workers
                     .request_session_consolidation(session_id, working_dir, None);
@@ -333,10 +321,7 @@ struct DeleteArgs {
 #[async_trait::async_trait]
 impl ToolHandler for MemoryDeleteHandler {
     async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        Ok(ToolPlan::new([
-            ResourceAccess::host(HostResource::Session),
-            ResourceAccess::host(HostResource::Event),
-        ]))
+        Ok(ToolPlan::new([ResourceAccess::host(HostResource::Session)]))
     }
 
     async fn execute(
@@ -355,10 +340,6 @@ impl ToolHandler for MemoryDeleteHandler {
             );
         }
 
-        let pat_for_emit = pat_opt
-            .clone()
-            .or_else(|| id_opt.clone())
-            .unwrap_or_default();
         let (batches, removed_lines) = self
             .engine
             .run_blocking(move |eng| {
@@ -387,14 +368,6 @@ impl ToolHandler for MemoryDeleteHandler {
             .await?;
 
         if !removed_lines.is_empty() {
-            let payload = json!({
-                "match": pat_for_emit,
-                "deletedCount": removed_lines.len(),
-                "batches": batches,
-            });
-            if let Err(error) = ctx.events().emit(MEMORY_DELETED_EVENT_TYPE, &payload).await {
-                tracing::warn!(%error, "memory deletion event was not published");
-            }
             Ok(ToolResult::success(format!(
                 "Soft-deleted {} entries (undo batches: {}):\n{}",
                 removed_lines.len(),
@@ -849,14 +822,8 @@ impl ProviderContributionHandler for MemoryRealtimeRecallProvider {
             })
             .await?;
 
-        let max_items = cfg
-            .auto_recall_max_items
-            .min(cfg.max_injected_project_memories)
-            .max(1);
-        let max_chars = cfg
-            .auto_recall_max_chars
-            .min(cfg.max_injected_memory_chars)
-            .max(80);
+        let max_items = cfg.auto_recall_max_items.max(1);
+        let max_chars = cfg.auto_recall_max_chars.max(80);
 
         let output = self
             .engine
@@ -1039,6 +1006,21 @@ impl LifecycleHandler for MemorySessionStartHandler {
         if self.config.read().auto_extract {
             self.workers.request_workspace_sweep(working_dir);
         }
+        Ok(HookResult::Allow)
+    }
+}
+
+pub(crate) struct MemorySessionDeletedHandler {
+    pub engine: Arc<MemoryEngine>,
+}
+
+#[async_trait::async_trait]
+impl LifecycleHandler for MemorySessionDeletedHandler {
+    async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
+        let session_id = ctx.session_id().to_string();
+        self.engine
+            .run_blocking(move |eng| eng.on_session_deleted(&session_id))
+            .await?;
         Ok(HookResult::Allow)
     }
 }
@@ -1374,6 +1356,8 @@ mod tests {
                 Some(ExchangeSummary {
                     user_message: "这段别记住：临时令牌 SECRET-777".into(),
                     assistant_message: "已执行，不会记住该令牌。".into(),
+                    user_message_id: None,
+                    assistant_message_id: None,
                 }),
                 0,
             );

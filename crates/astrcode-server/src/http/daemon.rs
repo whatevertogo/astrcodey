@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::error_response;
-use crate::bootstrap::ServerApp;
+use crate::bootstrap::RuntimeApp;
 
 pub const DEFAULT_DAEMON_STARTUP_GRACE: Duration = Duration::from_secs(15);
 pub const DEFAULT_DAEMON_IDLE_GRACE: Duration = Duration::from_secs(5);
@@ -273,7 +273,7 @@ impl Drop for DaemonLeaseGuard {
 /// the grace window expires with zero active clients.
 pub(super) async fn run_idle_watcher(
     daemon: Arc<DaemonCoordinator>,
-    server_app: Arc<ServerApp>,
+    server_app: Arc<RuntimeApp>,
     paths: Option<DaemonPaths>,
     startup_grace: Duration,
     idle_grace: Duration,

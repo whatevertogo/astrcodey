@@ -256,7 +256,7 @@ let response = ctx.host().extension_http()?.dispatch_public(
 
 `workspace_write`、`process_spawn` 与 `network_client` 都是敏感授权；只在插件确实需要时声明。前者拒绝越界、symlink 和密钥类路径；进程能力只提供 Host-supervised stdin/stdout/stderr pipes，Unix 由 process group、Windows 由 Job Object 管理进程树，不提供 PTY 或 resize，也不是操作系统 sandbox；后者允许访问宿主网络可达的 HTTP(S) 地址。这些能力有并发和 I/O 大小限制，并响应所属调用或会话的生命周期清理。`process.spawn` 和网络请求保留默认总超时；`process.start` 省略 `timeout_ms` 时无总时限，需要固定运行上限的扩展应显式传入。
 
-S5R 同时支持 `public_http` 和按扩展 id 隔离的 `authenticated_http`（兼容保留名称，当前 HTTP 运输不校验 bearer token）；两者都不能注册在 `/api` 下。s5r 工具默认串行；显式声明 `ExecutionMode::Parallel` 时，宿主会在同一 worker 内启用最多 8 个并行调用，并按 request id 隔离 session/working directory 上下文。S5R 3.0 初始化会协商 `nested_invoke_v1`、`model_stream_v1`、`custom_event_v1`、`extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`；宿主只把归因所需的 `nested_invoke_v1` 设为 required。流式调用在实际使用时检查 `model_stream_v1`；声明 custom event/subscription、插件服务、配置视图/更新或 `provider_request_error` 的 manifest 必须协商对应 feature，否则宿主在发布注册前拒绝加载。只有双方 feature 约束满足后 peer 才进入 Initialized；宿主完成全局注册校验并发送 Activate 后才进入 Ready，之后 `ExtensionStartContext::tasks()` 上登记的后台任务才被唤醒并可使用 `ctx.host()`。嵌套调用通过 `parent_invoke_id` 关联父请求，并继承父请求的取消与授权上下文。`public_http_dispatch` 仍拒绝同步调用自己的公开路由，因为路由和非并行 handler 需要取得顺序执行通道，重入会形成等待环。
+S5R 同时支持 `public_http` 和按扩展 id 隔离的 `authenticated_http`（兼容保留名称，当前 HTTP 运输不校验 bearer token）；两者都不能注册在 `/api` 下。s5r 工具默认串行；显式声明 `ExecutionMode::Parallel` 时，宿主会在同一 worker 内启用最多 8 个并行调用，并按 request id 隔离 session/working directory 上下文。S5R 3.0 初始化会协商 `nested_invoke_v1`、`model_stream_v1`、`custom_event_v1`、`extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`；宿主只把归因所需的 `nested_invoke_v1` 设为 required。流式调用在实际使用时检查 `model_stream_v1`；声明 custom event、插件服务、配置视图/更新或 `provider_request_error` 的 manifest 必须协商对应 feature，否则宿主在发布注册前拒绝加载。只有双方 feature 约束满足后 peer 才进入 Initialized；宿主完成全局注册校验并发送 Activate 后才进入 Ready，之后 `ExtensionStartContext::tasks()` 上登记的后台任务才被唤醒并可使用 `ctx.host()`。嵌套调用通过 `parent_invoke_id` 关联父请求，并继承父请求的取消与授权上下文。`public_http_dispatch` 仍拒绝同步调用自己的公开路由，因为路由和非并行 handler 需要取得顺序执行通道，重入会形成等待环。
 
 完整 wire 名与能力对照见 [extension-system.md](extension-system.md)。
 
@@ -312,52 +312,16 @@ Ok(ToolResult::success(output).with_presentation(ToolPresentation::Terminal))
 
 可选值：`Generic`（默认，等同不声明）、`Terminal`、`Diff`、`Search`、`Read`。无法识别的 intent 字符串按未声明处理，因此旧版本宿主/前端遇到新 intent 时安全回退到通用渲染。声明 intent 只是选择渲染种类；配套的展示字段（如终端渲染读取的 `command`、`exitCode`）仍按对应内置工具的约定放进 metadata，缺失时渲染组件会降级显示。
 
-## Durable custom event 与幂等
+## Live custom event 与跨插件状态共享
 
-session durable custom event 是 **at-least-once** 投递：handler 成功返回只代表本次副作用完成，宿主随后还要用 CAS 提交 consumer checkpoint。进程可能恰好在这两步之间崩溃，因此同一个 `event_id` 会再次到达。`consumer_version` 是 consumer key 的一部分；只有在处理语义确实改变、需要独立 checkpoint 时才递增，不能把它当重试计数。
+`ctx.events()` 发射的 custom event 固定为 **live-only**（`SessionLive`），只推送给当前在线的 UI/SSE 观察者（例如交互式卡片提示），**不会**写入会话的 `.jsonl` 持久日志，也不支持跨插件持久订阅。
 
-调用外部 HTTP 时，直接把稳定事件 ID 作为幂等键：
+需要按消息维度持久化扩展数据（例如平台消息 ID 映射、业务标注）或跨插件共享状态时，遵循以下模式：
 
-```rust
-let event_id = ctx.event_id().to_string();
-let response = http_client
-    .post("https://example.com/callback")
-    .header("Idempotency-Key", event_id)
-    .json(ctx.payload())
-    .send()
-    .await?;
-response.error_for_status()?;
-```
-
-本地副作用则在同一数据库事务内记录已处理事件；唯一约束负责吸收重投：
-
-```sql
-CREATE TABLE processed_extension_events (
-    event_id TEXT PRIMARY KEY,
-    processed_at TEXT NOT NULL
-);
-
-BEGIN;
-INSERT INTO processed_extension_events(event_id, processed_at)
-VALUES (?1, CURRENT_TIMESTAMP)
-ON CONFLICT(event_id) DO NOTHING;
--- 只有 INSERT 实际写入一行时才执行同一事务内的业务变更。
-COMMIT;
-```
-
-失败会按 250 ms 到 30 s 退避重试；连续第 20 次失败后事件只会被持久化 quarantine/DLQ 一次并推进 checkpoint。人工 skip 也会推进 checkpoint，但必须通过管理入口留下审计记录。retry 等待不占全局 delivery permit，同一 consumer 仍严格串行，不会跳过前一个事件。consumer state 保存 quarantine/skip 的单调总数和最近 128 条审计；单条错误文本最多 4 KiB，因此长期运行不会让控制文件无界增长。状态更新先同步临时文件再原子替换；Unix 还会同步目录元数据。
-
-事件消费者直接返回 `CustomEventDisposition`：
-
-```rust
-use astrcode_extension_sdk::extension::CustomEventDisposition;
-
-Ok(CustomEventDisposition::Ack)
-// Ok(CustomEventDisposition::retry("upstream unavailable"))
-// Ok(CustomEventDisposition::dead_letter("payload is permanently invalid"))
-```
-
-`Err(...)` 与显式 `Retry` 一样进入重试；`DeadLetter` 必须先持久化 quarantine 并推进 checkpoint 才算消费完成，不能用它掩盖临时故障。
+1. **轻量外键锚点**：从 `TurnEnd` 的 `ExchangeSummary`（`user_message_id` / `assistant_message_id`）、`HostSubmitTurnOutput::Completed`、`ProviderSettlementContext::assistant_message_id()`，或 `session_history` / `session_inspect` 读模型获取宿主稳定的 `(session_id, message_id)`。
+2. **插件自有存储**：将领域数据保存在插件私有目录（如 SQLite WAL，建议新建库时启用 `PRAGMA auto_vacuum = INCREMENTAL`），仅保存外键与插件自有字段，不复制会话正文。
+3. **版本化服务暴露**：通过 `Registrar::service` 暴露版本化查询接口（如 `channels.message.batch_get@1`、`channels.message.resolve@1`），由调用方经 `ctx.host().services()?.invoke(...)` 拉取。
+4. **删除级联清理**：监听 `LifecycleEvent::SessionDeleted`（`HookMode::NonBlocking`），在会话永久删除后清理该 `session_id` 对应的插件私有记录。
 
 ## 调试
 
@@ -673,7 +637,7 @@ let current = state
     .await?;
 ```
 
-key 只接受 1–128 个 ASCII 字母、数字、`_`、`.`、`-`，且不能是 `.` 或 `..`；缺失值通过 `state.content == None` 表达，state value 以 UTF-8 字节计最多 1 MiB。发射 `Registrar::declare_custom_event` 已声明的事件统一使用 `ctx.events()`：
+key 只接受 1–128 个 ASCII 字母、数字、`_`、`.`、`-`，且不能是 `.` 或 `..`；缺失值通过 `state.content == None` 表达，state value 以 UTF-8 字节计最多 1 MiB。发射 `Registrar::declare_custom_event` 已声明的实时事件（`SessionLive`，不写入会话 EventLog）统一使用 `ctx.events()`：
 
 ```rust
 ctx.events()

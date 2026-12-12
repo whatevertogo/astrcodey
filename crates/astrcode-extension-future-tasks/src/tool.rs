@@ -102,21 +102,14 @@ pub(crate) fn future_task_tool_prompt() -> ToolPromptMetadata {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FutureTaskToolArgs {
     action: String,
-    #[serde(alias = "task_id", alias = "jobId", alias = "job_id")]
     task_id: Option<String>,
     name: Option<String>,
-    #[serde(alias = "note")]
     prompt: Option<String>,
-    #[serde(alias = "run_once")]
     run_once: Option<bool>,
-    #[serde(alias = "cron_expression", alias = "cronExpr", alias = "cron_expr")]
     cron_expression: Option<String>,
-    #[serde(alias = "run_at")]
     run_at: Option<String>,
     timezone: Option<String>,
-    #[serde(alias = "working_dir")]
     working_dir: Option<String>,
-    #[serde(alias = "model_preference")]
     model_preference: Option<String>,
     enabled: Option<bool>,
 }

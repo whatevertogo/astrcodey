@@ -19,14 +19,12 @@ pub(crate) struct PendingModeTransition {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct ModeState {
     pub current_mode: String,
-    #[serde(default)]
     pub previous_mode: Option<String>,
     /// Transition context remains pending until its provider cycle is durably committed.
     pub pending_transition: Option<PendingModeTransition>,
     /// True if the user entered plan mode (slash command / keybinding).
     /// False if the LLM entered plan mode via `switchMode` tool call.
     /// Controls whether exiting plan mode requires user approval.
-    #[serde(default)]
     pub user_initiated: bool,
 }
 

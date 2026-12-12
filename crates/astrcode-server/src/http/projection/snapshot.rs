@@ -202,7 +202,7 @@ mod tests {
             "tool-approval".into(),
             PendingToolApprovalView {
                 effective_arguments: serde_json::json!({"command": "git push --dry-run"}),
-                prompt: "Run shell command?".into(),
+                prompt: "Allow tool `shell` to run a process?\ncargo test".into(),
                 rule_key: Some("shell:write".into()),
             },
         );
@@ -219,7 +219,10 @@ mod tests {
                     approval.effective_arguments,
                     serde_json::json!({"command": "git push --dry-run"})
                 );
-                assert_eq!(approval.prompt, "Run shell command?");
+                assert_eq!(
+                    approval.prompt,
+                    "Allow tool `shell` to run a process?\ncargo test"
+                );
                 assert_eq!(approval.rule_key.as_deref(), Some("shell:write"));
             },
             other => panic!("unexpected block: {other:?}"),

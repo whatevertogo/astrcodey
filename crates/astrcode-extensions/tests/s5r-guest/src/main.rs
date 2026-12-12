@@ -227,7 +227,7 @@ impl Extension for S5rGuestExtension {
         registrar.declare_custom_event(CustomEventDeclaration {
             event_type: "s5r_guest.probe".into(),
             schema_version: 1,
-            delivery: CustomEventDelivery::SessionDurable,
+            delivery: CustomEventDelivery::SessionLive,
             max_payload_bytes: 4096,
         });
 

@@ -13,7 +13,7 @@ use astrcode_protocol::http::{
     DaemonClientKindDto, DaemonLeaseEventDto, DaemonModeDto, DaemonStatusResponseDto,
 };
 use astrcode_server::{
-    bootstrap::{ServerApp, ServerRuntime},
+    bootstrap::{RuntimeApp, ServerRuntime},
     http::{
         DaemonCoordinator, DaemonLifecycleMode, DaemonServerOptions, HttpServerError,
         router_with_daemon, run_http_server,
@@ -32,7 +32,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
-async fn test_server_app() -> Arc<ServerApp> {
+async fn test_server_app() -> Arc<RuntimeApp> {
     let llm_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedLlm::always(vec![LlmEvent::Done {
         finish_reason: "stop".into(),
     }]));
@@ -121,7 +121,7 @@ async fn test_server_app() -> Arc<ServerApp> {
         capabilities,
         std::env::temp_dir(),
     ));
-    ServerApp::new(runtime)
+    RuntimeApp::new(runtime)
 }
 
 async fn wait_for_live_endpoint(paths: &DaemonPaths) -> astrcode_infra::daemon::DaemonEndpoint {

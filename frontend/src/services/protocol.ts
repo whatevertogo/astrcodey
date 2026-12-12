@@ -510,7 +510,6 @@ function decodeAgentSessionLink(value: unknown): AgentSessionLink {
     agentName: requiredString(object, 'agentName'),
     task: requiredString(object, 'task'),
     status: decodeAgentSessionStatus(object.status),
-    finalSessionId: optionalString(object, 'finalSessionId'),
     summary: optionalString(object, 'summary'),
     error: optionalString(object, 'error'),
   }
@@ -533,14 +532,12 @@ function decodeAgentSessionUpdate(value: unknown): AgentSessionUpdate {
       return {
         kind,
         childSessionId,
-        finalSessionId: requiredString(object, 'finalSessionId'),
         summary: requiredString(object, 'summary'),
       }
     case 'failed':
       return {
         kind,
         childSessionId,
-        finalSessionId: requiredString(object, 'finalSessionId'),
         error: requiredString(object, 'error'),
       }
     case 'progress':

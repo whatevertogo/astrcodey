@@ -13,6 +13,7 @@ use astrcode_core::{
     },
     runtime_ports::ProviderRequestAcknowledgements,
     tool::ToolDefinition,
+    types::MessageId,
 };
 use astrcode_session_projection::ActiveStepView;
 
@@ -32,17 +33,20 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct TurnTranscript {
     output_text: String,
+    last_assistant_message_id: Option<MessageId>,
     latest_provider_response: Option<Arc<LlmMessage>>,
 }
 
 impl TurnTranscript {
     pub(crate) fn record_assistant_text(
         &mut self,
+        message_id: MessageId,
         text: &str,
         reasoning_content: Option<String>,
         thinking_blocks: Vec<ThinkingBlock>,
     ) {
         self.output_text.push_str(text);
+        self.last_assistant_message_id = Some(message_id);
         let mut content = Vec::with_capacity(thinking_blocks.len() + usize::from(!text.is_empty()));
         content.extend(thinking_blocks.into_iter().map(LlmContent::from));
         if !text.is_empty() || content.is_empty() {
@@ -55,12 +59,14 @@ impl TurnTranscript {
 
     pub(crate) fn record_assistant_tool_calls(
         &mut self,
+        message_id: MessageId,
         text: &str,
         reasoning_content: Option<String>,
         thinking_blocks: Vec<ThinkingBlock>,
         tool_calls: &[StreamedToolCall],
     ) {
         self.output_text.push_str(text);
+        self.last_assistant_message_id = Some(message_id);
         let mut content = Vec::with_capacity(
             thinking_blocks.len() + usize::from(!text.is_empty()) + tool_calls.len(),
         );
@@ -115,6 +121,14 @@ impl TurnTranscript {
 
     pub(crate) fn take_output_text(&mut self) -> String {
         std::mem::take(&mut self.output_text)
+    }
+
+    pub(crate) fn last_assistant_message_id(&self) -> Option<MessageId> {
+        self.last_assistant_message_id.clone()
+    }
+
+    pub(crate) fn take_last_assistant_message_id(&mut self) -> Option<MessageId> {
+        self.last_assistant_message_id.take()
     }
 
     pub(crate) fn provider_response_messages(
@@ -321,6 +335,7 @@ mod tests {
         let raw = r#"{"query":"unfinished"#;
         let mut transcript = TurnTranscript::default();
         transcript.record_assistant_tool_calls(
+            MessageId::new("msg-bad-tool"),
             "",
             None,
             Vec::new(),

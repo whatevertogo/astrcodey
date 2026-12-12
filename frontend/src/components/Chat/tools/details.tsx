@@ -30,8 +30,8 @@ export function FileToolDetails({ block }: { block: ToolCall }) {
   const path = pathFor(block)
   const diff = stringValue(meta, 'diff')
   const content = stringValue(args, 'content')
-  const oldStr = stringValue(args, 'oldStr', 'old_string')
-  const newStr = stringValue(args, 'newStr', 'new_string')
+  const oldText = stringValue(args, 'oldText')
+  const newText = stringValue(args, 'newText')
   const edits = Array.isArray(args.edits) ? args.edits : []
   const created = boolValue(meta, 'created')
   const oldBytes = numberValue(meta, 'oldBytes')
@@ -108,22 +108,22 @@ export function FileToolDetails({ block }: { block: ToolCall }) {
         <CodePreview text={diff} tone="diff" />
       ) : content ? (
         <CodePreview text={content} />
-      ) : oldStr || newStr ? (
+      ) : oldText || newText ? (
         <div className="space-y-3 pt-3">
-          {oldStr && (
+          {oldText && (
             <div>
               <div className="mb-1 font-mono text-[11px] font-semibold uppercase tracking-wide text-text-muted">
                 old
               </div>
-              <CodePreview text={oldStr} />
+              <CodePreview text={oldText} />
             </div>
           )}
-          {newStr && (
+          {newText && (
             <div>
               <div className="mb-1 font-mono text-[11px] font-semibold uppercase tracking-wide text-text-muted">
                 new
               </div>
-              <CodePreview text={newStr} />
+              <CodePreview text={newText} />
             </div>
           )}
         </div>
@@ -131,8 +131,8 @@ export function FileToolDetails({ block }: { block: ToolCall }) {
         <div className="space-y-2 pt-3 font-mono text-[12px] text-code-text">
           {edits.slice(0, 8).map((edit, index) => {
             const item = asRecord(edit)
-            const itemOld = stringValue(item, 'oldStr', 'old_string')
-            const itemNew = stringValue(item, 'newStr', 'new_string')
+            const itemOld = stringValue(item, 'oldText')
+            const itemNew = stringValue(item, 'newText')
             return (
               <div key={index} className="min-w-0">
                 <span className="text-text-muted">#{index + 1}</span>{' '}
@@ -170,9 +170,8 @@ export function ShellToolDetails({ block }: { block: ToolCall }) {
   const stdoutBytes = numberValue(meta, 'stdoutBytes')
   const stderrBytes = numberValue(meta, 'stderrBytes')
   const stdin = stringValue(args, 'stdin')
-  const kill = boolValue(args, 'kill')
   const executionStatus = stringValue(meta, 'executionStatus')
-  const pollAction = kill ? 'kill' : stdin ? 'stdin' : 'poll'
+  const pollAction = stringValue(args, 'action') || (stdin ? 'stdin' : 'poll')
   const invocation = command || (shellId ? `${pollAction} ${shellId}` : '')
   const streaming = !toolCallIsTerminal(block.status)
   const elapsed = useElapsedSeconds(streaming && !block.text)
@@ -241,16 +240,8 @@ export function ReadToolDetails({ block }: { block: ToolCall }) {
   const args = toolArgs(block)
   const meta = toolMeta(block)
   const path = pathFor(block)
-  const metaStart = numberValue(meta, 'startLine')
-  const metaOffset = numberValue(meta, 'offset')
-  const argStart = numberValue(args, 'startLine')
-  const argOffset = numberValue(args, 'offset')
-  const offset = metaOffset ?? argOffset
   const startLine =
-    metaStart ??
-    (metaOffset != null ? metaOffset + 1 : undefined) ??
-    argStart ??
-    (argOffset != null ? argOffset + 1 : undefined)
+    numberValue(meta, 'startLine') ?? numberValue(args, 'startLine')
   const validStartLine =
     startLine != null && startLine >= 1 ? startLine : undefined
   const shownLines = numberValue(meta, 'shownLines')
@@ -289,11 +280,7 @@ export function ReadToolDetails({ block }: { block: ToolCall }) {
                 : shownLines
             }
           />
-          <MetaRow label="offset" value={offset} />
-          <MetaRow
-            label="start"
-            value={offset == null ? validStartLine : undefined}
-          />
+          <MetaRow label="start" value={validStartLine} />
           <MetaRow label="chars" value={returnedChars} />
           <MetaRow label="charOffset" value={charOffset} />
           <MetaRow label="next" value={paginationLabel(meta)} />
@@ -333,7 +320,7 @@ export function ToolResultDetails({ block }: { block: ToolCall }) {
 export function SearchToolDetails({ block }: { block: ToolCall }) {
   const args = toolArgs(block)
   const meta = toolMeta(block)
-  const isFind = block.name === 'find' || block.name === 'glob'
+  const isGlob = block.name === 'glob'
   const pattern = stringValue(meta, 'pattern') || stringValue(args, 'pattern')
   const scope = pathScopeLabel(args, meta)
   const outputMode = stringValue(meta, 'outputMode') || 'files_with_matches'
@@ -349,11 +336,11 @@ export function SearchToolDetails({ block }: { block: ToolCall }) {
         <MetaGrid>
           <MetaRow label="pattern" value={pattern} />
           <MetaRow label="scope" value={scope} />
-          <MetaRow label="mode" value={isFind ? 'files' : outputMode} />
+          <MetaRow label="mode" value={isGlob ? 'files' : outputMode} />
           <MetaRow
             label="returned"
             value={
-              totalMatches != null && isFind
+              totalMatches != null && isGlob
                 ? `${returned ?? 0}/${totalMatches}`
                 : returned
             }
@@ -374,7 +361,7 @@ export function PatchToolDetails({ block }: { block: ToolCall }) {
   const meta = toolMeta(block)
   const patch = stringValue(args, 'patch')
   const files = arrayValue(meta, 'files')
-  const applied = numberValue(meta, 'filesApplied', 'filesChanged')
+  const applied = numberValue(meta, 'filesApplied')
   const failed = numberValue(meta, 'filesFailed')
 
   return (

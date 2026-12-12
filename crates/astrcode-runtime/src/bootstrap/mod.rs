@@ -214,7 +214,6 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
         })],
     ));
     config_manager.bind_event_bus(session_manager.event_bus());
-    session_manager.bind_custom_event_runner(Arc::clone(&extension_runner));
     bind_extension_runtime_change_publisher(&extension_runner, &runtime_services, &session_manager);
 
     let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
@@ -236,12 +235,6 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
         .initialize_extensions_from_effective()
         .await
         .map_err(|error| BootstrapError::Extension(error.to_string()))?;
-    if let Err(error) = session_manager
-        .replay_custom_events(&extension_runner)
-        .await
-    {
-        tracing::warn!(%error, "failed to replay durable custom events");
-    }
 
     // 8. 返回运行时容器（非测试引导路径在后台按停机令牌拉取上游 `/models` 限制，不阻塞启动）。
     let shutdown_token = tokio_util::sync::CancellationToken::new();
@@ -283,21 +276,12 @@ impl ServerRuntime {
 
     /// 按当前配置重载扩展集合；新 turn 会直接解析新的工具快照。
     pub async fn reload_extensions(&self) -> Vec<String> {
-        let errors = self
-            .config_manager()
+        self.config_manager()
             .reload_extensions()
             .await
             .err()
             .map(|error| vec![error.to_string()])
-            .unwrap_or_default();
-        if let Err(error) = self
-            .session_manager()
-            .replay_custom_events(self.extension_runner())
-            .await
-        {
-            tracing::warn!(%error, "failed to replay durable custom events after reload");
-        }
-        errors
+            .unwrap_or_default()
     }
 }
 

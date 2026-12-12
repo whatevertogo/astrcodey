@@ -5,14 +5,10 @@ use std::collections::BTreeSet;
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest as extension_manifest},
     extension::{
-        CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, CustomEventSubscription,
-        ExtensionCapability, ExtensionHttpRoute, HookMode, LifecycleEvent,
-        MAX_CUSTOM_EVENT_PAYLOAD_BYTES, ProviderRequestErrorOptions, SlashCommand, ToolHookTarget,
-        WorkbenchView,
-        internal::{
-            canonical_registration_name, fixed_hook_mode, hook_mode_is_supported,
-            normalize_custom_event_subscription, validate_custom_event_subscription,
-        },
+        CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, ExtensionCapability,
+        ExtensionHttpRoute, HookMode, LifecycleEvent, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
+        ProviderRequestErrorOptions, SlashCommand, ToolHookTarget, WorkbenchView,
+        internal::{canonical_registration_name, fixed_hook_mode, hook_mode_is_supported},
     },
     tool::{ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolOrigin},
 };
@@ -41,7 +37,6 @@ pub(crate) struct ExtensionRegistration {
     pub(crate) http_routes: Vec<RegisteredHttpRoute>,
     pub(crate) workbench_views: Vec<WorkbenchView>,
     pub(crate) custom_events: Vec<CustomEventDeclaration>,
-    pub(crate) custom_event_subscriptions: Vec<CustomEventSubscription>,
     pub(crate) has_config_view: bool,
     pub(crate) has_config_update: bool,
 }
@@ -138,8 +133,7 @@ pub(crate) fn validate_registration_features(
     {
         return Err("plugin services require extension_services_v1".into());
     }
-    let uses_custom_events = !registration.custom_events.is_empty()
-        || !registration.custom_event_subscriptions.is_empty();
+    let uses_custom_events = !registration.custom_events.is_empty();
     if uses_custom_events && !negotiated_features.contains(&FeatureName::custom_event_v1()) {
         return Err(
             "initialize manifest declares custom events but custom_event_v1 was not negotiated"
@@ -237,8 +231,6 @@ fn registration_from_manifest(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let custom_events = normalize_custom_events(manifest.custom_events)?;
-    let custom_event_subscriptions =
-        normalize_custom_event_subscriptions(manifest.custom_event_subscriptions)?;
 
     let services = manifest
         .services
@@ -269,7 +261,6 @@ fn registration_from_manifest(
         http_routes,
         workbench_views,
         custom_events,
-        custom_event_subscriptions,
         has_config_view: manifest.has_config_view,
         has_config_update: manifest.has_config_update,
     })
@@ -405,6 +396,9 @@ fn normalize_hook(hook: ManifestHook) -> Result<HookSubscription, String> {
         ManifestHook::SessionShutdown(_) => {
             normalize_lifecycle_hook(LifecycleEvent::SessionShutdown, event_name, mode)?
         },
+        ManifestHook::SessionDeleted(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::SessionDeleted, event_name, mode)?
+        },
         ManifestHook::TurnStart(_) => {
             normalize_lifecycle_hook(LifecycleEvent::TurnStart, event_name, mode)?
         },
@@ -490,25 +484,6 @@ fn normalize_custom_events(
             ));
         }
         normalized.push(event);
-    }
-    Ok(normalized)
-}
-
-fn normalize_custom_event_subscriptions(
-    subscriptions: Vec<CustomEventSubscription>,
-) -> Result<Vec<CustomEventSubscription>, String> {
-    let mut seen_ids = BTreeSet::new();
-    let mut normalized = Vec::with_capacity(subscriptions.len());
-    for mut subscription in subscriptions {
-        normalize_custom_event_subscription(&mut subscription);
-        validate_custom_event_subscription(&subscription)?;
-        if !seen_ids.insert(subscription.id.clone()) {
-            return Err(format!(
-                "duplicate custom event subscription id `{}`",
-                subscription.id
-            ));
-        }
-        normalized.push(subscription);
     }
     Ok(normalized)
 }
@@ -646,7 +621,7 @@ mod tests {
             "custom_events": [{
                 "event_type": "defaulted.event",
                 "schema_version": 1,
-                "delivery": "session_durable",
+                "delivery": "session_live",
                 "max_payload_bytes": 65536
             }]
         }))
@@ -696,7 +671,7 @@ mod tests {
         assert_eq!(registration.custom_events[0].schema_version, 1);
         assert_eq!(
             registration.custom_events[0].delivery,
-            astrcode_extension_sdk::extension::CustomEventDelivery::SessionDurable
+            astrcode_extension_sdk::extension::CustomEventDelivery::SessionLive
         );
         assert_eq!(registration.custom_events[0].max_payload_bytes, 64 * 1024);
         assert!(

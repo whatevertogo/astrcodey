@@ -357,14 +357,9 @@ impl ProgressListStore {
     }
 }
 
-const fn default_reminder_schema_version() -> u32 {
-    REMINDER_SCHEMA_VERSION
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ProgressReminderState {
-    #[serde(default = "default_reminder_schema_version")]
     schema_version: u32,
     revision: u64,
     assistant_cycles_since_todo_write: u32,
@@ -1073,12 +1068,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reminder_state_defaults_legacy_schema_version_and_rejects_unknown_version() {
+    async fn reminder_state_rejects_missing_or_unknown_schema_version() {
         let dir = tempfile::tempdir().unwrap();
         let reminder = ProgressReminder::new(dir.path().to_path_buf());
         let state_path = dir.path().join(REMINDER_STATE_FILE);
 
-        // Legacy persisted state without `schemaVersion` loads cleanly as version 1.
+        // Missing `schemaVersion` fails loudly.
         astrcode_extension_sdk::hostpaths::write_json_state_async(
             state_path.clone(),
             &json!({
@@ -1089,9 +1084,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let loaded = reminder.load_state().await.unwrap();
-        assert_eq!(loaded.schema_version, REMINDER_SCHEMA_VERSION);
-        assert_eq!(loaded.revision, 3);
+        let missing_err = reminder.load_state().await.unwrap_err();
+        assert!(missing_err.contains("schemaVersion"), "{missing_err}");
 
         // Unsupported future schema version fails loudly.
         astrcode_extension_sdk::hostpaths::write_json_state_async(

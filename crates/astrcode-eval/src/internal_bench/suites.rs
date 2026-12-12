@@ -865,6 +865,7 @@ async fn measure_fork_prep(
                 .messages
                 .iter()
                 .map(|m| SharedTranscriptMessage {
+                    message_id: m.message_id.clone(),
                     message: Arc::clone(&m.message),
                     origin: m.origin,
                 })
@@ -1271,6 +1272,7 @@ fn build_historical_shared_transcript(
     let mut messages = Vec::with_capacity(turns * (3 + tools_per_turn));
     for turn in 0..turns {
         messages.push(SharedTranscriptMessage {
+            message_id: None,
             message: Arc::new(LlmMessage::user(format!(
                 "Historical turn {turn}: analyze module dependencies and tests."
             ))),
@@ -1286,6 +1288,7 @@ fn build_historical_shared_transcript(
             })
             .collect();
         messages.push(SharedTranscriptMessage {
+            message_id: None,
             message: Arc::new(LlmMessage {
                 role: LlmRole::Assistant,
                 content: tool_calls,
@@ -1296,6 +1299,7 @@ fn build_historical_shared_transcript(
         });
         for slot in 0..tools_per_turn {
             messages.push(SharedTranscriptMessage {
+                message_id: None,
                 message: Arc::new(LlmMessage::tool(
                     "bench_echo",
                     format!("hcall_{turn}_{slot}"),
@@ -1306,6 +1310,7 @@ fn build_historical_shared_transcript(
             });
         }
         messages.push(SharedTranscriptMessage {
+            message_id: None,
             message: Arc::new(LlmMessage::assistant(format!(
                 "Turn {turn} analysis complete."
             ))),

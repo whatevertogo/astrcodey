@@ -182,5 +182,5 @@ const promptFallbackApprovalMarkup = renderToStaticMarkup(
     },
   })
 )
-assert.match(promptFallbackApprovalMarkup, /执行 Shell 命令需要你的确认/)
+assert.match(promptFallbackApprovalMarkup, /Run shell command\?/)
 assert.match(promptFallbackApprovalMarkup, /echo from-prompt/)

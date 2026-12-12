@@ -207,10 +207,6 @@ impl CustomEventSink for WorkerCustomEventSink {
             HostEventEmitOutput::LiveAccepted { event_id } => EventDeliveryReceipt::LiveAccepted {
                 event_id: EventId::new(event_id),
             },
-            HostEventEmitOutput::Persisted { event_id, seq } => EventDeliveryReceipt::Persisted {
-                event_id: EventId::new(event_id),
-                seq,
-            },
         })
     }
 
@@ -323,7 +319,7 @@ mod tests {
             registrar.declare_custom_event(CustomEventDeclaration {
                 event_type: "worker.probe".into(),
                 schema_version: 1,
-                delivery: CustomEventDelivery::SessionDurable,
+                delivery: CustomEventDelivery::SessionLive,
                 max_payload_bytes: 1024,
             });
         }
@@ -342,8 +338,8 @@ mod tests {
             match capability {
                 "astrcode.storage.get" => Ok(json!({ "value": input["key"] })),
                 "astrcode.event.emit" => Ok(json!({
-                    "status": "persisted",
-                    "publication": { "event_id": "evt-1", "seq": 9 }
+                    "status": "live_accepted",
+                    "publication": { "event_id": "evt-1" }
                 })),
                 other => Ok(json!({ "echo": other, "input": input })),
             }
@@ -388,9 +384,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             receipt,
-            EventDeliveryReceipt::Persisted {
+            EventDeliveryReceipt::LiveAccepted {
                 event_id: EventId::new("evt-1"),
-                seq: 9,
             }
         );
 

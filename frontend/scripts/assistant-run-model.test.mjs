@@ -37,7 +37,7 @@ function tool(id, name, status = 'complete', extra = {}) {
 }
 
 const runWithThinkingToolFinal = buildAssistantRunModel([
-  assistant('a1', '<think-block>read files</think-block>starting'),
+  assistant('a1', 'starting', 'complete', { reasoningContent: 'read files' }),
   tool('t1', 'read', 'complete', {
     argumentsJson: { path: '/tmp/example.ts' },
     metadata: { path: '/tmp/example.ts', durationMs: 1200 },
@@ -73,7 +73,7 @@ const onlyTool = buildAssistantRunModel([
   tool('t2', 'shell', 'complete', {
     arguments: '{"command":"npm run check"}',
     argumentsJson: { command: 'npm run check' },
-    metadata: { duration: 62 },
+    metadata: { durationMs: 62000 },
   }),
 ])
 
@@ -263,47 +263,48 @@ assert.equal(
 
 assert.equal(
   assistantVisibleText(
-    assistant('a7', '<think-block>hidden</think-block>\nvisible')
+    assistant('a7', 'visible', 'complete', { reasoningContent: 'hidden' })
   ),
   'visible'
 )
 
-const streamingUnclosedThinking = assistant(
-  'a-stream',
-  '<think-block>plan',
-  'streaming'
-)
-const unclosedModel = buildAssistantRunModel([streamingUnclosedThinking])
-assert.equal(unclosedModel.status, 'streaming')
+const streamingReasoningOnly = assistant('a-stream', '', 'streaming', {
+  reasoningContent: 'plan',
+})
+const reasoningOnlyModel = buildAssistantRunModel([streamingReasoningOnly])
+assert.equal(reasoningOnlyModel.status, 'streaming')
 assert.equal(
-  unclosedModel.finalReplyBlock,
+  reasoningOnlyModel.finalReplyBlock,
   null,
-  'an unclosed think-block must not emit visible content while streaming'
+  'reasoning-only streaming block must not emit visible content'
 )
-assert.equal(assistantVisibleText(streamingUnclosedThinking), '')
-assert.equal(unclosedModel.processEntries[0]?.type, 'thinking')
-assert.equal(unclosedModel.processEntries[0]?.entry.text, 'plan')
+assert.equal(assistantVisibleText(streamingReasoningOnly), '')
+assert.equal(reasoningOnlyModel.processEntries[0]?.type, 'thinking')
+assert.equal(reasoningOnlyModel.processEntries[0]?.entry.text, 'plan')
 
-const streamingVisibleChunks = [
-  '<think-block>plan</think-block>hello',
-  '<think-block>plan</think-block>hello world',
-]
+const streamingVisibleChunks = ['hello', 'hello world']
 for (const chunk of streamingVisibleChunks) {
-  const streamingBlock = assistant('a-stream', chunk, 'streaming')
+  const streamingBlock = assistant('a-stream', chunk, 'streaming', {
+    reasoningContent: 'plan',
+  })
   const model = buildAssistantRunModel([streamingBlock])
   assert.equal(model.status, 'streaming')
   assert.equal(model.finalReplyBlock?.id, 'a-stream')
 }
 assert.equal(
   assistantVisibleText(
-    assistant('a-stream', streamingVisibleChunks[1], 'streaming')
+    assistant('a-stream', streamingVisibleChunks[1], 'streaming', {
+      reasoningContent: 'plan',
+    })
   ),
   'hello world'
 )
 
 assert.equal(
   assistantRunCopyText([
-    assistant('a-copy-1', '<think-block>hidden</think-block>\nprogress'),
+    assistant('a-copy-1', 'progress', 'complete', {
+      reasoningContent: 'hidden',
+    }),
     tool('t-copy', 'read'),
     assistant('a-copy-2', 'final answer', 'complete', { storageSeq: 42 }),
   ]),

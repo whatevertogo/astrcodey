@@ -217,6 +217,7 @@ pub(super) fn read_model_dto(model: &SessionReadModel) -> SessionInspectReadMode
 
 fn sequenced_message_dto(message: &SequencedLlmMessage) -> SessionInspectSequencedMessage {
     SessionInspectSequencedMessage {
+        message_id: message.message_id.as_ref().map(|id| id.as_str().to_owned()),
         message: llm_message_to_wire((*message.message).clone()),
         updated_seq: message.updated_seq,
         origin: message.origin.map(message_origin_dto),
@@ -234,7 +235,6 @@ fn agent_session_dto(agent: &AgentSessionLinkView) -> SessionInspectAgentSession
             AgentSessionStatus::Completed => SessionInspectAgentStatusDto::Completed,
             AgentSessionStatus::Failed => SessionInspectAgentStatusDto::Failed,
         },
-        final_session_id: agent.final_session_id.as_ref().map(ToString::to_string),
         summary: agent.summary.clone(),
         error: agent.error.clone(),
     }
@@ -291,6 +291,7 @@ mod tests {
         .unwrap();
         model.execution.phase = Phase::CallingTool;
         model.model_context.messages.push(SequencedLlmMessage {
+            message_id: None,
             message: Arc::new(LlmMessage::tool("probe", "call-1", "failed", true)),
             updated_seq: 2,
             origin: Some(TranscriptMessageOrigin::ToolCallFailed),
@@ -340,7 +341,6 @@ mod tests {
                 agent_name: "reviewer".into(),
                 task: "review".into(),
                 status,
-                final_session_id: None,
                 summary: None,
                 error: None,
             });

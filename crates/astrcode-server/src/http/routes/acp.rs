@@ -1,7 +1,7 @@
 //! WebSocket transport for ACP (Agent Client Protocol) at `GET /api/acp`.
 //!
 //! Bridges each upgraded WebSocket connection to [`crate::acp::serve_acp_connection`],
-//! sharing the server's live [`ServerApp`] with HTTP/SSE and Desktop UI clients.
+//! sharing the server's live [`RuntimeApp`] with HTTP/SSE and Desktop UI clients.
 
 use std::{
     io,
@@ -27,7 +27,7 @@ use tokio_util::sync::PollSender;
 
 use super::HttpState;
 use crate::{
-    bootstrap::ServerApp,
+    bootstrap::RuntimeApp,
     http::{
         ConversationTimelineReader, auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard,
         error_response,
@@ -84,7 +84,7 @@ pub(in crate::http) async fn upgrade_acp_websocket(
 
 async fn serve_acp_websocket(
     socket: WebSocket,
-    server_app: Arc<ServerApp>,
+    server_app: Arc<RuntimeApp>,
     timeline: Arc<dyn ConversationTimelineReader>,
     _lease: DaemonLeaseGuard,
 ) {

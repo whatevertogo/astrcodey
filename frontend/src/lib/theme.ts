@@ -6,7 +6,7 @@ type ThemeListener = (
   resolved: ResolvedTheme
 ) => void
 
-const STORAGE_KEY = 'astrocode-theme'
+const STORAGE_KEY = 'astrcode-theme'
 const listeners = new Set<ThemeListener>()
 
 function notifyThemeListeners(

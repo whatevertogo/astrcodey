@@ -30,15 +30,14 @@ use std::{
 
 use astrcode_core::{
     event::{
-        CustomEventAudience, CustomEventData, DurableEventPayload, EventDeliveryReceipt,
-        EventPayload, EventSender, LiveEventPayload,
+        CustomEventAudience, CustomEventData, EventDeliveryReceipt, EventPayload, EventSender,
+        LiveEventPayload,
     },
     llm::{LlmProvider, ModelProviderResolver},
     tool::{
         FileObservationStore, SessionOperations, ToolResultArtifactReader,
         access::{HostResource, ResourceAccess, ResourceLease},
     },
-    types::EventId,
 };
 use astrcode_extension_sdk::{
     extension::{
@@ -354,7 +353,6 @@ pub(crate) struct InvokeContext {
     pub(crate) llm_provider: Option<Arc<dyn LlmProvider>>,
     pub(crate) model_id: Option<String>,
     pub(crate) event_tx: Option<EventSender>,
-    pub(crate) event_causation: Option<(EventId, u8)>,
     /// Present only for tool execution; every actual Host operation must fit this lease.
     pub(crate) resource_lease: Option<ResourceLease>,
     /// Tool planning contexts reject every nested Host operation.
@@ -791,7 +789,6 @@ pub(super) async fn emit_for_sink_confirmed(
     event_tx: &EventSender,
     event_type: &str,
     schema_version: u32,
-    causation: Option<(EventId, u8)>,
     payload: Value,
 ) -> Result<EventDeliveryReceipt, ExtensionError> {
     let payload = validated_custom_event_payload(
@@ -799,7 +796,6 @@ pub(super) async fn emit_for_sink_confirmed(
         declarations,
         event_type,
         schema_version,
-        causation,
         payload,
     )?;
     event_tx
@@ -813,7 +809,6 @@ fn validated_custom_event_payload(
     declarations: &HashMap<String, CustomEventDeclaration>,
     event_type: &str,
     schema_version: u32,
-    causation: Option<(EventId, u8)>,
     payload: Value,
 ) -> Result<EventPayload, ExtensionError> {
     let delivery = validate_emit(declarations, event_type, schema_version, &payload)?;
@@ -822,7 +817,6 @@ fn validated_custom_event_payload(
         event_type,
         schema_version,
         delivery,
-        causation,
         payload,
     ))
 }
@@ -832,16 +826,10 @@ pub(crate) fn custom_event_payload(
     event_type: &str,
     schema_version: u32,
     delivery: CustomEventDelivery,
-    causation: Option<(EventId, u8)>,
     payload: Value,
 ) -> EventPayload {
-    let (causation_id, cascade_depth) = causation
-        .map(|(event_id, depth)| (Some(event_id), depth.saturating_add(1)))
-        .unwrap_or((None, 0));
     let audience = match delivery {
-        CustomEventDelivery::SessionDurable | CustomEventDelivery::SessionLive => {
-            CustomEventAudience::Session
-        },
+        CustomEventDelivery::SessionLive => CustomEventAudience::Session,
         CustomEventDelivery::GlobalLive => CustomEventAudience::Global,
     };
     let event = CustomEventData {
@@ -849,18 +837,9 @@ pub(crate) fn custom_event_payload(
         event_type: event_type.to_owned(),
         schema_version,
         audience,
-        causation_id,
-        cascade_depth,
         payload,
     };
-    match delivery {
-        CustomEventDelivery::SessionDurable => {
-            EventPayload::Durable(DurableEventPayload::CustomEvent(event))
-        },
-        CustomEventDelivery::SessionLive | CustomEventDelivery::GlobalLive => {
-            EventPayload::Live(LiveEventPayload::CustomEvent(event))
-        },
-    }
+    EventPayload::Live(LiveEventPayload::CustomEvent(event))
 }
 
 struct BoundedByteCounter {
@@ -1061,7 +1040,7 @@ mod tests {
         let declarations = decls_to_map(&[CustomEventDeclaration {
             event_type: "probe.completed".into(),
             schema_version: 2,
-            delivery: CustomEventDelivery::SessionDurable,
+            delivery: CustomEventDelivery::SessionLive,
             max_payload_bytes: 8,
         }]);
 
@@ -1078,41 +1057,19 @@ mod tests {
             );
         }
 
-        let parent_id = EventId::new("parent-event");
-        for (delivery, expected_audience, expected_durable) in [
-            (
-                CustomEventDelivery::SessionDurable,
-                CustomEventAudience::Session,
-                true,
-            ),
+        for (delivery, expected_audience) in [
             (
                 CustomEventDelivery::SessionLive,
                 CustomEventAudience::Session,
-                false,
             ),
-            (
-                CustomEventDelivery::GlobalLive,
-                CustomEventAudience::Global,
-                false,
-            ),
+            (CustomEventDelivery::GlobalLive, CustomEventAudience::Global),
         ] {
-            let payload = custom_event_payload(
-                "consumer",
-                "probe.completed",
-                2,
-                delivery,
-                Some((parent_id.clone(), 3)),
-                json!({}),
-            );
-            let (event, durable) = match payload {
-                EventPayload::Durable(DurableEventPayload::CustomEvent(event)) => (event, true),
-                EventPayload::Live(LiveEventPayload::CustomEvent(event)) => (event, false),
-                _ => panic!("custom-event delivery must produce a custom-event payload"),
+            let payload =
+                custom_event_payload("consumer", "probe.completed", 2, delivery, json!({}));
+            let EventPayload::Live(LiveEventPayload::CustomEvent(event)) = payload else {
+                panic!("custom-event delivery must produce a live custom-event payload");
             };
             assert_eq!(event.audience, expected_audience);
-            assert_eq!(event.causation_id, Some(parent_id.clone()));
-            assert_eq!(event.cascade_depth, 4);
-            assert_eq!(durable, expected_durable);
         }
     }
 
@@ -3481,6 +3438,8 @@ mod tests {
             if wait_for_result {
                 return Ok(SubmitTurnResult::Completed {
                     content: "done".into(),
+                    user_message_id: None,
+                    assistant_message_id: None,
                 });
             }
             Ok(SubmitTurnResult::Backgrounded {

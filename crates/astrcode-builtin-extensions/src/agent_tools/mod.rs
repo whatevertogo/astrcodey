@@ -408,7 +408,7 @@ impl ToolHandler for AgentToolHandler {
         ]);
 
         match result {
-            HostSubmitTurnOutput::Completed { mut content } => {
+            HostSubmitTurnOutput::Completed { mut content, .. } => {
                 // 同步路径：主子 turn 完成后立即回收 ephemeral 子 session（单次子会话完成后
                 // link 已处于 Completed 状态，不可再次 submit_turn）。
                 recycle_best_effort(
@@ -565,7 +565,9 @@ async fn validate_or_repair_structured_output(
     .await;
 
     match repair_result {
-        Ok(HostSubmitTurnOutput::Completed { content: repaired }) => {
+        Ok(HostSubmitTurnOutput::Completed {
+            content: repaired, ..
+        }) => {
             let outcome = schema::extract_and_validate_json(&repaired, schema);
             *content = repaired;
             match outcome {

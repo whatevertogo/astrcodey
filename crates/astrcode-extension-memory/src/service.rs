@@ -27,7 +27,6 @@ use crate::{
     workers::MemoryWorkers,
 };
 
-pub(crate) const MEMORY_LIST_SERVICE: &str = "memory.entries.list@1";
 pub(crate) const SVC_NAMESPACE_ENSURE: &str = "memory.namespace.ensure@1";
 pub(crate) const SVC_SESSION_BIND: &str = "memory.session.bind@1";
 pub(crate) const SVC_RECORD_UPSERT: &str = "memory.record.upsert@1";
@@ -64,84 +63,6 @@ fn parse_input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, HostErro
 fn to_service_json(value: impl Serialize) -> Result<Value, HostError> {
     serde_json::to_value(value)
         .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
-}
-
-// ─── Legacy Compatible `memory.entries.list@1` ──────────────────────────
-
-pub(crate) struct MemoryListService {
-    pub engine: Arc<MemoryEngine>,
-}
-
-#[derive(Deserialize)]
-struct LegacyListArgs {
-    query: Option<String>,
-    #[serde(default = "default_legacy_limit")]
-    limit: usize,
-}
-
-const fn default_legacy_limit() -> usize {
-    20
-}
-
-#[async_trait::async_trait]
-impl ServiceHandler for MemoryListService {
-    async fn invoke(&self, context: ServiceContext, input: Value) -> Result<Value, HostError> {
-        let caller = context.caller_extension_id().to_owned();
-        let working_dir = context.working_dir().ok_or_else(|| {
-            HostError::new(
-                WireErrorCode::ContextUnavailable,
-                "memory listing requires a workspace",
-            )
-        })?;
-        if !input
-            .as_object()
-            .is_some_and(|fields| fields.keys().all(|key| key == "query" || key == "limit"))
-        {
-            return Err(HostError::new(
-                WireErrorCode::InvalidInput,
-                "expected query and limit only",
-            ));
-        }
-        let args: LegacyListArgs = parse_input(input)?;
-        let limit = args.limit.clamp(1, 50);
-        let wd = working_dir.to_string_lossy().into_owned();
-        let proj_ns = project_namespace(&wd);
-
-        let mut authorized_scopes = Vec::new();
-        if self
-            .engine
-            .authorize_namespace(&caller, OWNER_NAMESPACE, AccessOp::Read)
-            .is_ok()
-        {
-            authorized_scopes.push(OWNER_NAMESPACE.to_owned());
-        }
-        if self
-            .engine
-            .authorize_namespace(&caller, &proj_ns, AccessOp::Read)
-            .is_ok()
-        {
-            authorized_scopes.push(proj_ns);
-        }
-        if authorized_scopes.is_empty() {
-            return Err(HostError::new(
-                WireErrorCode::PermissionDenied,
-                format!("extension '{caller}' cannot Read owner or project memory namespaces"),
-            ));
-        }
-
-        let entries = self
-            .engine
-            .run_blocking(move |eng| {
-                eng.list_memories_for_legacy_display(
-                    &authorized_scopes,
-                    args.query.as_deref(),
-                    limit,
-                )
-            })
-            .await
-            .map_err(map_ext_err)?;
-        Ok(json!({ "entries": entries }))
-    }
 }
 
 // ─── Reusable `memory.*@1` Dispatcher ───────────────────────────────────
@@ -334,17 +255,22 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
+        let domain = match req.domain.as_deref() {
+            Some(raw) => MemoryDomain::parse_stored(raw).ok_or_else(|| {
+                HostError::new(
+                    WireErrorCode::InvalidInput,
+                    format!("unknown memory domain '{raw}'"),
+                )
+            })?,
+            None => MemoryDomain::General,
+        };
         let outcome = self
             .engine
             .run_blocking(move |eng| {
                 eng.upsert_memory(UpsertMemoryInput {
                     namespace: req.namespace,
                     kind: req.kind.unwrap_or(MemoryKind::Semantic),
-                    domain: req
-                        .domain
-                        .as_deref()
-                        .map(MemoryDomain::parse_or_legacy)
-                        .unwrap_or(MemoryDomain::General),
+                    domain,
                     subject_id: req.subject_id.unwrap_or_else(|| OWNER_NAMESPACE.to_owned()),
                     actor_id: req.actor_id,
                     memory_key: req.memory_key,
@@ -880,96 +806,6 @@ mod tests {
     use crate::config::MemoryConfig;
 
     #[tokio::test]
-    async fn memory_service_uses_host_workspace_and_rejects_input_paths() {
-        let root = tempfile::tempdir().unwrap();
-        let mut cfg_val = MemoryConfig::default();
-        cfg_val
-            .service_access_policy
-            .push(crate::config::ServiceNamespaceRule {
-                extension_id: "client".into(),
-                namespace_pattern: "project:*".into(),
-                allow_read: true,
-                allow_write: false,
-            });
-        let cfg = Arc::new(RwLock::new(cfg_val));
-        let engine = Arc::new(MemoryEngine::new(cfg));
-        engine.initialize(root.path().to_path_buf(), None).unwrap();
-
-        let ns_a = crate::model::project_namespace("/project-a");
-        let ns_b = crate::model::project_namespace("/project-b");
-        engine
-            .upsert_memory(UpsertMemoryInput {
-                namespace: ns_a,
-                kind: MemoryKind::Semantic,
-                domain: MemoryDomain::General,
-                subject_id: OWNER_NAMESPACE.to_owned(),
-                actor_id: None,
-                memory_key: None,
-                content: "alpha project".into(),
-                importance: 6,
-                confidence: 1.0,
-                source: MemorySource::Manual,
-                soft_inferred: false,
-                occurred_at: None,
-                raw_ref: None,
-                replaces: None,
-                entities: Vec::new(),
-                triples: Vec::new(),
-            })
-            .unwrap();
-        engine
-            .upsert_memory(UpsertMemoryInput {
-                namespace: ns_b,
-                kind: MemoryKind::Semantic,
-                domain: MemoryDomain::General,
-                subject_id: OWNER_NAMESPACE.to_owned(),
-                actor_id: None,
-                memory_key: None,
-                content: "beta project".into(),
-                importance: 6,
-                confidence: 1.0,
-                source: MemorySource::Manual,
-                soft_inferred: false,
-                occurred_at: None,
-                raw_ref: None,
-                replaces: None,
-                entities: Vec::new(),
-                triples: Vec::new(),
-            })
-            .unwrap();
-
-        let service = MemoryListService { engine };
-        let tool = ToolContextBuilder::new("astrcode.memory", "memory_list").build();
-        let context = || {
-            service_context(
-                tool.call().clone(),
-                "client".into(),
-                Some("/project-a".into()),
-                None,
-            )
-        };
-        let output = service
-            .invoke(context(), json!({"limit": 10}))
-            .await
-            .unwrap();
-        assert!(output.to_string().contains("alpha project"));
-        assert!(!output.to_string().contains("beta project"));
-        assert_eq!(
-            service
-                .invoke(context(), json!({"working_dir": "/project-b"}))
-                .await
-                .unwrap_err()
-                .code,
-            WireErrorCode::InvalidInput.as_str()
-        );
-        let unscoped = service_context(tool.call().clone(), "client".into(), None, None);
-        assert_eq!(
-            service.invoke(unscoped, json!({})).await.unwrap_err().code,
-            WireErrorCode::ContextUnavailable.as_str()
-        );
-    }
-
-    #[tokio::test]
     async fn multi_user_services_isolate_custom_and_group_plugins_from_owner() {
         let root = tempfile::tempdir().unwrap();
         let mut cfg_val = MemoryConfig::default();
@@ -1122,14 +958,6 @@ mod tests {
         cfg_val
             .service_access_policy
             .push(crate::config::ServiceNamespaceRule {
-                extension_id: "project-reader".into(),
-                namespace_pattern: "project:*".into(),
-                allow_read: true,
-                allow_write: false,
-            });
-        cfg_val
-            .service_access_policy
-            .push(crate::config::ServiceNamespaceRule {
                 extension_id: "other-group-plugin".into(),
                 namespace_pattern: "group:*".into(),
                 allow_read: true,
@@ -1227,29 +1055,7 @@ mod tests {
             )
         };
 
-        // 1. `memory.entries.list@1`: unauthorized caller denied; project-only caller never sees
-        //    `owner`.
-        let list_svc = MemoryListService {
-            engine: Arc::clone(&engine),
-        };
-        let rogue_list = list_svc
-            .invoke(ctx_as("rogue", Some("/proj-a")), json!({ "limit": 10 }))
-            .await
-            .unwrap_err();
-        assert_eq!(rogue_list.code, WireErrorCode::PermissionDenied.as_str());
-
-        let proj_list = list_svc
-            .invoke(
-                ctx_as("project-reader", Some("/proj-a")),
-                json!({ "limit": 10 }),
-            )
-            .await
-            .unwrap();
-        let proj_list_str = proj_list.to_string();
-        assert!(proj_list_str.contains("PROJECT_A_FACT"));
-        assert!(!proj_list_str.contains("OWNER_PRIVATE_ALLERGY"));
-
-        // 2. `memory.namespace.ensure@1`: forbid escalating `group:*` to `trusted`, reject `..`.
+        // 1. `memory.namespace.ensure@1`: forbid escalating `group:*` to `trusted`, reject `..`.
         let ensure_svc = make_svc(SVC_NAMESPACE_ENSURE);
         let escalate = ensure_svc
             .invoke(
@@ -1269,7 +1075,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(traversal.code, WireErrorCode::InvalidInput.as_str());
 
-        // 3. `memory.session.bind@1`: enforce host session ownership, reject hijack, do not
+        // 2. `memory.session.bind@1`: enforce host session ownership, reject hijack, do not
         //    auto-create read-only overlay_scopes, and invalidate preloaded profile_cache.
         let bind_svc = make_svc(SVC_SESSION_BIND);
         let hijack_unowned = bind_svc
@@ -1318,7 +1124,7 @@ mod tests {
             "binding a session must invalidate preloaded owner profile_cache"
         );
 
-        // 4. `astrcode-channels` (owner Write-only, Read-disabled) denied on blind-oracle ops.
+        // 3. `astrcode-channels` (owner Write-only, Read-disabled) denied on blind-oracle ops.
         let del_svc = make_svc(SVC_RECORD_DELETE);
         let soul_svc = make_svc(SVC_SOUL_UPDATE);
         let rollback_svc = make_svc(SVC_PROFILE_ROLLBACK);
@@ -1350,7 +1156,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(rb_err.code, WireErrorCode::PermissionDenied.as_str());
 
-        // 5. `memory.consolidate.run@1`: unauthorized caller cannot exfiltrate unbound `owner`
+        // 4. `memory.consolidate.run@1`: unauthorized caller cannot exfiltrate unbound `owner`
         //    session or another plugin's bound session into its own `custom:*` namespace.
         let consolidate_svc = make_svc(SVC_CONSOLIDATE_RUN);
         let exfil_owner = consolidate_svc

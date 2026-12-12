@@ -93,7 +93,6 @@ impl ToolHandler for PatchHandler {
         };
         let content = format_patch_content(&header, &output.changes);
         let metadata = BTreeMap::from([
-            ("filesChanged".into(), serde_json::json!(applied)),
             ("filesApplied".into(), serde_json::json!(applied)),
             ("filesFailed".into(), serde_json::json!(failed)),
             ("files".into(), serde_json::json!(files)),

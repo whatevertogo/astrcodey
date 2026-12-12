@@ -4,4 +4,4 @@ import type { AgentSessionStatusDto } from "./AgentSessionStatusDto";
 /**
  * 完整的子 Agent 会话链接，用于 snapshot 基线。
  */
-export type AgentSessionLinkDto = { childSessionId: string, toolCallId?: string, agentName: string, task: string, status: AgentSessionStatusDto, finalSessionId?: string, summary?: string, error?: string, };
+export type AgentSessionLinkDto = { childSessionId: string, toolCallId?: string, agentName: string, task: string, status: AgentSessionStatusDto, summary?: string, error?: string, };

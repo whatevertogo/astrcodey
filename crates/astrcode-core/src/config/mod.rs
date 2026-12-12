@@ -27,7 +27,7 @@
 //!
 //! 1. 加载 `~/.astrcode/config.toml`（不存在则写入内置默认）。
 //! 2. 若存在 `<startup_cwd>/.astrcode/config.toml`，[`merge_overlay`] 合并 [`ConfigOverlay`]。
-//! 3. [`Config::effective_from()`] 解析主模型 / 小模型、API key、runtime、permissions、extensions。
+//! 3. [`Config::effective_from()`] 解析主模型、API key、runtime、permissions、extensions。
 //! 4. 解析失败时服务端回退到 `.last-known-good.toml` 或内置 dummy LLM（见
 //!    `astrcode-server::bootstrap::config_resolve`）。
 //!

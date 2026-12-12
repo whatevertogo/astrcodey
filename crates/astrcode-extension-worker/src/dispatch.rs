@@ -13,15 +13,14 @@ use astrcode_extension_sdk::{
         Extension, ExtensionHttpRequest, PreparedProviderEffect, ProviderContributionId,
         ProviderRequestId, StopReason,
         internal::{
-            ContinueAfterStopPayload, EventId, HookInput, LifecyclePayload, PostCompactPayload,
+            ContinueAfterStopPayload, HookInput, LifecyclePayload, PostCompactPayload,
             PostToolUsePayload, PreCompactPayload, PreToolUsePayload, PromptBuildPayload,
             ProviderPayload, ProviderRequestErrorPayload, RuntimeHookCallContext,
             RuntimeProviderSettlementContext, UserMessageEnvelopePayload, activate_extension_tasks,
             author_hook_context, author_provider_settlement_context, cancel_extension_tasks,
-            command_completion_context, command_context, custom_event_context, extension_config,
-            extension_start_context, extension_stop_context, retain_call_cancellation,
-            service_context, suspended_extension_tasks, tool_context, tool_plan_context,
-            wait_extension_tasks,
+            command_completion_context, command_context, extension_config, extension_start_context,
+            extension_stop_context, retain_call_cancellation, service_context,
+            suspended_extension_tasks, tool_context, tool_plan_context, wait_extension_tasks,
         },
     },
     host::HostOperation,
@@ -91,12 +90,7 @@ where
             .required_features
             .insert(FeatureName::extension_services_v1());
     }
-    if !initialization.manifest.custom_events.is_empty()
-        || !initialization
-            .manifest
-            .custom_event_subscriptions
-            .is_empty()
-    {
+    if !initialization.manifest.custom_events.is_empty() {
         initialization
             .required_features
             .insert(FeatureName::custom_event_v1());
@@ -391,10 +385,6 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
                 self.dispatch_http(name, request.event, &invocation.cancellation, api)
                     .await?
             },
-            HandlerKind::Event => {
-                self.dispatch_custom_event(name, request.event, &invocation.cancellation, api)
-                    .await?
-            },
         };
         let output =
             serde_json::to_value(result).map_err(|e| serialize_error("handler result", e))?;
@@ -620,11 +610,15 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
                         session_id,
                         working_dir,
                         model,
+                        assistant_message_id,
                     } => {
                         let rt_call = hook_call_ctx(&session_id, &working_dir, model)?;
                         let rt = RuntimeProviderSettlementContext::new(
                             rt_call,
-                            ProviderRequestId::new(request_id),
+                            astrcode_extension_sdk::extension::internal::ProviderSettlementRuntimePayload::new(
+                                ProviderRequestId::new(request_id),
+                                assistant_message_id.map(astrcode_extension_sdk::types::MessageId::new),
+                            ),
                         );
                         handler
                             .acknowledge(author_provider_settlement_context(
@@ -724,16 +718,7 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
             )
         })?;
         let command_event: CommandWireEvent = parse_json("command invocation", event)?;
-        let (input, cursor) = command_event.into_parts();
-        if input.command_name != name {
-            return Err(ErrorPayload::new(
-                WireErrorCode::InvalidInput,
-                format!(
-                    "command invocation name {} does not match handler {name}",
-                    input.command_name
-                ),
-            ));
-        }
+        let (input, cursor) = command_event.into_parts(name)?;
         require_non_empty(&input.session_id, "command", "session_id")?;
         require_non_empty(&input.working_dir, "command", "working_dir")?;
 
@@ -828,59 +813,32 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
             serde_json::to_value(response).map_err(|e| serialize_error("HTTP response", e))?;
         Ok(HandlerResult::effect(HandlerEffect::HttpResponse, data))
     }
-
-    async fn dispatch_custom_event(
-        &self,
-        name: &str,
-        event: Value,
-        cancellation: &InvocationCancellation,
-        api: Arc<dyn HostApi>,
-    ) -> Result<HandlerResult, ErrorPayload> {
-        let handler = self.compiled.custom_events.get(name).ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::UnknownHandler,
-                format!("unknown custom event subscription: {name}"),
-            )
-        })?;
-        let raw_input = event.get("input").cloned().unwrap_or(event);
-        let input: CustomEventDeliveryInput = parse_json("custom event delivery", raw_input)?;
-        require_non_empty(&input.session_id, "custom event", "session_id")?;
-        let _ = input.durable;
-
-        let call = self.build_scoped_call(api, cancellation, true, false);
-        let ctx = custom_event_context(
-            call,
-            SessionId::new(input.session_id),
-            input.turn_id,
-            EventId::new(input.event_id),
-            input.seq,
-            input.source_extension_id,
-            input.event_type,
-            input.schema_version,
-            input.causation_id.map(EventId::new),
-            input.cascade_depth,
-            input.payload,
-        );
-        let disposition = handler
-            .handle(ctx)
-            .await
-            .map_err(extension_error_to_payload)?;
-        Ok(HandlerResult::from(disposition))
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "on", rename_all = "snake_case", deny_unknown_fields)]
 enum CommandWireEvent {
-    Command { input: CommandWireInput },
-    CommandComplete { input: CommandCompletionWireInput },
+    Command {
+        #[serde(default)]
+        name: Option<String>,
+        input: CommandWireInput,
+    },
+    CommandComplete {
+        #[serde(default)]
+        name: Option<String>,
+        input: CommandCompletionWireInput,
+    },
 }
 
 impl CommandWireEvent {
-    fn into_parts(self) -> (CommandWireInput, Option<usize>) {
-        match self {
-            Self::Command { input } => (input, None),
-            Self::CommandComplete { input } => (
+    fn into_parts(
+        self,
+        handler_name: &str,
+    ) -> Result<(CommandWireInput, Option<usize>), ErrorPayload> {
+        let (event_name, input, cursor) = match self {
+            Self::Command { name, input } => (name, input, None),
+            Self::CommandComplete { name, input } => (
+                name,
                 CommandWireInput {
                     command_name: input.command_name,
                     argument: input.argument,
@@ -890,11 +848,32 @@ impl CommandWireEvent {
                 },
                 Some(input.cursor),
             ),
+        };
+        if let Some(event_name) = event_name
+            && event_name != input.command_name
+        {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                format!(
+                    "command event name {event_name} does not match input command_name {}",
+                    input.command_name
+                ),
+            ));
         }
+        if input.command_name != handler_name {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                format!(
+                    "command invocation name {} does not match handler {handler_name}",
+                    input.command_name
+                ),
+            ));
+        }
+        Ok((input, cursor))
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommandWireInput {
     command_name: String,
@@ -913,28 +892,6 @@ struct CommandCompletionWireInput {
     session_id: String,
     model: ModelSelection,
     cursor: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CustomEventDeliveryInput {
-    event_id: String,
-    session_id: String,
-    #[serde(default)]
-    turn_id: Option<String>,
-    #[serde(default)]
-    seq: Option<u64>,
-    source_extension_id: String,
-    event_type: String,
-    schema_version: u32,
-    #[serde(default)]
-    causation_id: Option<String>,
-    #[serde(default)]
-    cascade_depth: u8,
-    #[serde(default)]
-    durable: Option<bool>,
-    #[serde(default)]
-    payload: Value,
 }
 
 fn ensure_not_cancelled(
@@ -1299,6 +1256,32 @@ mod tests {
         assert_eq!(exec_res.effect, HandlerEffect::ToolOutcome);
         assert_eq!(exec_res.data["content"], "echo:hi");
 
+        let cmd_res: HandlerResult = serde_json::from_value(
+            host_handle
+                .invoke(
+                    CAP_HANDLER_INVOKE,
+                    json!({
+                        "handler_id": "full-ext:command:hi",
+                        "event": {
+                            "on": "command",
+                            "name": "hi",
+                            "input": {
+                                "command_name": "hi",
+                                "argument": "world",
+                                "working_dir": "/ws",
+                                "session_id": "sess-1",
+                                "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" }
+                            }
+                        }
+                    }),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cmd_res.effect, HandlerEffect::Ok);
+        assert_eq!(cmd_res.data["message"], "hi world");
+
         let hook_res: HandlerResult = serde_json::from_value(
             host_handle
                 .invoke(
@@ -1457,14 +1440,31 @@ mod tests {
             }
         }))
         .unwrap();
-        let (cmd_input, cursor) = cmd.into_parts();
+        let (cmd_input, cursor) = cmd.into_parts("hi").unwrap();
         assert_eq!(cmd_input.command_name, "hi");
+        assert_eq!(cursor, None);
+
+        let named_cmd: CommandWireEvent = serde_json::from_value(json!({
+            "on": "command",
+            "name": "demo",
+            "input": {
+                "command_name": "demo",
+                "argument": "arg",
+                "working_dir": "/ws",
+                "session_id": "s-1",
+                "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" }
+            }
+        }))
+        .unwrap();
+        let (named_input, cursor) = named_cmd.into_parts("demo").unwrap();
+        assert_eq!(named_input.command_name, "demo");
         assert_eq!(cursor, None);
 
         let complete: CommandWireEvent = serde_json::from_value(json!({
             "on": "command_complete",
+            "name": "demo",
             "input": {
-                "command_name": "hi",
+                "command_name": "demo",
                 "argument": "wo",
                 "cursor": 2,
                 "working_dir": "/ws",
@@ -1473,9 +1473,40 @@ mod tests {
             }
         }))
         .unwrap();
-        let (complete_input, cursor) = complete.into_parts();
+        let (complete_input, cursor) = complete.into_parts("demo").unwrap();
         assert_eq!(complete_input.argument, "wo");
         assert_eq!(cursor, Some(2));
+
+        let mismatched_event_name: CommandWireEvent = serde_json::from_value(json!({
+            "on": "command",
+            "name": "other",
+            "input": {
+                "command_name": "demo",
+                "argument": "arg",
+                "working_dir": "/ws",
+                "session_id": "s-1",
+                "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" }
+            }
+        }))
+        .unwrap();
+        let err = mismatched_event_name.into_parts("demo").unwrap_err();
+        assert_eq!(err.code_enum(), Some(WireErrorCode::InvalidInput));
+
+        let mismatched_handler_name: CommandWireEvent = serde_json::from_value(json!({
+            "on": "command_complete",
+            "name": "demo",
+            "input": {
+                "command_name": "demo",
+                "argument": "wo",
+                "cursor": 2,
+                "working_dir": "/ws",
+                "session_id": "s-1",
+                "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" }
+            }
+        }))
+        .unwrap();
+        let err = mismatched_handler_name.into_parts("other").unwrap_err();
+        assert_eq!(err.code_enum(), Some(WireErrorCode::InvalidInput));
 
         assert!(
             serde_json::from_value::<CommandWireEvent>(json!({
@@ -1503,36 +1534,6 @@ mod tests {
                     "model": { "profile_name": "p", "model": "m", "provider_kind": "openai" },
                     "unexpected": true
                 }
-            }))
-            .is_err()
-        );
-
-        let event: CustomEventDeliveryInput = serde_json::from_value(json!({
-            "event_id": "evt-1",
-            "session_id": "s-1",
-            "turn_id": "t-1",
-            "seq": 42,
-            "source_extension_id": "producer",
-            "event_type": "review.done",
-            "schema_version": 1,
-            "causation_id": null,
-            "cascade_depth": 0,
-            "durable": true,
-            "payload": { "ok": true }
-        }))
-        .unwrap();
-        assert_eq!(event.durable, Some(true));
-        assert_eq!(event.seq, Some(42));
-
-        assert!(
-            serde_json::from_value::<CustomEventDeliveryInput>(json!({
-                "event_id": "evt-1",
-                "session_id": "s-1",
-                "source_extension_id": "producer",
-                "event_type": "review.done",
-                "schema_version": 1,
-                "durable": false,
-                "extra": 123
             }))
             .is_err()
         );

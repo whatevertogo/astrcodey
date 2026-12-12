@@ -25,7 +25,7 @@ pub(crate) trait TelegramApi: Send + Sync {
         chat_id: &str,
         text: &str,
         request_timeout_secs: u64,
-    ) -> Result<(), TelegramError>;
+    ) -> Result<Option<String>, TelegramError>;
 
     async fn set_commands(
         &self,
@@ -126,8 +126,8 @@ impl TelegramApi for HttpTelegramApi {
         chat_id: &str,
         text: &str,
         request_timeout_secs: u64,
-    ) -> Result<(), TelegramError> {
-        let _: serde_json::Value = self
+    ) -> Result<Option<String>, TelegramError> {
+        let response: serde_json::Value = self
             .post(
                 bot_token,
                 "sendMessage",
@@ -138,7 +138,7 @@ impl TelegramApi for HttpTelegramApi {
                 request_timeout_secs,
             )
             .await?;
-        Ok(())
+        Ok(extract_telegram_message_id(&response))
     }
 
     async fn set_commands(
@@ -257,6 +257,17 @@ pub(crate) struct TelegramBotCommand {
     pub(crate) description: &'static str,
 }
 
+pub(crate) fn extract_telegram_message_id(response: &serde_json::Value) -> Option<String> {
+    match response.get("message_id")? {
+        serde_json::Value::Number(num) => Some(num.to_string()),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn telegram_bot_fingerprint(bot_token: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bot_token.as_bytes());
     astrcode_extension_sdk::types::encode_lower_hex(digest.as_ref())
@@ -290,14 +301,8 @@ pub(crate) fn inbound_message(
     }
 
     Some(InboundEnvelope {
-        origin: ChannelOrigin::new(
-            ChannelPlatform::Telegram,
-            "default",
-            chat_kind,
-            chat_id.clone(),
-        ),
+        origin: ChannelOrigin::new(ChannelPlatform::Telegram, "default", chat_kind, chat_id),
         account_scope: account_scope.to_owned(),
-        legacy_chat_key: Some(chat_id),
         sender_id,
         message_id: message.message_id.map(|id| id.to_string()),
         self_id: None,

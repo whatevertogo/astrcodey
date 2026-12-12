@@ -6,7 +6,7 @@ pub(crate) mod transport;
 use std::{sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::extension::{ExtensionError, ExtensionTasks};
-use protocol::build_send_action;
+use protocol::{build_send_action, extract_action_message_id};
 use tokio_util::sync::CancellationToken;
 use transport::{OneBotConnectionHub, QqDispatchContext, run_forward_ws, run_reverse_ws};
 use uuid::Uuid;
@@ -50,7 +50,7 @@ impl ChannelSink for QqSink {
         target: &ReplyTarget,
         text: &str,
         chunk_index: usize,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<Option<String>, ExtensionError> {
         let echo = Uuid::new_v4().to_string();
         let action = build_send_action(target, text, chunk_index, &self.cfg, &echo)
             .map_err(|error| ExtensionError::Internal(error.to_string()))?;
@@ -58,7 +58,8 @@ impl ChannelSink for QqSink {
             ExtensionError::Internal(format!("serialize onebot action: {error}"))
         })?;
         let timeout = Duration::from_secs(self.cfg.action_timeout_secs.max(1));
-        self.hub
+        let data = self
+            .hub
             .call_action(
                 target.self_id.as_deref(),
                 echo,
@@ -67,7 +68,8 @@ impl ChannelSink for QqSink {
                 &self.shutdown,
             )
             .await
-            .map_err(|error| ExtensionError::Internal(error.to_string()))
+            .map_err(|error| ExtensionError::Internal(error.to_string()))?;
+        Ok(extract_action_message_id(data.as_ref()))
     }
 }
 

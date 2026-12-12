@@ -1453,6 +1453,28 @@ impl MemoryDb {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Removes per-session runtime state when a session is permanently deleted.
+    ///
+    /// Long-term memories and memos extracted from the session are intentionally preserved.
+    pub(crate) fn delete_session_state(&self, session_id: &str) -> DbResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_bindings WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM consolidation_cursors WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM suppressed_turns WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ─── Stats & Exports ────────────────────────────────────────────────
 
     pub(crate) fn overview_stats(&self) -> DbResult<serde_json::Value> {
@@ -2894,5 +2916,31 @@ mod tests {
         let b_rec = db.upsert_memory(bob).unwrap();
         assert_eq!(b_rec.action, "added");
         assert_eq!(b_rec.status, MemoryStatus::Pending);
+    }
+
+    #[test]
+    fn delete_session_state_clears_session_tables_and_preserves_long_term_memories() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path().join("memory.db")).unwrap();
+
+        db.bind_session("sess-del", "owner", &[], "direct", "owner", EXTENSION_ID)
+            .unwrap();
+        db.advance_cursor("sess-del", "owner", 42).unwrap();
+        db.record_suppressed_turn("sess-del", 10, 12, "user_do_not_remember")
+            .unwrap();
+        let mut mem = sample_input("prefers Rust", Some("pref.lang"));
+        mem.raw_ref = Some(RawRef {
+            session_id: "sess-del".into(),
+            seq_from: 1,
+            seq_to: 2,
+        });
+        let saved = db.upsert_memory(mem).unwrap();
+
+        db.delete_session_state("sess-del").unwrap();
+
+        assert!(db.get_session_binding("sess-del").unwrap().is_none());
+        assert_eq!(db.get_cursor("sess-del", "owner").unwrap(), 0);
+        assert!(db.suppressed_ranges("sess-del").unwrap().is_empty());
+        assert!(db.get_memory(&saved.id).unwrap().is_some());
     }
 }

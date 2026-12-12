@@ -293,21 +293,11 @@ fn apply_model_options_update(
         request.context_limit.or(model.context_limit)
     };
 
-    let any_limit_or_flag_specified = request.max_tokens.is_some()
-        || request.context_limit.is_some()
-        || request.clear_max_tokens
-        || request.clear_context_limit
-        || request.clear_thinking;
-
-    // 保留既有语义：仅传 { profileName, modelId, thinking?: ... } 且 thinking 为 None 时重置默认；
-    // 若仅更新 maxTokens / contextLimit 而未传 clearThinking，则保留原 thinking。
     let next_thinking_update: Option<Option<ThinkingConfig>> = if request.clear_thinking {
         Some(None)
     } else if let Some(thinking_dto) = request.thinking {
         let normalized = ThinkingConfig::from(thinking_dto).normalized();
         Some(Some(normalized))
-    } else if !any_limit_or_flag_specified {
-        Some(None)
     } else {
         None
     };
@@ -420,7 +410,6 @@ fn provider_spec_to_dto(spec: &ProviderSpec) -> ProviderSpecDto {
         capabilities: ProviderSpecCapabilitiesDto {
             prompt_cache_key: spec.capabilities.prompt_cache_key,
             stream_usage: spec.capabilities.stream_usage,
-            reasoning_effort: spec.capabilities.reasoning_effort,
             strict_tool_use: spec.capabilities.strict_tool_use,
         },
     }

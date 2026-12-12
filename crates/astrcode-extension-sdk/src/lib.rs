@@ -399,7 +399,7 @@ pub mod tool {
 
 pub mod types {
     pub use astrcode_core::types::{
-        SessionId, ToolCallId, encode_lower_hex, project_key_from_path, utf8_prefix,
+        MessageId, SessionId, ToolCallId, encode_lower_hex, project_key_from_path, utf8_prefix,
     };
 }
 

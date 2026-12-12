@@ -29,7 +29,7 @@ mod workers;
 use std::sync::Arc;
 
 use astrcode_extension_sdk::{
-    builder::{custom_event, manifest},
+    builder::manifest,
     extension::{
         Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate,
         ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest,
@@ -41,7 +41,8 @@ use engine::MemoryEngine;
 use handlers::{
     MemoryDeleteHandler, MemoryMemoHandler, MemoryPostCompactHandler, MemoryPreCompactHandler,
     MemoryPromptBuildHandler, MemoryRealtimeRecallProvider, MemorySaveHandler, MemorySearchHandler,
-    MemorySessionStartHandler, MemorySoulHandler, MemoryTraceRawHandler, MemoryTurnEndHandler,
+    MemorySessionDeletedHandler, MemorySessionStartHandler, MemorySoulHandler,
+    MemoryTraceRawHandler, MemoryTurnEndHandler,
 };
 use http_api::MemoryHttpHandler;
 use parking_lot::RwLock;
@@ -83,7 +84,6 @@ impl Extension for MemoryExtension {
             .capability(ExtensionCapability::Model)
             .capability(ExtensionCapability::SessionHistory)
             .capability(ExtensionCapability::SessionInspect)
-            .capability(ExtensionCapability::EmitCustomEvents)
             .capability(ExtensionCapability::ProviderRequest)
             .capability(ExtensionCapability::NetworkClient)
             .capability(ExtensionCapability::AuthenticatedHttp)
@@ -143,13 +143,7 @@ impl Extension for MemoryExtension {
     }
 
     fn register(&self, reg: &mut Registrar) {
-        // ─── Plugin Services (Legacy + Full Reusable `memory.*@1`) ──────
-        reg.service(
-            service::MEMORY_LIST_SERVICE,
-            Arc::new(service::MemoryListService {
-                engine: Arc::clone(&self.engine),
-            }),
-        );
+        // ─── Plugin Services (Reusable `memory.*@1`) ────────────────────
         for key in [
             service::SVC_NAMESPACE_ENSURE,
             service::SVC_SESSION_BIND,
@@ -179,10 +173,6 @@ impl Extension for MemoryExtension {
             );
         }
 
-        // ─── Custom Events ──────────────────────────────────────────────
-        reg.declare_custom_event(custom_event(handlers::MEMORY_CREATED_EVENT_TYPE).build());
-        reg.declare_custom_event(custom_event(handlers::MEMORY_DELETED_EVENT_TYPE).build());
-
         // ─── LLM Tools ──────────────────────────────────────────────────
         reg.tool(
             handlers::memory_save_definition(),
@@ -198,17 +188,11 @@ impl Extension for MemoryExtension {
                 engine: Arc::clone(&self.engine),
             }),
         );
-        let search_handler: Arc<dyn astrcode_extension_sdk::extension::ToolHandler> =
+        reg.tool(
+            handlers::memory_search_definition(),
             Arc::new(MemorySearchHandler {
                 engine: Arc::clone(&self.engine),
-            });
-        reg.tool(
-            handlers::memory_search_definition(handlers::MEMORY_SEARCH_TOOL),
-            Arc::clone(&search_handler),
-        );
-        reg.tool(
-            handlers::memory_search_definition(handlers::MEMORY_LIST_TOOL),
-            search_handler,
+            }),
         );
         reg.tool(
             handlers::memory_trace_raw_definition(),
@@ -261,6 +245,14 @@ impl Extension for MemoryExtension {
                 engine: Arc::clone(&self.engine),
                 workers: Arc::clone(&self.workers),
                 config: Arc::clone(&self.config),
+            }),
+        );
+        reg.on_lifecycle(
+            LifecycleEvent::SessionDeleted,
+            HookMode::NonBlocking,
+            0,
+            Arc::new(MemorySessionDeletedHandler {
+                engine: Arc::clone(&self.engine),
             }),
         );
         reg.on_pre_compact(

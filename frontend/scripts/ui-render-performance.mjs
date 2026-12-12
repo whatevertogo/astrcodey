@@ -51,7 +51,7 @@ function makeToolCallBlock(turn, slot) {
   if (kindIndex === 1) {
     const toolArgs = {
       path: `crates/astrcode-session/src/file_${slot}.rs`,
-      offset: 1,
+      startLine: 1,
       limit: 80,
     }
     return {

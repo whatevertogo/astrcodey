@@ -87,7 +87,7 @@ session-A (root)
 后端拆分为两层职责清晰的 crate：
 
 - **L6 应用内核（`astrcode-runtime`）**：无协议、无传输层依赖的应用内核，承载 `bootstrap`、`RuntimeApp`、`ConfigManager`、`SessionManager`、`TurnScheduler`、`TurnRegistry`、`ChildSessionCoordinator`、`ServerSessionOperations`、`SessionCommandService`、`RuntimeEventBus` 与 `WorkspaceService`，刻意不依赖 `astrcode-protocol`、`astrcode-server` 或 `astrcode-cli`。
-- **L7 协议网关（`astrcode-server`）**：在 `astrcode-runtime` 之上提供薄协议适配层（`ServerApp` 直接是 `RuntimeApp` 的类型别名），承载 Axum HTTP/SSE（含 SQLite 物化 `SqliteConversationTimeline` 分页读模型与共享 `DaemonCoordinator`）及 ACP v1（stdio 与 WebSocket `/api/acp`）两类传输协议入口。
+- **L7 协议网关（`astrcode-server`）**：在 `astrcode-runtime` 之上提供薄协议适配层（直接复用 `RuntimeApp`），承载 Axum HTTP/SSE（含 SQLite 物化 `SqliteConversationTimeline` 分页读模型与共享 `DaemonCoordinator`）及 ACP v1（stdio 与 WebSocket `/api/acp`）两类传输协议入口。
 
 ### 状态分层
 
@@ -116,7 +116,7 @@ Turn 结束后，调度层按 FIFO 顺序自动消费下一条排队输入（与
 astrcode_runtime::bootstrap_with
   → ConfigManager + SessionManager + ChildSessionCoordinator + TurnScheduler + TurnRegistry
   → RuntimeEventBus + ExtensionRunner + HostRouter 延迟绑定
-  → ServerRuntime → RuntimeApp::new(runtime)（astrcode-server 中别名为 ServerApp）
+  → ServerRuntime → RuntimeApp::new(runtime)
 ```
 
 ### 命令路径
@@ -305,7 +305,7 @@ Mode 扩展通过 `Registrar` 注册 `/mode` 斜杠命令、`Shift+Tab` 快捷�
 
 ### Desktop GUI (Tauri) 与共享后台服务（Daemon）
 
-- **共享后台服务与多前台订阅**：桌面端、Web 浏览器多标签页、外部 ACP 客户端、Eval 与 CLI 共用按数据目录作用域隔离的本地后台服务（OS 临时运行时目录下的 `daemon.lock` + `bootstrap.lock` + 原子 `endpoint.json`，不再写入 `~/.astrcode/run.json`）
+- **共享后台服务与多前台订阅**：桌面端、Web 浏览器多标签页、外部 ACP 客户端、Eval 与 CLI 共用按数据目录作用域隔离的本地后台服务（OS 临时运行时目录下的 `daemon.lock` + `bootstrap.lock` + 原子 `endpoint.json`）
 - **优先连接再启动 + 连接租约自动关闭**：客户端先探测 `daemon.lock` 与 `endpoint.json` 并尝试复用已有服务，仅无存活实例时经 `bootstrap.lock` 双检锁拉起 detached 后台 `astrcode-http-server --auto-shutdown`；每个前台客户端通过 WebSocket `/api/daemon/lease`（以及 SSE `/api/sessions/{id}/stream`、WebSocket `/api/acp`）持有连接级租约，最后一个客户端断开并越过空闲宽限期后服务端自动原子关机；显式 `astrcode server` / `astrcode daemon start` 则以 `Pinned` 模式常驻后台
 - **跨平台系统后台可见**：Tauri v2 启用系统托盘（Windows 系统托盘、macOS 菜单栏、Linux AppIndicator），关闭主窗口默认隐藏到托盘继续后台常驻，托盘菜单实时显示连接状态与退出/停服入口；CLI 提供 `astrcode daemon {status,start,stop,install,uninstall}` 管理用户级后台服务（Linux `systemd --user`、macOS `LaunchAgent`、Windows `HKCU\...\Run`）
 - **通信方式**：HTTP API + SSE + WebSocket（`/api/daemon/lease`、`/api/acp`，loopback `Host` 头校验防 DNS Rebinding），前端通过 `tauri-plugin-http` 绕过 webkit2gtk 网络栈

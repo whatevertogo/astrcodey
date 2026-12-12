@@ -13,7 +13,6 @@ from test_handshake import ALL_FEATURES
 from s5r import (
     CustomEventDeclaration,
     CustomEventDelivery,
-    CustomEventSubscription,
     DependencyKind,
     ExtensionCapability,
     HandlerResult,
@@ -1720,12 +1719,6 @@ class HookPriorityTest(unittest.TestCase):
         async def on_before(event, ctx):
             return HandlerResult.ok()
 
-        @worker.on_custom_event(
-            CustomEventSubscription(id="sub-1", consumer_version=1, event_type="demo")
-        )
-        async def on_evt(event, ctx):
-            return HandlerResult.ok()
-
         hooks = {h["on"]: h for h in worker._manifest_json()["hooks"]}
         self.assertEqual(hooks["pre_tool_use"]["priority"], 5)
         self.assertEqual(hooks["pre_tool_use"]["tools"], ["read"])
@@ -1735,7 +1728,6 @@ class HookPriorityTest(unittest.TestCase):
         self.assertEqual(hooks["continue_after_stop"]["options"], {"max_per_turn": 4})
         self.assertEqual(hooks["pre_compact"]["priority"], 1)
         self.assertEqual(hooks["before_provider_request"]["priority"], 6)
-        self.assertIn("sub-1", worker._custom_events)
 
     def test_negative_and_bool_priorities_and_timeouts_rejected(self) -> None:
         worker = Worker(EXT_ID, "0.1.0")
@@ -1800,23 +1792,6 @@ class HookPriorityTest(unittest.TestCase):
         self.assertEqual(decl.event_type, "  ev.done  ")
         self.assertEqual(worker._custom_event_manifest[0]["event_type"], "ev.done")
 
-        source = {"kind": "extension", "extension_id": "  prod  "}
-        sub = CustomEventSubscription(
-            id="  sub-1  ",
-            consumer_version=1,
-            event_type="  ev.done  ",
-            source=source,
-        )
-        worker.on_custom_event(sub, noop)
-        self.assertEqual(sub.id, "  sub-1  ")
-        self.assertEqual(sub.event_type, "  ev.done  ")
-        self.assertEqual(source["extension_id"], "  prod  ")
-        self.assertEqual(worker._custom_event_subscription_manifest[0]["id"], "sub-1")
-        self.assertEqual(
-            worker._custom_event_subscription_manifest[0]["source"]["extension_id"],
-            "prod",
-        )
-
     def test_registrations_after_serve_starts_are_rejected(self) -> None:
         async def run() -> None:
             worker = Worker(EXT_ID, "0.1.0")
@@ -1847,10 +1822,6 @@ class HookPriorityTest(unittest.TestCase):
                         delivery=CustomEventDelivery.SESSION_LIVE,
                         max_payload_bytes=64,
                     )
-                ),
-                lambda: worker.on_custom_event(
-                    CustomEventSubscription(id="s", consumer_version=1, event_type="e"),
-                    noop,
                 ),
                 lambda: worker.service(ServiceKey.parse("a@1"), noop),
                 lambda: worker.dependency(

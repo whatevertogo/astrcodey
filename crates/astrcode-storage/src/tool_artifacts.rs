@@ -275,9 +275,8 @@ pub(crate) fn read_tool_result_file(
 
 /// 流式解压 `.txt.zst` 并按 `byte_offset..byte_offset+max_bytes` 切片，内存占用仅 O(max_bytes)。
 ///
-/// 新写入的 `.txt.zst` 在 zstd 帧头中携带精确未压缩长度（pledged source size），分页读取时
-/// 只需解压到 `byte_offset + max_bytes` 即可返回，无需排空整个压缩文件；无帧头长度的旧文件
-/// 保持流式排空以获取精确总长度。
+/// `.txt.zst` 必须在单个完整 zstd 帧头中携带精确未压缩长度（pledged source size），分页读取时
+/// 只需解压到 `byte_offset + max_bytes` 即可返回；无帧头长度、多帧或截断的文件直接失败。
 fn read_compressed_tool_result_file(
     path: &Path,
     artifact_id: &str,
@@ -291,86 +290,72 @@ fn read_compressed_tool_result_file(
         ));
     }
 
-    let pledged_total_bytes = read_zstd_pledged_size(path)?;
-    if let Some(pledged) = pledged_total_bytes {
-        if pledged > MAX_DECOMPRESSED_TOOL_RESULT_BYTES {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "decompressed zstd stream exceeds maximum size of \
-                     {MAX_DECOMPRESSED_TOOL_RESULT_BYTES} bytes"
-                ),
-            ));
-        }
-        let pledged_usize = usize::try_from(pledged).map_err(|_| {
-            std::io::Error::new(ErrorKind::InvalidData, "tool result artifact is too large")
-        })?;
-        if byte_offset > pledged_usize {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "byte_offset exceeds the artifact length",
-            ));
-        }
+    let pledged = read_zstd_pledged_size(path)?.ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            "compressed tool result artifact must be a complete single-frame zstd stream with \
+             pledged size",
+        )
+    })?;
+    if pledged > MAX_DECOMPRESSED_TOOL_RESULT_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "decompressed zstd stream exceeds maximum size of \
+                 {MAX_DECOMPRESSED_TOOL_RESULT_BYTES} bytes"
+            ),
+        ));
+    }
+    let total_bytes = usize::try_from(pledged).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidData, "tool result artifact is too large")
+    })?;
+    if byte_offset > total_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "byte_offset exceeds the artifact length",
+        ));
     }
 
     let mut reader = open_zstd_reader(path, MAX_DECOMPRESSED_TOOL_RESULT_BYTES)?;
     let mut scratch = [0u8; 16 * 1024];
-    let mut total_bytes = 0usize;
+    let mut consumed = 0usize;
 
     // 1. 跳过前 byte_offset 个解压字节。
-    while total_bytes < byte_offset {
-        let want = (byte_offset - total_bytes).min(scratch.len());
+    while consumed < byte_offset {
+        let want = (byte_offset - consumed).min(scratch.len());
         let read = reader.read(&mut scratch[..want])?;
         if read == 0 {
             return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "byte_offset exceeds the artifact length",
+                ErrorKind::InvalidData,
+                "compressed tool result artifact ended before pledged size",
             ));
         }
-        total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
+        consumed = consumed.checked_add(read).ok_or_else(|| {
             std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
         })?;
     }
 
     // 2. 捕获最多 max_bytes 个目标窗口字节。
-    let mut buffer = Vec::with_capacity(max_bytes.min(64 * 1024));
-    while buffer.len() < max_bytes {
-        let want = (max_bytes - buffer.len()).min(scratch.len());
+    let expected_window = max_bytes.min(total_bytes - byte_offset);
+    let mut buffer = Vec::with_capacity(expected_window.min(64 * 1024));
+    while buffer.len() < expected_window {
+        let want = (expected_window - buffer.len()).min(scratch.len());
         let read = reader.read(&mut scratch[..want])?;
         if read == 0 {
-            break;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "compressed tool result artifact ended before pledged size",
+            ));
         }
         buffer.extend_from_slice(&scratch[..read]);
-        total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
-        })?;
     }
     validate_slice_start_boundary(byte_offset, &buffer)?;
-
-    // 3. 若确认为完整单帧且帧头携带精确总长度，直接返回切片；否则流式排空剩余字节。
-    let total_bytes = if let Some(pledged) = pledged_total_bytes
-        && let Ok(pledged_usize) = usize::try_from(pledged)
-        && total_bytes <= pledged_usize
-    {
-        pledged_usize
-    } else {
-        loop {
-            let read = reader.read(&mut scratch)?;
-            if read == 0 {
-                break;
-            }
-            total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
-                std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
-            })?;
-        }
-        total_bytes
-    };
 
     build_tool_result_slice(artifact_id, total_bytes, byte_offset, buffer)
 }
 
 /// 仅当文件精确由单个完整 zstd 帧构成且帧头携带精确内容长度时返回 `Some(size)`；
-/// 多帧拼接、截断、含尾随字节或旧格式无帧长度时返回 `None`，由调用方回退全量流式排空。
+/// 多帧拼接、截断、含尾随字节或缺少帧长度时返回 `None`。
 fn read_zstd_pledged_size(path: &Path) -> std::io::Result<Option<u64>> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -672,61 +657,27 @@ mod tests {
     }
 
     #[test]
-    fn legacy_zstd_artifact_without_pledged_size_falls_back_to_drain() {
+    fn truncated_and_unpledged_zstd_artifacts_return_invalid_data() {
         let dir = tempfile::tempdir().unwrap();
-        let artifact_id = tool_result_artifact_id_for_format("shell", "call-legacy", 0, true);
-        let zst_path = dir.path().join(&artifact_id);
-        let payload = "legacy zstd line 0123456789\n".repeat(1024);
 
-        let mut file = File::create(&zst_path).unwrap();
-        let mut encoder =
-            zstd::stream::write::Encoder::new(&mut file, ZSTD_COMPRESSION_LEVEL).unwrap();
-        encoder.write_all(payload.as_bytes()).unwrap();
-        encoder.finish().unwrap();
-
-        assert_eq!(read_zstd_pledged_size(&zst_path).unwrap(), None);
-        let page = read_tool_result_file(&zst_path, &artifact_id, 0, 128).unwrap();
-        assert_eq!(page.bytes, payload.len());
-        assert!(page.has_more);
-        assert_eq!(page.content, &payload[..128]);
-    }
-
-    #[test]
-    fn multi_frame_and_truncated_zstd_artifacts_fall_back_safely() {
-        let dir = tempfile::tempdir().unwrap();
-        let artifact_id = tool_result_artifact_id_for_format("shell", "call-multi", 0, true);
-        let zst_path = dir.path().join(&artifact_id);
-        let frame1 = "frame-one-payload-0123456789\n".repeat(400);
-        let frame2 = "frame-two-payload-abcdefghij\n".repeat(400);
-
-        // Concatenate two valid zstd frames, each carrying its own pledged content size.
+        let unpledged_id = tool_result_artifact_id_for_format("shell", "call-unpledged", 0, true);
+        let unpledged_path = dir.path().join(&unpledged_id);
+        let payload = "unpledged-zstd-line-0123456789\n".repeat(1024);
         {
-            let mut file = File::create(&zst_path).unwrap();
-            for chunk in [&frame1, &frame2] {
-                let mut encoder =
-                    zstd::stream::write::Encoder::new(&mut file, ZSTD_COMPRESSION_LEVEL).unwrap();
-                encoder
-                    .set_pledged_src_size(Some(chunk.len() as u64))
-                    .unwrap();
-                encoder.write_all(chunk.as_bytes()).unwrap();
-                encoder.finish().unwrap();
-            }
+            let mut file = File::create(&unpledged_path).unwrap();
+            let mut encoder =
+                zstd::stream::write::Encoder::new(&mut file, ZSTD_COMPRESSION_LEVEL).unwrap();
+            encoder.write_all(payload.as_bytes()).unwrap();
+            encoder.finish().unwrap();
         }
-
-        // Multi-frame file must NOT trust frame 1's pledged size alone.
-        assert_eq!(read_zstd_pledged_size(&zst_path).unwrap(), None);
-        let combined_len = frame1.len() + frame2.len();
-        let page1 = read_tool_result_file(&zst_path, &artifact_id, 0, 128).unwrap();
-        assert_eq!(page1.bytes, combined_len);
-        assert!(page1.has_more);
-        let cross = read_tool_result_file(&zst_path, &artifact_id, frame1.len() - 16, 64).unwrap();
-        assert_eq!(cross.bytes, combined_len);
+        assert_eq!(read_zstd_pledged_size(&unpledged_path).unwrap(), None);
         assert_eq!(
-            cross.content,
-            format!("{}{}", &frame1[frame1.len() - 16..], &frame2[..48])
+            read_tool_result_file(&unpledged_path, &unpledged_id, 0, 64)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
         );
 
-        // Truncated single-frame file must NOT skip draining and must surface an I/O error.
         let trunc_id = tool_result_artifact_id_for_format("shell", "call-trunc", 0, true);
         let trunc_path = dir.path().join(&trunc_id);
         let payload = "truncated-frame-line-0123456789\n".repeat(1200);
@@ -748,7 +699,12 @@ mod tests {
         truncated_file.set_len(disk_len - 8).unwrap();
 
         assert_eq!(read_zstd_pledged_size(&trunc_path).unwrap(), None);
-        assert!(read_tool_result_file(&trunc_path, &trunc_id, 0, 64).is_err());
+        assert_eq!(
+            read_tool_result_file(&trunc_path, &trunc_id, 0, 64)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::{
     blob::{InlineOrBlob, SessionBlobRef},
     message_attachment::MessageAttachment,
     tool::ToolDefinition,
+    types::MessageId,
 };
 
 #[cfg(feature = "testing")]
@@ -219,6 +220,8 @@ pub enum TranscriptMessageOrigin {
 #[serde(deny_unknown_fields)]
 pub struct TranscriptMessage {
     pub message: LlmMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<TranscriptMessageOrigin>,
 }
@@ -227,6 +230,7 @@ impl TranscriptMessage {
     pub fn plain(message: LlmMessage) -> Self {
         Self {
             message,
+            message_id: None,
             origin: None,
         }
     }
@@ -240,6 +244,7 @@ impl TranscriptMessage {
 #[derive(Debug, Clone)]
 pub struct SharedTranscriptMessage {
     pub message: Arc<LlmMessage>,
+    pub message_id: Option<MessageId>,
     pub origin: Option<TranscriptMessageOrigin>,
 }
 
@@ -591,6 +596,7 @@ impl ProviderVisibleEntry for TranscriptMessage {
         if self.message.reasoning_content.is_none() {
             self.message.reasoning_content = other.message.reasoning_content;
         }
+        self.message_id = self.message_id.take().or(other.message_id);
         self.origin = self.origin.or(other.origin);
     }
 }
@@ -612,6 +618,7 @@ impl ProviderVisibleEntry for SharedTranscriptMessage {
 
     fn absorb_assistant(&mut self, other: Self) {
         Arc::make_mut(&mut self.message).append(&other.message);
+        self.message_id = self.message_id.take().or(other.message_id);
         self.origin = self.origin.or(other.origin);
     }
 }
@@ -1591,6 +1598,7 @@ mod tests {
         };
         let entry = |message: LlmMessage| SharedTranscriptMessage {
             message: Arc::new(message),
+            message_id: None,
             origin: None,
         };
 

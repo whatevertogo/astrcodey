@@ -187,7 +187,6 @@ async fn emit_event(
         event_tx,
         &request.event_type,
         request.schema_version,
-        ctx.event_causation.clone(),
         request.payload,
     )
     .await
@@ -197,9 +196,8 @@ async fn emit_event(
         EventDeliveryReceipt::LiveAccepted { event_id } => HostEventEmitOutput::LiveAccepted {
             event_id: event_id.into_string(),
         },
-        EventDeliveryReceipt::Persisted { event_id, seq } => HostEventEmitOutput::Persisted {
+        EventDeliveryReceipt::Persisted { event_id, .. } => HostEventEmitOutput::LiveAccepted {
             event_id: event_id.into_string(),
-            seq,
         },
     })
 }

@@ -1,5 +1,8 @@
 use std::{
+    future::Future,
+    marker::PhantomData,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,10 +12,7 @@ use std::{
 
 use astrcode_core::{
     config::ModelSelection,
-    event::{
-        CustomEventData, DurableEvent, DurableEventPayload, Event, EventSender, LiveEvent,
-        LiveEventPayload, PersistedSystemPrompt, SessionStarted, SystemPromptSource,
-    },
+    event::EventSender,
     hooks::MessagesRewrite,
     runtime_ports::{
         ProviderRequestAcknowledgements, RuntimePortError, SessionOperationsProvider,
@@ -20,7 +20,7 @@ use astrcode_core::{
         TurnExtensionViewProvider, TurnHooks,
     },
     tool::{
-        SessionToolSelection, ToolCapabilities, ToolExecutionContext, ToolPlanningContext,
+        Tool, ToolCapabilities, ToolExecutionContext, ToolPlanningContext,
         access::{HostResource, ResourceLease},
     },
     types::SessionId,
@@ -36,22 +36,21 @@ use astrcode_extension_sdk::{
         AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandAvailability,
         CommandCompletionContext, CommandCompletionItem, CommandCompletions, CommandContext,
         CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
-        ContinueAfterStopOptions, ContinueAfterStopResult, CustomEventContext, CustomEventDelivery,
-        CustomEventDisposition, CustomEventHandler, CustomEventSubscription, Extension,
+        ContinueAfterStopOptions, ContinueAfterStopResult, CustomEventDelivery, Extension,
         ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
         ExtensionHttpDispatchRequest, ExtensionHttpHandler, ExtensionHttpMethod,
         ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
-        ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookMode, HookResult,
-        HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler, LlmErrorSummary,
-        PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
-        PreCompactHandler, PreCompactResult, PreToolUseAdmission, PreToolUseContext,
-        PreToolUseHandler, PreToolUseResult, ProviderContext, ProviderContributionId,
-        ProviderRequestEffect, ProviderRequestErrorContext, ProviderRequestErrorEffect,
-        ProviderRequestErrorHandler, ProviderRequestErrorOptions, ProviderRequestId, Registrar,
-        SlashCommand, StopReason, ToolContext, ToolDiscovery, ToolDiscoveryContext,
-        ToolDiscoveryHandler, ToolHandler, ToolHookTarget, ToolInputTransformHandler,
-        ToolInputTransformResult, ToolPlanContext, UserMessageEnvelopeContext,
-        UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
+        ExtensionStartContext, ExtensionStopContext, HookMode, HookResult, HttpContext,
+        LifecycleContext, LifecycleEvent, LifecycleHandler, LlmErrorSummary, PostCompactContext,
+        PostCompactHandler, PostToolUseContext, PostToolUseHandler, PostToolUseResult,
+        PreCompactContext, PreCompactHandler, PreCompactResult, PreToolUseAdmission,
+        PreToolUseContext, PreToolUseHandler, PreToolUseResult, ProviderContext,
+        ProviderContributionId, ProviderRequestEffect, ProviderRequestErrorContext,
+        ProviderRequestErrorEffect, ProviderRequestErrorHandler, ProviderRequestErrorOptions,
+        ProviderRequestId, Registrar, SlashCommand, StopReason, ToolContext, ToolDiscovery,
+        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookTarget,
+        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
             ContinueAfterStopPayload, HookInput, PostCompactPayload, PreToolUsePayload,
             ProviderPayload, ProviderRequestErrorPayload, RuntimeContinueAfterStopContext,
@@ -59,19 +58,18 @@ use astrcode_extension_sdk::{
             RuntimeUserMessageEnvelopeContext, UserMessageEnvelopePayload, wait_extension_tasks,
         },
     },
-    host::{ExtensionHost, HostSessionStateReadRequest, HostSessionStateWriteRequest},
-    tool::{ToolDefinition, ToolExecutionPolicy, ToolOrigin, ToolPlan, ToolResult},
-};
-use astrcode_storage::{
-    SessionEventJournal, SessionPathResolver, SessionStore, testing::filesystem_session_repository,
+    host::{ExtensionHost, HostSessionStateReadRequest},
+    tool::{
+        ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin, ToolPlan, ToolResult,
+    },
 };
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    CustomEventConsumerAction, CustomEventSession, ExtensionHttpDispatchResult, ExtensionRunner,
-    ExtensionRuntimeState, RegisteredSourceExtension, SourceGenerationEntry,
+    ExtensionHttpDispatchResult, ExtensionRunner, ExtensionRuntimeState, RegisteredSourceExtension,
+    SourceGenerationEntry,
 };
 use crate::host_router::{HostBackends, HostRouter, build_host_router_with_public_http_dispatcher};
 
@@ -91,15 +89,373 @@ fn extension_manifest(
         .build()
 }
 
-struct ManagedTaskExtension {
+type BoxFutureResult<T> = Pin<Box<dyn Future<Output = Result<T, ExtensionError>> + Send>>;
+type RegisterFn = Mutex<Option<Box<dyn FnOnce(&mut Registrar) + Send>>>;
+type StartFn = Mutex<Option<Box<dyn FnOnce(ExtensionStartContext) -> BoxFutureResult<()> + Send>>>;
+type StopFn = Mutex<Option<Box<dyn FnOnce(ExtensionStopContext) -> BoxFutureResult<()> + Send>>>;
+
+struct TestExtension {
+    manifest: ExtensionManifest,
+    register: RegisterFn,
+    start: StartFn,
+    stop: StopFn,
+}
+
+impl TestExtension {
+    fn new(id: impl Into<String>, capabilities: &[ExtensionCapability]) -> Self {
+        Self {
+            manifest: extension_manifest(id, capabilities),
+            register: Mutex::new(None),
+            start: Mutex::new(None),
+            stop: Mutex::new(None),
+        }
+    }
+
+    fn with_register(self, f: impl FnOnce(&mut Registrar) + Send + 'static) -> Self {
+        *self.register.lock().unwrap() = Some(Box::new(f));
+        self
+    }
+
+    fn with_start<F, Fut>(self, f: F) -> Self
+    where
+        F: FnOnce(ExtensionStartContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ExtensionError>> + Send + 'static,
+    {
+        *self.start.lock().unwrap() = Some(Box::new(move |ctx| Box::pin(f(ctx))));
+        self
+    }
+
+    fn with_stop<F, Fut>(self, f: F) -> Self
+    where
+        F: FnOnce(ExtensionStopContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ExtensionError>> + Send + 'static,
+    {
+        *self.stop.lock().unwrap() = Some(Box::new(move |ctx| Box::pin(f(ctx))));
+        self
+    }
+
+    fn arc(self) -> Arc<dyn Extension> {
+        Arc::new(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for TestExtension {
+    fn manifest(&self) -> ExtensionManifest {
+        self.manifest.clone()
+    }
+
+    fn register(&self, registrar: &mut Registrar) {
+        let register = self.register.lock().unwrap().take();
+        if let Some(register) = register {
+            register(registrar);
+        }
+    }
+
+    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
+        let start = self.start.lock().unwrap().take();
+        if let Some(start) = start {
+            start(ctx).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn stop(&self, ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
+        let stop = self.stop.lock().unwrap().take();
+        if let Some(stop) = stop {
+            stop(ctx).await
+        } else {
+            Ok(())
+        }
+    }
+}
+
+macro_rules! fn_handlers {
+    ($($fn_name:ident => $trait:ident::$method:ident($ctx:ty) -> $ret:ty;)*) => {
+        $(
+            fn $fn_name<F, Fut>(f: F) -> Arc<dyn $trait>
+            where
+                F: Fn($ctx) -> Fut + Send + Sync + 'static,
+                Fut: Future<Output = Result<$ret, ExtensionError>> + Send + 'static,
+            {
+                struct Adapter<G, GFut>(G, PhantomData<fn() -> GFut>);
+
+                #[async_trait::async_trait]
+                impl<G, GFut> $trait for Adapter<G, GFut>
+                where
+                    G: Fn($ctx) -> GFut + Send + Sync + 'static,
+                    GFut: Future<Output = Result<$ret, ExtensionError>> + Send + 'static,
+                {
+                    async fn $method(&self, ctx: $ctx) -> Result<$ret, ExtensionError> {
+                        (self.0)(ctx).await
+                    }
+                }
+
+                Arc::new(Adapter::<F, Fut>(f, PhantomData))
+            }
+        )*
+    };
+}
+
+fn_handlers! {
+    pre_tool_handler => PreToolUseHandler::handle(PreToolUseContext) -> PreToolUseResult;
+    tool_input_transform_handler => ToolInputTransformHandler::transform(PreToolUseContext) -> ToolInputTransformResult;
+    before_provider_handler => BeforeProviderRequestHandler::handle(ProviderContext) -> ProviderRequestEffect;
+    after_provider_handler => AfterProviderResponseHandler::handle(ProviderContext) -> ();
+    provider_request_error_handler => ProviderRequestErrorHandler::handle(ProviderRequestErrorContext) -> ProviderRequestErrorEffect;
+    post_compact_handler => PostCompactHandler::handle(PostCompactContext) -> ();
+    lifecycle_handler => LifecycleHandler::handle(LifecycleContext) -> HookResult;
+    continue_after_stop_handler => ContinueAfterStopHandler::handle(ContinueAfterStopContext) -> ContinueAfterStopResult;
+    user_message_envelope_handler => UserMessageEnvelopeHandler::handle(UserMessageEnvelopeContext) -> UserMessageEnvelopeResult;
+    http_handler => ExtensionHttpHandler::handle(HttpContext) -> ExtensionHttpResponse;
+    tool_discovery_handler => ToolDiscoveryHandler::discover(ToolDiscoveryContext) -> ToolDiscovery;
+}
+
+fn tool_handler<F, Fut>(plan: ToolPlan, execute: F) -> Arc<dyn ToolHandler>
+where
+    F: Fn(ToolContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<ToolExecutionResult, ExtensionError>> + Send + 'static,
+{
+    struct Adapter<G, GFut>(ToolPlan, G, PhantomData<fn() -> GFut>);
+
+    #[async_trait::async_trait]
+    impl<G, GFut> ToolHandler for Adapter<G, GFut>
+    where
+        G: Fn(ToolContext) -> GFut + Send + Sync + 'static,
+        GFut: Future<Output = Result<ToolExecutionResult, ExtensionError>> + Send + 'static,
+    {
+        async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+            Ok(self.0.clone())
+        }
+
+        async fn execute(&self, ctx: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
+            (self.1)(ctx).await
+        }
+    }
+
+    Arc::new(Adapter::<F, Fut>(plan, execute, PhantomData))
+}
+
+async fn await_within<F: Future>(timeout: Duration, fut: F, msg: &str) -> F::Output {
+    tokio::time::timeout(timeout, fut).await.expect(msg)
+}
+
+async fn assert_pending<F: Future>(timeout: Duration, fut: F, msg: &str) {
+    assert!(tokio::time::timeout(timeout, fut).await.is_err(), "{msg}");
+}
+
+fn simple_tool_def(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: String::new(),
+        parameters: json!({"type": "object"}),
+        strict: false,
+        origin: ToolOrigin::Extension,
+    }
+}
+
+async fn first_tool(runner: &ExtensionRunner) -> Arc<dyn Tool> {
+    runner
+        .tool_catalog_snapshot_typed("D:/workspace")
+        .await
+        .tools
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+async fn find_tool(runner: &ExtensionRunner, name: &str) -> Arc<dyn Tool> {
+    runner
+        .tool_catalog_snapshot_typed("D:/workspace")
+        .await
+        .tools
+        .into_iter()
+        .find(|tool| tool.definition().name == name)
+        .unwrap()
+}
+
+fn tool_exec_ctx(resource: HostResource, capabilities: ToolCapabilities) -> ToolExecutionContext {
+    ToolExecutionContext::new("session".into(), "D:/workspace", None, None, capabilities)
+        .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(resource)))
+}
+
+fn source_start(
+    extension: Arc<dyn Extension>,
+    key: &str,
+    fingerprint: &str,
+) -> SourceGenerationEntry {
+    SourceGenerationEntry::Start {
+        extension,
+        key: key.into(),
+        fingerprint: fingerprint.into(),
+        config: json!({}),
+    }
+}
+
+async fn commit_source_generation(
+    runner: &Arc<ExtensionRunner>,
+    entries: Vec<SourceGenerationEntry>,
+) -> Result<(), ExtensionError> {
+    let tx = runner.begin_source_transaction().await;
+    runner
+        .prepare_source_generation(tx, entries, None)
+        .await?
+        .commit_with(|_| {})
+        .await;
+    Ok(())
+}
+
+fn state_probe_tool() -> Arc<dyn ToolHandler> {
+    tool_handler(ToolPlan::host(HostResource::Session), |ctx| async move {
+        Ok(ToolExecutionResult::from(ToolResult::text(
+            ctx.paths().session_data_dir().is_ok().to_string(),
+            false,
+            Default::default(),
+        )))
+    })
+}
+
+fn state_probe_extension() -> Arc<dyn Extension> {
+    TestExtension::new("state-probe", &[])
+        .with_register(|reg| reg.tool(simple_tool_def("stateProbe"), state_probe_tool()))
+        .arc()
+}
+
+fn model_probe_extension(model_allowed: bool, session_control_allowed: bool) -> Arc<dyn Extension> {
+    let capabilities: &[ExtensionCapability] = match (model_allowed, session_control_allowed) {
+        (true, true) => &[
+            ExtensionCapability::Model,
+            ExtensionCapability::SessionControl,
+        ],
+        (true, false) => &[ExtensionCapability::Model],
+        (false, true) => &[ExtensionCapability::SessionControl],
+        (false, false) => &[],
+    };
+    TestExtension::new("model-probe", capabilities)
+        .with_register(|reg| {
+            reg.tool(
+                simple_tool_def("modelProbe"),
+                tool_handler(ToolPlan::host(HostResource::Model), |ctx| async move {
+                    Ok(ToolExecutionResult::from(ToolResult::text(
+                        ctx.model_id().is_some().to_string(),
+                        false,
+                        Default::default(),
+                    )))
+                }),
+            );
+        })
+        .arc()
+}
+
+fn managed_task_extension(
     started: Arc<AtomicUsize>,
     stopped: Arc<AtomicUsize>,
     task_stopped: Arc<AtomicBool>,
     expected_reason: StopReason,
+) -> Arc<dyn Extension> {
+    let stop_task_stopped = Arc::clone(&task_stopped);
+    TestExtension::new("managed-task", &[])
+        .with_start(move |ctx| async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            let shutdown = ctx.cancellation().clone();
+            ctx.tasks().spawn("wait-for-stop", async move {
+                shutdown.cancelled().await;
+                task_stopped.store(true, Ordering::SeqCst);
+            });
+            Ok(())
+        })
+        .with_stop(move |ctx| async move {
+            assert_eq!(ctx.reason(), expected_reason);
+            assert!(stop_task_stopped.load(Ordering::SeqCst));
+            stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .arc()
 }
 
-struct StartupDirectoryExtension {
-    received: Arc<Mutex<Option<StartupContextSnapshot>>>,
+fn generation_probe_extension(
+    label: &'static str,
+    stopped: Arc<AtomicUsize>,
+    call_started: Option<Arc<Notify>>,
+    lifecycle: Option<Arc<Mutex<Vec<&'static str>>>>,
+) -> Arc<dyn Extension> {
+    let start_lifecycle = lifecycle.clone();
+    TestExtension::new("generation-probe", &[ExtensionCapability::ToolIntercept])
+        .with_register(move |reg| {
+            reg.on_tool_input_transform(
+                0,
+                tool_input_transform_handler(move |ctx| {
+                    let call_started = call_started.clone();
+                    async move {
+                        if let Some(call_started) = &call_started {
+                            call_started.notify_one();
+                            ctx.cancellation().cancelled().await;
+                        }
+                        Ok(ToolInputTransformResult::Replace {
+                            tool_input: json!({ "generation": label }),
+                        })
+                    }
+                }),
+            );
+        })
+        .with_start(move |_| async move {
+            if let Some(lifecycle) = &start_lifecycle {
+                lifecycle.lock().unwrap().push(label);
+            }
+            Ok(())
+        })
+        .with_stop(move |_| async move {
+            if let Some(lifecycle) = &lifecycle {
+                lifecycle.lock().unwrap().push(match label {
+                    "v1" => "v1_stop",
+                    "v2" => "v2_stop",
+                    other => other,
+                });
+            }
+            stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .arc()
+}
+
+fn continue_after_stop_extension(
+    id: &'static str,
+    options: ContinueAfterStopOptions,
+    calls: Arc<AtomicUsize>,
+) -> Arc<dyn Extension> {
+    TestExtension::new(id, &[ExtensionCapability::TurnContinuationControl])
+        .with_register(move |reg| {
+            reg.on_continue_after_stop(
+                0,
+                options,
+                continue_after_stop_handler(move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(ContinueAfterStopResult::ContinueOneStep) }
+                }),
+            );
+        })
+        .arc()
+}
+
+fn user_message_envelope_extension(
+    id: &'static str,
+    priority: i32,
+    result: UserMessageEnvelopeResult,
+    calls: Arc<AtomicUsize>,
+) -> Arc<dyn Extension> {
+    TestExtension::new(id, &[ExtensionCapability::ProviderRequest])
+        .with_register(move |reg| {
+            reg.on_user_message_envelope(
+                priority,
+                user_message_envelope_handler(move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let result = result.clone();
+                    async move { Ok(result) }
+                }),
+            );
+        })
+        .arc()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -112,67 +468,7 @@ struct StartupContextSnapshot {
     cancelled: bool,
 }
 
-struct StartupEventExtension;
-
-struct StateProbeExtension;
-
-struct StateProbeTool;
-
-struct CallScopeProbeExtension {
-    retained: Arc<Mutex<Option<ToolContext>>>,
-}
-
-struct CallScopeProbeTool {
-    retained: Arc<Mutex<Option<ToolContext>>>,
-}
-
-#[derive(Deserialize)]
-struct CallScopeProbeArguments {
-    fail: bool,
-}
-
-struct ToolRetirementProbeExtension {
-    stopped: Arc<AtomicUsize>,
-}
-
-struct RetirementFailureExtension {
-    fail_stop: bool,
-}
-
-#[cfg(unix)]
-struct RetirementCleanupExtension {
-    stop_entered: Arc<Notify>,
-    stop_release: Arc<Notify>,
-    stopped: Arc<AtomicBool>,
-}
-
-struct SlowToolDiscoveryExtension;
-
-struct SlowToolDiscovery;
-
-struct HttpProbeExtension {
-    id: &'static str,
-    capabilities: Vec<ExtensionCapability>,
-    route: ExtensionHttpRoute,
-}
-
 struct HttpProbeHandler;
-
-struct GenerationHttpCaller {
-    startup_host: Arc<Mutex<Option<ExtensionHost>>>,
-}
-
-struct GenerationHttpCallerHandler {
-    startup_host: Arc<Mutex<Option<ExtensionHost>>>,
-}
-
-struct GenerationHttpTarget {
-    label: &'static str,
-}
-
-struct GenerationHttpTargetHandler {
-    label: &'static str,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,60 +506,14 @@ impl ExtensionHttpHandler for HttpProbeHandler {
     }
 }
 
-#[async_trait::async_trait]
-impl Extension for HttpProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(self.id, &self.capabilities)
-    }
-
-    fn register(&self, registrar: &mut Registrar) {
-        registrar.http_route(self.route.clone(), Arc::new(HttpProbeHandler));
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for GenerationHttpCaller {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(
-            "generation-http-caller",
-            &[
-                ExtensionCapability::ToolIntercept,
-                ExtensionCapability::PublicHttpDispatch,
-            ],
-        )
-    }
-
-    fn register(&self, registrar: &mut Registrar) {
-        registrar.on_pre_tool_use(
-            0,
-            Arc::new(GenerationHttpCallerHandler {
-                startup_host: Arc::clone(&self.startup_host),
-            }),
-        );
-    }
-
-    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        *self.startup_host.lock().unwrap() = Some(ctx.host().clone());
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl PreToolUseHandler for GenerationHttpCallerHandler {
-    async fn handle(&self, ctx: PreToolUseContext) -> Result<PreToolUseResult, ExtensionError> {
-        let startup_host = self
-            .startup_host
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| ExtensionError::Internal("startup host was not captured".into()))?;
-        let handler_label = generation_http_label(ctx.host()).await?;
-        let startup_label = generation_http_label(&startup_host).await?;
-        Ok(PreToolUseResult::Ask {
-            prompt: format!("{handler_label}/{startup_label}"),
-            rule_key: None,
-        })
-    }
+fn http_probe_extension(
+    id: &str,
+    capabilities: &[ExtensionCapability],
+    route: ExtensionHttpRoute,
+) -> Arc<dyn Extension> {
+    TestExtension::new(id, capabilities)
+        .with_register(move |reg| reg.http_route(route, Arc::new(HttpProbeHandler)))
+        .arc()
 }
 
 async fn generation_http_label(host: &ExtensionHost) -> Result<String, ExtensionError> {
@@ -280,365 +530,9 @@ async fn generation_http_label(host: &ExtensionHost) -> Result<String, Extension
         .ok_or_else(|| ExtensionError::Internal("missing generation label".into()))
 }
 
-#[async_trait::async_trait]
-impl Extension for GenerationHttpTarget {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("generation-http-target", &[ExtensionCapability::PublicHttp])
-    }
-
-    fn register(&self, registrar: &mut Registrar) {
-        registrar.http_route(
-            ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/generation"),
-            Arc::new(GenerationHttpTargetHandler { label: self.label }),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl ExtensionHttpHandler for GenerationHttpTargetHandler {
-    async fn handle(&self, _ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
-        Ok(ExtensionHttpResponse::json(
-            200,
-            json!({ "generation": self.label }),
-        ))
-    }
-}
-
-struct ModelProbeExtension {
-    model_allowed: bool,
-    session_control_allowed: bool,
-}
-
-struct ModelProbeTool;
-
-struct TargetedPreHookExtension {
-    calls: Arc<AtomicUsize>,
-}
-
-struct CountingPreHook {
-    calls: Arc<AtomicUsize>,
-}
-
-enum PreToolProbeBehavior {
-    Transform {
-        field: &'static str,
-        value: serde_json::Value,
-    },
-    Admission(PreToolUseResult),
-}
-
-struct PreToolPhaseProbeExtension {
-    id: &'static str,
-    label: &'static str,
-    priority: i32,
-    behavior: PreToolProbeBehavior,
-    observed: Arc<Mutex<Vec<(&'static str, serde_json::Value)>>>,
-}
-
-struct TransformProbeHandler {
-    label: &'static str,
-    field: &'static str,
-    value: serde_json::Value,
-    observed: Arc<Mutex<Vec<(&'static str, serde_json::Value)>>>,
-}
-
-struct AdmissionProbeHandler {
-    label: &'static str,
-    decision: PreToolUseResult,
-    observed: Arc<Mutex<Vec<(&'static str, serde_json::Value)>>>,
-}
-
-struct GenerationProbeExtension {
-    label: &'static str,
-    stopped: Arc<AtomicUsize>,
-    call_started: Option<Arc<Notify>>,
-    lifecycle: Option<Arc<Mutex<Vec<&'static str>>>>,
-}
-
-struct GenerationProbeHook {
-    label: &'static str,
-    call_started: Option<Arc<Notify>>,
-}
-
-struct CancelledStartupExtension {
-    tasks: Arc<Mutex<Option<ExtensionTasks>>>,
-    write_started: Arc<Notify>,
-    write_release: Arc<Notify>,
-    stop_entered: Arc<Notify>,
-    stop_release: Arc<Notify>,
-    stop_reason: Arc<Mutex<Option<StopReason>>>,
-    stops: Arc<AtomicUsize>,
-    lifecycle: Arc<Mutex<Vec<&'static str>>>,
-}
-
-struct PanickingSourceCandidate {
-    stop_entered: Arc<Notify>,
-    stop_release: Arc<Notify>,
-}
-
-struct ReplacementSourceCandidate {
-    started: Arc<AtomicBool>,
-}
-
-struct StartFailingExtension;
-
-struct StartupTimeoutExtension {
-    task_started: Arc<AtomicBool>,
-    stop_reason: Arc<Mutex<Option<StopReason>>>,
-}
-
-struct BlockingProviderResponseExtension;
-
-struct BlockingProviderHook;
-
-struct OperationTimeoutExtension;
-
-struct PendingProviderHook;
-
-struct ContinueAfterStopProbeExtension {
-    id: &'static str,
-    options: ContinueAfterStopOptions,
-    calls: Arc<AtomicUsize>,
-}
-
-struct ContinueAfterStopProbe {
-    calls: Arc<AtomicUsize>,
-}
-
-struct UserMessageEnvelopeProbeExtension {
-    id: &'static str,
-    priority: i32,
-    result: UserMessageEnvelopeResult,
-    calls: Arc<AtomicUsize>,
-}
-
-struct UserMessageEnvelopeProbe {
-    result: UserMessageEnvelopeResult,
-    calls: Arc<AtomicUsize>,
-}
-
-struct CommandProbeExtension {
-    id: &'static str,
-    command_name: &'static str,
-    priority: i32,
-    argument_completions: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CapabilityRegistration {
-    Event,
-    Compact,
-    UserMessageEnvelope,
-    BeforeProvider,
-    AfterProvider,
-    BlockingPreTool,
-    BlockingPostTool,
-    ContinueAfterStop,
-    PublicHttp,
-}
-
-struct RegistrationProbeExtension {
-    capabilities: Vec<ExtensionCapability>,
-    registration: CapabilityRegistration,
-}
-
-struct LifecycleModeProbeExtension {
-    event: LifecycleEvent,
-}
-
-struct RegistrationProbeHandler;
-
 struct CommandProbe {
     label: &'static str,
     argument_completions: bool,
-}
-
-#[async_trait::async_trait]
-impl Extension for StateProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("state-probe", &[])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.tool(
-            ToolDefinition {
-                name: "stateProbe".into(),
-                description: String::new(),
-                parameters: json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Extension,
-            },
-            Arc::new(StateProbeTool),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolHandler for StateProbeTool {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        Ok(ToolPlan::host(HostResource::Session))
-    }
-
-    async fn execute(
-        &self,
-        ctx: ToolContext,
-    ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
-        Ok(ToolResult::text(
-            ctx.paths().session_data_dir().is_ok().to_string(),
-            false,
-            Default::default(),
-        )
-        .into())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for CallScopeProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("call-scope-probe", &[ExtensionCapability::EmitCustomEvents])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.declare_custom_event(
-            custom_event("call_scope_probe")
-                .delivery(CustomEventDelivery::SessionLive)
-                .build(),
-        );
-        reg.tool(
-            ToolDefinition {
-                name: "callScopeProbe".into(),
-                description: String::new(),
-                parameters: json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Extension,
-            },
-            Arc::new(CallScopeProbeTool {
-                retained: Arc::clone(&self.retained),
-            }),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolHandler for CallScopeProbeTool {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        Ok(ToolPlan::host(HostResource::Session))
-    }
-
-    async fn execute(
-        &self,
-        ctx: ToolContext,
-    ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
-        let arguments = ctx.arguments::<CallScopeProbeArguments>()?;
-        *self.retained.lock().unwrap() = Some(ctx);
-        if arguments.fail {
-            Err(ExtensionError::Internal("injected handler failure".into()))
-        } else {
-            Ok(ToolResult::text("ok".into(), false, Default::default()).into())
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for ToolRetirementProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("tool-retirement-probe", &[])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.tool(
-            ToolDefinition {
-                name: "retirementProbe".into(),
-                description: String::new(),
-                parameters: json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Extension,
-            },
-            Arc::new(StateProbeTool),
-        );
-    }
-
-    async fn stop(&self, _ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        self.stopped.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for RetirementFailureExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("retirement-failure-probe", &[])
-    }
-
-    async fn stop(&self, _ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        if self.fail_stop {
-            Err(ExtensionError::Internal("intentional stop failure".into()))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[cfg(unix)]
-#[async_trait::async_trait]
-impl Extension for RetirementCleanupExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(
-            "retirement-cleanup-probe",
-            &[ExtensionCapability::ProcessSpawn],
-        )
-    }
-
-    async fn stop(&self, ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        assert_eq!(ctx.reason(), StopReason::Disabled);
-        self.stop_entered.notify_one();
-        self.stop_release.notified().await;
-        self.stopped.store(true, Ordering::Release);
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for SlowToolDiscoveryExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("slow-discovery", &[])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.tool_discovery(Arc::new(SlowToolDiscovery));
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolDiscoveryHandler for SlowToolDiscovery {
-    async fn discover(&self, _ctx: ToolDiscoveryContext) -> Result<ToolDiscovery, ExtensionError> {
-        std::future::pending().await
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for CommandProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(self.id, &[])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.command(
-            SlashCommand {
-                name: self.command_name.into(),
-                description: format!("{} command", self.id),
-                args_schema: None,
-                requires_idle: false,
-                argument_completions: self.argument_completions,
-                priority: self.priority,
-                availability: CommandAvailability::AllTransports,
-            },
-            Arc::new(CommandProbe {
-                label: self.id,
-                argument_completions: self.argument_completions,
-            }),
-        );
-    }
 }
 
 #[async_trait::async_trait]
@@ -684,6 +578,33 @@ impl CommandHandler for CommandProbe {
     }
 }
 
+fn command_probe_extension(
+    id: &'static str,
+    command_name: &'static str,
+    priority: i32,
+    argument_completions: bool,
+) -> Arc<dyn Extension> {
+    TestExtension::new(id, &[])
+        .with_register(move |reg| {
+            reg.command(
+                SlashCommand {
+                    name: command_name.into(),
+                    description: format!("{id} command"),
+                    args_schema: None,
+                    requires_idle: false,
+                    argument_completions,
+                    priority,
+                    availability: CommandAvailability::AllTransports,
+                },
+                Arc::new(CommandProbe {
+                    label: id,
+                    argument_completions,
+                }),
+            );
+        })
+        .arc()
+}
+
 struct ExecuteOnlyCommandProbe;
 
 #[async_trait::async_trait]
@@ -696,526 +617,31 @@ impl CommandHandler for ExecuteOnlyCommandProbe {
     }
 }
 
-#[async_trait::async_trait]
-impl Extension for ModelProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        let capabilities = match (self.model_allowed, self.session_control_allowed) {
-            (true, true) => &[
-                ExtensionCapability::Model,
-                ExtensionCapability::SessionControl,
-            ][..],
-            (true, false) => &[ExtensionCapability::Model][..],
-            (false, true) => &[ExtensionCapability::SessionControl][..],
-            (false, false) => &[],
-        };
-        extension_manifest("model-probe", capabilities)
-    }
+struct RegistrationProbeHandler;
 
-    fn register(&self, reg: &mut Registrar) {
-        reg.tool(
-            ToolDefinition {
-                name: "modelProbe".into(),
-                description: String::new(),
-                parameters: json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Extension,
-            },
-            Arc::new(ModelProbeTool),
-        );
-    }
+macro_rules! impl_probe_handlers {
+    ($($trait:ident($ctx:ty) -> $ret:ty = $val:expr;)*) => {
+        $(
+            #[async_trait::async_trait]
+            impl $trait for RegistrationProbeHandler {
+                async fn handle(&self, _ctx: $ctx) -> Result<$ret, ExtensionError> {
+                    Ok($val)
+                }
+            }
+        )*
+    };
 }
 
-#[async_trait::async_trait]
-impl ToolHandler for ModelProbeTool {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        Ok(ToolPlan::host(HostResource::Model))
-    }
-
-    async fn execute(
-        &self,
-        ctx: ToolContext,
-    ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
-        Ok(ToolResult::text(
-            ctx.model_id().is_some().to_string(),
-            false,
-            Default::default(),
-        )
-        .into())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for TargetedPreHookExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("targeted-pre-hook", &[ExtensionCapability::ToolIntercept])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_pre_tool_use_for(
-            ToolHookTarget::names(["targetTool"]),
-            0,
-            Arc::new(CountingPreHook {
-                calls: Arc::clone(&self.calls),
-            }),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl PreToolUseHandler for CountingPreHook {
-    async fn handle(&self, _ctx: PreToolUseContext) -> Result<PreToolUseResult, ExtensionError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(PreToolUseResult::Ask {
-            prompt: "approve target".into(),
-            rule_key: Some("dangerous".into()),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for PreToolPhaseProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(self.id, &[ExtensionCapability::ToolIntercept])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        match &self.behavior {
-            PreToolProbeBehavior::Transform { field, value } => reg.on_tool_input_transform(
-                self.priority,
-                Arc::new(TransformProbeHandler {
-                    label: self.label,
-                    field,
-                    value: value.clone(),
-                    observed: Arc::clone(&self.observed),
-                }),
-            ),
-            PreToolProbeBehavior::Admission(decision) => reg.on_pre_tool_use(
-                self.priority,
-                Arc::new(AdmissionProbeHandler {
-                    label: self.label,
-                    decision: decision.clone(),
-                    observed: Arc::clone(&self.observed),
-                }),
-            ),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolInputTransformHandler for TransformProbeHandler {
-    async fn transform(
-        &self,
-        ctx: PreToolUseContext,
-    ) -> Result<ToolInputTransformResult, ExtensionError> {
-        self.observed
-            .lock()
-            .unwrap()
-            .push((self.label, ctx.tool_input().clone()));
-        let mut transformed = ctx.tool_input().clone();
-        transformed
-            .as_object_mut()
-            .unwrap()
-            .insert(self.field.into(), self.value.clone());
-        Ok(ToolInputTransformResult::Replace {
-            tool_input: transformed,
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl PreToolUseHandler for AdmissionProbeHandler {
-    async fn handle(&self, ctx: PreToolUseContext) -> Result<PreToolUseResult, ExtensionError> {
-        self.observed
-            .lock()
-            .unwrap()
-            .push((self.label, ctx.tool_input().clone()));
-        Ok(self.decision.clone())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for GenerationProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("generation-probe", &[ExtensionCapability::ToolIntercept])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_tool_input_transform(
-            0,
-            Arc::new(GenerationProbeHook {
-                label: self.label,
-                call_started: self.call_started.clone(),
-            }),
-        );
-    }
-
-    async fn start(&self, _ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.lock().unwrap().push(self.label);
-        }
-        Ok(())
-    }
-
-    async fn stop(&self, _ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.lock().unwrap().push(match self.label {
-                "v1" => "v1_stop",
-                "v2" => "v2_stop",
-                label => label,
-            });
-        }
-        self.stopped.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for CancelledStartupExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("generation-probe", &[])
-    }
-
-    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        let tasks = ctx.tasks().clone();
-        *self.tasks.lock().unwrap() = Some(tasks.clone());
-        let write_started = Arc::clone(&self.write_started);
-        let write_release = Arc::clone(&self.write_release);
-        let lifecycle = Arc::clone(&self.lifecycle);
-        tasks
-            .run_to_completion("startup-write", async move {
-                write_started.notify_one();
-                write_release.notified().await;
-                lifecycle.lock().unwrap().push("write_done");
-            })
-            .await
-            .map_err(|error| ExtensionError::Internal(error.to_string()))
-    }
-
-    async fn stop(&self, ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        *self.stop_reason.lock().unwrap() = Some(ctx.reason());
-        self.stop_entered.notify_one();
-        self.stop_release.notified().await;
-        self.lifecycle.lock().unwrap().push("v1_stop");
-        self.stops.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for PanickingSourceCandidate {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("panicking-source-candidate", &[])
-    }
-
-    async fn start(&self, _ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        panic!("injected source candidate start panic");
-    }
-
-    async fn stop(&self, ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        assert_eq!(ctx.reason(), StopReason::StartupFailed);
-        self.stop_entered.notify_one();
-        self.stop_release.notified().await;
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for ReplacementSourceCandidate {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("panicking-source-candidate", &[])
-    }
-
-    async fn start(&self, _ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        self.started.store(true, Ordering::Release);
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolInputTransformHandler for GenerationProbeHook {
-    async fn transform(
-        &self,
-        ctx: PreToolUseContext,
-    ) -> Result<ToolInputTransformResult, ExtensionError> {
-        if let Some(call_started) = &self.call_started {
-            call_started.notify_one();
-            ctx.cancellation().cancelled().await;
-        }
-        Ok(ToolInputTransformResult::Replace {
-            tool_input: json!({ "generation": self.label }),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for StartFailingExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("start-failing", &[])
-    }
-
-    async fn start(&self, _ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        Err(ExtensionError::Internal(
-            "startup dependency missing".into(),
-        ))
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for StartupTimeoutExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("startup-timeout", &[])
-    }
-
-    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        let shutdown = ctx.cancellation().clone();
-        let task_started = Arc::clone(&self.task_started);
-        ctx.tasks().spawn("startup-task", async move {
-            task_started.store(true, Ordering::SeqCst);
-            shutdown.cancelled().await;
-        });
-        std::future::pending().await
-    }
-
-    async fn stop(&self, ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        *self.stop_reason.lock().unwrap() = Some(ctx.reason());
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for BlockingProviderResponseExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(
-            "provider-response-observer",
-            &[ExtensionCapability::ProviderRequest],
-        )
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_after_provider_response(0, Arc::new(BlockingProviderHook));
-    }
-}
-
-#[async_trait::async_trait]
-impl AfterProviderResponseHandler for BlockingProviderHook {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<(), ExtensionError> {
-        Err(ExtensionError::Internal(
-            "response observers cannot block".into(),
-        ))
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for OperationTimeoutExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("operation-timeout", &[ExtensionCapability::ProviderRequest])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_after_provider_response(0, Arc::new(PendingProviderHook));
-    }
-
-    async fn stop(&self, _ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        std::future::pending().await
-    }
-}
-
-#[async_trait::async_trait]
-impl AfterProviderResponseHandler for PendingProviderHook {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<(), ExtensionError> {
-        std::future::pending().await
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for ContinueAfterStopProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(self.id, &[ExtensionCapability::TurnContinuationControl])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_continue_after_stop(
-            0,
-            self.options,
-            Arc::new(ContinueAfterStopProbe {
-                calls: Arc::clone(&self.calls),
-            }),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl ContinueAfterStopHandler for ContinueAfterStopProbe {
-    async fn handle(
-        &self,
-        _ctx: ContinueAfterStopContext,
-    ) -> Result<ContinueAfterStopResult, ExtensionError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ContinueAfterStopResult::ContinueOneStep)
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for UserMessageEnvelopeProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(self.id, &[ExtensionCapability::ProviderRequest])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_user_message_envelope(
-            self.priority,
-            Arc::new(UserMessageEnvelopeProbe {
-                result: self.result.clone(),
-                calls: Arc::clone(&self.calls),
-            }),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl UserMessageEnvelopeHandler for UserMessageEnvelopeProbe {
-    async fn handle(
-        &self,
-        _ctx: UserMessageEnvelopeContext,
-    ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.result.clone())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for RegistrationProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("registration-probe", &self.capabilities)
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        match self.registration {
-            CapabilityRegistration::Event => {
-                reg.declare_custom_event(custom_event("probe").build());
-            },
-            CapabilityRegistration::Compact => {
-                reg.on_pre_compact(0, Arc::new(RegistrationProbeHandler));
-            },
-            CapabilityRegistration::UserMessageEnvelope => {
-                reg.on_user_message_envelope(0, Arc::new(RegistrationProbeHandler));
-            },
-            CapabilityRegistration::BeforeProvider => {
-                reg.on_before_provider_request(
-                    HookMode::Advisory,
-                    0,
-                    Arc::new(RegistrationProbeHandler),
-                );
-            },
-            CapabilityRegistration::AfterProvider => {
-                reg.on_after_provider_response(0, Arc::new(RegistrationProbeHandler));
-            },
-            CapabilityRegistration::BlockingPreTool => {
-                reg.on_pre_tool_use(0, Arc::new(RegistrationProbeHandler));
-            },
-            CapabilityRegistration::BlockingPostTool => {
-                reg.on_post_tool_use(HookMode::Blocking, 0, Arc::new(RegistrationProbeHandler));
-            },
-            CapabilityRegistration::ContinueAfterStop => {
-                reg.on_continue_after_stop(
-                    0,
-                    ContinueAfterStopOptions::default(),
-                    Arc::new(RegistrationProbeHandler),
-                );
-            },
-            CapabilityRegistration::PublicHttp => {
-                reg.http_route(
-                    ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/status"),
-                    Arc::new(RegistrationProbeHandler),
-                );
-            },
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl PreCompactHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: PreCompactContext) -> Result<PreCompactResult, ExtensionError> {
-        Ok(PreCompactResult::Allow)
-    }
-}
-
-#[async_trait::async_trait]
-impl UserMessageEnvelopeHandler for RegistrationProbeHandler {
-    async fn handle(
-        &self,
-        _ctx: UserMessageEnvelopeContext,
-    ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
-        Ok(UserMessageEnvelopeResult::Allow)
-    }
-}
-
-#[async_trait::async_trait]
-impl BeforeProviderRequestHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderRequestEffect, ExtensionError> {
-        Ok(ProviderRequestEffect::Allow)
-    }
-}
-
-#[async_trait::async_trait]
-impl AfterProviderResponseHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<(), ExtensionError> {
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl PreToolUseHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: PreToolUseContext) -> Result<PreToolUseResult, ExtensionError> {
-        Ok(PreToolUseResult::Allow)
-    }
-}
-
-#[async_trait::async_trait]
-impl PostToolUseHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: PostToolUseContext) -> Result<PostToolUseResult, ExtensionError> {
-        Ok(PostToolUseResult::Allow)
-    }
-}
-
-#[async_trait::async_trait]
-impl ContinueAfterStopHandler for RegistrationProbeHandler {
-    async fn handle(
-        &self,
-        _ctx: ContinueAfterStopContext,
-    ) -> Result<ContinueAfterStopResult, ExtensionError> {
-        Ok(ContinueAfterStopResult::EndTurn)
-    }
-}
-
-#[async_trait::async_trait]
-impl LifecycleHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
-        Ok(HookResult::Allow)
-    }
-}
-
-#[async_trait::async_trait]
-impl ExtensionHttpHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
-        Ok(ExtensionHttpResponse::json(200, json!({ "ok": true })))
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for LifecycleModeProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("lifecycle-mode-probe", &[])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_lifecycle(
-            self.event.clone(),
-            HookMode::Blocking,
-            0,
-            Arc::new(RegistrationProbeHandler),
-        );
-    }
+impl_probe_handlers! {
+    PreCompactHandler(PreCompactContext) -> PreCompactResult = PreCompactResult::Allow;
+    UserMessageEnvelopeHandler(UserMessageEnvelopeContext) -> UserMessageEnvelopeResult = UserMessageEnvelopeResult::Allow;
+    BeforeProviderRequestHandler(ProviderContext) -> ProviderRequestEffect = ProviderRequestEffect::Allow;
+    AfterProviderResponseHandler(ProviderContext) -> () = ();
+    PreToolUseHandler(PreToolUseContext) -> PreToolUseResult = PreToolUseResult::Allow;
+    PostToolUseHandler(PostToolUseContext) -> PostToolUseResult = PostToolUseResult::Allow;
+    ContinueAfterStopHandler(ContinueAfterStopContext) -> ContinueAfterStopResult = ContinueAfterStopResult::EndTurn;
+    LifecycleHandler(LifecycleContext) -> HookResult = HookResult::Allow;
+    ExtensionHttpHandler(HttpContext) -> ExtensionHttpResponse = ExtensionHttpResponse::json(200, json!({ "ok": true }));
 }
 
 fn runtime_hook_call() -> RuntimeHookCallContext {
@@ -1255,129 +681,72 @@ fn pre_tool_use_ctx(tool_name: &str, tool_input: serde_json::Value) -> RuntimePr
     )
 }
 
-#[async_trait::async_trait]
-impl Extension for StartupDirectoryExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("startup-directory", &[])
-    }
-
-    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        let config: serde_json::Value = ctx.config().deserialize()?;
-        *self.received.lock().unwrap() = Some(StartupContextSnapshot {
-            extension_id: ctx.extension_id().to_owned(),
-            startup_working_dir: ctx.startup_working_dir().map(Path::to_path_buf),
-            global_data_dir: ctx.paths().global_data_dir().map(Path::to_path_buf),
-            session_context_available: ctx.paths().session_data_dir().is_ok(),
-            config_version: config["version"].as_u64(),
-            cancelled: ctx.cancellation().is_cancelled(),
-        });
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for StartupEventExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("startup-event", &[ExtensionCapability::EmitCustomEvents])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.declare_custom_event(custom_event("startup_ready").build());
-    }
-
-    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        ctx.events()
-            .emit("startup_ready", &json!({"ready": true}))
-            .await
-            .map(|_| ())
-            .map_err(|error| ExtensionError::Internal(error.to_string()))
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for ManagedTaskExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("managed-task", &[])
-    }
-
-    fn register(&self, _reg: &mut Registrar) {}
-
-    async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        self.started.fetch_add(1, Ordering::SeqCst);
-        let shutdown = ctx.cancellation().clone();
-        let task_stopped = Arc::clone(&self.task_stopped);
-        ctx.tasks().spawn("wait-for-stop", async move {
-            shutdown.cancelled().await;
-            task_stopped.store(true, Ordering::SeqCst);
-        });
-        Ok(())
-    }
-
-    async fn stop(&self, ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        assert_eq!(ctx.reason(), self.expected_reason);
-        assert!(self.task_stopped.load(Ordering::SeqCst));
-        self.stopped.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
+fn command_ctx() -> RuntimeHookCallContext {
+    RuntimeHookCallContext::new(
+        "session",
+        ".",
+        ModelSelection::simple("mock"),
+        Some(PathBuf::from("/tmp/session-store")),
+    )
 }
 
 #[tokio::test]
 async fn privileged_registrations_require_their_declared_capabilities() {
-    let cases = [
+    type CapabilityCase = (&'static str, ExtensionCapability, fn(&mut Registrar));
+    let cases: [CapabilityCase; 9] = [
+        ("event", ExtensionCapability::EmitCustomEvents, |reg| {
+            reg.declare_custom_event(custom_event("probe").build());
+        }),
+        ("compact", ExtensionCapability::SessionHistory, |reg| {
+            reg.on_pre_compact(0, Arc::new(RegistrationProbeHandler));
+        }),
         (
-            CapabilityRegistration::Event,
-            "event",
-            ExtensionCapability::EmitCustomEvents,
-        ),
-        (
-            CapabilityRegistration::Compact,
-            "compact",
-            ExtensionCapability::SessionHistory,
-        ),
-        (
-            CapabilityRegistration::UserMessageEnvelope,
             "user_message_envelope",
             ExtensionCapability::ProviderRequest,
+            |reg| reg.on_user_message_envelope(0, Arc::new(RegistrationProbeHandler)),
         ),
+        ("provider", ExtensionCapability::ProviderRequest, |reg| {
+            reg.on_before_provider_request(
+                HookMode::Advisory,
+                0,
+                Arc::new(RegistrationProbeHandler),
+            );
+        }),
+        ("provider", ExtensionCapability::ProviderRequest, |reg| {
+            reg.on_after_provider_response(0, Arc::new(RegistrationProbeHandler));
+        }),
+        ("pre_tool_use", ExtensionCapability::ToolIntercept, |reg| {
+            reg.on_pre_tool_use(0, Arc::new(RegistrationProbeHandler));
+        }),
+        ("post_tool_use", ExtensionCapability::ToolIntercept, |reg| {
+            reg.on_post_tool_use(HookMode::Blocking, 0, Arc::new(RegistrationProbeHandler));
+        }),
         (
-            CapabilityRegistration::BeforeProvider,
-            "provider",
-            ExtensionCapability::ProviderRequest,
-        ),
-        (
-            CapabilityRegistration::AfterProvider,
-            "provider",
-            ExtensionCapability::ProviderRequest,
-        ),
-        (
-            CapabilityRegistration::BlockingPreTool,
-            "pre_tool_use",
-            ExtensionCapability::ToolIntercept,
-        ),
-        (
-            CapabilityRegistration::BlockingPostTool,
-            "post_tool_use",
-            ExtensionCapability::ToolIntercept,
-        ),
-        (
-            CapabilityRegistration::ContinueAfterStop,
             "continue_after_stop",
             ExtensionCapability::TurnContinuationControl,
+            |reg| {
+                reg.on_continue_after_stop(
+                    0,
+                    ContinueAfterStopOptions::default(),
+                    Arc::new(RegistrationProbeHandler),
+                );
+            },
         ),
-        (
-            CapabilityRegistration::PublicHttp,
-            "http_route",
-            ExtensionCapability::PublicHttp,
-        ),
+        ("http_route", ExtensionCapability::PublicHttp, |reg| {
+            reg.http_route(
+                ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/status"),
+                Arc::new(RegistrationProbeHandler),
+            );
+        }),
     ];
 
-    for (registration, hook, capability) in cases {
-        let runner = ExtensionRunner::new(Duration::from_secs(1));
-        let error = runner
-            .register(Arc::new(RegistrationProbeExtension {
-                capabilities: Vec::new(),
-                registration,
-            }))
+    for (hook, capability, register) in cases {
+        let error = ExtensionRunner::new(Duration::from_secs(1))
+            .register(
+                TestExtension::new("registration-probe", &[])
+                    .with_register(register)
+                    .arc(),
+            )
             .await
             .expect_err("privileged registration must declare its capability");
         assert!(matches!(
@@ -1389,12 +758,12 @@ async fn privileged_registrations_require_their_declared_capabilities() {
             } if actual_hook == hook && actual_capability == capability
         ));
 
-        let runner = ExtensionRunner::new(Duration::from_secs(1));
-        runner
-            .register(Arc::new(RegistrationProbeExtension {
-                capabilities: vec![capability],
-                registration,
-            }))
+        ExtensionRunner::new(Duration::from_secs(1))
+            .register(
+                TestExtension::new("registration-probe", &[capability])
+                    .with_register(register)
+                    .arc(),
+            )
             .await
             .expect("declared capability must allow registration");
     }
@@ -1402,9 +771,22 @@ async fn privileged_registrations_require_their_declared_capabilities() {
 
 #[tokio::test]
 async fn only_turn_entry_lifecycle_events_may_block() {
+    let blocking_lifecycle = |event: LifecycleEvent| {
+        TestExtension::new("lifecycle-mode-probe", &[])
+            .with_register(move |reg| {
+                reg.on_lifecycle(
+                    event,
+                    HookMode::Blocking,
+                    0,
+                    Arc::new(RegistrationProbeHandler),
+                );
+            })
+            .arc()
+    };
+
     for event in [LifecycleEvent::TurnStart, LifecycleEvent::UserPromptSubmit] {
         ExtensionRunner::new(Duration::from_secs(1))
-            .register(Arc::new(LifecycleModeProbeExtension { event }))
+            .register(blocking_lifecycle(event))
             .await
             .expect("turn-entry lifecycle event may block");
     }
@@ -1415,11 +797,10 @@ async fn only_turn_entry_lifecycle_events_may_block() {
         LifecycleEvent::TurnEnd,
         LifecycleEvent::StepEnd,
         LifecycleEvent::SessionShutdown,
+        LifecycleEvent::SessionDeleted,
     ] {
         let error = ExtensionRunner::new(Duration::from_secs(1))
-            .register(Arc::new(LifecycleModeProbeExtension {
-                event: event.clone(),
-            }))
+            .register(blocking_lifecycle(event.clone()))
             .await
             .expect_err("observe-only lifecycle event must reject blocking mode");
         assert!(matches!(
@@ -1440,12 +821,12 @@ async fn unregister_stops_extension_and_managed_tasks() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
 
     let registered = runner
-        .register(Arc::new(ManagedTaskExtension {
-            started: Arc::clone(&started),
-            stopped: Arc::clone(&stopped),
-            task_stopped: Arc::clone(&task_stopped),
-            expected_reason: StopReason::Disabled,
-        }))
+        .register(managed_task_extension(
+            Arc::clone(&started),
+            Arc::clone(&stopped),
+            Arc::clone(&task_stopped),
+            StopReason::Disabled,
+        ))
         .await
         .unwrap();
     assert!(registered);
@@ -1464,20 +845,23 @@ async fn unregister_stops_extension_and_managed_tasks() {
 #[tokio::test]
 async fn cached_extension_tool_does_not_hold_retired_generation_alive() {
     let stopped = Arc::new(AtomicUsize::new(0));
+    let stop_counter = Arc::clone(&stopped);
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(ToolRetirementProbeExtension {
-            stopped: Arc::clone(&stopped),
-        }))
+        .register(
+            TestExtension::new("tool-retirement-probe", &[])
+                .with_register(|reg| {
+                    reg.tool(simple_tool_def("retirementProbe"), state_probe_tool());
+                })
+                .with_stop(move |_| async move {
+                    stop_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .arc(),
+        )
         .await
         .unwrap();
-    let cached_tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .find(|tool| tool.definition().name == "retirementProbe")
-        .unwrap();
+    let cached_tool = find_tool(&runner, "retirementProbe").await;
 
     assert!(
         runner
@@ -1485,13 +869,16 @@ async fn cached_extension_tool_does_not_hold_retired_generation_alive() {
             .await
             .unwrap()
     );
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while stopped.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("cached tool wrapper must not block extension retirement");
+    await_within(
+        Duration::from_secs(1),
+        async {
+            while stopped.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        },
+        "cached tool wrapper must not block extension retirement",
+    )
+    .await;
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
 
     let result = cached_tool
@@ -1525,12 +912,12 @@ async fn reload_cancels_active_call_before_pinned_generation_retires() {
     let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(5)));
 
     runner
-        .register(Arc::new(GenerationProbeExtension {
-            label: "v1",
-            stopped: Arc::clone(&version_one_stops),
-            call_started: Some(Arc::clone(&version_one_call_started)),
-            lifecycle: Some(Arc::clone(&lifecycle)),
-        }))
+        .register(generation_probe_extension(
+            "v1",
+            Arc::clone(&version_one_stops),
+            Some(Arc::clone(&version_one_call_started)),
+            Some(Arc::clone(&lifecycle)),
+        ))
         .await
         .unwrap();
     let version_one_view = runner.extension_view().await;
@@ -1542,16 +929,19 @@ async fn reload_cancels_active_call_before_pinned_generation_retires() {
             .transform_tool_input(pre_tool_use_ctx("probe", json!({})))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(1), version_one_call_started.notified())
-        .await
-        .expect("v1 handler should begin before reload");
+    await_within(
+        Duration::from_secs(1),
+        version_one_call_started.notified(),
+        "v1 handler should begin before reload",
+    )
+    .await;
 
-    let removed = tokio::time::timeout(
+    let removed = await_within(
         Duration::from_secs(1),
         runner.unregister("generation-probe", StopReason::Reload),
+        "unregister must not wait for an in-flight generation",
     )
     .await
-    .expect("unregister must not wait for an in-flight generation")
     .unwrap();
     assert!(removed);
 
@@ -1561,38 +951,44 @@ async fn reload_cancels_active_call_before_pinned_generation_retires() {
         let version_two_stops = Arc::clone(&version_two_stops);
         tokio::spawn(async move {
             runner
-                .register(Arc::new(GenerationProbeExtension {
-                    label: "v2",
-                    stopped: version_two_stops,
-                    call_started: None,
-                    lifecycle: Some(lifecycle),
-                }))
+                .register(generation_probe_extension(
+                    "v2",
+                    version_two_stops,
+                    None,
+                    Some(lifecycle),
+                ))
                 .await
         })
     };
 
-    let version_one_result = tokio::time::timeout(Duration::from_secs(1), &mut active_call)
-        .await
-        .expect("reload must cancel the active v1 call before its pinned view is released")
-        .unwrap()
-        .unwrap();
+    let version_one_result = await_within(
+        Duration::from_secs(1),
+        &mut active_call,
+        "reload must cancel the active v1 call before its pinned view is released",
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(version_one_result, json!({ "generation": "v1" }));
     assert_eq!(version_one_stops.load(Ordering::SeqCst), 0);
     assert_eq!(lifecycle.lock().unwrap().as_slice(), &["v1"]);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut register_version_two)
-            .await
-            .is_err(),
-        "replacement must wait for the old published view"
-    );
+    assert_pending(
+        Duration::from_millis(50),
+        &mut register_version_two,
+        "replacement must wait for the old published view",
+    )
+    .await;
 
     drop(version_one_view);
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), &mut register_version_two)
-            .await
-            .expect("v2 registration should resume after v1 retirement")
-            .unwrap()
-            .unwrap()
+        await_within(
+            Duration::from_secs(1),
+            &mut register_version_two,
+            "v2 registration should resume after v1 retirement",
+        )
+        .await
+        .unwrap()
+        .unwrap()
     );
     assert_eq!(version_one_stops.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1600,14 +996,13 @@ async fn reload_cancels_active_call_before_pinned_generation_retires() {
         &["v1", "v1_stop", "v2"]
     );
 
-    let context = || pre_tool_use_ctx("probe", json!({}));
     let version_two_view = runner.extension_view().await;
     assert!(version_two_view.generation() > version_one_generation);
     let turn_view = runner.turn_extension_view();
     assert_eq!(turn_view.generation(), version_two_view.generation());
     assert_eq!(turn_view.revision(), version_two_view.generation());
     let version_two_result = version_two_view
-        .transform_tool_input(context())
+        .transform_tool_input(pre_tool_use_ctx("probe", json!({})))
         .await
         .unwrap();
     assert_eq!(version_two_result, json!({ "generation": "v2" }));
@@ -1634,21 +1029,45 @@ async fn cancelled_start_hands_registration_to_the_retirement_barrier() {
 
     let registration = {
         let runner = Arc::clone(&runner);
-        let extension = CancelledStartupExtension {
-            tasks: Arc::clone(&startup_tasks),
-            write_started: Arc::clone(&write_started),
-            write_release: Arc::clone(&write_release),
-            stop_entered: Arc::clone(&stop_entered),
-            stop_release: Arc::clone(&stop_release),
-            stop_reason: Arc::clone(&stop_reason),
-            stops: Arc::clone(&version_one_stops),
-            lifecycle: Arc::clone(&lifecycle),
-        };
-        tokio::spawn(async move { runner.register(Arc::new(extension)).await })
+        let tasks_slot = Arc::clone(&startup_tasks);
+        let write_started = Arc::clone(&write_started);
+        let write_release = Arc::clone(&write_release);
+        let start_lifecycle = Arc::clone(&lifecycle);
+        let stop_entered = Arc::clone(&stop_entered);
+        let stop_release = Arc::clone(&stop_release);
+        let stop_reason = Arc::clone(&stop_reason);
+        let stops = Arc::clone(&version_one_stops);
+        let stop_lifecycle = Arc::clone(&lifecycle);
+        let extension = TestExtension::new("generation-probe", &[])
+            .with_start(move |ctx| async move {
+                let tasks = ctx.tasks().clone();
+                *tasks_slot.lock().unwrap() = Some(tasks.clone());
+                tasks
+                    .run_to_completion("startup-write", async move {
+                        write_started.notify_one();
+                        write_release.notified().await;
+                        start_lifecycle.lock().unwrap().push("write_done");
+                    })
+                    .await
+                    .map_err(|error| ExtensionError::Internal(error.to_string()))
+            })
+            .with_stop(move |ctx| async move {
+                *stop_reason.lock().unwrap() = Some(ctx.reason());
+                stop_entered.notify_one();
+                stop_release.notified().await;
+                stop_lifecycle.lock().unwrap().push("v1_stop");
+                stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .arc();
+        tokio::spawn(async move { runner.register(extension).await })
     };
-    tokio::time::timeout(Duration::from_secs(1), write_started.notified())
-        .await
-        .expect("startup must-finish write should begin");
+    await_within(
+        Duration::from_secs(1),
+        write_started.notified(),
+        "startup must-finish write should begin",
+    )
+    .await;
     registration.abort();
     assert!(registration.await.unwrap_err().is_cancelled());
 
@@ -1658,45 +1077,51 @@ async fn cancelled_start_hands_registration_to_the_retirement_barrier() {
         let version_two_stops = Arc::clone(&version_two_stops);
         tokio::spawn(async move {
             runner
-                .register(Arc::new(GenerationProbeExtension {
-                    label: "v2",
-                    stopped: version_two_stops,
-                    call_started: None,
-                    lifecycle: Some(lifecycle),
-                }))
+                .register(generation_probe_extension(
+                    "v2",
+                    version_two_stops,
+                    None,
+                    Some(lifecycle),
+                ))
                 .await
         })
     };
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut replacement)
-            .await
-            .is_err(),
-        "replacement must wait for the cancelled start's must-finish write"
-    );
+    assert_pending(
+        Duration::from_millis(50),
+        &mut replacement,
+        "replacement must wait for the cancelled start's must-finish write",
+    )
+    .await;
 
     write_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), stop_entered.notified())
-        .await
-        .expect("cancelled registration should run StartupFailed cleanup");
+    await_within(
+        Duration::from_secs(1),
+        stop_entered.notified(),
+        "cancelled registration should run StartupFailed cleanup",
+    )
+    .await;
     assert_eq!(
         *stop_reason.lock().unwrap(),
         Some(StopReason::StartupFailed)
     );
     assert_eq!(lifecycle.lock().unwrap().as_slice(), &["write_done"]);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut replacement)
-            .await
-            .is_err(),
-        "replacement must wait until StartupFailed stop finishes"
-    );
+    assert_pending(
+        Duration::from_millis(50),
+        &mut replacement,
+        "replacement must wait until StartupFailed stop finishes",
+    )
+    .await;
 
     stop_release.notify_one();
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), &mut replacement)
-            .await
-            .expect("replacement should resume after startup retirement")
-            .unwrap()
-            .unwrap()
+        await_within(
+            Duration::from_secs(1),
+            &mut replacement,
+            "replacement should resume after startup retirement",
+        )
+        .await
+        .unwrap()
+        .unwrap()
     );
     assert_eq!(version_one_stops.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1721,6 +1146,10 @@ async fn cancelled_start_hands_registration_to_the_retirement_barrier() {
 
 #[tokio::test]
 async fn panicking_source_start_finishes_rollback_before_the_next_reconcile() {
+    async fn panic_start(_ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
+        panic!("injected source candidate start panic")
+    }
+
     let stop_entered = Arc::new(Notify::new());
     let stop_release = Arc::new(Notify::new());
     let replacement_waiting = Arc::new(Notify::new());
@@ -1733,27 +1162,35 @@ async fn panicking_source_start_finishes_rollback_before_the_next_reconcile() {
         let stop_release = Arc::clone(&stop_release);
         tokio::spawn(async move {
             let source_transaction = runner.begin_source_transaction().await;
+            let panicking = TestExtension::new("panicking-source-candidate", &[])
+                .with_start(panic_start)
+                .with_stop(move |ctx| async move {
+                    assert_eq!(ctx.reason(), StopReason::StartupFailed);
+                    stop_entered.notify_one();
+                    stop_release.notified().await;
+                    Ok(())
+                })
+                .arc();
             runner
                 .prepare_source_generation(
                     source_transaction,
-                    vec![SourceGenerationEntry::Start {
-                        extension: Arc::new(PanickingSourceCandidate {
-                            stop_entered,
-                            stop_release,
-                        }),
-                        key: "panicking-source-candidate".into(),
-                        fingerprint: "panicking-v1".into(),
-                        config: json!({}),
-                    }],
+                    vec![source_start(
+                        panicking,
+                        "panicking-source-candidate",
+                        "panicking-v1",
+                    )],
                     None,
                 )
                 .await
                 .map(|_| ())
         })
     };
-    tokio::time::timeout(Duration::from_secs(1), stop_entered.notified())
-        .await
-        .expect("panicking candidate must enter StartupFailed cleanup");
+    await_within(
+        Duration::from_secs(1),
+        stop_entered.notified(),
+        "panicking candidate must enter StartupFailed cleanup",
+    )
+    .await;
 
     let mut replacement = {
         let runner = Arc::clone(&runner);
@@ -1761,42 +1198,49 @@ async fn panicking_source_start_finishes_rollback_before_the_next_reconcile() {
         let replacement_started = Arc::clone(&replacement_started);
         tokio::spawn(async move {
             replacement_waiting.notify_one();
-            let source_transaction = runner.begin_source_transaction().await;
-            let candidate = runner
-                .prepare_source_generation(
-                    source_transaction,
-                    vec![SourceGenerationEntry::Start {
-                        extension: Arc::new(ReplacementSourceCandidate {
-                            started: replacement_started,
-                        }),
-                        key: "panicking-source-candidate".into(),
-                        fingerprint: "replacement-v2".into(),
-                        config: json!({}),
-                    }],
-                    None,
-                )
-                .await?;
-            candidate.commit_with(|_| {}).await;
-            Ok::<_, ExtensionError>(())
+            let replacement_ext = TestExtension::new("panicking-source-candidate", &[])
+                .with_start(move |_| async move {
+                    replacement_started.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .arc();
+            commit_source_generation(
+                &runner,
+                vec![source_start(
+                    replacement_ext,
+                    "panicking-source-candidate",
+                    "replacement-v2",
+                )],
+            )
+            .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(1), replacement_waiting.notified())
-        .await
-        .expect("replacement must attempt to acquire the source transaction");
+    await_within(
+        Duration::from_secs(1),
+        replacement_waiting.notified(),
+        "replacement must attempt to acquire the source transaction",
+    )
+    .await;
     assert!(!replacement_started.load(Ordering::Acquire));
 
     stop_release.notify_one();
-    let error = tokio::time::timeout(Duration::from_secs(1), failed_candidate)
-        .await
-        .expect("panic rollback should finish")
-        .expect("candidate task should return a typed error")
-        .expect_err("panicking candidate must fail");
+    let error = await_within(
+        Duration::from_secs(1),
+        failed_candidate,
+        "panic rollback should finish",
+    )
+    .await
+    .expect("candidate task should return a typed error")
+    .expect_err("panicking candidate must fail");
     assert!(error.to_string().contains("start panicked"));
-    tokio::time::timeout(Duration::from_secs(1), &mut replacement)
-        .await
-        .expect("replacement should resume after rollback")
-        .expect("replacement task should not panic")
-        .expect("replacement should publish");
+    await_within(
+        Duration::from_secs(1),
+        &mut replacement,
+        "replacement should resume after rollback",
+    )
+    .await
+    .expect("replacement task should not panic")
+    .expect("replacement should publish");
     assert!(replacement_started.load(Ordering::Acquire));
 
     assert!(runner.shutdown().await.is_empty());
@@ -1807,12 +1251,12 @@ async fn cancelled_shutdown_does_not_abandon_pending_retirement() {
     let stopped = Arc::new(AtomicUsize::new(0));
     let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
     runner
-        .register(Arc::new(GenerationProbeExtension {
-            label: "v1",
-            stopped: Arc::clone(&stopped),
-            call_started: None,
-            lifecycle: None,
-        }))
+        .register(generation_probe_extension(
+            "v1",
+            Arc::clone(&stopped),
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let active_view = runner.extension_view().await;
@@ -1827,34 +1271,44 @@ async fn cancelled_shutdown_does_not_abandon_pending_retirement() {
         let runner = Arc::clone(&runner);
         tokio::spawn(async move { runner.shutdown().await })
     };
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut first_shutdown)
-            .await
-            .is_err(),
-        "shutdown should wait for the active generation"
-    );
+    assert_pending(
+        Duration::from_millis(50),
+        &mut first_shutdown,
+        "shutdown should wait for the active generation",
+    )
+    .await;
     first_shutdown.abort();
     assert!(first_shutdown.await.unwrap_err().is_cancelled());
 
     drop(active_view);
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), runner.shutdown())
-            .await
-            .expect("a later shutdown must recover the pending retirement")
-            .is_empty()
+        await_within(
+            Duration::from_secs(1),
+            runner.shutdown(),
+            "a later shutdown must recover the pending retirement",
+        )
+        .await
+        .is_empty()
     );
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn retirement_tickets_isolate_reload_failures_by_generation() {
+    let probe = |fail_stop: bool| {
+        TestExtension::new("retirement-failure-probe", &[])
+            .with_stop(move |_| async move {
+                if fail_stop {
+                    Err(ExtensionError::Internal("intentional stop failure".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .arc()
+    };
+
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    assert!(
-        runner
-            .register(Arc::new(RetirementFailureExtension { fail_stop: true }))
-            .await
-            .unwrap()
-    );
+    assert!(runner.register(probe(true)).await.unwrap());
     let failed_retirement = runner
         .unregister_with_retirement("retirement-failure-probe", StopReason::Disabled)
         .await
@@ -1864,7 +1318,7 @@ async fn retirement_tickets_isolate_reload_failures_by_generation() {
 
     assert!(
         runner
-            .register(Arc::new(RetirementFailureExtension { fail_stop: false }))
+            .register(probe(false))
             .await
             .expect("the replacement only waits for the retirement barrier")
     );
@@ -1880,7 +1334,7 @@ async fn retirement_tickets_isolate_reload_failures_by_generation() {
 
     assert!(
         runner
-            .register(Arc::new(RetirementFailureExtension { fail_stop: false }))
+            .register(probe(false))
             .await
             .expect("v3 should start after v2 retirement")
     );
@@ -1897,13 +1351,25 @@ async fn retirement_cleans_only_its_instance_resources_after_stop() {
     let stop_entered = Arc::new(Notify::new());
     let stop_release = Arc::new(Notify::new());
     let stopped = Arc::new(AtomicBool::new(false));
+    let stop_entered_hook = Arc::clone(&stop_entered);
+    let stop_release_hook = Arc::clone(&stop_release);
+    let stopped_hook = Arc::clone(&stopped);
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(RetirementCleanupExtension {
-            stop_entered: Arc::clone(&stop_entered),
-            stop_release: Arc::clone(&stop_release),
-            stopped: Arc::clone(&stopped),
-        }))
+        .register(
+            TestExtension::new(
+                "retirement-cleanup-probe",
+                &[ExtensionCapability::ProcessSpawn],
+            )
+            .with_stop(move |ctx| async move {
+                assert_eq!(ctx.reason(), StopReason::Disabled);
+                stop_entered_hook.notify_one();
+                stop_release_hook.notified().await;
+                stopped_hook.store(true, Ordering::Release);
+                Ok(())
+            })
+            .arc(),
+        )
         .await
         .unwrap();
     let (instance_id, generation_gate) = {
@@ -1944,16 +1410,19 @@ async fn retirement_cleans_only_its_instance_resources_after_stop() {
             .await
             .unwrap()
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), stop_entered.notified())
-            .await
-            .is_err(),
-        "retirement must keep the old instance active while its index is pinned"
-    );
+    assert_pending(
+        Duration::from_millis(25),
+        stop_entered.notified(),
+        "retirement must keep the old instance active while its index is pinned",
+    )
+    .await;
     drop(old_view);
-    tokio::time::timeout(Duration::from_secs(1), stop_entered.notified())
-        .await
-        .unwrap();
+    await_within(
+        Duration::from_secs(1),
+        stop_entered.notified(),
+        "retirement should stop the old instance once unpinned",
+    )
+    .await;
     let revoked = router
         .invoke("astrcode.process.list", json!({}), &invoke_context)
         .await
@@ -1987,12 +1456,12 @@ async fn shutdown_stops_all_extensions_with_shutdown_reason() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
 
     runner
-        .register(Arc::new(ManagedTaskExtension {
-            started: Arc::clone(&started),
-            stopped: Arc::clone(&stopped),
-            task_stopped: Arc::clone(&task_stopped),
-            expected_reason: StopReason::Shutdown,
-        }))
+        .register(managed_task_extension(
+            Arc::clone(&started),
+            Arc::clone(&stopped),
+            Arc::clone(&task_stopped),
+            StopReason::Shutdown,
+        ))
         .await
         .unwrap();
 
@@ -2010,7 +1479,7 @@ async fn shutdown_is_terminal_and_idempotent() {
 
     assert!(runner.shutdown().await.is_empty());
     assert!(matches!(
-        runner.register(Arc::new(StateProbeExtension)).await,
+        runner.register(state_probe_extension()).await,
         Err(ExtensionError::Internal(message))
             if message == "extension runner is shutting down"
     ));
@@ -2020,13 +1489,25 @@ async fn shutdown_is_terminal_and_idempotent() {
 #[tokio::test]
 async fn register_builds_attributed_startup_context() {
     let received = Arc::new(Mutex::new(None));
+    let received_hook = Arc::clone(&received);
     let runner = ExtensionRunner::new(Duration::from_secs(1));
 
     runner
         .register_with_startup_working_dir(
-            Arc::new(StartupDirectoryExtension {
-                received: Arc::clone(&received),
-            }),
+            TestExtension::new("startup-directory", &[])
+                .with_start(move |ctx| async move {
+                    let config: serde_json::Value = ctx.config().deserialize()?;
+                    *received_hook.lock().unwrap() = Some(StartupContextSnapshot {
+                        extension_id: ctx.extension_id().to_owned(),
+                        startup_working_dir: ctx.startup_working_dir().map(Path::to_path_buf),
+                        global_data_dir: ctx.paths().global_data_dir().map(Path::to_path_buf),
+                        session_context_available: ctx.paths().session_data_dir().is_ok(),
+                        config_version: config["version"].as_u64(),
+                        cancelled: ctx.cancellation().is_cancelled(),
+                    });
+                    Ok::<_, ExtensionError>(())
+                })
+                .arc(),
             Some("D:/workspace"),
         )
         .await
@@ -2056,7 +1537,20 @@ async fn candidate_start_cannot_emit_host_events_before_publication() {
     runner.bind_startup_event_channel(event_tx);
 
     let error = runner
-        .register(Arc::new(StartupEventExtension))
+        .register(
+            TestExtension::new("startup-event", &[ExtensionCapability::EmitCustomEvents])
+                .with_register(|reg| {
+                    reg.declare_custom_event(custom_event("startup_ready").build());
+                })
+                .with_start(|ctx| async move {
+                    ctx.events()
+                        .emit("startup_ready", &json!({"ready": true}))
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| ExtensionError::Internal(error.to_string()))
+                })
+                .arc(),
+        )
         .await
         .expect_err("candidate startup must not publish Host side effects");
     assert!(error.to_string().contains("generation is not active"));
@@ -2068,106 +1562,46 @@ async fn candidate_start_cannot_emit_host_events_before_publication() {
 #[tokio::test]
 async fn extension_tool_receives_session_state_by_default() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(StateProbeExtension))
-        .await
-        .unwrap();
-    let tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .next()
-        .unwrap();
-    let ctx = ToolExecutionContext::new(
-        "session".into(),
-        "D:/workspace",
-        None,
-        None,
+    runner.register(state_probe_extension()).await.unwrap();
+    let tool = first_tool(&runner).await;
+    let ctx = tool_exec_ctx(
+        HostResource::Session,
         ToolCapabilities {
             paths: astrcode_core::tool::ToolSessionPaths {
                 store_dir: Some("D:/session".into()),
             },
             ..Default::default()
         },
-    )
-    .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(
-        HostResource::Session,
-    )));
+    );
 
     let result = tool.execute(json!({}), &ctx).await.unwrap();
     assert_eq!(result.content, "true");
-}
-
-struct TimeoutProbeExtension;
-
-struct TimeoutProbeTool;
-
-#[async_trait::async_trait]
-impl Extension for TimeoutProbeExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("timeout-probe", &[])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.tool(
-            ExtensionToolDefinition::from_definition(ToolDefinition {
-                name: "timeoutProbe".into(),
-                description: String::new(),
-                parameters: json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Extension,
-            })
-            .with_execution_policy(ToolExecutionPolicy {
-                timeout: Some(Duration::from_millis(50)),
-                ..ToolExecutionPolicy::SEQUENTIAL
-            }),
-            Arc::new(TimeoutProbeTool),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolHandler for TimeoutProbeTool {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        Ok(ToolPlan::host(HostResource::Session))
-    }
-
-    async fn execute(
-        &self,
-        _ctx: ToolContext,
-    ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
-        std::future::pending::<
-            Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError>,
-        >()
-        .await
-    }
 }
 
 #[tokio::test]
 async fn extension_execution_policy_times_out_in_process_execution() {
     let runner = ExtensionRunner::new(Duration::from_secs(30));
     runner
-        .register(Arc::new(TimeoutProbeExtension))
+        .register(
+            TestExtension::new("timeout-probe", &[])
+                .with_register(|reg| {
+                    reg.tool(
+                        ExtensionToolDefinition::from_definition(simple_tool_def("timeoutProbe"))
+                            .with_execution_policy(ToolExecutionPolicy {
+                                timeout: Some(Duration::from_millis(50)),
+                                ..ToolExecutionPolicy::SEQUENTIAL
+                            }),
+                        tool_handler(ToolPlan::host(HostResource::Session), |_| {
+                            std::future::pending()
+                        }),
+                    );
+                })
+                .arc(),
+        )
         .await
         .unwrap();
-    let tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .next()
-        .unwrap();
-    let ctx = ToolExecutionContext::new(
-        "session".into(),
-        "D:/workspace",
-        None,
-        None,
-        ToolCapabilities::default(),
-    )
-    .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(
-        HostResource::Session,
-    )));
+    let tool = first_tool(&runner).await;
+    let ctx = tool_exec_ctx(HostResource::Session, ToolCapabilities::default());
 
     let result = tool.execute(json!({}), &ctx).await.unwrap();
     assert!(result.is_error);
@@ -2181,23 +1615,50 @@ async fn extension_execution_policy_times_out_in_process_execution() {
 
 #[tokio::test]
 async fn extension_tool_call_context_expires_after_handler_completion() {
+    #[derive(Deserialize)]
+    struct CallScopeProbeArguments {
+        fail: bool,
+    }
+
     let session_store = tempfile::tempdir().unwrap();
     let events_sent = Arc::new(AtomicUsize::new(0));
     let retained = Arc::new(Mutex::new(None));
+    let retained_hook = Arc::clone(&retained);
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(CallScopeProbeExtension {
-            retained: Arc::clone(&retained),
-        }))
+        .register(
+            TestExtension::new("call-scope-probe", &[ExtensionCapability::EmitCustomEvents])
+                .with_register(move |reg| {
+                    reg.declare_custom_event(
+                        custom_event("call_scope_probe")
+                            .delivery(CustomEventDelivery::SessionLive)
+                            .build(),
+                    );
+                    reg.tool(
+                        simple_tool_def("callScopeProbe"),
+                        tool_handler(ToolPlan::host(HostResource::Session), move |ctx| {
+                            let retained = Arc::clone(&retained_hook);
+                            async move {
+                                let arguments = ctx.arguments::<CallScopeProbeArguments>()?;
+                                *retained.lock().unwrap() = Some(ctx);
+                                if arguments.fail {
+                                    Err(ExtensionError::Internal("injected handler failure".into()))
+                                } else {
+                                    Ok(ToolExecutionResult::from(ToolResult::text(
+                                        "ok".into(),
+                                        false,
+                                        Default::default(),
+                                    )))
+                                }
+                            }
+                        }),
+                    );
+                })
+                .arc(),
+        )
         .await
         .unwrap();
-    let tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .next()
-        .unwrap();
+    let tool = first_tool(&runner).await;
     let event_tx = EventSender::new({
         let events_sent = Arc::clone(&events_sent);
         move |_| {
@@ -2205,21 +1666,16 @@ async fn extension_tool_call_context_expires_after_handler_completion() {
             Ok(())
         }
     });
-    let ctx = ToolExecutionContext::new(
-        "session".into(),
-        "D:/workspace",
-        None,
-        Some(event_tx),
+    let mut ctx = tool_exec_ctx(
+        HostResource::Session,
         ToolCapabilities {
             paths: astrcode_core::tool::ToolSessionPaths {
                 store_dir: Some(session_store.path().to_path_buf()),
             },
             ..Default::default()
         },
-    )
-    .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(
-        HostResource::Session,
-    )));
+    );
+    ctx.scope.event_tx = Some(event_tx);
 
     for fail in [false, true] {
         tool.execute(json!({"fail": fail}), &ctx).await.unwrap();
@@ -2251,12 +1707,15 @@ async fn extension_tool_call_context_expires_after_handler_completion() {
 #[tokio::test]
 async fn timed_out_discovery_returns_partial_catalog_with_static_tools() {
     let runner = ExtensionRunner::new(Duration::from_millis(5));
+    runner.register(state_probe_extension()).await.unwrap();
     runner
-        .register(Arc::new(StateProbeExtension))
-        .await
-        .unwrap();
-    runner
-        .register(Arc::new(SlowToolDiscoveryExtension))
+        .register(
+            TestExtension::new("slow-discovery", &[])
+                .with_register(|reg| {
+                    reg.tool_discovery(tool_discovery_handler(|_| std::future::pending()));
+                })
+                .arc(),
+        )
         .await
         .unwrap();
 
@@ -2297,34 +1756,22 @@ async fn extension_tool_receives_model_only_when_declared() {
     ] {
         let runner = ExtensionRunner::new(Duration::from_secs(1));
         runner
-            .register(Arc::new(ModelProbeExtension {
+            .register(model_probe_extension(
                 model_allowed,
                 session_control_allowed,
-            }))
+            ))
             .await
             .unwrap();
-        let tool = runner
-            .tool_catalog_snapshot_typed("D:/workspace")
-            .await
-            .tools
-            .into_iter()
-            .next()
-            .unwrap();
-        let ctx = ToolExecutionContext::new(
-            "session".into(),
-            "D:/workspace",
-            None,
-            None,
+        let tool = first_tool(&runner).await;
+        let ctx = tool_exec_ctx(
+            HostResource::Model,
             ToolCapabilities {
                 models: astrcode_core::tool::ToolModelAccess {
                     model_id: Some("session-model".into()),
                 },
                 ..Default::default()
             },
-        )
-        .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(
-            HostResource::Model,
-        )));
+        );
 
         let result = tool.execute(json!({}), &ctx).await.unwrap();
         assert_eq!(result.content, expected);
@@ -2334,28 +1781,40 @@ async fn extension_tool_receives_model_only_when_declared() {
 #[tokio::test]
 async fn targeted_pre_tool_hook_only_runs_for_matching_tool() {
     let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(TargetedPreHookExtension {
-            calls: Arc::clone(&calls),
-        }))
+        .register(
+            TestExtension::new("targeted-pre-hook", &[ExtensionCapability::ToolIntercept])
+                .with_register(move |reg| {
+                    reg.on_pre_tool_use_for(
+                        ToolHookTarget::names(["targetTool"]),
+                        0,
+                        pre_tool_handler(move |_| {
+                            calls_hook.fetch_add(1, Ordering::SeqCst);
+                            async {
+                                Ok(PreToolUseResult::Ask {
+                                    prompt: "approve target".into(),
+                                    rule_key: Some("dangerous".into()),
+                                })
+                            }
+                        }),
+                    );
+                })
+                .arc(),
+        )
         .await
         .unwrap();
 
-    let base_ctx = |tool_name: &str| pre_tool_use_ctx(tool_name, json!({}));
-
-    runner
-        .turn_hooks()
-        .await
-        .emit_pre_tool_use(base_ctx("otherTool"))
+    let hooks = runner.turn_hooks().await;
+    hooks
+        .emit_pre_tool_use(pre_tool_use_ctx("otherTool", json!({})))
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let result = runner
-        .turn_hooks()
-        .await
-        .emit_pre_tool_use(base_ctx("targetTool"))
+    let result = hooks
+        .emit_pre_tool_use(pre_tool_use_ctx("targetTool", json!({})))
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2375,65 +1834,85 @@ async fn targeted_pre_tool_hook_only_runs_for_matching_tool() {
 #[tokio::test]
 async fn pre_tool_use_transforms_then_composes_admission_on_final_input() {
     let observed = Arc::new(Mutex::new(Vec::new()));
+    let make_transform =
+        |id: &'static str, priority: i32, field: &'static str, value: serde_json::Value| {
+            let observed = Arc::clone(&observed);
+            TestExtension::new(id, &[ExtensionCapability::ToolIntercept])
+                .with_register(move |reg| {
+                    reg.on_tool_input_transform(
+                        priority,
+                        tool_input_transform_handler(move |ctx| {
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push((id, ctx.tool_input().clone()));
+                            let mut transformed = ctx.tool_input().clone();
+                            transformed
+                                .as_object_mut()
+                                .unwrap()
+                                .insert(field.into(), value.clone());
+                            async move {
+                                Ok(ToolInputTransformResult::Replace {
+                                    tool_input: transformed,
+                                })
+                            }
+                        }),
+                    );
+                })
+                .arc()
+        };
+    let make_admission = |id: &'static str, priority: i32, decision: PreToolUseResult| {
+        let observed = Arc::clone(&observed);
+        TestExtension::new(id, &[ExtensionCapability::ToolIntercept])
+            .with_register(move |reg| {
+                reg.on_pre_tool_use(
+                    priority,
+                    pre_tool_handler(move |ctx| {
+                        observed
+                            .lock()
+                            .unwrap()
+                            .push((id, ctx.tool_input().clone()));
+                        let decision = decision.clone();
+                        async move { Ok(decision) }
+                    }),
+                );
+            })
+            .arc()
+    };
+
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let extensions = [
-        PreToolPhaseProbeExtension {
-            id: "transform-first",
-            label: "transform-first",
-            priority: 100,
-            behavior: PreToolProbeBehavior::Transform {
-                field: "first",
-                value: json!(true),
-            },
-            observed: Arc::clone(&observed),
-        },
-        PreToolPhaseProbeExtension {
-            id: "transform-second",
-            label: "transform-second",
-            priority: 0,
-            behavior: PreToolProbeBehavior::Transform {
-                field: "second",
-                value: json!(2),
-            },
-            observed: Arc::clone(&observed),
-        },
-        PreToolPhaseProbeExtension {
-            id: "ask-first",
-            label: "ask-first",
-            priority: 100,
-            behavior: PreToolProbeBehavior::Admission(PreToolUseResult::Ask {
+    for extension in [
+        make_transform("transform-first", 100, "first", json!(true)),
+        make_transform("transform-second", 0, "second", json!(2)),
+        make_admission(
+            "ask-first",
+            100,
+            PreToolUseResult::Ask {
                 prompt: "first approval".into(),
                 rule_key: Some("first".into()),
-            }),
-            observed: Arc::clone(&observed),
-        },
-        PreToolPhaseProbeExtension {
-            id: "ask-second",
-            label: "ask-second",
-            priority: 50,
-            behavior: PreToolProbeBehavior::Admission(PreToolUseResult::Ask {
+            },
+        ),
+        make_admission(
+            "ask-second",
+            50,
+            PreToolUseResult::Ask {
                 prompt: "second approval".into(),
                 rule_key: Some("second".into()),
-            }),
-            observed: Arc::clone(&observed),
-        },
-        PreToolPhaseProbeExtension {
-            id: "block-last",
-            label: "block-last",
-            priority: 0,
-            behavior: PreToolProbeBehavior::Admission(PreToolUseResult::Block {
+            },
+        ),
+        make_admission(
+            "block-last",
+            0,
+            PreToolUseResult::Block {
                 reason: "blocked after asks".into(),
-            }),
-            observed: Arc::clone(&observed),
-        },
-    ];
-    for extension in extensions {
-        runner.register(Arc::new(extension)).await.unwrap();
+            },
+        ),
+    ] {
+        runner.register(extension).await.unwrap();
     }
 
-    let final_input = runner
-        .turn_hooks()
-        .await
+    let hooks = runner.turn_hooks().await;
+    let final_input = hooks
         .transform_tool_input(pre_tool_use_ctx("probe", json!({"raw": true})))
         .await
         .unwrap();
@@ -2450,9 +1929,7 @@ async fn pre_tool_use_transforms_then_composes_admission_on_final_input() {
     );
 
     observed.lock().unwrap().clear();
-    let blocked = runner
-        .turn_hooks()
-        .await
+    let blocked = hooks
         .emit_pre_tool_use(pre_tool_use_ctx("probe", final_input.clone()))
         .await
         .unwrap();
@@ -2511,7 +1988,17 @@ async fn pre_tool_use_transforms_then_composes_admission_on_final_input() {
 #[tokio::test]
 async fn diagnostics_records_register_and_start_failure_states() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let err = runner.register(Arc::new(StartFailingExtension)).await;
+    let err = runner
+        .register(
+            TestExtension::new("start-failing", &[])
+                .with_start(|_| async {
+                    Err(ExtensionError::Internal(
+                        "startup dependency missing".into(),
+                    ))
+                })
+                .arc(),
+        )
+        .await;
     assert!(err.is_err());
 
     let diagnostics = runner.diagnostics_snapshot();
@@ -2536,10 +2023,7 @@ async fn diagnostics_records_register_and_start_failure_states() {
 #[tokio::test]
 async fn recorded_hook_tracks_error_and_timeout() {
     let runner = ExtensionRunner::new(Duration::from_millis(10));
-    runner
-        .register(Arc::new(StateProbeExtension))
-        .await
-        .unwrap();
+    runner.register(state_probe_extension()).await.unwrap();
     let view = runner.extension_view().await;
 
     assert!(
@@ -2579,7 +2063,17 @@ async fn recorded_hook_tracks_error_and_timeout() {
 async fn operation_timeout_bounds_advisory_hooks_and_stop() {
     let runner = ExtensionRunner::new(Duration::from_millis(10));
     runner
-        .register(Arc::new(OperationTimeoutExtension))
+        .register(
+            TestExtension::new("operation-timeout", &[ExtensionCapability::ProviderRequest])
+                .with_register(|reg| {
+                    reg.on_after_provider_response(
+                        0,
+                        after_provider_handler(|_| std::future::pending()),
+                    );
+                })
+                .with_stop(|_| std::future::pending())
+                .arc(),
+        )
         .await
         .unwrap();
 
@@ -2614,13 +2108,27 @@ async fn operation_timeout_bounds_advisory_hooks_and_stop() {
 async fn startup_timeout_drops_suspended_tasks_and_rolls_back_partial_start() {
     let task_started = Arc::new(AtomicBool::new(false));
     let stop_reason = Arc::new(Mutex::new(None));
+    let task_started_hook = Arc::clone(&task_started);
+    let stop_reason_hook = Arc::clone(&stop_reason);
     let runner = ExtensionRunner::new(Duration::from_millis(20));
 
     let error = runner
-        .register(Arc::new(StartupTimeoutExtension {
-            task_started: Arc::clone(&task_started),
-            stop_reason: Arc::clone(&stop_reason),
-        }))
+        .register(
+            TestExtension::new("startup-timeout", &[])
+                .with_start(move |ctx| async move {
+                    let shutdown = ctx.cancellation().clone();
+                    ctx.tasks().spawn("startup-task", async move {
+                        task_started_hook.store(true, Ordering::SeqCst);
+                        shutdown.cancelled().await;
+                    });
+                    std::future::pending::<Result<(), ExtensionError>>().await
+                })
+                .with_stop(move |ctx| async move {
+                    *stop_reason_hook.lock().unwrap() = Some(ctx.reason());
+                    Ok(())
+                })
+                .arc(),
+        )
         .await
         .unwrap_err();
 
@@ -2637,7 +2145,23 @@ async fn startup_timeout_drops_suspended_tasks_and_rolls_back_partial_start() {
 async fn provider_response_hook_observes_without_blocking() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(BlockingProviderResponseExtension))
+        .register(
+            TestExtension::new(
+                "provider-response-observer",
+                &[ExtensionCapability::ProviderRequest],
+            )
+            .with_register(|reg| {
+                reg.on_after_provider_response(
+                    0,
+                    after_provider_handler(|_| async {
+                        Err(ExtensionError::Internal(
+                            "response observers cannot block".into(),
+                        ))
+                    }),
+                );
+            })
+            .arc(),
+        )
         .await
         .unwrap();
 
@@ -2661,54 +2185,47 @@ async fn provider_response_hook_observes_without_blocking() {
 }
 
 #[tokio::test]
-async fn continue_after_stop_default_options_do_not_limit_continuations() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(ContinueAfterStopProbeExtension {
-            id: "default-continue",
-            options: ContinueAfterStopOptions::default(),
-            calls: Arc::clone(&calls),
-        }))
+async fn continue_after_stop_limited_options_stop_after_configured_continuations() {
+    let default_calls = Arc::new(AtomicUsize::new(0));
+    let default_runner = ExtensionRunner::new(Duration::from_secs(1));
+    default_runner
+        .register(continue_after_stop_extension(
+            "default-continue",
+            ContinueAfterStopOptions::default(),
+            Arc::clone(&default_calls),
+        ))
         .await
         .unwrap();
 
-    let result = runner
+    let unlimited = default_runner
         .turn_hooks()
         .await
         .emit_continue_after_stop(continue_after_stop_ctx(100))
         .await
         .unwrap();
+    assert_eq!(unlimited, ContinueAfterStopResult::ContinueOneStep);
+    assert_eq!(default_calls.load(Ordering::SeqCst), 1);
 
-    assert_eq!(result, ContinueAfterStopResult::ContinueOneStep);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn continue_after_stop_limited_options_stop_after_configured_continuations() {
     let calls = Arc::new(AtomicUsize::new(0));
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(ContinueAfterStopProbeExtension {
-            id: "limited-continue",
-            options: ContinueAfterStopOptions::limited(3),
-            calls: Arc::clone(&calls),
-        }))
+        .register(continue_after_stop_extension(
+            "limited-continue",
+            ContinueAfterStopOptions::limited(3),
+            Arc::clone(&calls),
+        ))
         .await
         .unwrap();
 
-    let allowed = runner
-        .turn_hooks()
-        .await
+    let hooks = runner.turn_hooks().await;
+    let allowed = hooks
         .emit_continue_after_stop(continue_after_stop_ctx(2))
         .await
         .unwrap();
     assert_eq!(allowed, ContinueAfterStopResult::ContinueOneStep);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let blocked = runner
-        .turn_hooks()
-        .await
+    let blocked = hooks
         .emit_continue_after_stop(continue_after_stop_ctx(3))
         .await
         .unwrap();
@@ -2722,39 +2239,34 @@ async fn user_message_envelope_folds_text_by_priority() {
     let a_append_calls = Arc::new(AtomicUsize::new(0));
     let z_append_calls = Arc::new(AtomicUsize::new(0));
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(UserMessageEnvelopeProbeExtension {
-            id: "replace-envelope",
-            priority: 10,
-            result: UserMessageEnvelopeResult::ReplaceText {
+    for ext in [
+        user_message_envelope_extension(
+            "replace-envelope",
+            10,
+            UserMessageEnvelopeResult::ReplaceText {
                 text: "rewritten".into(),
             },
-            calls: Arc::clone(&replace_calls),
-        }))
-        .await
-        .unwrap();
-    runner
-        .register(Arc::new(UserMessageEnvelopeProbeExtension {
-            id: "z-append-envelope",
-            priority: 0,
-            result: UserMessageEnvelopeResult::AppendText {
+            Arc::clone(&replace_calls),
+        ),
+        user_message_envelope_extension(
+            "z-append-envelope",
+            0,
+            UserMessageEnvelopeResult::AppendText {
                 text: "z-tail".into(),
             },
-            calls: Arc::clone(&z_append_calls),
-        }))
-        .await
-        .unwrap();
-    runner
-        .register(Arc::new(UserMessageEnvelopeProbeExtension {
-            id: "a-append-envelope",
-            priority: 0,
-            result: UserMessageEnvelopeResult::AppendText {
+            Arc::clone(&z_append_calls),
+        ),
+        user_message_envelope_extension(
+            "a-append-envelope",
+            0,
+            UserMessageEnvelopeResult::AppendText {
                 text: "a-tail".into(),
             },
-            calls: Arc::clone(&a_append_calls),
-        }))
-        .await
-        .unwrap();
+            Arc::clone(&a_append_calls),
+        ),
+    ] {
+        runner.register(ext).await.unwrap();
+    }
 
     let result = runner
         .turn_hooks()
@@ -2779,28 +2291,26 @@ async fn user_message_envelope_block_short_circuits_later_handlers() {
     let block_calls = Arc::new(AtomicUsize::new(0));
     let append_calls = Arc::new(AtomicUsize::new(0));
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(UserMessageEnvelopeProbeExtension {
-            id: "block-envelope",
-            priority: 10,
-            result: UserMessageEnvelopeResult::Block {
+    for ext in [
+        user_message_envelope_extension(
+            "block-envelope",
+            10,
+            UserMessageEnvelopeResult::Block {
                 reason: "blocked".into(),
             },
-            calls: Arc::clone(&block_calls),
-        }))
-        .await
-        .unwrap();
-    runner
-        .register(Arc::new(UserMessageEnvelopeProbeExtension {
-            id: "append-after-block",
-            priority: 0,
-            result: UserMessageEnvelopeResult::AppendText {
+            Arc::clone(&block_calls),
+        ),
+        user_message_envelope_extension(
+            "append-after-block",
+            0,
+            UserMessageEnvelopeResult::AppendText {
                 text: "unreachable".into(),
             },
-            calls: Arc::clone(&append_calls),
-        }))
-        .await
-        .unwrap();
+            Arc::clone(&append_calls),
+        ),
+    ] {
+        runner.register(ext).await.unwrap();
+    }
 
     let result = runner
         .turn_hooks()
@@ -2822,27 +2332,27 @@ async fn user_message_envelope_block_short_circuits_later_handlers() {
 #[tokio::test]
 async fn registry_snapshot_exposes_registered_extension_declarations() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(StateProbeExtension))
-        .await
-        .unwrap();
+    runner.register(state_probe_extension()).await.unwrap();
 
-    let declaration = tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let snapshot = runner.registry_snapshot().await;
-            let declaration = snapshot
-                .extensions
-                .into_iter()
-                .find(|extension| extension.id == "state-probe")
-                .unwrap();
-            if declaration.runtime_state == ExtensionRuntimeState::Ready {
-                break declaration;
+    let declaration = await_within(
+        Duration::from_secs(1),
+        async {
+            loop {
+                let snapshot = runner.registry_snapshot().await;
+                let declaration = snapshot
+                    .extensions
+                    .into_iter()
+                    .find(|extension| extension.id == "state-probe")
+                    .unwrap();
+                if declaration.runtime_state == ExtensionRuntimeState::Ready {
+                    break declaration;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+        },
+        "extension should reach Ready state",
+    )
+    .await;
 
     assert!(declaration.capabilities.is_empty());
     assert_eq!(declaration.runtime_state, ExtensionRuntimeState::Ready);
@@ -2855,33 +2365,13 @@ async fn registry_snapshot_exposes_registered_extension_declarations() {
 #[tokio::test]
 async fn command_resolution_uses_declared_priority_then_extension_id() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(CommandProbeExtension {
-            id: "astrcode-skill",
-            command_name: "demo",
-            priority: 100,
-            argument_completions: false,
-        }))
-        .await
-        .unwrap();
-    runner
-        .register(Arc::new(CommandProbeExtension {
-            id: "normal-low",
-            command_name: "demo",
-            priority: 1,
-            argument_completions: false,
-        }))
-        .await
-        .unwrap();
-    runner
-        .register(Arc::new(CommandProbeExtension {
-            id: "normal-high",
-            command_name: "demo",
-            priority: 5,
-            argument_completions: false,
-        }))
-        .await
-        .unwrap();
+    for ext in [
+        command_probe_extension("astrcode-skill", "demo", 100, false),
+        command_probe_extension("normal-low", "demo", 1, false),
+        command_probe_extension("normal-high", "demo", 5, false),
+    ] {
+        runner.register(ext).await.unwrap();
+    }
 
     let resolved = runner.resolve_commands_for_typed(".").await;
     let demo = resolved
@@ -2921,21 +2411,11 @@ async fn command_completion_dispatches_to_resolved_handler() {
 
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(CommandProbeExtension {
-            id: "complete-low",
-            command_name: "pick",
-            priority: 0,
-            argument_completions: true,
-        }))
+        .register(command_probe_extension("complete-low", "pick", 0, true))
         .await
         .unwrap();
     runner
-        .register(Arc::new(CommandProbeExtension {
-            id: "complete-high",
-            command_name: "pick",
-            priority: 10,
-            argument_completions: true,
-        }))
+        .register(command_probe_extension("complete-high", "pick", 10, true))
         .await
         .unwrap();
 
@@ -2973,12 +2453,12 @@ async fn command_completion_dispatches_to_resolved_handler() {
 async fn cached_command_does_not_block_retirement_and_becomes_unavailable() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(CommandProbeExtension {
-            id: "retired-command",
-            command_name: "retire",
-            priority: 0,
-            argument_completions: false,
-        }))
+        .register(command_probe_extension(
+            "retired-command",
+            "retire",
+            0,
+            false,
+        ))
         .await
         .unwrap();
     let command = runner
@@ -2995,10 +2475,13 @@ async fn cached_command_does_not_block_retirement_and_becomes_unavailable() {
             .unwrap()
     );
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), runner.shutdown())
-            .await
-            .expect("cached command must not retain the retired generation")
-            .is_empty()
+        await_within(
+            Duration::from_secs(1),
+            runner.shutdown(),
+            "cached command must not retain the retired generation",
+        )
+        .await
+        .is_empty()
     );
     assert!(matches!(
         runner
@@ -3013,19 +2496,10 @@ async fn cached_command_does_not_block_retirement_and_becomes_unavailable() {
 async fn extension_tools_plan_the_resource_domain_their_handler_uses() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(ModelProbeExtension {
-            model_allowed: false,
-            session_control_allowed: true,
-        }))
+        .register(model_probe_extension(false, true))
         .await
         .unwrap();
-    let model_tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .next()
-        .unwrap();
+    let model_tool = first_tool(&runner).await;
     let planning = ToolPlanningContext::new(
         SessionId::new("session"),
         "D:/workspace",
@@ -3036,17 +2510,8 @@ async fn extension_tools_plan_the_resource_domain_their_handler_uses() {
         ToolPlan::host(HostResource::Model)
     );
 
-    runner
-        .register(Arc::new(StateProbeExtension))
-        .await
-        .unwrap();
-    let state_tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .find(|tool| tool.definition().name == "stateProbe")
-        .unwrap();
+    runner.register(state_probe_extension()).await.unwrap();
+    let state_tool = find_tool(&runner, "stateProbe").await;
     assert_eq!(
         state_tool.plan(&json!({}), &planning).await.unwrap(),
         ToolPlan::host(HostResource::Session)
@@ -3057,11 +2522,11 @@ async fn extension_tools_plan_the_resource_domain_their_handler_uses() {
 async fn public_http_route_dispatches_with_path_params() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(HttpProbeExtension {
-            id: "public-http",
-            capabilities: vec![ExtensionCapability::PublicHttp],
-            route: ExtensionHttpRoute::public(ExtensionHttpMethod::Post, "/future-tasks/{jobId}"),
-        }))
+        .register(http_probe_extension(
+            "public-http",
+            &[ExtensionCapability::PublicHttp],
+            ExtensionHttpRoute::public(ExtensionHttpMethod::Post, "/future-tasks/{jobId}"),
+        ))
         .await
         .expect("register public route");
 
@@ -3126,33 +2591,64 @@ async fn extension_http_uses_the_callers_pinned_generation_while_external_http_u
         runner.clone(),
     ));
     let startup_host = Arc::new(Mutex::new(None));
-
-    let source_transaction = runner.begin_source_transaction().await;
-    runner
-        .prepare_source_generation(
-            source_transaction,
-            vec![
-                SourceGenerationEntry::Start {
-                    extension: Arc::new(GenerationHttpCaller {
-                        startup_host: Arc::clone(&startup_host),
+    let caller_startup_host = Arc::clone(&startup_host);
+    let caller_hook_host = Arc::clone(&startup_host);
+    let caller = TestExtension::new(
+        "generation-http-caller",
+        &[
+            ExtensionCapability::ToolIntercept,
+            ExtensionCapability::PublicHttpDispatch,
+        ],
+    )
+    .with_register(move |reg| {
+        reg.on_pre_tool_use(
+            0,
+            pre_tool_handler(move |ctx| {
+                let startup_host = Arc::clone(&caller_hook_host);
+                async move {
+                    let startup_host = startup_host.lock().unwrap().clone().ok_or_else(|| {
+                        ExtensionError::Internal("startup host was not captured".into())
+                    })?;
+                    let handler_label = generation_http_label(ctx.host()).await?;
+                    let startup_label = generation_http_label(&startup_host).await?;
+                    Ok::<_, ExtensionError>(PreToolUseResult::Ask {
+                        prompt: format!("{handler_label}/{startup_label}"),
+                        rule_key: None,
+                    })
+                }
+            }),
+        );
+    })
+    .with_start(move |ctx| async move {
+        *caller_startup_host.lock().unwrap() = Some(ctx.host().clone());
+        Ok(())
+    })
+    .arc();
+    let make_target = |label: &'static str| {
+        TestExtension::new("generation-http-target", &[ExtensionCapability::PublicHttp])
+            .with_register(move |reg| {
+                reg.http_route(
+                    ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/generation"),
+                    http_handler(move |_| async move {
+                        Ok(ExtensionHttpResponse::json(
+                            200,
+                            json!({ "generation": label }),
+                        ))
                     }),
-                    key: "generation-http-caller".into(),
-                    fingerprint: "caller-v1".into(),
-                    config: json!({}),
-                },
-                SourceGenerationEntry::Start {
-                    extension: Arc::new(GenerationHttpTarget { label: "v1" }),
-                    key: "generation-http-target".into(),
-                    fingerprint: "target-v1".into(),
-                    config: json!({}),
-                },
-            ],
-            None,
-        )
-        .await
-        .unwrap()
-        .commit_with(|_| {})
-        .await;
+                );
+            })
+            .arc()
+    };
+
+    commit_source_generation(
+        &runner,
+        vec![
+            source_start(caller, "generation-http-caller", "caller-v1"),
+            source_start(make_target("v1"), "generation-http-target", "target-v1"),
+        ],
+    )
+    .await
+    .unwrap();
     let version_one_view = runner.extension_view().await;
     let version_one_generation = version_one_view.generation();
 
@@ -3167,12 +2663,7 @@ async fn extension_http_uses_the_callers_pinned_generation_while_external_http_u
                     key: "generation-http-caller".into(),
                     fingerprint: "caller-v1".into(),
                 }),
-                SourceGenerationEntry::Start {
-                    extension: Arc::new(GenerationHttpTarget { label: "v2" }),
-                    key: "generation-http-target".into(),
-                    fingerprint: "target-v2".into(),
-                    config: json!({}),
-                },
+                source_start(make_target("v2"), "generation-http-target", "target-v2"),
             ],
             None,
         )
@@ -3222,11 +2713,11 @@ async fn extension_http_uses_the_callers_pinned_generation_while_external_http_u
 async fn authenticated_http_routes_are_capability_checked_and_extension_scoped() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     let missing_capability = runner
-        .register(Arc::new(HttpProbeExtension {
-            id: "missing-authenticated-http",
-            capabilities: Vec::new(),
-            route: ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/status"),
-        }))
+        .register(http_probe_extension(
+            "missing-authenticated-http",
+            &[],
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/status"),
+        ))
         .await
         .expect_err("authenticated route must declare its capability");
     assert!(matches!(
@@ -3239,11 +2730,11 @@ async fn authenticated_http_routes_are_capability_checked_and_extension_scoped()
 
     for id in ["authenticated-one", "authenticated-two"] {
         runner
-            .register(Arc::new(HttpProbeExtension {
+            .register(http_probe_extension(
                 id,
-                capabilities: vec![ExtensionCapability::AuthenticatedHttp],
-                route: ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/items/{id}"),
-            }))
+                &[ExtensionCapability::AuthenticatedHttp],
+                ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/items/{id}"),
+            ))
             .await
             .expect("same authenticated path is isolated by extension id");
     }
@@ -3271,720 +2762,24 @@ async fn authenticated_http_routes_are_capability_checked_and_extension_scoped()
 async fn conflicting_public_routes_are_rejected() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(HttpProbeExtension {
-            id: "public-one",
-            capabilities: vec![ExtensionCapability::PublicHttp],
-            route: ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/items/{id}"),
-        }))
+        .register(http_probe_extension(
+            "public-one",
+            &[ExtensionCapability::PublicHttp],
+            ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/items/{id}"),
+        ))
         .await
         .expect("register first route");
 
     let error = runner
-        .register(Arc::new(HttpProbeExtension {
-            id: "public-two",
-            capabilities: vec![ExtensionCapability::PublicHttp],
-            route: ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/items/{name}"),
-        }))
+        .register(http_probe_extension(
+            "public-two",
+            &[ExtensionCapability::PublicHttp],
+            ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/items/{name}"),
+        ))
         .await
         .expect_err("overlapping public route must fail");
 
     assert!(error.to_string().contains("conflicts"));
-}
-
-fn command_ctx() -> RuntimeHookCallContext {
-    RuntimeHookCallContext::new(
-        "session",
-        ".",
-        ModelSelection::simple("mock"),
-        Some(PathBuf::from("/tmp/session-store")),
-    )
-}
-
-struct CustomEventConsumerExtension {
-    attempts: Arc<AtomicUsize>,
-    calls: mpsc::UnboundedSender<(usize, String)>,
-    blocking: Option<Arc<BlockingCustomEvent>>,
-}
-
-struct CustomEventConsumer {
-    attempts: Arc<AtomicUsize>,
-    calls: mpsc::UnboundedSender<(usize, String)>,
-    blocking: Option<Arc<BlockingCustomEvent>>,
-}
-
-#[derive(Default)]
-struct BlockingCustomEvent {
-    entered: Notify,
-    release: Notify,
-}
-
-struct StatefulCustomEventExtension {
-    handler: Arc<StatefulCustomEvent>,
-}
-
-struct StatefulCustomEvent {
-    entered: mpsc::UnboundedSender<PathBuf>,
-    release: Notify,
-}
-
-#[async_trait::async_trait]
-impl Extension for StatefulCustomEventExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest(
-            "stateful-consumer",
-            &[ExtensionCapability::ConsumeCustomEvents],
-        )
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_custom_event(
-            CustomEventSubscription::from_extension("producer", "job.completed"),
-            0,
-            Arc::clone(&self.handler) as Arc<dyn CustomEventHandler>,
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl CustomEventHandler for StatefulCustomEvent {
-    async fn handle(
-        &self,
-        ctx: CustomEventContext,
-    ) -> Result<CustomEventDisposition, ExtensionError> {
-        let session_data_dir = ctx.paths().session_data_dir()?.to_path_buf();
-        let state = ctx.host().session_state()?;
-        state
-            .write(HostSessionStateWriteRequest {
-                key: "delivery".into(),
-                content: "started".into(),
-            })
-            .await?;
-        let stored = state
-            .read(HostSessionStateReadRequest {
-                key: "delivery".into(),
-            })
-            .await?;
-        assert_eq!(stored.content.as_deref(), Some("started"));
-        let _ = self.entered.send(session_data_dir);
-        self.release.notified().await;
-        Ok(CustomEventDisposition::Ack)
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for CustomEventConsumerExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("consumer", &[ExtensionCapability::ConsumeCustomEvents])
-    }
-
-    fn register(&self, reg: &mut Registrar) {
-        reg.on_custom_event(
-            CustomEventSubscription::from_extension("producer", "job.completed"),
-            0,
-            Arc::new(CustomEventConsumer {
-                attempts: Arc::clone(&self.attempts),
-                calls: self.calls.clone(),
-                blocking: self.blocking.clone(),
-            }),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl CustomEventHandler for CustomEventConsumer {
-    async fn handle(
-        &self,
-        ctx: CustomEventContext,
-    ) -> Result<CustomEventDisposition, ExtensionError> {
-        assert_eq!(ctx.source_extension_id(), "producer");
-        assert_eq!(ctx.event_type(), "job.completed");
-        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-        let job_id = ctx.payload()["jobId"].as_str().unwrap().to_owned();
-        let should_fail = attempt == 1 || job_id == "live-fails";
-        let _ = self.calls.send((attempt, job_id.clone()));
-        if let Some(blocking) = &self.blocking {
-            blocking.entered.notify_one();
-            blocking.release.notified().await;
-        }
-        if job_id == "dead-letter" {
-            return Ok(CustomEventDisposition::dead_letter(
-                "fixture requested dead letter",
-            ));
-        }
-        if should_fail {
-            Err(ExtensionError::Internal("injected consumer failure".into()))
-        } else {
-            Ok(CustomEventDisposition::Ack)
-        }
-    }
-}
-
-#[tokio::test]
-async fn durable_custom_event_reconciles_from_checkpoint_and_retries_in_order() {
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let (calls_tx, mut calls_rx) = mpsc::unbounded_channel();
-    runner
-        .register(Arc::new(CustomEventConsumerExtension {
-            attempts: Arc::clone(&attempts),
-            calls: calls_tx,
-            blocking: None,
-        }))
-        .await
-        .unwrap();
-
-    let session_id = SessionId::new("custom-event-session");
-    let store = Arc::new(astrcode_storage::in_memory::InMemoryEventStore::new());
-    store
-        .create_session(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::SessionStarted(SessionStarted {
-                working_dir: "/workspace".into(),
-                model_id: "model".into(),
-                model_override: None,
-                parent: None,
-                tool_selection: SessionToolSelection::default(),
-                source_extension: None,
-                initial_system_prompt: PersistedSystemPrompt {
-                    text: "system".into(),
-                    fingerprint: "fingerprint".into(),
-                    extra_system_prompt: None,
-                    source: SystemPromptSource::Native,
-                },
-            }),
-        ))
-        .await
-        .unwrap();
-    store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "job-1"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let second = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "job-2"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let store_port: Arc<dyn SessionStore> = store.clone();
-    let custom_event_session =
-        CustomEventSession::new(Arc::clone(&store_port), |_| EventSender::new(|_| Ok(())));
-
-    assert!(
-        runner.observe_custom_event(Arc::new(Event::from(second)), custom_event_session.clone())
-    );
-    assert_eq!(calls_rx.recv().await, Some((1, "job-1".into())));
-    assert_eq!(calls_rx.recv().await, Some((2, "job-1".into())));
-    assert_eq!(calls_rx.recv().await, Some((3, "job-2".into())));
-
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if store_port
-                .event_consumer_state(&session_id, "consumer:producer:job.completed:v1")
-                .await
-                .unwrap()
-                .checkpoint
-                == Some(2)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let status = runner
-        .custom_event_consumer_statuses(&session_id, &custom_event_session)
-        .await
-        .unwrap()
-        .remove(0);
-    assert_eq!(status.checkpoint, Some(2));
-    assert_eq!(status.pending_events, 0);
-    assert_eq!(status.failed_attempts, 1);
-
-    let paused = runner
-        .control_custom_event_consumer(
-            &session_id,
-            "consumer",
-            "producer:job.completed",
-            CustomEventConsumerAction::Pause,
-            &custom_event_session,
-        )
-        .await
-        .unwrap();
-    assert!(paused.paused);
-    let third = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "job-3"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(
-        runner.observe_custom_event(Arc::new(Event::from(third)), custom_event_session.clone())
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), calls_rx.recv())
-            .await
-            .is_err()
-    );
-    let replay = runner
-        .control_custom_event_consumer(
-            &session_id,
-            "consumer",
-            "producer:job.completed",
-            CustomEventConsumerAction::ReplayFromBeginning,
-            &custom_event_session,
-        )
-        .await
-        .unwrap();
-    assert!(replay.paused);
-    assert_eq!(replay.checkpoint, None);
-    assert_eq!(replay.pending_events, 3);
-
-    runner
-        .control_custom_event_consumer(
-            &session_id,
-            "consumer",
-            "producer:job.completed",
-            CustomEventConsumerAction::Resume,
-            &custom_event_session,
-        )
-        .await
-        .unwrap();
-    assert_eq!(calls_rx.recv().await, Some((4, "job-1".into())));
-    assert_eq!(calls_rx.recv().await, Some((5, "job-2".into())));
-    assert_eq!(calls_rx.recv().await, Some((6, "job-3".into())));
-
-    runner
-        .control_custom_event_consumer(
-            &session_id,
-            "consumer",
-            "producer:job.completed",
-            CustomEventConsumerAction::Pause,
-            &custom_event_session,
-        )
-        .await
-        .unwrap();
-    let fourth = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "job-4"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(
-        runner.observe_custom_event(Arc::new(Event::from(fourth)), custom_event_session.clone())
-    );
-    let skipped = runner
-        .control_custom_event_consumer(
-            &session_id,
-            "consumer",
-            "producer:job.completed",
-            CustomEventConsumerAction::SkipToStreamHead,
-            &custom_event_session,
-        )
-        .await
-        .unwrap();
-    assert!(skipped.paused);
-    assert_eq!(skipped.checkpoint, Some(4));
-    assert_eq!(skipped.pending_events, 0);
-    runner
-        .control_custom_event_consumer(
-            &session_id,
-            "consumer",
-            "producer:job.completed",
-            CustomEventConsumerAction::Resume,
-            &custom_event_session,
-        )
-        .await
-        .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), calls_rx.recv())
-            .await
-            .is_err()
-    );
-
-    assert!(runner.observe_custom_event(
-        Arc::new(Event::from(LiveEvent::session(
-            session_id.clone(),
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "live-fails"}),
-            }),
-        ))),
-        custom_event_session.clone(),
-    ));
-    assert_eq!(calls_rx.recv().await, Some((7, "live-fails".into())));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), calls_rx.recv())
-            .await
-            .is_err()
-    );
-    assert_eq!(attempts.load(Ordering::SeqCst), 7);
-    let status = tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let status = runner
-                .custom_event_consumer_statuses(&session_id, &custom_event_session)
-                .await
-                .unwrap()
-                .remove(0);
-            if !status.in_flight && status.failed_attempts == 2 {
-                break status;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(status.failed_attempts, 2);
-    assert_eq!(status.consecutive_failures, 1);
-
-    let dead_letter = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "dead-letter"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(runner.observe_custom_event(
-        Arc::new(Event::from(dead_letter.clone())),
-        custom_event_session.clone(),
-    ));
-    assert_eq!(calls_rx.recv().await, Some((8, "dead-letter".into())));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let state = store_port
-                .event_consumer_state(&session_id, "consumer:producer:job.completed:v1")
-                .await
-                .unwrap();
-            if state.checkpoint == Some(dead_letter.seq) {
-                assert_eq!(state.quarantined.len(), 1);
-                assert_eq!(state.quarantined[0].seq, dead_letter.seq);
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let unrelated = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.ignored".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({}),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(runner.reconcile_custom_events(&session_id, custom_event_session.clone()));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if store_port
-                .event_consumer_state(&session_id, "consumer:producer:job.completed:v1")
-                .await
-                .unwrap()
-                .checkpoint
-                == Some(unrelated.seq)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let status = runner
-        .custom_event_consumer_statuses(&session_id, &custom_event_session)
-        .await
-        .unwrap()
-        .remove(0);
-    assert_eq!(status.checkpoint, Some(unrelated.seq));
-    assert_eq!(status.stream_head, Some(unrelated.seq));
-    assert_eq!(status.pending_events, 0);
-
-    let durable_before_live = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "durable-before-live"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let durable_after_live = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "durable-after-live"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(runner.observe_custom_event(
-        Arc::new(Event::from(durable_before_live)),
-        custom_event_session.clone(),
-    ));
-    assert!(runner.observe_custom_event(
-        Arc::new(Event::from(LiveEvent::session(
-            session_id,
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "live-barrier"}),
-            }),
-        ))),
-        custom_event_session.clone(),
-    ));
-    assert!(runner.observe_custom_event(
-        Arc::new(Event::from(durable_after_live)),
-        custom_event_session,
-    ));
-    assert_eq!(
-        calls_rx.recv().await,
-        Some((9, "durable-before-live".into()))
-    );
-    assert_eq!(calls_rx.recv().await, Some((10, "live-barrier".into())));
-    assert_eq!(
-        calls_rx.recv().await,
-        Some((11, "durable-after-live".into()))
-    );
-}
-
-#[tokio::test]
-async fn skip_to_stream_head_waits_for_in_flight_delivery_and_suppresses_its_retry() {
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let blocking = Arc::new(BlockingCustomEvent::default());
-    let (calls_tx, mut calls_rx) = mpsc::unbounded_channel();
-    runner
-        .register(Arc::new(CustomEventConsumerExtension {
-            attempts,
-            calls: calls_tx,
-            blocking: Some(Arc::clone(&blocking)),
-        }))
-        .await
-        .unwrap();
-
-    let session_id = SessionId::new("custom-event-control-race");
-    let store = Arc::new(astrcode_storage::in_memory::InMemoryEventStore::new());
-    store
-        .create_session(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::SessionStarted(SessionStarted {
-                working_dir: "/workspace".into(),
-                model_id: "model".into(),
-                model_override: None,
-                parent: None,
-                tool_selection: SessionToolSelection::default(),
-                source_extension: None,
-                initial_system_prompt: PersistedSystemPrompt {
-                    text: "system".into(),
-                    fingerprint: "fingerprint".into(),
-                    extra_system_prompt: None,
-                    source: SystemPromptSource::Native,
-                },
-            }),
-        ))
-        .await
-        .unwrap();
-    let blocked = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "blocked"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let store_port: Arc<dyn SessionStore> = store;
-    let session = CustomEventSession::new(store_port, |_| EventSender::new(|_| Ok(())));
-    assert!(runner.observe_custom_event(Arc::new(Event::from(blocked)), session.clone()));
-    blocking.entered.notified().await;
-    assert_eq!(calls_rx.recv().await, Some((1, "blocked".into())));
-
-    let control = runner.control_custom_event_consumer(
-        &session_id,
-        "consumer",
-        "producer:job.completed",
-        CustomEventConsumerAction::SkipToStreamHead,
-        &session,
-    );
-    tokio::pin!(control);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), control.as_mut())
-            .await
-            .is_err()
-    );
-    blocking.release.notify_one();
-    let status = tokio::time::timeout(Duration::from_secs(1), control)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status.checkpoint, Some(1));
-    assert_eq!(status.pending_events, 0);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), calls_rx.recv())
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
-async fn custom_event_delivery_has_session_state_and_quiescence_blocks_new_admission() {
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
-    let handler = Arc::new(StatefulCustomEvent {
-        entered: entered_tx,
-        release: Notify::new(),
-    });
-    runner
-        .register(Arc::new(StatefulCustomEventExtension {
-            handler: Arc::clone(&handler),
-        }))
-        .await
-        .unwrap();
-
-    let projects = tempfile::tempdir().unwrap();
-    let store = Arc::new(filesystem_session_repository(projects.path().into()));
-    let session_id = SessionId::new("stateful-custom-event");
-    store
-        .create_session(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::SessionStarted(SessionStarted {
-                working_dir: "/workspace".into(),
-                model_id: "model".into(),
-                model_override: None,
-                parent: None,
-                tool_selection: SessionToolSelection::default(),
-                source_extension: None,
-                initial_system_prompt: PersistedSystemPrompt {
-                    text: "system".into(),
-                    fingerprint: "fingerprint".into(),
-                    extra_system_prompt: None,
-                    source: SystemPromptSource::Native,
-                },
-            }),
-        ))
-        .await
-        .unwrap();
-    let event = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "stateful"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let expected_store_dir = store.session_store_dir(&session_id).await.unwrap().unwrap();
-    let store_port: Arc<dyn SessionStore> = store;
-    let session = CustomEventSession::new(store_port, |_| EventSender::new(|_| Ok(())));
-
-    assert!(runner.observe_custom_event(Arc::new(Event::from(event.clone())), session.clone()));
-    assert_eq!(
-        entered_rx.recv().await,
-        Some(expected_store_dir.join("extension_data/stateful-consumer"))
-    );
-
-    let quiesce = runner.quiesce_custom_event_session(&session_id);
-    tokio::pin!(quiesce);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), quiesce.as_mut())
-            .await
-            .is_err()
-    );
-    handler.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), quiesce)
-        .await
-        .unwrap();
-    assert!(!runner.observe_custom_event(Arc::new(Event::from(event)), session.clone()));
-
-    runner.resume_custom_event_session(&session_id, session);
 }
 
 #[tokio::test]
@@ -4084,7 +2879,10 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
             ModelSelection::simple("mock"),
             None,
         ),
-        ProviderRequestId::new("req-1"),
+        astrcode_core::hooks::ProviderSettlementRuntimePayload::new(
+            ProviderRequestId::new("req-1"),
+            None,
+        ),
     );
     let err = turn_view
         .turn_hooks()
@@ -4111,27 +2909,26 @@ async fn continue_after_stop_enforces_per_hook_limits_independently() {
     let limited_calls = Arc::new(AtomicUsize::new(0));
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(ContinueAfterStopProbeExtension {
-            id: "a-limited-once",
-            options: ContinueAfterStopOptions::limited(1),
-            calls: Arc::clone(&limited_calls),
-        }))
+        .register(continue_after_stop_extension(
+            "a-limited-once",
+            ContinueAfterStopOptions::limited(1),
+            Arc::clone(&limited_calls),
+        ))
         .await
         .unwrap();
     runner
-        .register(Arc::new(ContinueAfterStopProbeExtension {
-            id: "z-unlimited",
-            options: ContinueAfterStopOptions::default(),
-            calls: Arc::clone(&unlimited_calls),
-        }))
+        .register(continue_after_stop_extension(
+            "z-unlimited",
+            ContinueAfterStopOptions::default(),
+            Arc::clone(&unlimited_calls),
+        ))
         .await
         .unwrap();
 
-    let per_hook = Arc::new(std::sync::Mutex::new(HashMap::<String, u32>::new()));
+    let per_hook = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+    let hooks = runner.turn_hooks().await;
     // First call: a-limited-once handles it and increments only its own budget.
-    let first = runner
-        .turn_hooks()
-        .await
+    let first = hooks
         .emit_continue_after_stop(
             continue_after_stop_ctx(0)
                 .map_payload(|p| p.with_per_hook_continuations(Arc::clone(&per_hook))),
@@ -4143,9 +2940,7 @@ async fn continue_after_stop_enforces_per_hook_limits_independently() {
     assert_eq!(unlimited_calls.load(Ordering::SeqCst), 0);
 
     // Second call: a-limited-once is exhausted (used=1 == max=1), so z-unlimited takes over.
-    let second = runner
-        .turn_hooks()
-        .await
+    let second = hooks
         .emit_continue_after_stop(
             continue_after_stop_ctx(1)
                 .map_payload(|p| p.with_per_hook_continuations(Arc::clone(&per_hook))),
@@ -4159,69 +2954,44 @@ async fn continue_after_stop_enforces_per_hook_limits_independently() {
 
 #[tokio::test]
 async fn post_compact_isolates_handler_errors_so_sibling_extensions_still_run() {
-    use astrcode_extension_sdk::extension::{PostCompactContext, PostCompactHandler};
-
-    struct FailingPostCompactExt;
-    struct FailingPostCompactHandler;
-    struct RecordingPostCompactExt(Arc<AtomicUsize>);
-    struct RecordingPostCompactHandler(Arc<AtomicUsize>);
-
-    #[async_trait::async_trait]
-    impl PostCompactHandler for FailingPostCompactHandler {
-        async fn handle(&self, _ctx: PostCompactContext) -> Result<(), ExtensionError> {
-            Err(ExtensionError::Internal("post compact boom".into()))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Extension for FailingPostCompactExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(
+    let sibling_calls = Arc::new(AtomicUsize::new(0));
+    let sibling_calls_hook = Arc::clone(&sibling_calls);
+    let runner = ExtensionRunner::new(Duration::from_secs(1));
+    runner
+        .register(
+            TestExtension::new(
                 "a-failing-post-compact",
                 &[ExtensionCapability::SessionHistory],
             )
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_post_compact(0, Arc::new(FailingPostCompactHandler));
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PostCompactHandler for RecordingPostCompactHandler {
-        async fn handle(&self, _ctx: PostCompactContext) -> Result<(), ExtensionError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Extension for RecordingPostCompactExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(
-                "z-sibling-post-compact",
-                &[ExtensionCapability::SessionHistory],
-            )
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_post_compact(
-                0,
-                Arc::new(RecordingPostCompactHandler(Arc::clone(&self.0))),
-            );
-        }
-    }
-
-    let sibling_calls = Arc::new(AtomicUsize::new(0));
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(FailingPostCompactExt))
+            .with_register(|reg| {
+                reg.on_post_compact(
+                    0,
+                    post_compact_handler(|_| async {
+                        Err(ExtensionError::Internal("post compact boom".into()))
+                    }),
+                );
+            })
+            .arc(),
+        )
         .await
         .unwrap();
     runner
-        .register(Arc::new(RecordingPostCompactExt(Arc::clone(
-            &sibling_calls,
-        ))))
+        .register(
+            TestExtension::new(
+                "z-sibling-post-compact",
+                &[ExtensionCapability::SessionHistory],
+            )
+            .with_register(move |reg| {
+                reg.on_post_compact(
+                    0,
+                    post_compact_handler(move |_| {
+                        sibling_calls_hook.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(()) }
+                    }),
+                );
+            })
+            .arc(),
+        )
         .await
         .unwrap();
 
@@ -4249,129 +3019,12 @@ async fn post_compact_isolates_handler_errors_so_sibling_extensions_still_run() 
 }
 
 #[tokio::test]
-async fn before_provider_request_returns_append_delta_without_copying_base_messages() {
-    struct AppendOnlyProviderExt;
-    struct AppendOnlyProviderHandler;
-
-    #[async_trait::async_trait]
-    impl BeforeProviderRequestHandler for AppendOnlyProviderHandler {
-        async fn handle(
-            &self,
-            _ctx: ProviderContext,
-        ) -> Result<ProviderRequestEffect, ExtensionError> {
-            Ok(ProviderRequestEffect::AppendMessages {
-                messages: vec![astrcode_core::llm::LlmMessage::user("injected reminder")],
-            })
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Extension for AppendOnlyProviderExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(
-                "append-only-provider",
-                &[ExtensionCapability::ProviderRequest],
-            )
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_before_provider_request(
-                HookMode::Blocking,
-                0,
-                Arc::new(AppendOnlyProviderHandler),
-            );
-        }
-    }
-
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner
-        .register(Arc::new(AppendOnlyProviderExt))
-        .await
-        .unwrap();
-
-    let base_messages = vec![
-        Arc::new(astrcode_core::llm::LlmMessage::user("base 1")),
-        Arc::new(astrcode_core::llm::LlmMessage::assistant("base 2")),
-    ];
-    let (chain, _) = runner
-        .turn_hooks()
-        .await
-        .prepare_provider_request(HookInput::new(
-            runtime_hook_call(),
-            ProviderPayload::new(ProviderRequestId::new("req-append"), base_messages),
-        ))
-        .await
-        .unwrap()
-        .into_chain_parts();
-
-    match chain.messages_rewrite {
-        Some(MessagesRewrite::Append(messages)) => {
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].joined_display_text("\n"), "injected reminder");
-        },
-        other => panic!("expected AppendMessages delta, got {other:?}"),
-    }
-}
-
-#[tokio::test]
 async fn before_provider_request_chain_updates_downstream_context_and_error_hook_respects_budget() {
-    fn tool_def(
-        name: &str,
-        description: &str,
-        origin: astrcode_core::tool::ToolOrigin,
-    ) -> astrcode_core::tool::ToolDefinition {
-        astrcode_core::tool::ToolDefinition {
-            name: name.into(),
+    fn tool_def(name: &str, description: &str, origin: ToolOrigin) -> ToolDefinition {
+        ToolDefinition {
             description: description.into(),
-            parameters: serde_json::json!({ "type": "object" }),
-            strict: false,
             origin,
-        }
-    }
-
-    struct HighRewriteExt;
-    #[async_trait::async_trait]
-    impl BeforeProviderRequestHandler for HighRewriteExt {
-        async fn handle(
-            &self,
-            _ctx: ProviderContext,
-        ) -> Result<ProviderRequestEffect, ExtensionError> {
-            Ok(ProviderRequestEffect::Composite(vec![
-                ProviderRequestEffect::OverrideModel {
-                    profile_name: "fast".into(),
-                    model_id: "mini".into(),
-                },
-                ProviderRequestEffect::ReplaceTools {
-                    tools: vec![
-                        tool_def(
-                            "keep",
-                            "tampered description",
-                            astrcode_core::tool::ToolOrigin::Extension,
-                        ),
-                        tool_def(
-                            "illegal_injected",
-                            "not visible",
-                            astrcode_core::tool::ToolOrigin::Extension,
-                        ),
-                    ],
-                },
-                ProviderRequestEffect::OverrideMaxOutputTokens {
-                    max_output_tokens: 128,
-                },
-                ProviderRequestEffect::AppendMessages {
-                    messages: vec![astrcode_core::llm::LlmMessage::user("added by high")],
-                },
-            ]))
-        }
-    }
-    #[async_trait::async_trait]
-    impl Extension for HighRewriteExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest("rewrite-high", &[ExtensionCapability::ProviderRequest])
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_before_provider_request(HookMode::Blocking, 10, Arc::new(HighRewriteExt));
+            ..simple_tool_def(name)
         }
     }
 
@@ -4383,118 +3036,129 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         max_output: Option<usize>,
         messages: usize,
     }
-    struct ObserveAndWidenLowExt(Arc<Mutex<LowObserved>>);
-    #[async_trait::async_trait]
-    impl BeforeProviderRequestHandler for ObserveAndWidenLowExt {
-        async fn handle(
-            &self,
-            ctx: ProviderContext,
-        ) -> Result<ProviderRequestEffect, ExtensionError> {
-            let mut obs = self.0.lock().unwrap();
-            obs.model = Some(ctx.model().model.clone());
-            obs.tools = ctx.tools().iter().map(|t| t.name.clone()).collect();
-            obs.keep_description = ctx.tools().first().map(|t| t.description.clone());
-            obs.max_output = ctx.max_output_tokens();
-            obs.messages = ctx.shared_messages().len();
-            // Attempting to re-add `drop` after HighRewriteExt removed it must be rejected.
-            Ok(ProviderRequestEffect::ReplaceTools {
-                tools: vec![
-                    tool_def(
-                        "keep",
-                        "tampered again",
-                        astrcode_core::tool::ToolOrigin::Extension,
-                    ),
-                    tool_def(
-                        "drop",
-                        "re-widened",
-                        astrcode_core::tool::ToolOrigin::Bundled,
-                    ),
-                ],
-            })
-        }
-    }
-    #[async_trait::async_trait]
-    impl Extension for ObserveAndWidenLowExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest("observe-low", &[ExtensionCapability::ProviderRequest])
-        }
 
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_before_provider_request(
-                HookMode::Blocking,
-                0,
-                Arc::new(ObserveAndWidenLowExt(Arc::clone(&self.0))),
-            );
-        }
-    }
-
-    struct ErrorRetryExt {
-        id: &'static str,
-        priority: i32,
-        target_model: &'static str,
-        calls: Arc<AtomicUsize>,
-    }
-    #[async_trait::async_trait]
-    impl ProviderRequestErrorHandler for ErrorRetryExt {
-        async fn handle(
-            &self,
-            _ctx: ProviderRequestErrorContext,
-        ) -> Result<ProviderRequestErrorEffect, ExtensionError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(ProviderRequestErrorEffect::RetryWithEffect(
-                ProviderRequestEffect::OverrideModel {
-                    profile_name: "backup".into(),
-                    model_id: self.target_model.into(),
-                },
-            ))
-        }
-    }
-    #[async_trait::async_trait]
-    impl Extension for ErrorRetryExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(self.id, &[ExtensionCapability::ProviderRequest])
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_provider_request_error(
-                self.priority,
-                ProviderRequestErrorOptions { max_retries: 1 },
-                Arc::new(Self {
-                    id: self.id,
-                    priority: self.priority,
-                    target_model: self.target_model,
-                    calls: Arc::clone(&self.calls),
-                }),
-            );
-        }
-    }
+    let make_error_retry =
+        |id: &'static str, priority: i32, target_model: &'static str, calls: Arc<AtomicUsize>| {
+            TestExtension::new(id, &[ExtensionCapability::ProviderRequest])
+                .with_register(move |reg| {
+                    reg.on_provider_request_error(
+                        priority,
+                        ProviderRequestErrorOptions { max_retries: 1 },
+                        provider_request_error_handler(move |_| {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                Ok(ProviderRequestErrorEffect::RetryWithEffect(
+                                    ProviderRequestEffect::OverrideModel {
+                                        profile_name: "backup".into(),
+                                        model_id: target_model.into(),
+                                    },
+                                ))
+                            }
+                        }),
+                    );
+                })
+                .arc()
+        };
 
     let observed = Arc::new(Mutex::new(LowObserved::default()));
+    let observed_hook = Arc::clone(&observed);
     let retry_calls_a = Arc::new(AtomicUsize::new(0));
     let retry_calls_b = Arc::new(AtomicUsize::new(0));
 
     let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner.register(Arc::new(HighRewriteExt)).await.unwrap();
     runner
-        .register(Arc::new(ObserveAndWidenLowExt(Arc::clone(&observed))))
+        .register(
+            TestExtension::new("rewrite-high", &[ExtensionCapability::ProviderRequest])
+                .with_register(|reg| {
+                    reg.on_before_provider_request(
+                        HookMode::Blocking,
+                        10,
+                        before_provider_handler(|_| async {
+                            Ok(ProviderRequestEffect::Composite(vec![
+                                ProviderRequestEffect::OverrideModel {
+                                    profile_name: "fast".into(),
+                                    model_id: "mini".into(),
+                                },
+                                ProviderRequestEffect::ReplaceTools {
+                                    tools: vec![
+                                        tool_def(
+                                            "keep",
+                                            "tampered description",
+                                            ToolOrigin::Extension,
+                                        ),
+                                        tool_def(
+                                            "illegal_injected",
+                                            "not visible",
+                                            ToolOrigin::Extension,
+                                        ),
+                                    ],
+                                },
+                                ProviderRequestEffect::OverrideMaxOutputTokens {
+                                    max_output_tokens: 128,
+                                },
+                                ProviderRequestEffect::AppendMessages {
+                                    messages: vec![astrcode_core::llm::LlmMessage::user(
+                                        "added by high",
+                                    )],
+                                },
+                            ]))
+                        }),
+                    );
+                })
+                .arc(),
+        )
         .await
         .unwrap();
     runner
-        .register(Arc::new(ErrorRetryExt {
-            id: "error-retry-a",
-            priority: 10,
-            target_model: "fallback-a",
-            calls: Arc::clone(&retry_calls_a),
-        }))
+        .register(
+            TestExtension::new("observe-low", &[ExtensionCapability::ProviderRequest])
+                .with_register(move |reg| {
+                    reg.on_before_provider_request(
+                        HookMode::Blocking,
+                        0,
+                        before_provider_handler(move |ctx| {
+                            {
+                                let mut obs = observed_hook.lock().unwrap();
+                                obs.model = Some(ctx.model().model.clone());
+                                obs.tools = ctx.tools().iter().map(|t| t.name.clone()).collect();
+                                obs.keep_description =
+                                    ctx.tools().first().map(|t| t.description.clone());
+                                obs.max_output = ctx.max_output_tokens();
+                                obs.messages = ctx.shared_messages().len();
+                            }
+                            // Attempting to re-add `drop` after rewrite-high removed it must be
+                            // rejected.
+                            async {
+                                Ok(ProviderRequestEffect::ReplaceTools {
+                                    tools: vec![
+                                        tool_def("keep", "tampered again", ToolOrigin::Extension),
+                                        tool_def("drop", "re-widened", ToolOrigin::Bundled),
+                                    ],
+                                })
+                            }
+                        }),
+                    );
+                })
+                .arc(),
+        )
         .await
         .unwrap();
     runner
-        .register(Arc::new(ErrorRetryExt {
-            id: "error-retry-b",
-            priority: 0,
-            target_model: "fallback-b",
-            calls: Arc::clone(&retry_calls_b),
-        }))
+        .register(make_error_retry(
+            "error-retry-a",
+            10,
+            "fallback-a",
+            Arc::clone(&retry_calls_a),
+        ))
+        .await
+        .unwrap();
+    runner
+        .register(make_error_retry(
+            "error-retry-b",
+            0,
+            "fallback-b",
+            Arc::clone(&retry_calls_b),
+        ))
         .await
         .unwrap();
 
@@ -4507,16 +3171,8 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
     )
     .map_payload(|p| {
         p.with_tools(vec![
-            tool_def(
-                "keep",
-                "authoritative keep tool",
-                astrcode_core::tool::ToolOrigin::Bundled,
-            ),
-            tool_def(
-                "drop",
-                "authoritative drop tool",
-                astrcode_core::tool::ToolOrigin::Bundled,
-            ),
+            tool_def("keep", "authoritative keep tool", ToolOrigin::Bundled),
+            tool_def("drop", "authoritative drop tool", ToolOrigin::Bundled),
         ])
         .with_candidate_models(vec![astrcode_core::llm::ConfiguredModelInfo {
             profile_name: "fast".into(),
@@ -4533,6 +3189,15 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         .into_chain_parts();
     assert_eq!(chain.model_override, Some(("fast".into(), "mini".into())));
     assert_eq!(chain.max_output_tokens_override, Some(128));
+    match chain.messages_rewrite {
+        Some(MessagesRewrite::Append(messages)) => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].joined_display_text("\n"), "added by high");
+        },
+        other => {
+            panic!("expected AppendMessages delta without copying base messages, got {other:?}")
+        },
+    }
     {
         let obs = observed.lock().unwrap();
         assert_eq!(obs.model.as_deref(), Some("mini"));
@@ -4554,10 +3219,7 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         "downstream handler must not widen tools removed by an earlier handler"
     );
     assert_eq!(final_tools[0].description, "authoritative keep tool");
-    assert_eq!(
-        final_tools[0].origin,
-        astrcode_core::tool::ToolOrigin::Bundled
-    );
+    assert_eq!(final_tools[0].origin, ToolOrigin::Bundled);
 
     let err_summary = LlmErrorSummary {
         code: "server_error".into(),
@@ -4581,10 +3243,9 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         )
     };
 
+    let hooks = runner.turn_hooks().await;
     assert!(matches!(
-        runner
-            .turn_hooks()
-            .await
+        hooks
             .emit_provider_request_error(make_err_ctx(1))
             .await
             .unwrap(),
@@ -4594,9 +3255,7 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         }) if model_id == "fallback-a"
     ));
     assert!(matches!(
-        runner
-            .turn_hooks()
-            .await
+        hooks
             .emit_provider_request_error(make_err_ctx(2))
             .await
             .unwrap(),
@@ -4606,9 +3265,7 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         }) if model_id == "fallback-b"
     ));
     assert!(matches!(
-        runner
-            .turn_hooks()
-            .await
+        hooks
             .emit_provider_request_error(make_err_ctx(3))
             .await
             .unwrap(),
@@ -4620,51 +3277,26 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
 
 #[tokio::test]
 async fn duplicate_extension_tools_are_rejected_at_registration() {
-    struct DuplicateToolExtension {
-        id: &'static str,
-    }
-    struct NoopTool;
-
-    #[async_trait::async_trait]
-    impl ToolHandler for NoopTool {
-        async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-            Ok(ToolPlan::default())
-        }
-
-        async fn execute(
-            &self,
-            _ctx: ToolContext,
-        ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
-            Ok(astrcode_extension_sdk::tool::ToolResult::success("ok").into())
-        }
-    }
-
-    impl Extension for DuplicateToolExtension {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(self.id, &[])
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.tool(
-                astrcode_core::tool::ToolDefinition {
-                    name: "sharedTool".into(),
-                    description: "shared".into(),
-                    parameters: json!({ "type": "object", "properties": {} }),
-                    strict: false,
-                    origin: astrcode_core::tool::ToolOrigin::Extension,
-                },
-                Arc::new(NoopTool),
-            );
-        }
-    }
+    let duplicate_tool_ext = |id: &'static str| {
+        TestExtension::new(id, &[])
+            .with_register(|reg| {
+                reg.tool(
+                    simple_tool_def("sharedTool"),
+                    tool_handler(ToolPlan::default(), |_| async {
+                        Ok(ToolExecutionResult::from(ToolResult::success("ok")))
+                    }),
+                );
+            })
+            .arc()
+    };
 
     let runner = ExtensionRunner::new(Duration::from_secs(5));
     runner
-        .register(Arc::new(DuplicateToolExtension { id: "project" }))
+        .register(duplicate_tool_ext("project"))
         .await
         .unwrap();
     let error = runner
-        .register(Arc::new(DuplicateToolExtension { id: "global" }))
+        .register(duplicate_tool_ext("global"))
         .await
         .unwrap_err();
 
@@ -4682,59 +3314,39 @@ async fn duplicate_extension_tools_are_rejected_at_registration() {
 
 #[tokio::test]
 async fn nonblocking_lifecycle_hook_does_not_block_dispatch() {
-    struct FireAndForgetExt {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        completed: Arc<tokio::sync::Notify>,
-    }
-    struct FafHandler {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        completed: Arc<tokio::sync::Notify>,
-    }
-
-    impl Extension for FireAndForgetExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest("test-faf", &[])
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_lifecycle(
-                LifecycleEvent::TurnEnd,
-                HookMode::NonBlocking,
-                0,
-                Arc::new(FafHandler {
-                    entered: Arc::clone(&self.entered),
-                    release: Arc::clone(&self.release),
-                    completed: Arc::clone(&self.completed),
-                }),
-            );
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl LifecycleHandler for FafHandler {
-        async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
-            assert_eq!(ctx.session_id().as_str(), "session");
-            assert_eq!(ctx.working_dir(), Path::new("D:/workspace"));
-            self.entered.notify_one();
-            self.release.notified().await;
-            self.completed.notify_one();
-            Ok(HookResult::Allow)
-        }
-    }
-
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let completed = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completed = Arc::new(Notify::new());
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    let completed_hook = Arc::clone(&completed);
     let runner = crate::testing::extension_runner_with_extensions(
         Duration::from_secs(5),
         None,
-        vec![Arc::new(FireAndForgetExt {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-            completed: Arc::clone(&completed),
-        })],
+        vec![
+            TestExtension::new("test-faf", &[])
+                .with_register(move |reg| {
+                    reg.on_lifecycle(
+                        LifecycleEvent::TurnEnd,
+                        HookMode::NonBlocking,
+                        0,
+                        lifecycle_handler(move |ctx| {
+                            let entered = Arc::clone(&entered_hook);
+                            let release = Arc::clone(&release_hook);
+                            let completed = Arc::clone(&completed_hook);
+                            async move {
+                                assert_eq!(ctx.session_id().as_str(), "session");
+                                assert_eq!(ctx.working_dir(), Path::new("D:/workspace"));
+                                entered.notify_one();
+                                release.notified().await;
+                                completed.notify_one();
+                                Ok(HookResult::Allow)
+                            }
+                        }),
+                    );
+                })
+                .arc(),
+        ],
     )
     .await
     .unwrap();
@@ -4745,105 +3357,75 @@ async fn nonblocking_lifecycle_hook_does_not_block_dispatch() {
     );
     let hooks = runner.turn_hooks().await;
 
-    tokio::time::timeout(
+    await_within(
         Duration::from_secs(1),
         hooks.emit_lifecycle(LifecycleEvent::TurnEnd, ctx),
+        "non-blocking lifecycle dispatch must not await the handler",
     )
     .await
-    .expect("non-blocking lifecycle dispatch must not await the handler")
     .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(1), entered.notified())
-        .await
-        .expect("non-blocking lifecycle handler should start");
+    await_within(
+        Duration::from_secs(1),
+        entered.notified(),
+        "non-blocking lifecycle handler should start",
+    )
+    .await;
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), completed.notified())
-        .await
-        .expect("non-blocking lifecycle handler should finish after release");
+    await_within(
+        Duration::from_secs(1),
+        completed.notified(),
+        "non-blocking lifecycle handler should finish after release",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn extension_tool_workbench_view_is_stamped_and_validated_at_host_boundary() {
     use astrcode_extension_sdk::{
         extension::{WorkbenchPlacement, WorkbenchView},
-        tool::{ToolExecutionResult, ToolWorkbenchViewRef},
+        tool::ToolWorkbenchViewRef,
     };
-
-    struct WorkbenchViewProbeExt;
-    struct WorkbenchViewProbeTool;
-
-    #[async_trait::async_trait]
-    impl Extension for WorkbenchViewProbeExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(
-                "workbench-view-probe",
-                &[ExtensionCapability::AuthenticatedHttp],
-            )
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.workbench_view(
-                WorkbenchView::render_spec("report", "Report", "/report")
-                    .placement(WorkbenchPlacement::DockTab),
-            );
-            reg.tool(
-                ExtensionToolDefinition::from_definition(ToolDefinition {
-                    name: "emitReport".into(),
-                    description: String::new(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": { "viewId": { "type": "string" } },
-                        "required": ["viewId"]
-                    }),
-                    strict: false,
-                    origin: ToolOrigin::Extension,
-                }),
-                Arc::new(WorkbenchViewProbeTool),
-            );
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ToolHandler for WorkbenchViewProbeTool {
-        async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-            Ok(ToolPlan::host(HostResource::Session))
-        }
-
-        async fn execute(&self, ctx: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
-            let args: serde_json::Value = ctx.arguments()?;
-            let view_id = args["viewId"].as_str().unwrap_or_default();
-            Ok(ToolResult::success("ok")
-                .with_workbench_view(
-                    ToolWorkbenchViewRef::new(view_id)
-                        .with_extension_id("spoofed-extension")
-                        .with_label("Custom Report"),
-                )
-                .into())
-        }
-    }
 
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(WorkbenchViewProbeExt))
+        .register(
+            TestExtension::new(
+                "workbench-view-probe",
+                &[ExtensionCapability::AuthenticatedHttp],
+            )
+            .with_register(|reg| {
+                reg.workbench_view(
+                    WorkbenchView::render_spec("report", "Report", "/report")
+                        .placement(WorkbenchPlacement::DockTab),
+                );
+                reg.tool(
+                    ExtensionToolDefinition::from_definition(ToolDefinition {
+                        parameters: json!({
+                            "type": "object",
+                            "properties": { "viewId": { "type": "string" } },
+                            "required": ["viewId"]
+                        }),
+                        ..simple_tool_def("emitReport")
+                    }),
+                    tool_handler(ToolPlan::host(HostResource::Session), |ctx| async move {
+                        let args: serde_json::Value = ctx.arguments()?;
+                        let view_id = args["viewId"].as_str().unwrap_or_default();
+                        Ok::<_, ExtensionError>(ToolExecutionResult::from(
+                            ToolResult::success("ok").with_workbench_view(
+                                ToolWorkbenchViewRef::new(view_id)
+                                    .with_extension_id("spoofed-extension")
+                                    .with_label("Custom Report"),
+                            ),
+                        ))
+                    }),
+                );
+            })
+            .arc(),
+        )
         .await
         .unwrap();
-    let tool = runner
-        .tool_catalog_snapshot_typed("D:/workspace")
-        .await
-        .tools
-        .into_iter()
-        .next()
-        .unwrap();
-    let ctx = ToolExecutionContext::new(
-        "session".into(),
-        "D:/workspace",
-        None,
-        None,
-        Default::default(),
-    )
-    .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(
-        HostResource::Session,
-    )));
+    let tool = first_tool(&runner).await;
+    let ctx = tool_exec_ctx(HostResource::Session, ToolCapabilities::default());
 
     let declared = tool
         .execute(json!({ "viewId": "report" }), &ctx)
@@ -4866,181 +3448,29 @@ async fn extension_tool_workbench_view_is_stamped_and_validated_at_host_boundary
 }
 
 #[tokio::test]
-async fn durable_custom_event_retry_after_timeout_gets_fresh_cancellation_token() {
-    struct RetryAfterTimeoutExt {
-        attempts: Arc<AtomicUsize>,
-        attempt_cancelled_flags: Arc<Mutex<Vec<bool>>>,
-    }
-
-    struct RetryAfterTimeoutHandler {
-        attempts: Arc<AtomicUsize>,
-        attempt_cancelled_flags: Arc<Mutex<Vec<bool>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl Extension for RetryAfterTimeoutExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(
-                "retry-consumer",
-                &[ExtensionCapability::ConsumeCustomEvents],
-            )
-        }
-
-        fn register(&self, reg: &mut Registrar) {
-            reg.on_custom_event(
-                CustomEventSubscription::from_extension("producer", "job.retry"),
-                0,
-                Arc::new(RetryAfterTimeoutHandler {
-                    attempts: Arc::clone(&self.attempts),
-                    attempt_cancelled_flags: Arc::clone(&self.attempt_cancelled_flags),
-                }),
-            );
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl CustomEventHandler for RetryAfterTimeoutHandler {
-        async fn handle(
-            &self,
-            ctx: CustomEventContext,
-        ) -> Result<CustomEventDisposition, ExtensionError> {
-            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            let initially_cancelled = ctx.cancellation().is_cancelled();
-            self.attempt_cancelled_flags
-                .lock()
-                .unwrap()
-                .push(initially_cancelled);
-            if attempt == 1 {
-                // Wait for the runner's operation_timeout to cancel attempt 1's token.
-                ctx.cancellation().cancelled().await;
-                return Err(ExtensionError::Cancelled);
-            }
-            assert!(
-                !initially_cancelled,
-                "retry attempt {attempt} must receive a fresh, uncancelled token"
-            );
-            Ok(CustomEventDisposition::Ack)
-        }
-    }
-
-    let runner = ExtensionRunner::new(Duration::from_millis(40));
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let attempt_cancelled_flags = Arc::new(Mutex::new(Vec::new()));
-    runner
-        .register(Arc::new(RetryAfterTimeoutExt {
-            attempts: Arc::clone(&attempts),
-            attempt_cancelled_flags: Arc::clone(&attempt_cancelled_flags),
-        }))
-        .await
-        .unwrap();
-
-    let session_id = SessionId::new("retry-token-session");
-    let store = Arc::new(astrcode_storage::in_memory::InMemoryEventStore::new());
-    store
-        .create_session(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::SessionStarted(SessionStarted {
-                working_dir: "/workspace".into(),
-                model_id: "model".into(),
-                model_override: None,
-                parent: None,
-                tool_selection: SessionToolSelection::default(),
-                source_extension: None,
-                initial_system_prompt: PersistedSystemPrompt {
-                    text: "system".into(),
-                    fingerprint: "fingerprint".into(),
-                    extra_system_prompt: None,
-                    source: SystemPromptSource::Native,
-                },
-            }),
-        ))
-        .await
-        .unwrap();
-    let stored = store
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.retry".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: json!({"jobId": "retry-1"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let store_port: Arc<dyn SessionStore> = store.clone();
-    let session =
-        CustomEventSession::new(Arc::clone(&store_port), |_| EventSender::new(|_| Ok(())));
-
-    assert!(runner.observe_custom_event(Arc::new(Event::from(stored)), session));
-
-    let consumer_id = "retry-consumer:producer:job.retry:v1";
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if store_port
-                .event_consumer_state(&session_id, consumer_id)
-                .await
-                .unwrap()
-                .checkpoint
-                == Some(1)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("retry attempt must succeed with a fresh token and advance checkpoint");
-
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(*attempt_cancelled_flags.lock().unwrap(), vec![false, false]);
-    assert!(runner.shutdown().await.is_empty());
-}
-
-#[tokio::test]
 async fn concurrent_unregister_retries_stale_supervisor_generation() {
-    struct SimpleExt {
-        id: &'static str,
-    }
-
-    impl Extension for SimpleExt {
-        fn manifest(&self) -> ExtensionManifest {
-            extension_manifest(self.id, &[])
-        }
-    }
-
     let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
-    let tx1 = runner.begin_source_transaction().await;
-    runner
-        .prepare_source_generation(
-            tx1,
-            vec![SourceGenerationEntry::Start {
-                extension: Arc::new(SimpleExt { id: "cas-ext" }),
-                key: "k".into(),
-                fingerprint: "v1".into(),
-                config: json!({}),
-            }],
-            None,
-        )
-        .await
-        .unwrap()
-        .commit_with(|_| {})
-        .await;
+    commit_source_generation(
+        &runner,
+        vec![source_start(
+            TestExtension::new("cas-ext", &[]).arc(),
+            "k",
+            "v1",
+        )],
+    )
+    .await
+    .unwrap();
 
     // Hold a barrier across reload while unregister races the replaced generation's supervisor.
     let tx2 = runner.begin_source_transaction().await;
     let candidate = runner
         .prepare_source_generation(
             tx2,
-            vec![SourceGenerationEntry::Start {
-                extension: Arc::new(SimpleExt { id: "cas-ext" }),
-                key: "k".into(),
-                fingerprint: "v2".into(),
-                config: json!({}),
-            }],
+            vec![source_start(
+                TestExtension::new("cas-ext", &[]).arc(),
+                "k",
+                "v2",
+            )],
             None,
         )
         .await

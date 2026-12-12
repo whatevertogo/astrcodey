@@ -13,7 +13,7 @@ use std::{
 
 use astrcode_core::{
     event::DurableEventPayload,
-    tool::{CreateSessionRequest, SessionApiError},
+    tool::{CreateSessionRequest, SessionApiError, SubmitTurnResult},
     types::{SessionId, TurnId},
 };
 use astrcode_session::{TurnError, TurnFinalization, TurnHandle};
@@ -36,8 +36,14 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChildOutcome {
-    Completed { output: String },
-    Failed { error: String },
+    Completed {
+        output: String,
+        user_message_id: Option<String>,
+        assistant_message_id: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
     Aborted,
     TimedOut,
 }
@@ -91,27 +97,12 @@ impl ChildRelationUpdate {
 
     fn is_applied(&self, link: Option<&AgentSessionLinkView>) -> bool {
         match (self, link) {
-            (
-                Self::Completed {
-                    child_session_id,
-                    summary,
-                },
-                Some(link),
-            ) => {
+            (Self::Completed { summary, .. }, Some(link)) => {
                 link.status == AgentSessionStatus::Completed
-                    && link.final_session_id.as_ref() == Some(child_session_id)
                     && link.summary.as_ref() == Some(summary)
             },
-            (
-                Self::Failed {
-                    child_session_id,
-                    error,
-                },
-                Some(link),
-            ) => {
-                link.status == AgentSessionStatus::Failed
-                    && link.final_session_id.as_ref() == Some(child_session_id)
-                    && link.error.as_ref() == Some(error)
+            (Self::Failed { error, .. }, Some(link)) => {
+                link.status == AgentSessionStatus::Failed && link.error.as_ref() == Some(error)
             },
             (Self::Recycled { .. }, None) => true,
             _ => false,
@@ -693,7 +684,7 @@ impl ChildSessionCoordinator {
         caller_sid: &SessionId,
         target_sid: &SessionId,
         user_prompt: String,
-    ) -> Result<String, SessionApiError> {
+    ) -> Result<SubmitTurnResult, SessionApiError> {
         let owner_admission = scheduler.admit_owned().map_err(map_turn_schedule_error)?;
         let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
         let (_turn_id, guard) = self
@@ -725,7 +716,15 @@ impl ChildSessionCoordinator {
             .map_err(SessionApiError::internal)?
             .map_err(SessionApiError::internal_msg)?;
         match completion.outcome {
-            ChildOutcome::Completed { output } => Ok(output),
+            ChildOutcome::Completed {
+                output,
+                user_message_id,
+                assistant_message_id,
+            } => Ok(SubmitTurnResult::Completed {
+                content: output,
+                user_message_id,
+                assistant_message_id,
+            }),
             ChildOutcome::Failed { error } => Err(SessionApiError::internal_msg(error)),
             ChildOutcome::Aborted => Err(SessionApiError::internal(TurnError::Aborted)),
             ChildOutcome::TimedOut => Err(SessionApiError::internal_msg("turn timed out")),
@@ -1637,7 +1636,7 @@ impl ChildSessionCoordinator {
         let parent_sid = guard.parent_session_id();
         let child_sid = guard.child_session_id();
         match &completion.outcome {
-            ChildOutcome::Completed { output } => {
+            ChildOutcome::Completed { output, .. } => {
                 self.record_completed(parent_sid, child_sid, output).await
             },
             ChildOutcome::Failed { error } => {
@@ -1969,6 +1968,7 @@ pub(crate) fn completed_fork_prefix(
     entries[..end]
         .iter()
         .map(|entry| TranscriptMessage {
+            message_id: entry.message_id.clone(),
             message: (*entry.message).clone(),
             origin: entry.origin,
         })
@@ -2020,6 +2020,7 @@ mod tests {
     fn shared(message: LlmMessage) -> SequencedLlmMessage {
         SequencedLlmMessage {
             updated_seq: 1,
+            message_id: None,
             message: Arc::new(message),
             origin: None,
         }

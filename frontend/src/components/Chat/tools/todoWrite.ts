@@ -26,11 +26,7 @@ function parseTodoItem(value: unknown): TodoItem | undefined {
   const content =
     typeof record.content === 'string' ? record.content.trim() : ''
   const activeForm =
-    typeof record.activeForm === 'string'
-      ? record.activeForm.trim()
-      : typeof record.active_form === 'string'
-        ? record.active_form.trim()
-        : ''
+    typeof record.activeForm === 'string' ? record.activeForm.trim() : ''
   const status = todoStatus(record.status)
   if (!content || !status) return undefined
   const executor =
@@ -61,7 +57,7 @@ export function todoItemsFromContext(
   args: JsonRecord,
   meta: JsonRecord
 ): TodoItem[] {
-  const fromMeta = arrayValue(meta, 'newTodos', 'new_todos')
+  const fromMeta = arrayValue(meta, 'newTodos')
   const fromArgs = arrayValue(args, 'todos')
   const source = fromMeta.length > 0 ? fromMeta : fromArgs
   return source.flatMap((item) => {

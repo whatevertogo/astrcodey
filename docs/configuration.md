@@ -89,7 +89,7 @@ provider = "duckduckgo"
 | `profiles` | array | LLM 提供者列表，见 §6 |
 | `extensions` | object | 扩展 id → 扩展自定义配置，见 §8 |
 
-> 迁移说明：旧版顶层 `activeSmallProfile` / `activeSmallModel` 已移除；读取旧 `config.toml` 时会自动剥离并在下次保存时丢弃。后台辅助模型请按扩展单独配置（例如 `[extensions."astrcode.memory".consolidationModel]` / `profileModel`）。
+> 说明：后台辅助模型请按扩展单独配置（例如 `[extensions."astrcode.memory".consolidationModel]` / `profileModel`）。
 
 ---
 
@@ -290,16 +290,13 @@ shellTimeoutSecs = 180
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| `maxContexts` | `10` | 每作用域基础容量上限（>= 1） |
 | `autoExtract` | `true` | 是否启用后台增量巩固提取 |
 | `autoExtractAfterSave` | `true` | `memory_save` 后是否触发增量同步 |
 | `maxChangedSessions` | `5` | 单轮扫描最多处理的变更 session 数 |
 | `minConversationChars` | `200` | 短于此次数的增量片段跳过提取 |
 | `maxContextAgeDays` | `90` | 经历记录基础半衰期/归档参考天数 |
 | `injectProjectMemoriesPerTurn` | `true` | 是否在每轮请求前实时注入相关记忆 |
-| `maxInjectedProjectMemories` | `5` | 每轮项目/自动召回条数上限 |
 | `minProjectMemoryScore` | `0.35` | 召回最低相关分阈值（0–1） |
-| `maxInjectedMemoryChars` | `1500` | 注入块总字符上限 |
 | `minRecallQueryChars` | `12` | 过短输入跳过自动召回 |
 | `profileBudgetChars` | `2000` | 常驻画像编译块字符预算（>= 200） |
 | `autoRecallMaxItems` | `3` | 单轮自动召回条数上限（>= 1） |
@@ -315,7 +312,7 @@ shellTimeoutSecs = 180
 
 **数据目录**（与 config 分离）：
 
-- 唯一权威存储：`~/.astrcode/extension_data/astrcode.memory/memory.db`（单文件 SQLite，首次启动检测到旧版 Markdown 文件时自动执行一次性迁移并备份）。
+- 唯一权威存储：`~/.astrcode/extension_data/astrcode.memory/memory.db`（单文件 SQLite）。
 - 本地向量模型缓存（启用 `local` / `auto` 且下载后）：`~/.astrcode/extension_data/astrcode.memory/models/potion-multilingual-128m/`。
 
 ### 8.3 `astrcode-web-tools`

@@ -393,6 +393,7 @@ impl SessionCommandService {
                 .messages
                 .iter()
                 .map(|message| astrcode_core::llm::SharedTranscriptMessage {
+                    message_id: message.message_id.clone(),
                     message: Arc::clone(&message.message),
                     origin: message.origin,
                 })

@@ -603,6 +603,20 @@ impl MemoryEngine {
             .insert(session_id.to_owned(), 0);
     }
 
+    pub(crate) fn on_session_deleted(&self, session_id: &str) -> Result<(), ExtensionError> {
+        self.profile_cache.invalidate_session(session_id);
+        {
+            let mut tracker = self.recall_tracker.lock();
+            tracker.delivered.remove(session_id);
+            tracker.turns_since_consolidate.remove(session_id);
+            tracker.last_seen.remove(session_id);
+        }
+        if let Ok(db) = self.db() {
+            db.delete_session_state(session_id).map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_turn_and_check_threshold(
         &self,
         session_id: &str,
@@ -622,71 +636,6 @@ impl MemoryEngine {
         } else {
             false
         }
-    }
-
-    pub(crate) fn list_memories_for_legacy_display(
-        &self,
-        scopes: &[String],
-        query: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<String>, ExtensionError> {
-        let db = self.db()?;
-        if scopes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            let output = execute_recall(
-                &db,
-                &self.index_cache,
-                RecallRequest {
-                    namespaces: scopes,
-                    query: q,
-                    query_vector: None,
-                    mode: RecallMode::Explicit,
-                    limit,
-                    max_chars: usize::MAX,
-                    min_query_chars: 1,
-                    min_score: 0.0,
-                    cooled_down_ids: &HashSet::new(),
-                    include_debug: false,
-                },
-            )
-            .map_err(db_err)?;
-            return Ok(output
-                .items
-                .into_iter()
-                .map(|item| {
-                    let prefix = if item.namespace == OWNER_NAMESPACE {
-                        "user"
-                    } else {
-                        "project"
-                    };
-                    format!("[{prefix}] [{}] {}", item.domain.as_str(), item.content)
-                })
-                .collect());
-        }
-
-        let mut out = Vec::new();
-        for ns in scopes {
-            let prefix = if ns == OWNER_NAMESPACE {
-                "user"
-            } else {
-                "project"
-            };
-            let recs: Vec<MemoryRecord> = db.load_recallable_memories(ns).map_err(db_err)?;
-            for rec in recs {
-                out.push(format!(
-                    "[{prefix}] [{}] - {}",
-                    rec.domain.as_str(),
-                    rec.content
-                ));
-                if out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-        }
-        Ok(out)
     }
 }
 

@@ -26,16 +26,13 @@
   ];
 
   var DEFAULTS = {
-    maxContexts: 10,
     autoExtract: true,
     autoExtractAfterSave: true,
     maxChangedSessions: 5,
     minConversationChars: 200,
     maxContextAgeDays: 90,
     injectProjectMemoriesPerTurn: true,
-    maxInjectedProjectMemories: 5,
     minProjectMemoryScore: 0.35,
-    maxInjectedMemoryChars: 1500,
     minRecallQueryChars: 12,
     profileBudgetChars: 2000,
     autoRecallMaxItems: 3,
@@ -73,7 +70,6 @@
         cfg.autoExtractAfterSave !== undefined
           ? Boolean(cfg.autoExtractAfterSave)
           : DEFAULTS.autoExtractAfterSave,
-      maxContexts: String(cfg.maxContexts != null ? cfg.maxContexts : DEFAULTS.maxContexts),
       maxChangedSessions: String(
         cfg.maxChangedSessions != null ? cfg.maxChangedSessions : DEFAULTS.maxChangedSessions
       ),
@@ -87,20 +83,10 @@
         cfg.injectProjectMemoriesPerTurn !== undefined
           ? Boolean(cfg.injectProjectMemoriesPerTurn)
           : DEFAULTS.injectProjectMemoriesPerTurn,
-      maxInjectedProjectMemories: String(
-        cfg.maxInjectedProjectMemories != null
-          ? cfg.maxInjectedProjectMemories
-          : DEFAULTS.maxInjectedProjectMemories
-      ),
       minProjectMemoryScore: String(
         cfg.minProjectMemoryScore != null
           ? cfg.minProjectMemoryScore
           : DEFAULTS.minProjectMemoryScore
-      ),
-      maxInjectedMemoryChars: String(
-        cfg.maxInjectedMemoryChars != null
-          ? cfg.maxInjectedMemoryChars
-          : DEFAULTS.maxInjectedMemoryChars
       ),
       minRecallQueryChars: String(
         cfg.minRecallQueryChars != null ? cfg.minRecallQueryChars : DEFAULTS.minRecallQueryChars
@@ -713,14 +699,11 @@
         enabled: Boolean(f.enabled),
         autoExtract: Boolean(f.autoExtract),
         autoExtractAfterSave: Boolean(f.autoExtractAfterSave),
-        maxContexts: parseIntField(f.maxContexts, '保留上限', 1),
         maxChangedSessions: parseIntField(f.maxChangedSessions, '单次最多处理会话数', 1),
         minConversationChars: parseIntField(f.minConversationChars, '最短提取对话长度', 0),
         maxContextAgeDays: parseIntField(f.maxContextAgeDays, '归档天数', 1),
         injectProjectMemoriesPerTurn: Boolean(f.injectProjectMemoriesPerTurn),
-        maxInjectedProjectMemories: parseIntField(f.maxInjectedProjectMemories, '每轮最多注入条数', 1),
         minProjectMemoryScore: parseScore(f.minProjectMemoryScore),
-        maxInjectedMemoryChars: parseIntField(f.maxInjectedMemoryChars, '单次注入最大字符数', 1),
         minRecallQueryChars: parseIntField(f.minRecallQueryChars, '最短召回长度', 0),
         profileBudgetChars: parseIntField(f.profileBudgetChars, '常驻画像预算', 200),
         autoRecallMaxItems: parseIntField(f.autoRecallMaxItems, '自动召回上限条数', 1),

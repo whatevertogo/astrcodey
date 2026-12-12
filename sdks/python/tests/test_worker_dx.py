@@ -19,7 +19,6 @@ from s5r import (
     WorkerCallContext,
     WorkerCommandContext,
     WorkerCommandInvocation,
-    WorkerCustomEventContext,
     WorkerHost,
     WorkerInvocationContext,
     WorkerServiceContext,
@@ -139,12 +138,6 @@ class WorkerDxTest(unittest.TestCase):
                 invocation=WorkerCommandInvocation.execute(),
                 cancel_token=token,
             ),
-            WorkerCustomEventContext(
-                extension_id="ext",
-                session_id="s1",
-                turn_id=None,
-                cancel_token=token,
-            ),
         ]
         for ctx in non_planning:
             self.assertIsInstance(ctx.host, WorkerHost)
@@ -259,10 +252,12 @@ class WorkerDxTest(unittest.TestCase):
             return {"ok": True}
 
         bg = BackgroundHost(fake_invoke, frozenset())
+        self.assertFalse(hasattr(bg.root_sessions(), "configure_model"))
+        self.assertFalse(hasattr(bg.root_sessions(), "list_models"))
 
         async def run() -> None:
-            await bg.root_sessions().configure_model({"model": "m1"})
-            await bg.root_sessions().list_models()
+            await bg.root_sessions().configure_root_model({"model": "m1"})
+            await bg.list_models()
             tok = _current_binding.set(
                 _HostBinding(
                     invoke=fake_invoke,

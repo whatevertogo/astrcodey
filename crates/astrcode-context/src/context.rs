@@ -7,6 +7,7 @@ use astrcode_core::{
         provider_transcript_messages, provider_transcript_shared_messages,
         provider_transcript_shared_messages_with_prefix, provider_visible_shared_messages,
     },
+    types::MessageId,
 };
 
 use crate::{
@@ -29,6 +30,7 @@ pub struct ContextSnapshot {
     system_prompt: String,
     system_messages: Arc<[Arc<LlmMessage>]>,
     messages: Vec<Arc<LlmMessage>>,
+    message_ids: Vec<Option<MessageId>>,
     origins: Vec<Option<TranscriptMessageOrigin>>,
     input_token_anchor: Option<ContextTokenAnchor>,
 }
@@ -63,15 +65,21 @@ impl ContextSnapshot {
         messages: Vec<TranscriptMessage>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
-        let (messages, origins) = provider_transcript_messages(messages)
-            .into_iter()
-            .map(|entry| (Arc::new(entry.message), entry.origin))
-            .unzip();
+        let normalized = provider_transcript_messages(messages);
+        let mut shared_messages = Vec::with_capacity(normalized.len());
+        let mut message_ids = Vec::with_capacity(normalized.len());
+        let mut origins = Vec::with_capacity(normalized.len());
+        for entry in normalized {
+            shared_messages.push(Arc::new(entry.message));
+            message_ids.push(entry.message_id);
+            origins.push(entry.origin);
+        }
         Self {
             source_seq,
             system_prompt,
             system_messages,
-            messages,
+            messages: shared_messages,
+            message_ids,
             origins,
             input_token_anchor: None,
         }
@@ -113,15 +121,20 @@ impl ContextSnapshot {
         normalized: Vec<SharedTranscriptMessage>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
-        let (messages, origins) = normalized
-            .into_iter()
-            .map(|entry| (entry.message, entry.origin))
-            .unzip();
+        let mut messages = Vec::with_capacity(normalized.len());
+        let mut message_ids = Vec::with_capacity(normalized.len());
+        let mut origins = Vec::with_capacity(normalized.len());
+        for entry in normalized {
+            messages.push(entry.message);
+            message_ids.push(entry.message_id);
+            origins.push(entry.origin);
+        }
         Self {
             source_seq,
             system_prompt,
             system_messages,
             messages,
+            message_ids,
             origins,
             input_token_anchor: None,
         }
@@ -155,9 +168,11 @@ impl ContextSnapshot {
         Some(
             self.messages[start..]
                 .iter()
+                .zip(&self.message_ids[start..])
                 .zip(&self.origins[start..])
-                .map(|(message, origin)| TranscriptMessage {
+                .map(|((message, message_id), origin)| TranscriptMessage {
                     message: (**message).clone(),
+                    message_id: message_id.clone(),
                     origin: *origin,
                 })
                 .collect(),
@@ -215,6 +230,7 @@ impl ContextSnapshot {
             system_prompt: self.system_prompt.clone(),
             system_messages: Arc::clone(&self.system_messages),
             messages: report.messages,
+            message_ids: self.message_ids.clone(),
             origins: self.origins.clone(),
             input_token_anchor: None,
         };
@@ -467,22 +483,27 @@ mod tests {
         let raw_transcript = vec![
             SharedTranscriptMessage {
                 message: Arc::new(LlmMessage::user("turn 1")),
+                message_id: None,
                 origin: None,
             },
             SharedTranscriptMessage {
                 message: Arc::clone(&assistant_call),
+                message_id: None,
                 origin: None,
             },
             SharedTranscriptMessage {
                 message: Arc::new(LlmMessage::tool("read", "c1", &big_tool_output, false)),
+                message_id: None,
                 origin: None,
             },
             SharedTranscriptMessage {
                 message: Arc::new(LlmMessage::assistant("done 1")),
+                message_id: None,
                 origin: None,
             },
             SharedTranscriptMessage {
                 message: Arc::new(LlmMessage::user("turn 2")),
+                message_id: None,
                 origin: None,
             },
         ];

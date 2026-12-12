@@ -5,20 +5,18 @@ use serde::{Deserialize, Serialize};
 use super::{
     AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandDiscoveryHandler,
     CommandHandler, ContinueAfterStopHandler, ContinueAfterStopOptions,
-    ContinueAfterStopRegistration, CustomEventDeclaration, CustomEventHandler,
-    CustomEventSubscription, ExtensionCapability, ExtensionHttpAccess, ExtensionHttpHandler,
-    ExtensionHttpRoute, ExtensionHttpRouteRegistration, ExtensionManifest, HookMode,
-    LifecycleEvent, LifecycleHandler, MAX_CUSTOM_EVENT_PAYLOAD_BYTES, PostCompactHandler,
-    PostToolUseHandler, PreCompactHandler, PreToolUseHandler, PromptBuildHandler,
-    ProviderContributionHandler, ProviderRequestErrorHandler, ProviderRequestErrorOptions,
-    ProviderRequestErrorRegistration, SlashCommand, ToolDiscoveryHandler, ToolHandler,
-    ToolHookRegistration, ToolHookTarget, ToolInputTransformHandler, ToolUseRegistration,
-    UserMessageEnvelopeHandler, UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView,
-    WorkbenchViewSurface,
+    ContinueAfterStopRegistration, CustomEventDeclaration, ExtensionCapability,
+    ExtensionHttpAccess, ExtensionHttpHandler, ExtensionHttpRoute, ExtensionHttpRouteRegistration,
+    ExtensionManifest, HookMode, LifecycleEvent, LifecycleHandler, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
+    PostCompactHandler, PostToolUseHandler, PreCompactHandler, PreToolUseHandler,
+    PromptBuildHandler, ProviderContributionHandler, ProviderRequestErrorHandler,
+    ProviderRequestErrorOptions, ProviderRequestErrorRegistration, SlashCommand,
+    ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
+    ToolInputTransformHandler, ToolUseRegistration, UserMessageEnvelopeHandler,
+    UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
     registration_validation::{
         canonical_registration_name, canonicalize_command_name,
         extension_http_route_patterns_conflict, lifecycle_event_allows_blocking,
-        normalize_custom_event_subscription, validate_custom_event_subscription,
         validate_extension_http_route,
     },
     validate_workbench_asset, validate_workbench_view,
@@ -78,28 +76,6 @@ pub struct ExtensionRegistrations {
     user_message_envelope: Vec<UserMessageEnvelopeRegistration<dyn UserMessageEnvelopeHandler>>,
     lifecycle: Vec<(LifecycleEvent, HookMode, i32, Arc<dyn LifecycleHandler>)>,
     custom_event_declarations: Vec<CustomEventDeclaration>,
-    custom_event_subscriptions: Vec<CustomEventRegistration>,
-}
-
-#[derive(Clone)]
-pub struct CustomEventRegistration {
-    subscription: CustomEventSubscription,
-    priority: i32,
-    handler: Arc<dyn CustomEventHandler>,
-}
-
-impl CustomEventRegistration {
-    pub fn subscription(&self) -> &CustomEventSubscription {
-        &self.subscription
-    }
-
-    pub fn priority(&self) -> i32 {
-        self.priority
-    }
-
-    pub fn handler(&self) -> &Arc<dyn CustomEventHandler> {
-        &self.handler
-    }
 }
 
 #[derive(Clone)]
@@ -196,22 +172,6 @@ impl Registrar {
         self.registrations
             .custom_event_declarations
             .push(declaration);
-    }
-
-    pub fn on_custom_event(
-        &mut self,
-        mut subscription: CustomEventSubscription,
-        priority: i32,
-        handler: Arc<dyn CustomEventHandler>,
-    ) {
-        normalize_custom_event_subscription(&mut subscription);
-        self.registrations
-            .custom_event_subscriptions
-            .push(CustomEventRegistration {
-                subscription,
-                priority,
-                handler,
-            });
     }
 
     pub fn on_tool_input_transform(
@@ -504,10 +464,6 @@ impl ExtensionRegistrations {
         &self.custom_event_declarations
     }
 
-    pub fn custom_event_subscriptions(&self) -> &[CustomEventRegistration] {
-        &self.custom_event_subscriptions
-    }
-
     fn validate(&mut self, manifest: &ExtensionManifest) -> Result<(), RegistrationError> {
         let extension_id = manifest.id();
         let capabilities = manifest.capabilities();
@@ -532,13 +488,6 @@ impl ExtensionRegistrations {
             !self.custom_event_declarations.is_empty(),
             "event",
             ExtensionCapability::EmitCustomEvents,
-        )?;
-        require_capability(
-            extension_id,
-            capabilities,
-            !self.custom_event_subscriptions.is_empty(),
-            "custom_event_subscription",
-            ExtensionCapability::ConsumeCustomEvents,
         )?;
         require_capability(
             extension_id,
@@ -710,22 +659,6 @@ impl ExtensionRegistrations {
             }
         }
 
-        let mut subscription_ids = HashSet::new();
-        for registration in &self.custom_event_subscriptions {
-            if let Err(reason) = validate_custom_event_subscription(&registration.subscription) {
-                return Err(invalid_registration(extension_id, reason));
-            }
-            let subscription_id = registration.subscription.id.as_str();
-            if !subscription_ids.insert(subscription_id) {
-                return Err(invalid_registration(
-                    extension_id,
-                    format!(
-                        "invalid or duplicate custom event subscription id `{subscription_id}`"
-                    ),
-                ));
-            }
-        }
-
         for (index, registration) in self.http_routes.iter().enumerate() {
             let route = &registration.route;
             validate_extension_http_route(route)
@@ -892,7 +825,7 @@ mod tests {
         registrar.declare_custom_event(CustomEventDeclaration {
             event_type: "test.completed".into(),
             schema_version: 1,
-            delivery: CustomEventDelivery::SessionDurable,
+            delivery: CustomEventDelivery::SessionLive,
             max_payload_bytes,
         });
         registrar
@@ -945,7 +878,7 @@ mod tests {
         registrar.declare_custom_event(CustomEventDeclaration {
             event_type: "  review.completed  ".into(),
             schema_version: 1,
-            delivery: CustomEventDelivery::SessionDurable,
+            delivery: CustomEventDelivery::SessionLive,
             max_payload_bytes: 1024,
         });
 

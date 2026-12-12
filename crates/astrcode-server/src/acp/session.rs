@@ -31,7 +31,7 @@ use astrcode_runtime::{
 };
 
 use super::{events, handler_error_to_acp, send_session_notification};
-use crate::{bootstrap::ServerApp, http::ConversationTimelineReader};
+use crate::{bootstrap::RuntimeApp, http::ConversationTimelineReader};
 
 const MODEL_CONFIG_ID: &str = "model";
 const MODEL_DEFAULT_VALUE: &str = "default";
@@ -50,7 +50,7 @@ struct SessionControls {
 
 impl SessionControls {
     async fn load(
-        server_app: &ServerApp,
+        server_app: &RuntimeApp,
         session_id: &SessionId,
         working_dir: &str,
         model_override: Option<&SessionModelOverride>,
@@ -86,7 +86,7 @@ impl SessionControls {
 }
 
 pub(super) async fn handle_new_session(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: NewSessionRequest,
     responder: Responder<NewSessionResponse>,
     cx: &ConnectionTo<Client>,
@@ -125,7 +125,7 @@ pub(super) async fn handle_new_session(
 }
 
 pub(super) async fn handle_list_sessions(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: ListSessionsRequest,
 ) -> Result<ListSessionsResponse, Error> {
     let offset = match req.cursor.as_deref() {
@@ -169,7 +169,7 @@ pub(super) async fn handle_list_sessions(
 }
 
 async fn open_existing_session<Resp: agent_client_protocol::JsonRpcResponse>(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     acp_session_id: &AcpSessionId,
     replay_history: bool,
     responder: Responder<Resp>,
@@ -208,7 +208,7 @@ async fn open_existing_session<Resp: agent_client_protocol::JsonRpcResponse>(
 }
 
 pub(super) async fn handle_load_session(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: LoadSessionRequest,
     responder: Responder<LoadSessionResponse>,
     cx: &ConnectionTo<Client>,
@@ -229,7 +229,7 @@ pub(super) async fn handle_load_session(
 }
 
 pub(super) async fn handle_resume_session(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: ResumeSessionRequest,
     responder: Responder<ResumeSessionResponse>,
     cx: &ConnectionTo<Client>,
@@ -250,7 +250,7 @@ pub(super) async fn handle_resume_session(
 }
 
 pub(super) async fn handle_close_session(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: CloseSessionRequest,
 ) -> Result<CloseSessionResponse, Error> {
     let session_id = SessionId::from(req.session_id.to_string());
@@ -267,7 +267,7 @@ pub(super) async fn handle_close_session(
 }
 
 pub(super) async fn handle_delete_session(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     timeline: Option<&dyn ConversationTimelineReader>,
     req: DeleteSessionRequest,
 ) -> Result<DeleteSessionResponse, Error> {
@@ -284,7 +284,7 @@ pub(super) async fn handle_delete_session(
 }
 
 pub(super) async fn handle_set_mode(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: SetSessionModeRequest,
     responder: Responder<SetSessionModeResponse>,
     cx: &ConnectionTo<Client>,
@@ -316,7 +316,7 @@ pub(super) async fn handle_set_mode(
 }
 
 pub(super) async fn handle_set_config_option(
-    server_app: &Arc<ServerApp>,
+    server_app: &Arc<RuntimeApp>,
     req: SetSessionConfigOptionRequest,
     responder: Responder<SetSessionConfigOptionResponse>,
     cx: &ConnectionTo<Client>,
@@ -341,7 +341,7 @@ pub(super) async fn handle_set_config_option(
 }
 
 async fn apply_model_config_option(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     req: SetSessionConfigOptionRequest,
 ) -> Result<Vec<SessionConfigOption>, Error> {
     if req.config_id.0.as_ref() != MODEL_CONFIG_ID {
@@ -377,7 +377,7 @@ async fn apply_model_config_option(
 }
 
 pub(super) fn build_session_config_options_from_override(
-    server_app: &ServerApp,
+    server_app: &RuntimeApp,
     model_override: Option<&SessionModelOverride>,
 ) -> Vec<SessionConfigOption> {
     let raw = server_app.runtime().config_manager().raw_config_snapshot();
@@ -444,7 +444,7 @@ fn parse_model_config_target(raw: &str) -> Result<SessionModelTarget, Error> {
     Ok(SessionModelTarget::Preference(trimmed.to_owned()))
 }
 
-async fn load_persisted_session_mode(server_app: &ServerApp, session_id: &SessionId) -> String {
+async fn load_persisted_session_mode(server_app: &RuntimeApp, session_id: &SessionId) -> String {
     let Ok(Some(store_dir)) = server_app
         .runtime()
         .event_store()

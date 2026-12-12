@@ -55,13 +55,14 @@ impl Session {
         attachments: &[MessageAttachment],
         turn_id: &TurnId,
         accepted_seq: Option<u64>,
-    ) -> Result<(), TurnError> {
+    ) -> Result<MessageId, TurnError> {
+        let user_message_id = new_message_id();
         self.emit_durable(Some(turn_id), DurableEventPayload::TurnStarted)
             .await?;
         self.emit_durable(
             Some(turn_id),
             DurableEventPayload::UserMessage {
-                message_id: new_message_id(),
+                message_id: user_message_id.clone(),
                 text: text.to_string(),
                 attachments: attachments.to_vec(),
                 accepted_seq,
@@ -69,7 +70,7 @@ impl Session {
         )
         .await?;
         self.emit_live(Some(turn_id), LiveEventPayload::AgentRunStarted);
-        Ok(())
+        Ok(user_message_id)
     }
 
     async fn prepare_turn_runner(
@@ -205,11 +206,12 @@ impl Session {
         session: Session,
         mut agent: TurnLoop,
         text: String,
+        user_message_id: Option<MessageId>,
         turn_id: TurnId,
         cancellation_token: CancellationToken,
         finalization_state: SharedTurnFinalization,
     ) -> RunTurnResult {
-        let mut result = run_turn(&mut agent, &text, &turn_id).await;
+        let mut result = run_turn(&mut agent, &text, user_message_id, &turn_id).await;
         match finalize_turn(&session, &turn_id, &result.finalization).await {
             Ok(()) => result.finalization.mark_persisted(),
             Err(error) => {
@@ -227,7 +229,13 @@ impl Session {
         result
     }
 
-    fn spawn_prepared_turn(&self, agent: TurnLoop, text: String, turn_id: TurnId) -> TurnHandle {
+    fn spawn_prepared_turn(
+        &self,
+        agent: TurnLoop,
+        text: String,
+        user_message_id: Option<MessageId>,
+        turn_id: TurnId,
+    ) -> TurnHandle {
         let cancellation_token = agent.cancellation_token();
         let session_for_completion = self.clone();
         let cancellation_for_task = cancellation_token.clone();
@@ -237,6 +245,7 @@ impl Session {
             session_for_completion,
             agent,
             text,
+            user_message_id,
             turn_id,
             cancellation_for_task,
             finalization_for_task,
@@ -299,7 +308,8 @@ impl Session {
             },
             result => result?,
         };
-        self.emit_turn_start_events(&text, &attachments, &turn_id, accepted_seq)
+        let user_message_id = self
+            .emit_turn_start_events(&text, &attachments, &turn_id, accepted_seq)
             .await?;
         let agent = self
             .prepare_turn_runner_or_settle(
@@ -312,14 +322,14 @@ impl Session {
             )
             .await?;
         setup_cancellation.disarm();
-        Ok(self.spawn_prepared_turn(agent, text, turn_id))
+        Ok(self.spawn_prepared_turn(agent, text, Some(user_message_id), turn_id))
     }
 
     /// 重新驱动事件日志中仍处于 active step 的原 turn，不追加新的用户消息。
     pub async fn resume(&self, turn_id: TurnId) -> Result<TurnHandle, TurnError> {
         let cancellation_token = CancellationToken::new();
         let setup_cancellation = cancellation_token.clone().drop_guard();
-        let text = {
+        let (text, user_message_id) = {
             let state = self.read_model().await?;
             state
                 .model_context
@@ -327,7 +337,12 @@ impl Session {
                 .iter()
                 .rev()
                 .find(|message| message.origin.is_none() && message.message.role == LlmRole::User)
-                .map(|message| message.message.joined_display_text("\n"))
+                .map(|message| {
+                    (
+                        message.message.joined_display_text("\n"),
+                        message.message_id.clone(),
+                    )
+                })
                 .unwrap_or_default()
         };
         let session_store_dir = self.session_store_dir().await?;
@@ -345,7 +360,7 @@ impl Session {
             .await?;
         setup_cancellation.disarm();
         self.emit_live(Some(&turn_id), LiveEventPayload::AgentRunStarted);
-        Ok(self.spawn_prepared_turn(agent, text, turn_id))
+        Ok(self.spawn_prepared_turn(agent, text, user_message_id, turn_id))
     }
 
     async fn settle_failed_turn_setup(&self, turn_id: &TurnId, error: &TurnError) {

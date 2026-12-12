@@ -4,4 +4,4 @@ import type { PhaseDto } from "./PhaseDto";
 /**
  * 子 Agent 会话的合法增量。每个 variant 只携带该事件能够改变的字段。
  */
-export type AgentSessionUpdateDto = { "kind": "spawned", childSessionId: string, toolCallId?: string, agentName: string, task: string, } | { "kind": "completed", childSessionId: string, finalSessionId: string, summary: string, } | { "kind": "failed", childSessionId: string, finalSessionId: string, error: string, } | { "kind": "progress", childSessionId: string, phase: PhaseDto, currentTool?: string, };
+export type AgentSessionUpdateDto = { "kind": "spawned", childSessionId: string, toolCallId?: string, agentName: string, task: string, } | { "kind": "completed", childSessionId: string, summary: string, } | { "kind": "failed", childSessionId: string, error: string, } | { "kind": "progress", childSessionId: string, phase: PhaseDto, currentTool?: string, };

@@ -22,6 +22,7 @@ pub(crate) fn context_snapshot_for_tools(
         .iter()
         .map(|entry| SharedTranscriptMessage {
             message: Arc::clone(&entry.message),
+            message_id: entry.message_id.clone(),
             origin: entry.origin,
         })
         .collect();
@@ -89,16 +90,19 @@ mod tests {
         let mut model = read_model(new_session_id());
         model.model_context.messages.push(SequencedLlmMessage {
             message: Arc::new(LlmMessage::user("hello")),
+            message_id: None,
             updated_seq: 1,
             origin: Some(TranscriptMessageOrigin::TurnAborted),
         });
         model.model_context.messages.push(SequencedLlmMessage {
             message: Arc::new(LlmMessage::system("stale system in store")),
+            message_id: None,
             updated_seq: 2,
             origin: None,
         });
         model.model_context.messages.push(SequencedLlmMessage {
             message: Arc::new(LlmMessage::assistant("ctx")),
+            message_id: None,
             updated_seq: 3,
             origin: None,
         });
@@ -171,6 +175,7 @@ mod tests {
             assert_eq!(covered.estimate_own_input_tokens(4_500, 200_000), 180_000);
             model.model_context.messages.push(SequencedLlmMessage {
                 message: Arc::new(LlmMessage::user("tail ".repeat(400))),
+                message_id: None,
                 updated_seq: 4,
                 origin: None,
             });

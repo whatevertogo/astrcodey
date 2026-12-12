@@ -184,7 +184,7 @@ capability。
 | `host.process()?` | `process_spawn` | 在受限 workspace cwd 启动 Host-supervised pipes process；不提供 PTY/resize，也不是 OS sandbox。 |
 | `host.network()?` | `network_client` | 受限公网 HTTP(S)，拒绝本机、内网和链路本地目标；body 在作者 API 中是原始字节，线缆使用 base64。`max_bytes <= 10 MiB`，`timeout_ms` 为 `1..=60_000`，`Manual` 返回有界 3xx body。 |
 | `host.extension_http()?` | `public_http_dispatch` | 调用另一扩展的公开路由；同步自调用被拒绝。 |
-| `ctx.events()` | `emit_custom_events` | 只能发射 manifest 已声明的事件。 |
+| `ctx.events()` | `emit_custom_events` | 只能发射 manifest 已声明的实时事件（`SessionLive`，仅推送实时 UI/SSE 订阅者，不写入持久 EventLog）。 |
 | `ctx.paths().session_data_dir()` | 无额外 capability | 需要 session context，目录已按 extension id 隔离（仅进程内可用；S5R worker 使用 `host.session_state()?` / `host.storage()?`）。 |
 
 `HostError` 无损保存 `code`、`message`、`hint`、`retryable` 和 `details`；
@@ -359,7 +359,7 @@ operation。`host_supports == true` 不是授权或可用性承诺；每次调�
 
 `session_state` 与 `storage` 不是有效 `ExtensionCapability`，插件不要在 manifest 中声明它们。
 
-须在 manifest 声明后才可调用（20 种 `ExtensionCapability`）：
+须在 manifest 声明后才可调用（19 种 `ExtensionCapability`）：
 
 安装并启用扩展表示宿主接受其 manifest 中声明的能力；运行时不允许扩展再动态提升能力。
 因此第三方扩展启用前必须审查 `session_inspect`、`session_control`、`network_client`、
@@ -375,8 +375,7 @@ operation。`host_supports == true` 不是授权或可用性承诺；每次调�
 | `public_http` | 公开路由注册 | 注册 JSON HTTP 路由；禁止占用 `/api` 命名空间。 |
 | `authenticated_http` | 管理路由注册 | 注册按扩展 id 隔离的管理面 JSON HTTP 路由；名称为兼容保留，当前 HTTP 运输不校验 bearer token。 |
 | `public_http_dispatch` | `astrcode.extension.http.public` | 从插件内部调用另一插件的公开路由；同步自调用会被拒绝以避免 s5r 重入死锁。 |
-| `emit_custom_events` | `astrcode.event.emit` | 发射 manifest 已声明的扩展事件。 |
-| `consume_custom_events` | custom event subscription | 注册并消费符合 source filter 的扩展事件。 |
+| `emit_custom_events` | `astrcode.event.emit` | 发射 manifest 已声明的实时 UI 扩展事件（`SessionLive`，不落盘到会话 EventLog）。 |
 | `provider_request` | Provider 与 user-message hooks | 读取或改写 provider 请求（`BeforeProviderRequest`、`ProviderContribution`、`ProviderRequestError`）、观察 provider 响应（`AfterProviderResponse`），并变换 durable user-message envelope；after-response 返回值不会改写 turn。 |
 | `tool_intercept` | Blocking tool transform/admission 与 post-tool hooks | `ToolInputTransform` 先按确定顺序折叠输入；Session normalize 后，全部 `PreToolUse` handler 在同一 canonical arguments 与 `plan.resources()` 上聚合 Ask 或返回 Block；`PostToolUse` 处理结果。 |
 | `turn_continuation_control` | Continue-after-stop hook | 决定 LLM 自然停止后是否继续一个 agent step。 |
@@ -406,7 +405,7 @@ handler 注册表。宿主在安装时校验 scope capability、路径格式、�
 宿主也会在启动扩展前校验 hook 注册与 capability 声明是否一致。扩展事件、
 compact、provider、blocking tool intercept、continue-after-stop 等敏感注册缺少对应
 capability 时会直接拒绝加载。生命周期事件中只有 `TurnStart` 和
-`UserPromptSubmit` 可以使用 Blocking；session、step 和结束类事件可选择同步等待但
+`UserPromptSubmit` 可以使用 Blocking；session（含永久删除后触发的 `SessionDeleted`）、step 和结束类事件可选择同步等待但
 fail-open 的 Advisory，或由宿主管理生命周期的 NonBlocking 通知。
 磁盘 s5r manifest 的每个 hook 可声明可选 `priority`（非负整数，缺省 0，负数在
 manifest 归一化边界拒绝）；宿主按与 bundled 注册 API 相同的降序稳定顺序调度，
@@ -433,18 +432,9 @@ fingerprint 以及无需启动进程即可读取的权威 extension ID；reconci
 命令中引用的本地文件，因此普通 reload 不会启动未变化的 s5r 子进程。增量完成后 runner 会
 恢复来源顺序，再统一激活新任务，handler 优先级与全量加载保持一致。
 
-### 事件运维接口
+### 跨插件数据共享边界
 
-以下接口位于 `/api` 管理面，不是扩展作者的 host capability。当前 HTTP
-运输不提供身份认证，只应绑定到 loopback 或受信网络：
-
-- `GET /api/sessions/{id}/event-consumers` 返回 custom-event subscription 的 pause、
-  checkpoint、pending 与失败计数。
-- `POST /api/sessions/{id}/event-consumers/control` 接受 `extensionId`、`subscriptionId`
-  和 `pause`、`resume`、`replay_from_beginning`、`skip_to_stream_head` 之一。重置 checkpoint
-  前会先暂停并等待当前 handler 退出；超时返回 `409`，不会让旧执行路径越过新 checkpoint。
-  consumer state 只保留最近 128 条 quarantine/skip 审计和单调总数；写入会先同步临时文件
-  再原子替换，Unix 还会同步目录元数据。
+`CustomEvent` 仅保留实时 UI/SSE 推送（`SessionLive`），不写入会话 EventLog，也不再提供持久事件消费者引擎或跨插件事件订阅接口。插件的领域扩展数据（如频道平台消息 ID 映射、记忆数据）应保存在插件自有存储中，并以宿主透传的 `(session_id, message_id)` 为外键关联、通过版本化插件服务（`Registrar::service` / `host.services()`）按需暴露，同时监听 `LifecycleEvent::SessionDeleted` 完成会话级联清理。
 
 ---
 

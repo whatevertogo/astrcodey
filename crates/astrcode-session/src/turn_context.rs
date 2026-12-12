@@ -103,12 +103,16 @@ impl SharedTurnContext {
         &self,
         user_message: String,
         assistant_message: String,
+        user_message_id: Option<MessageId>,
+        assistant_message_id: Option<MessageId>,
     ) -> RuntimeLifecycleContext {
         HookInput::new(
             self.cleanup_hook_call_context(),
             LifecyclePayload::new(Some(ExchangeSummary {
                 user_message,
                 assistant_message,
+                user_message_id,
+                assistant_message_id,
             })),
         )
     }

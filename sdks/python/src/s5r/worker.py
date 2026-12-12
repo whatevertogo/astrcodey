@@ -22,7 +22,6 @@ from .context import (
     WorkerServiceContext,
     WorkerCommandContext,
     WorkerCommandInvocation,
-    WorkerCustomEventContext,
     WorkerInvocationContext,
     WorkerToolPlanContext,
     _CallFacts,
@@ -40,7 +39,6 @@ from .manifest import (
     ALL_TRANSPORT_FEATURES,
     CompactEvent,
     CustomEventDeclaration,
-    CustomEventSubscription,
     ExtensionCapability,
     ExtensionHttpRoute,
     FIXED_HOOK_MODES,
@@ -93,7 +91,6 @@ ToolHandlerFn = Callable[[Any, WorkerInvocationContext], Awaitable[HandlerResult
 ToolPlannerFn = Callable[[Any, WorkerToolPlanContext], Awaitable[ToolPlan]]
 HookHandlerFn = Callable[[Any, WorkerInvocationContext], Awaitable[HandlerResult]]
 CommandHandlerFn = Callable[[WorkerCommandContext], Awaitable[HandlerResult]]
-CustomEventHandlerFn = Callable[[Any, WorkerCustomEventContext], Awaitable[HandlerResult]]
 HttpHandlerFn = Callable[[Any, WorkerCallContext], Awaitable[Mapping[str, Any]]]
 ServiceHandlerFn = Callable[[Any, WorkerServiceContext], Awaitable[Any]]
 ActivationHandlerFn = Callable[[Any], Awaitable[None]]
@@ -118,9 +115,7 @@ _STREAM_IDLE_TIMEOUT = 120.0
 _CANCELLED_REQUEST_CAPACITY = 256
 _MAX_IN_FLIGHT_REQUESTS = 256
 
-_HANDLER_ID_KINDS = frozenset({"tool", "hook", "command", "http", "event", "service"})
-
-MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN = 64
+_HANDLER_ID_KINDS = frozenset({"tool", "hook", "command", "http", "service"})
 
 
 async def _resolve(value: Any) -> Any:
@@ -205,7 +200,6 @@ class Worker:
         self._tools: dict[str, tuple[ToolPlannerFn | None, ToolHandlerFn]] = {}
         self._hooks: dict[str, HookHandlerFn] = {}
         self._commands: dict[str, CommandHandlerFn] = {}
-        self._custom_events: dict[str, CustomEventHandlerFn] = {}
         self._http_routes: dict[str, HttpHandlerFn] = {}
         self._services: dict[str, ServiceHandlerFn] = {}
         self._service_dependencies: list[dict[str, str]] = []
@@ -214,7 +208,6 @@ class Worker:
         self._hook_manifest: list[dict[str, Any]] = []
         self._command_manifest: list[dict[str, Any]] = []
         self._custom_event_manifest: list[dict[str, Any]] = []
-        self._custom_event_subscription_manifest: list[dict[str, Any]] = []
         self._http_route_manifest: list[dict[str, Any]] = []
 
     # ── registration ────────────────────────────────────────────────────────
@@ -637,43 +630,6 @@ class Worker:
         normalized = replace(declaration, event_type=declaration.event_type.strip())
         self._custom_event_manifest.append(normalized.to_manifest())
 
-    def on_custom_event(
-        self,
-        subscription: CustomEventSubscription,
-        handler: CustomEventHandlerFn | None = None,
-    ) -> CustomEventHandlerFn | Callable[[CustomEventHandlerFn], CustomEventHandlerFn]:
-        self._ensure_not_serving("on_custom_event()")
-        if handler is None:
-            return lambda fn: self.on_custom_event(subscription, fn)  # type: ignore[return-value]
-        source: Any = (
-            dict(subscription.source)
-            if isinstance(subscription.source, Mapping)
-            else subscription.source
-        )
-        if (
-            isinstance(source, dict)
-            and source.get("kind") == "extension"
-            and isinstance(source.get("extension_id"), str)
-        ):
-            source["extension_id"] = source["extension_id"].strip()
-        normalized = replace(
-            subscription,
-            id=subscription.id.strip(),
-            event_type=subscription.event_type.strip(),
-            source=source,
-        )
-        reason = _validate_custom_event_subscription(normalized)
-        if reason is not None:
-            raise S5rError.of(WireErrorCode.INVALID_INPUT, reason)
-        if normalized.id in self._custom_events:
-            raise S5rError.of(
-                WireErrorCode.DUPLICATE_REGISTRATION,
-                f"duplicate custom event subscription: {normalized.id}",
-            )
-        self._custom_events[normalized.id] = handler
-        self._custom_event_subscription_manifest.append(normalized.to_manifest())
-        return handler
-
     def service(
         self, key: ServiceKey, handler: ServiceHandlerFn | None = None
     ) -> ServiceHandlerFn | Callable[[ServiceHandlerFn], ServiceHandlerFn]:
@@ -893,7 +849,7 @@ class Worker:
         required: list[str] = []
         if self._uses_services():
             required.append(FEATURE_EXTENSION_SERVICES_V1)
-        if self._custom_event_manifest or self._custom_event_subscription_manifest:
+        if self._custom_event_manifest:
             required.append(FEATURE_CUSTOM_EVENT_V1)
         if LifecycleEvent.PROVIDER_REQUEST_ERROR in self._hooks:
             required.append(FEATURE_PROVIDER_REWRITE_V1)
@@ -1014,7 +970,6 @@ class Worker:
             "commands": list(self._command_manifest),
             "http_routes": list(self._http_route_manifest),
             "custom_events": list(self._custom_event_manifest),
-            "custom_event_subscriptions": list(self._custom_event_subscription_manifest),
         }
 
         if self._services:
@@ -1105,9 +1060,7 @@ class Worker:
             return await self._dispatch_hook(name, event, facts, token)
         if kind == "command":
             return await self._dispatch_command(name, event, facts, token)
-        if kind == "http":
-            return await self._dispatch_http(name, event, token)
-        return await self._dispatch_custom_event(name, event, facts, token)
+        return await self._dispatch_http(name, event, token)
 
     async def _dispatch_tool(
         self, name: str, event: Any, facts: _CallFacts, token: CancelToken
@@ -1232,23 +1185,6 @@ class Worker:
             cancel_token=token,
         )
         return _ensure_handler_result(await _resolve(handler(context)))
-
-    async def _dispatch_custom_event(
-        self, name: str, event: Any, facts: _CallFacts, token: CancelToken
-    ) -> HandlerResult:
-        handler = self._custom_events.get(name)
-        if handler is None:
-            raise S5rError.of(
-                WireErrorCode.UNKNOWN_HANDLER,
-                f"unknown custom event subscription: {name}",
-            )
-        context = WorkerCustomEventContext(
-            extension_id=self._extension_id,
-            session_id=facts.require("custom event", "session_id"),
-            turn_id=facts.turn_id,
-            cancel_token=token,
-        )
-        return _ensure_handler_result(await _resolve(handler(event, context)))
 
     async def _dispatch_service(
         self, name: str, event: Any, token: CancelToken
@@ -1429,27 +1365,6 @@ def _ensure_handler_result(result: Any) -> HandlerResult:
             "handler must return a HandlerResult",
         )
     return result
-
-
-def _validate_custom_event_subscription(subscription: CustomEventSubscription) -> str | None:
-    if not subscription.id or len(subscription.id) > MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN:
-        return f"invalid custom event subscription id `{subscription.id}`"
-    if (
-        isinstance(subscription.consumer_version, bool)
-        or not isinstance(subscription.consumer_version, int)
-        or subscription.consumer_version <= 0
-    ):
-        return "custom event consumer version must be greater than zero"
-    if not subscription.event_type:
-        return "custom event subscription type cannot be empty"
-    source = subscription.source
-    if (
-        isinstance(source, Mapping)
-        and source.get("kind") == "extension"
-        and not source.get("extension_id")
-    ):
-        return "custom event subscription source extension cannot be empty"
-    return None
 
 
 def _hook_declaration(

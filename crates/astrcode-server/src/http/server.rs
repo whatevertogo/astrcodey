@@ -15,21 +15,18 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use super::{
     HttpState,
     auth::{collect_allowed_origins, enforce_allowed_http_origin},
-    conversation_timeline::{
-        ConversationTimelineReader, EventLogConversationTimeline,
-        sqlite::SqliteConversationTimeline,
-    },
+    conversation_timeline::{ConversationTimelineReader, sqlite::SqliteConversationTimeline},
     daemon::{
         DaemonCoordinator, DaemonLifecycleMode, DaemonServerOptions, enforce_loopback_host,
         run_idle_watcher,
     },
     routes::{
-        acp, config, daemon as daemon_routes, event_consumers, extensions, filesystem, models,
-        sessions, ui_kit, workspace,
+        acp, config, daemon as daemon_routes, extensions, filesystem, models, sessions, ui_kit,
+        workspace,
     },
     stream,
 };
-use crate::bootstrap::ServerApp;
+use crate::bootstrap::RuntimeApp;
 
 pub(in crate::http) const MAX_PROMPT_HTTP_BODY_BYTES: usize =
     astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
@@ -49,7 +46,7 @@ pub enum HttpServerError {
 }
 
 /// Build an axum router for the HTTP/SSE API with a default pinned daemon coordinator.
-pub fn router(server_app: Arc<ServerApp>) -> Router {
+pub fn router(server_app: Arc<RuntimeApp>) -> Router {
     router_with_daemon(
         server_app,
         Arc::new(DaemonCoordinator::new(DaemonLifecycleMode::Pinned)),
@@ -60,12 +57,6 @@ pub fn router(server_app: Arc<ServerApp>) -> Router {
 fn build_conversation_timeline(
     event_store: Arc<dyn astrcode_storage::SessionStore>,
 ) -> Arc<dyn ConversationTimelineReader> {
-    if std::env::var("ASTRCODE_TIMELINE_BACKEND")
-        .ok()
-        .is_some_and(|value| value.eq_ignore_ascii_case("jsonl"))
-    {
-        return Arc::new(EventLogConversationTimeline::new(event_store));
-    }
     #[cfg(any(test, feature = "testing"))]
     {
         Arc::new(SqliteConversationTimeline::in_memory(event_store))
@@ -83,7 +74,7 @@ fn build_conversation_timeline(
 /// Build an axum router wired to an explicit [`DaemonCoordinator`] and optional loopback `Host`
 /// validation (blocking DNS rebinding).
 pub fn router_with_daemon(
-    server_app: Arc<ServerApp>,
+    server_app: Arc<RuntimeApp>,
     daemon: Arc<DaemonCoordinator>,
     enforce_loopback_host_header: bool,
 ) -> Router {
@@ -139,14 +130,6 @@ pub fn router_with_daemon(
             get(sessions::get_session_model).put(sessions::configure_session_model),
         )
         .route("/api/sessions/{id}/stream", get(stream::session_stream))
-        .route(
-            "/api/sessions/{id}/event-consumers",
-            get(event_consumers::list_event_consumers),
-        )
-        .route(
-            "/api/sessions/{id}/event-consumers/control",
-            post(event_consumers::control_event_consumer),
-        )
         .route(
             "/api/sessions/{id}/prompt",
             post(sessions::submit_prompt).layer(DefaultBodyLimit::max(MAX_PROMPT_HTTP_BODY_BYTES)),
@@ -284,7 +267,7 @@ pub fn router_with_daemon(
 
 /// Run the HTTP/SSE/WS daemon with explicit lifecycle and runtime discovery options.
 pub async fn run_http_server(
-    server_app: Arc<ServerApp>,
+    server_app: Arc<RuntimeApp>,
     options: DaemonServerOptions,
 ) -> Result<(), HttpServerError> {
     let advertised_paths = options
@@ -418,8 +401,8 @@ pub async fn run_http_server(
     Ok(())
 }
 
-/// Spawns a background task that triggers graceful [`ServerApp`] shutdown on `SIGINT` / `SIGTERM`.
-pub fn spawn_shutdown_signal_listener(server_app: Arc<ServerApp>) {
+/// Spawns a background task that triggers graceful [`RuntimeApp`] shutdown on `SIGINT` / `SIGTERM`.
+pub fn spawn_shutdown_signal_listener(server_app: Arc<RuntimeApp>) {
     tokio::spawn(async move {
         let shutdown_token = server_app.runtime().shutdown_token().clone();
         #[cfg(unix)]

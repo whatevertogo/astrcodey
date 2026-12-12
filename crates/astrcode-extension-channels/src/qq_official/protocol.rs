@@ -94,7 +94,6 @@ fn build_envelope(input: EnvelopeInput<'_>) -> InboundEnvelope {
             input.chat_id.to_owned(),
         ),
         account_scope: account_scope(input.instance_id, input.app_id),
-        legacy_chat_key: None,
         sender_id: input.sender_id.to_owned(),
         message_id: non_empty_str(input.data.get("id")).map(str::to_owned),
         self_id: input.self_id,

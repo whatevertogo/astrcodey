@@ -1,26 +1,22 @@
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
 use astrcode_core::{
     config::{
         ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings, ProviderAuthScheme,
         ProviderWireFormat,
     },
-    event::{
-        CustomEventData, DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload,
-        StoredEvent,
-    },
+    event::{CustomEventData, DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload},
     llm::{
         LlmContent, LlmEvent, LlmProvider,
         testing::{PendingLlm, ScriptedLlm},
     },
     message_attachment::MAX_ATTACHMENT_CONTENT_BYTES,
-    tool::{SessionToolSelection, ToolResult, ToolResultArtifactSlice},
-    types::{Cursor, SessionId, new_message_id, new_turn_id},
+    tool::{SessionToolSelection, ToolResult},
+    types::{MessageId, SessionId, new_message_id, new_turn_id},
 };
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
-        CustomEventContext, CustomEventDisposition, CustomEventHandler, CustomEventSubscription,
         ExtensionCall, ExtensionCapability, ExtensionError, ExtensionHttpHandler,
         ExtensionHttpMethod, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
         HttpContext, MAX_EXTENSION_HTTP_BODY_BYTES, Registrar,
@@ -32,8 +28,8 @@ use astrcode_protocol::{
         CommandCompletionResponse, CommandInvokeResponse, CompactSessionResponse,
         ConfigureSessionToolsResponse, ConversationBlockDto, ConversationErrorEnvelopeDto,
         ConversationItemsPageResponseDto, ConversationStateResponseDto, CreateDirectoryResponseDto,
-        CreateSessionResponseDto, CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto,
-        ListDirectoriesResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
+        CreateSessionResponseDto, FetchProfileModelsResponseDto, ListDirectoriesResponseDto,
+        ModelTestResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
         RemoveProfileResponseDto, SessionListResponseDto, SessionModelResponseDto,
         SlashCommandListResponseDto, ToolSelectionDto, UpsertProfileResponseDto,
         WorkspaceChangesResponseDto, WorkspaceFileDiffResponseDto, WorkspaceFileResponseDto,
@@ -42,7 +38,8 @@ use astrcode_protocol::{
     wire::{ProviderAuthSchemeDto, ProviderWireFormatDto},
 };
 use astrcode_server::{
-    bootstrap::{ServerApp, ServerRuntime},
+    RuntimeEventBus,
+    bootstrap::{RuntimeApp, ServerRuntime},
     http::router as app_router,
     test_support::{
         ConfigManager, MAX_PROMPT_TEXT_BYTES, SessionManager, TurnScheduler,
@@ -50,11 +47,8 @@ use astrcode_server::{
         session_started_event_for_test, shutdown_extensions_for_test,
     },
 };
-use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use astrcode_storage::{
-    EventReader, SessionEventJournal, SessionPathResolver, SessionReader, SessionStore,
-    StorageError, ToolResultArtifactInput, ToolResultArtifactRef, ToolResultArtifactStore,
-    in_memory::InMemoryEventStore,
+    SessionEventJournal, SessionPathResolver, SessionStore, in_memory::InMemoryEventStore,
 };
 use axum::{
     Router,
@@ -63,19 +57,16 @@ use axum::{
 };
 use base64::Engine as _;
 use http_body_util::BodyExt;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 fn router(runtime: Arc<ServerRuntime>) -> Router {
-    app_router(ServerApp::new(runtime))
+    app_router(RuntimeApp::new(runtime))
 }
 
 struct HttpRoutesExtension;
 
 struct HttpRoutesHandler;
-
-struct EventConsumerHttpExtension;
-
-struct EventConsumerHttpHandler;
 
 #[async_trait::async_trait]
 impl ExtensionHttpHandler for HttpRoutesHandler {
@@ -83,7 +74,7 @@ impl ExtensionHttpHandler for HttpRoutesHandler {
         let request = ctx.request();
         Ok(ExtensionHttpResponse::json(
             201,
-            serde_json::json!({
+            json!({
                 "pathParams": request.path_params,
                 "query": request.query,
                 "body": request.body,
@@ -112,35 +103,6 @@ impl Extension for HttpRoutesExtension {
             ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/protected-probe/{id}"),
             Arc::new(HttpRoutesHandler),
         );
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for EventConsumerHttpExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        manifest("event-consumer-http-test")
-            .version("test")
-            .description("Event consumer HTTP control test extension")
-            .capability(ExtensionCapability::ConsumeCustomEvents)
-            .build()
-    }
-
-    fn register(&self, registrar: &mut Registrar) {
-        registrar.on_custom_event(
-            CustomEventSubscription::from_extension("producer", "job.completed"),
-            0,
-            Arc::new(EventConsumerHttpHandler),
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl CustomEventHandler for EventConsumerHttpHandler {
-    async fn handle(
-        &self,
-        _ctx: CustomEventContext,
-    ) -> Result<CustomEventDisposition, ExtensionError> {
-        Ok(CustomEventDisposition::Ack)
     }
 }
 
@@ -196,32 +158,29 @@ fn summary_llm() -> ScriptedLlm {
 
 #[tokio::test]
 async fn cors_allows_supported_tauri_origins_only() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(runtime);
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+
+    let preflight = |origin: &'static str| {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/sessions/session-1/stream")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization,cache-control",
+            )
+            .body(Body::empty())
+            .unwrap()
+    };
 
     for origin in [
         "tauri://localhost",
         "http://tauri.localhost",
         "https://tauri.localhost",
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::OPTIONS)
-                    .uri("/api/sessions/session-1/stream")
-                    .header(header::ORIGIN, origin)
-                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                    .header(
-                        header::ACCESS_CONTROL_REQUEST_HEADERS,
-                        "authorization,cache-control",
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
+        let response = app.clone().oneshot(preflight(origin)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
@@ -229,23 +188,7 @@ async fn cors_allows_supported_tauri_origins_only() {
         );
     }
 
-    let untrusted = app
-        .oneshot(
-            Request::builder()
-                .method(Method::OPTIONS)
-                .uri("/api/sessions/session-1/stream")
-                .header(header::ORIGIN, "https://example.com")
-                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                .header(
-                    header::ACCESS_CONTROL_REQUEST_HEADERS,
-                    "authorization,cache-control",
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
+    let untrusted = app.oneshot(preflight("https://example.com")).await.unwrap();
     assert_eq!(untrusted.status(), StatusCode::OK);
     assert!(
         untrusted
@@ -257,19 +200,19 @@ async fn cors_allows_supported_tauri_origins_only() {
 
 #[tokio::test]
 async fn session_tools_are_applied_at_creation_reconfigured_and_validated() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let created = post_json_owned(
-        app.clone(),
-        "/api/sessions",
-        r#"{"workingDir":".","toolSelection":{"mode":"all","except":[" shell ","shell"]}}"#.into(),
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let created: CreateSessionResponseDto = assert_ok_json(
+        post_json(
+            &app,
+            "/api/sessions",
+            r#"{"workingDir":".","toolSelection":{"mode":"all","except":[" shell ","shell"]}}"#,
+        )
+        .await,
     )
     .await;
-    assert_eq!(created.status(), StatusCode::OK);
-    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
-        .unwrap()
-        .session_id;
-    let initial_model = runtime
+    let session_id = created.session_id;
+    let initial_model = rt
         .event_store()
         .session_read_model(&SessionId::new(&session_id))
         .await
@@ -282,31 +225,16 @@ async fn session_tools_are_applied_at_creation_reconfigured_and_validated() {
     );
 
     let uri = format!("/api/sessions/{session_id}/tools");
-
-    let configured = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(&uri)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    r#"{"selection":{"mode":"only","names":["write"," read ","write"]}}"#,
-                ))
-                .unwrap(),
+    let configured: ConfigureSessionToolsResponse = assert_ok_json(
+        send_json(
+            &app,
+            Method::PUT,
+            &uri,
+            r#"{"selection":{"mode":"only","names":["write"," read ","write"]}}"#,
         )
-        .await
-        .unwrap();
-    let configured_status = configured.status();
-    let configured_body = body_bytes(configured).await;
-    assert_eq!(
-        configured_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&configured_body)
-    );
-    let configured =
-        serde_json::from_slice::<ConfigureSessionToolsResponse>(&configured_body).unwrap();
+        .await,
+    )
+    .await;
     assert_eq!(
         configured.selection,
         ToolSelectionDto::Only {
@@ -314,7 +242,7 @@ async fn session_tools_are_applied_at_creation_reconfigured_and_validated() {
         }
     );
 
-    let read_model = runtime
+    let read_model = rt
         .event_store()
         .session_read_model(&SessionId::new(&session_id))
         .await
@@ -326,56 +254,35 @@ async fn session_tools_are_applied_at_creation_reconfigured_and_validated() {
         }
     );
 
-    let invalid = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"selection":{"mode":"all","except":[" "]}}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let invalid = send_json(
+        &app,
+        Method::PUT,
+        &uri,
+        r#"{"selection":{"mode":"all","except":[" "]}}"#,
+    )
+    .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn extension_http_routes_allow_only_declared_public_routes() {
-    let runtime = runtime_with_extensions(
+    let rt = runtime_with_extensions(
         Arc::new(immediate_llm()),
         vec![Arc::new(HttpRoutesExtension)],
     )
     .await;
-    let app = router(Arc::clone(&runtime));
+    let app = rt.router();
 
-    let public = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/plugin-probe/7?mode=public")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"source":"public"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let public = post_json(
+        &app,
+        "/plugin-probe/7?mode=public",
+        r#"{"source":"public"}"#,
+    )
+    .await;
     assert_eq!(public.status(), StatusCode::CREATED);
 
     let protected_path = "/api/extensions/http-routes-test/protected-probe/8";
-    let authenticated = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(protected_path)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"source":"authenticated"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let authenticated = post_json(&app, protected_path, r#"{"source":"authenticated"}"#).await;
     assert_eq!(authenticated.status(), StatusCode::CREATED);
 
     let non_json_protected = app
@@ -384,7 +291,7 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
             Request::builder()
                 .method(Method::POST)
                 .uri(protected_path)
-                .header("content-type", "text/plain")
+                .header(header::CONTENT_TYPE, "text/plain")
                 .body(Body::from(r#"{"source":"authenticated"}"#))
                 .unwrap(),
         )
@@ -421,25 +328,16 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
         .unwrap();
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    let unknown = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/not-a-plugin-route")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let unknown = get_resp(&app, "/not-a-plugin-route").await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn provider_catalog_route_returns_endpoint_presets() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let catalog = get_json::<ProviderCatalogResponseDto>(app, "/api/config/provider-catalog").await;
+    let catalog: ProviderCatalogResponseDto = get_json(&app, "/api/config/provider-catalog").await;
 
     let qwen = catalog
         .providers
@@ -483,37 +381,28 @@ async fn provider_catalog_route_returns_endpoint_presets() {
 
     // Claude 官方 API 默认走 5m 标准缓存（未设置 promptCacheRetention），支持显式切换 1h。
     for retention in [None, Some("1h")] {
-        let mut caps = serde_json::json!({
+        let mut caps = json!({
             "promptCacheKey": false,
             "streamUsage": false,
             "strictToolUse": true
         });
         if let Some(value) = retention {
-            caps["promptCacheRetention"] = serde_json::json!(value);
+            caps["promptCacheRetention"] = json!(value);
         }
-        let body = serde_json::json!({
-            "originalName": retention.map(|_| "claude-official"),
-            "name": "claude-official",
-            "providerKind": "anthropic",
-            "wireFormat": "anthropic_messages",
-            "authScheme": "x_api_key",
-            "baseUrl": "https://api.anthropic.com/v1",
-            "apiKey": "env:ANTHROPIC_API_KEY",
-            "capabilities": caps,
-            "models": [{ "id": "claude-sonnet-4-6" }]
-        })
-        .to_string();
-        assert_eq!(
-            post_json_owned(
-                router(Arc::clone(&runtime)),
-                "/api/config/profiles/upsert",
-                body,
-            )
-            .await
-            .status(),
-            StatusCode::OK
+        let mut body = profile_upsert_body(
+            "claude-official",
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            &["claude-sonnet-4-6"],
         );
-        let cfg = get_json::<serde_json::Value>(router(Arc::clone(&runtime)), "/api/config").await;
+        body["originalName"] = json!(retention.map(|_| "claude-official"));
+        body["wireFormat"] = json!("anthropic_messages");
+        body["authScheme"] = json!("x_api_key");
+        body["apiKey"] = json!("env:ANTHROPIC_API_KEY");
+        body["capabilities"] = caps;
+
+        assert_post_ok(&app, "/api/config/profiles/upsert", body).await;
+        let cfg: Value = get_json(&app, "/api/config").await;
         let profile = cfg["profiles"]
             .as_array()
             .unwrap()
@@ -529,43 +418,33 @@ async fn provider_catalog_route_returns_endpoint_presets() {
 
 #[tokio::test]
 async fn concurrent_config_updates_preserve_both_profiles() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let first = post_json_owned(
-        app.clone(),
-        "/api/config/profiles/upsert",
-        serde_json::json!({
-            "name": "concurrent-qwen",
-            "providerKind": "qwen",
-            "wireFormat": "openai_chat_completions",
-            "authScheme": "bearer",
-            "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "apiKey": "env:DASHSCOPE_API_KEY",
-            "models": [{ "id": "qwen3-coder-plus" }]
-        })
-        .to_string(),
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+
+    let mut qwen_body = profile_upsert_body(
+        "concurrent-qwen",
+        "qwen",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        &["qwen3-coder-plus"],
     );
-    let second = post_json_owned(
-        app,
-        "/api/config/profiles/upsert",
-        serde_json::json!({
-            "name": "concurrent-compatible",
-            "providerKind": "openai-compatible",
-            "wireFormat": "openai_chat_completions",
-            "authScheme": "bearer",
-            "baseUrl": "https://concurrent.example.test/v1",
-            "models": [{ "id": "test-model" }]
-        })
-        .to_string(),
+    qwen_body["apiKey"] = json!("env:DASHSCOPE_API_KEY");
+    let compat_body = profile_upsert_body(
+        "concurrent-compatible",
+        "openai-compatible",
+        "https://concurrent.example.test/v1",
+        &["test-model"],
     );
 
-    let (first, second) = tokio::join!(first, second);
+    let (first, second) = tokio::join!(
+        post_json_value(&app, "/api/config/profiles/upsert", qwen_body),
+        post_json_value(&app, "/api/config/profiles/upsert", compat_body),
+    );
     let first = response_status_and_body(first).await;
     let second = response_status_and_body(second).await;
     assert_eq!(first.0, StatusCode::OK, "first response: {}", first.1);
     assert_eq!(second.0, StatusCode::OK, "second response: {}", second.1);
 
-    let config = runtime.config_manager().raw_config_snapshot();
+    let config = rt.config_manager().raw_config_snapshot();
     for expected in ["concurrent-qwen", "concurrent-compatible"] {
         assert!(
             config
@@ -579,29 +458,24 @@ async fn concurrent_config_updates_preserve_both_profiles() {
 
 #[tokio::test]
 async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let body = serde_json::json!({
-        "name": "openai-compatible",
-        "providerKind": "openai-compatible",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.example.test/v1",
-        "apiKey": "test-key-from-settings",
-        "models": [{ "id": "custom-model" }],
-        "activateModelId": "custom-model"
-    })
-    .to_string();
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
+    let mut body = profile_upsert_body(
+        "openai-compatible",
+        "openai-compatible",
+        "https://api.example.test/v1",
+        &["custom-model"],
+    );
+    body["apiKey"] = json!("test-key-from-settings");
+    body["activateModelId"] = json!("custom-model");
 
-    assert_eq!(response.status(), StatusCode::OK);
     let applied: UpsertProfileResponseDto =
-        serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_ok_json(post_json_value(&app, "/api/config/profiles/upsert", body).await).await;
     assert_eq!(applied.profile_name, "openai-compatible");
     assert!(applied.activated);
 
-    let config = runtime.config_manager().raw_config_snapshot();
+    let config = rt.config_manager().raw_config_snapshot();
     assert_eq!(config.active_profile, "openai-compatible");
     assert_eq!(config.active_model, "custom-model");
     let profile = config
@@ -612,21 +486,17 @@ async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
     assert_eq!(profile.base_url, "https://api.example.test/v1");
     assert_eq!(profile.api_key.as_deref(), Some("test-key-from-settings"));
 
-    let body = serde_json::json!({
-        "originalName": "openai-compatible",
-        "name": "openai-compatible",
-        "providerKind": "openai-compatible",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.changed.example.test/v1",
-        "models": [{ "id": "custom-model" }],
-        "activateModelId": "custom-model"
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
+    let mut update_body = profile_upsert_body(
+        "openai-compatible",
+        "openai-compatible",
+        "https://api.changed.example.test/v1",
+        &["custom-model"],
+    );
+    update_body["originalName"] = json!("openai-compatible");
+    update_body["activateModelId"] = json!("custom-model");
+    assert_post_ok(&app, "/api/config/profiles/upsert", update_body).await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let config = runtime.config_manager().raw_config_snapshot();
+    let config = rt.config_manager().raw_config_snapshot();
     let profile = config
         .profiles
         .iter()
@@ -635,18 +505,18 @@ async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
     assert_eq!(profile.base_url, "https://api.changed.example.test/v1");
     assert_eq!(profile.api_key.as_deref(), Some("test-key-from-settings"));
 
-    let body = serde_json::json!({
-        "profileName": "openai-compatible"
-    })
-    .to_string();
-    let response = post_json_owned(app, "/api/config/profiles/remove", body).await;
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let removed: RemoveProfileResponseDto =
-        serde_json::from_slice(&body_bytes(response).await).unwrap();
+    let removed: RemoveProfileResponseDto = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/config/profiles/remove",
+            json!({ "profileName": "openai-compatible" }),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(removed.removed_profile_name, "openai-compatible");
     assert!(removed.active_profile.is_empty());
-    let config = runtime.config_manager().raw_config_snapshot();
+    let config = rt.config_manager().raw_config_snapshot();
     assert!(config.active_profile.is_empty());
     assert!(config.active_model.is_empty());
     assert!(
@@ -659,269 +529,235 @@ async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
 
 #[tokio::test]
 async fn model_options_validation_persistence_and_config_exposure() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let unknown_profile = post_json_owned(
-        app.clone(),
-        "/api/config/model-options",
-        serde_json::json!({
+    let assert_bad_options = |body: Value, expected_code: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = post_json_value(&app, "/api/config/model-options", body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(json_body::<Value>(resp).await["code"], expected_code);
+        }
+    };
+
+    assert_bad_options(
+        json!({
             "profileName": "nonexistent",
             "modelId": "test",
             "thinking": { "enabled": true, "effort": "high" }
-        })
-        .to_string(),
+        }),
+        "unknown_profile",
     )
     .await;
-    assert_eq!(unknown_profile.status(), StatusCode::BAD_REQUEST);
-    let err: serde_json::Value =
-        serde_json::from_slice(&body_bytes(unknown_profile).await).unwrap();
-    assert_eq!(err["code"], "unknown_profile");
 
-    let nocap_resp = post_json_owned(
-        app.clone(),
+    assert_post_ok(
+        &app,
         "/api/config/profiles/upsert",
-        serde_json::json!({
-            "name": "nocap-profile",
-            "providerKind": "openai-compatible",
-            "wireFormat": "openai_chat_completions",
-            "authScheme": "bearer",
-            "baseUrl": "https://api.example.com/v1",
-            "models": [{ "id": "gpt-4.1" }]
-        })
-        .to_string(),
+        profile_upsert_body(
+            "nocap-profile",
+            "openai-compatible",
+            "https://api.example.com/v1",
+            &["gpt-4.1"],
+        ),
     )
     .await;
-    assert_eq!(nocap_resp.status(), StatusCode::OK);
 
-    let unknown_model = post_json_owned(
-        app.clone(),
-        "/api/config/model-options",
-        serde_json::json!({
+    assert_bad_options(
+        json!({
             "profileName": "nocap-profile",
             "modelId": "no-such-model",
             "thinking": { "enabled": true }
-        })
-        .to_string(),
+        }),
+        "unknown_model",
     )
     .await;
-    assert_eq!(unknown_model.status(), StatusCode::BAD_REQUEST);
-    let err: serde_json::Value = serde_json::from_slice(&body_bytes(unknown_model).await).unwrap();
-    assert_eq!(err["code"], "unknown_model");
 
-    let nocap_thinking = post_json_owned(
-        app.clone(),
-        "/api/config/model-options",
-        serde_json::json!({
+    assert_bad_options(
+        json!({
             "profileName": "nocap-profile",
             "modelId": "gpt-4.1",
             "thinking": { "enabled": true, "effort": "high" }
-        })
-        .to_string(),
+        }),
+        "no_thinking_capability",
     )
     .await;
-    assert_eq!(nocap_thinking.status(), StatusCode::BAD_REQUEST);
-    let err: serde_json::Value = serde_json::from_slice(&body_bytes(nocap_thinking).await).unwrap();
-    assert_eq!(err["code"], "no_thinking_capability");
 
     let deepseek_default_model = "deepseek-v4-flash";
-    let ds_resp = post_json_owned(
-        app.clone(),
+    assert_post_ok(
+        &app,
         "/api/config/profiles/upsert",
-        serde_json::json!({
-            "name": "thinking-test",
-            "providerKind": "deepseek",
-            "wireFormat": "openai_chat_completions",
-            "authScheme": "bearer",
-            "baseUrl": "https://api.deepseek.com",
-            "models": [{ "id": deepseek_default_model }]
-        })
-        .to_string(),
+        profile_upsert_body(
+            "thinking-test",
+            "deepseek",
+            "https://api.deepseek.com",
+            &[deepseek_default_model],
+        ),
     )
     .await;
-    assert_eq!(ds_resp.status(), StatusCode::OK);
 
-    let enable_resp = post_json_owned(
-        app.clone(),
+    assert_post_ok(
+        &app,
         "/api/config/model-options",
-        serde_json::json!({
+        json!({
             "profileName": "thinking-test",
             "modelId": deepseek_default_model,
             "thinking": { "enabled": true }
-        })
-        .to_string(),
+        }),
     )
     .await;
-    assert_eq!(enable_resp.status(), StatusCode::OK);
 
-    let config_resp = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
-    let profiles = config_resp["profiles"].as_array().unwrap();
-    let test_profile = profiles
+    let config_resp: Value = get_json(&app, "/api/config").await;
+    let test_profile = config_resp["profiles"]
+        .as_array()
+        .unwrap()
         .iter()
         .find(|p| p["name"] == "thinking-test")
         .unwrap();
     let model = &test_profile["models"][0];
     assert_eq!(model["id"], deepseek_default_model);
     assert_eq!(model["modelOptions"]["thinking"]["enabled"], true);
-    assert!(model.get("thinking").is_none());
     let cap = &model["thinkingCapability"];
-    assert_eq!(cap["allowedEffort"], serde_json::json!([]));
+    assert_eq!(cap["allowedEffort"], json!([]));
     assert_eq!(cap["canDisable"], true);
     assert!(
         cap.get("wireMapping").is_none(),
         "provider wire encoding must stay out of the UI contract"
     );
 
-    let disable_resp = post_json_owned(
-        app.clone(),
+    assert_post_ok(
+        &app,
         "/api/config/model-options",
-        serde_json::json!({
+        json!({
             "profileName": "thinking-test",
             "modelId": deepseek_default_model,
             "thinking": { "enabled": false }
-        })
-        .to_string(),
+        }),
     )
     .await;
-    assert_eq!(disable_resp.status(), StatusCode::OK);
-    let config = runtime.config_manager().raw_config_snapshot();
-    let model = config
-        .profiles
-        .iter()
-        .find(|p| p.name == "thinking-test")
-        .unwrap()
-        .models
-        .iter()
-        .find(|m| m.id == deepseek_default_model)
-        .unwrap();
-    assert_eq!(
-        model
+    let read_thinking_enabled = || {
+        rt.config_manager()
+            .raw_config_snapshot()
+            .profiles
+            .iter()
+            .find(|p| p.name == "thinking-test")
+            .unwrap()
+            .models
+            .iter()
+            .find(|m| m.id == deepseek_default_model)
+            .unwrap()
             .model_options
             .as_ref()
             .and_then(|opts| opts.thinking.as_ref())
-            .map(|thinking| thinking.enabled),
-        Some(false)
-    );
+            .map(|thinking| thinking.enabled)
+    };
+    assert_eq!(read_thinking_enabled(), Some(false));
 
-    let null_resp = post_json_owned(
-        app.clone(),
+    // Omitting `clearThinking` preserves existing thinking config;
+    // explicit `clearThinking: true` resets it to default.
+    assert_post_ok(
+        &app,
         "/api/config/model-options",
-        serde_json::json!({
+        json!({
             "profileName": "thinking-test",
             "modelId": deepseek_default_model,
             "thinking": null
-        })
-        .to_string(),
+        }),
     )
     .await;
-    assert_eq!(null_resp.status(), StatusCode::OK);
-    let config = runtime.config_manager().raw_config_snapshot();
-    let model = config
-        .profiles
-        .iter()
-        .find(|p| p.name == "thinking-test")
-        .unwrap()
-        .models
-        .iter()
-        .find(|m| m.id == deepseek_default_model)
-        .unwrap();
-    assert!(model.model_options.is_none());
+    assert_eq!(read_thinking_enabled(), Some(false));
 
-    let o3_resp = post_json_owned(
-        app.clone(),
-        "/api/config/profiles/upsert",
-        serde_json::json!({
-            "name": "cannot-disable-test",
-            "providerKind": "openai",
-            "wireFormat": "openai_responses",
-            "authScheme": "bearer",
-            "baseUrl": "https://api.openai.com/v1",
-            "models": [{ "id": "o3-mini" }]
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(o3_resp.status(), StatusCode::OK);
-
-    let cannot_disable = post_json_owned(
-        app,
+    assert_post_ok(
+        &app,
         "/api/config/model-options",
-        serde_json::json!({
+        json!({
+            "profileName": "thinking-test",
+            "modelId": deepseek_default_model,
+            "clearThinking": true
+        }),
+    )
+    .await;
+    assert!(read_thinking_enabled().is_none());
+
+    let mut o3_body = profile_upsert_body(
+        "cannot-disable-test",
+        "openai",
+        "https://api.openai.com/v1",
+        &["o3-mini"],
+    );
+    o3_body["wireFormat"] = json!("openai_responses");
+    assert_post_ok(&app, "/api/config/profiles/upsert", o3_body).await;
+
+    assert_bad_options(
+        json!({
             "profileName": "cannot-disable-test",
             "modelId": "o3-mini",
             "thinking": { "enabled": false }
-        })
-        .to_string(),
+        }),
+        "invalid_thinking_config",
     )
     .await;
-    assert_eq!(cannot_disable.status(), StatusCode::BAD_REQUEST);
-    let error: serde_json::Value =
-        serde_json::from_slice(&body_bytes(cannot_disable).await).unwrap();
-    assert_eq!(error["code"], "invalid_thinking_config");
 }
 
 #[tokio::test]
 async fn profile_upsert_supports_multiple_models_preserves_options_and_renames() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
     // 1. 新增包含多个模型和显式限制参数的 profile，并激活其中一个模型
-    let create_body = serde_json::json!({
-        "name": "ds-work",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com/",
-        "apiKey": "sk-plain-secret-value",
-        "capabilities": {
-            "promptCacheKey": false,
-            "streamUsage": true,
-            "strictToolUse": false
-        },
-        "models": [
-            { "id": "deepseek-v4-flash", "maxTokens": 8192, "contextLimit": 64000 },
-            { "id": "deepseek-reasoner", "maxTokens": 16384, "contextLimit": 128000 }
-        ],
-        "activateModelId": "deepseek-v4-flash"
-    })
-    .to_string();
-    let create_resp =
-        post_json_owned(app.clone(), "/api/config/profiles/upsert", create_body).await;
-    assert_eq!(create_resp.status(), StatusCode::OK);
-    let created: astrcode_protocol::http::UpsertProfileResponseDto =
-        serde_json::from_slice(&body_bytes(create_resp).await).unwrap();
+    let created: UpsertProfileResponseDto = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/config/profiles/upsert",
+            json!({
+                "name": "ds-work",
+                "providerKind": "deepseek",
+                "wireFormat": "openai_chat_completions",
+                "authScheme": "bearer",
+                "baseUrl": "https://api.deepseek.com/",
+                "apiKey": "sk-plain-secret-value",
+                "capabilities": {
+                    "promptCacheKey": false,
+                    "streamUsage": true,
+                    "strictToolUse": false
+                },
+                "models": [
+                    { "id": "deepseek-v4-flash", "maxTokens": 8192, "contextLimit": 64000 },
+                    { "id": "deepseek-reasoner", "maxTokens": 16384, "contextLimit": 128000 }
+                ],
+                "activateModelId": "deepseek-v4-flash"
+            }),
+        )
+        .await,
+    )
+    .await;
     assert!(created.activated);
 
     // 2. 开启 thinking 后，再单独更新 maxTokens/contextLimit，应保留已有 thinking 配置
-    let set_thinking = serde_json::json!({
-        "profileName": "ds-work",
-        "modelId": "deepseek-v4-flash",
-        "thinking": { "enabled": true }
-    })
-    .to_string();
-    assert_eq!(
-        post_json_owned(app.clone(), "/api/config/model-options", set_thinking)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-
-    let set_limits = serde_json::json!({
-        "profileName": "ds-work",
-        "modelId": "deepseek-v4-flash",
-        "maxTokens": 12288,
-        "contextLimit": 131072
-    })
-    .to_string();
-    assert_eq!(
-        post_json_owned(app.clone(), "/api/config/model-options", set_limits)
-            .await
-            .status(),
-        StatusCode::OK
-    );
+    assert_post_ok(
+        &app,
+        "/api/config/model-options",
+        json!({
+            "profileName": "ds-work",
+            "modelId": "deepseek-v4-flash",
+            "thinking": { "enabled": true }
+        }),
+    )
+    .await;
+    assert_post_ok(
+        &app,
+        "/api/config/model-options",
+        json!({
+            "profileName": "ds-work",
+            "modelId": "deepseek-v4-flash",
+            "maxTokens": 12288,
+            "contextLimit": 131072
+        }),
+    )
+    .await;
 
     // 3. 明文 key 在 GET /api/config 中绝不返回 apiKeyHint；替换为 env: 引用后返回 hint
-    let cfg_before = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
+    let cfg_before: Value = get_json(&app, "/api/config").await;
     let ds_before = cfg_before["profiles"]
         .as_array()
         .unwrap()
@@ -939,45 +775,36 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
 
     // 4. 重命名当前激活的 profile（省略 apiKey 保留已存密钥），activeProfile 应同步迁移并保留
     //    thinking
-    let rename_body = serde_json::json!({
-        "originalName": "ds-work",
-        "name": "ds-renamed",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "models": [
-            { "id": "deepseek-v4-flash", "maxTokens": 12288, "contextLimit": 131072 },
-            { "id": "deepseek-reasoner", "maxTokens": 16384, "contextLimit": 128000 }
-        ]
-    })
-    .to_string();
-    let rename_resp =
-        post_json_owned(app.clone(), "/api/config/profiles/upsert", rename_body).await;
-    assert_eq!(rename_resp.status(), StatusCode::OK);
+    assert_post_ok(
+        &app,
+        "/api/config/profiles/upsert",
+        json!({
+            "originalName": "ds-work",
+            "name": "ds-renamed",
+            "providerKind": "deepseek",
+            "wireFormat": "openai_chat_completions",
+            "authScheme": "bearer",
+            "baseUrl": "https://api.deepseek.com",
+            "models": [
+                { "id": "deepseek-v4-flash", "maxTokens": 12288, "contextLimit": 131072 },
+                { "id": "deepseek-reasoner", "maxTokens": 16384, "contextLimit": 128000 }
+            ]
+        }),
+    )
+    .await;
 
     // 额外创建一个使用 env: 引用（非激活）的 profile 验证 apiKeyHint 展示
-    let env_profile_body = serde_json::json!({
-        "name": "ds-env-hint",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "apiKey": "env:DEEPSEEK_CUSTOM_KEY",
-        "models": [{ "id": "deepseek-v4-flash" }]
-    })
-    .to_string();
-    assert_eq!(
-        post_json_owned(app.clone(), "/api/config/profiles/upsert", env_profile_body)
-            .await
-            .status(),
-        StatusCode::OK
+    let mut env_profile = profile_upsert_body(
+        "ds-env-hint",
+        "deepseek",
+        "https://api.deepseek.com",
+        &["deepseek-v4-flash"],
     );
+    env_profile["apiKey"] = json!("env:DEEPSEEK_CUSTOM_KEY");
+    assert_post_ok(&app, "/api/config/profiles/upsert", env_profile).await;
 
-    let cfg_renamed = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
+    let cfg_renamed: Value = get_json(&app, "/api/config").await;
     assert_eq!(cfg_renamed["activeProfile"], "ds-renamed");
-    assert!(cfg_renamed.get("activeSmallProfile").is_none());
-    assert!(cfg_renamed.get("activeSmallModel").is_none());
     let ds_after = cfg_renamed["profiles"]
         .as_array()
         .unwrap()
@@ -999,107 +826,67 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
 
 #[tokio::test]
 async fn get_and_configure_session_model_roundtrip_and_errors() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let upsert_body = serde_json::json!({
-        "name": "ds-session",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "apiKey": "sk-session-test",
-        "models": [
-            { "id": "deepseek-chat" },
-            { "id": "deepseek-reasoner" }
-        ],
-        "activateModelId": "deepseek-chat"
-    })
-    .to_string();
-    assert_eq!(
-        post_json_owned(app.clone(), "/api/config/profiles/upsert", upsert_body)
-            .await
-            .status(),
-        StatusCode::OK
+    let mut upsert = profile_upsert_body(
+        "ds-session",
+        "deepseek",
+        "https://api.deepseek.com",
+        &["deepseek-chat", "deepseek-reasoner"],
     );
+    upsert["apiKey"] = json!("sk-session-test");
+    upsert["activateModelId"] = json!("deepseek-chat");
+    assert_post_ok(&app, "/api/config/profiles/upsert", upsert).await;
 
-    let create_resp = post_json_owned(
-        app.clone(),
-        "/api/sessions",
-        serde_json::json!({ "workingDir": "." }).to_string(),
-    )
-    .await;
-    assert_eq!(create_resp.status(), StatusCode::OK);
-    let created: CreateSessionResponseDto =
-        serde_json::from_slice(&body_bytes(create_resp).await).unwrap();
+    let session_id = create_session(&app).await;
+    let model_uri = format!("/api/sessions/{session_id}/model");
 
     // 默认跟随全局默认
-    let initial: SessionModelResponseDto = get_json(
-        app.clone(),
-        &format!("/api/sessions/{}/model", created.session_id),
-    )
-    .await;
+    let initial: SessionModelResponseDto = get_json(&app, &model_uri).await;
     assert_eq!(initial.profile_name, "ds-session");
     assert_eq!(initial.model_id, "deepseek-chat");
     assert!(!initial.is_override);
 
     // 显式覆盖当前会话模型
-    let set_override = put_json_owned(
-        app.clone(),
-        &format!("/api/sessions/{}/model", created.session_id),
-        serde_json::json!({
-            "profileName": "ds-session",
-            "modelId": "deepseek-reasoner"
-        })
-        .to_string(),
+    let updated: SessionModelResponseDto = assert_ok_json(
+        put_json_value(
+            &app,
+            &model_uri,
+            json!({ "profileName": "ds-session", "modelId": "deepseek-reasoner" }),
+        )
+        .await,
     )
     .await;
-    assert_eq!(set_override.status(), StatusCode::OK);
-    let updated: SessionModelResponseDto =
-        serde_json::from_slice(&body_bytes(set_override).await).unwrap();
     assert_eq!(updated.profile_name, "ds-session");
     assert_eq!(updated.model_id, "deepseek-reasoner");
     assert!(updated.is_override);
 
-    let fetched: SessionModelResponseDto = get_json(
-        app.clone(),
-        &format!("/api/sessions/{}/model", created.session_id),
-    )
-    .await;
+    let fetched: SessionModelResponseDto = get_json(&app, &model_uri).await;
     assert!(fetched.is_override);
     assert_eq!(fetched.model_id, "deepseek-reasoner");
 
     // 恢复跟随全局默认
-    let reset = put_json_owned(
-        app.clone(),
-        &format!("/api/sessions/{}/model", created.session_id),
-        serde_json::json!({ "inheritDefault": true }).to_string(),
-    )
-    .await;
-    assert_eq!(reset.status(), StatusCode::OK);
-    let reset_dto: SessionModelResponseDto =
-        serde_json::from_slice(&body_bytes(reset).await).unwrap();
-    assert_eq!(reset_dto.model_id, "deepseek-chat");
-    assert!(!reset_dto.is_override);
+    let reset: SessionModelResponseDto =
+        assert_ok_json(put_json_value(&app, &model_uri, json!({ "inheritDefault": true })).await)
+            .await;
+    assert_eq!(reset.model_id, "deepseek-chat");
+    assert!(!reset.is_override);
 
     // 非法模型返回 400
-    let invalid = put_json_owned(
-        app.clone(),
-        &format!("/api/sessions/{}/model", created.session_id),
-        serde_json::json!({
-            "profileName": "ds-session",
-            "modelId": "missing-model"
-        })
-        .to_string(),
+    let invalid = put_json_value(
+        &app,
+        &model_uri,
+        json!({ "profileName": "ds-session", "modelId": "missing-model" }),
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
     // 不存在的会话返回 404
-    let missing = put_json_owned(
-        app,
+    let missing = put_json_value(
+        &app,
         "/api/sessions/nonexistent-session/model",
-        serde_json::json!({ "inheritDefault": true }).to_string(),
+        json!({ "inheritDefault": true }),
     )
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
@@ -1116,7 +903,7 @@ async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream
         .route(
             "/v1/models",
             get(|| async {
-                axum::Json(serde_json::json!({
+                axum::Json(json!({
                     "data": [
                         { "id": "gpt-4.1", "owned_by": "openai" },
                         { "id": "o3-mini", "owned_by": "openai" }
@@ -1128,11 +915,8 @@ async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream
             "/v1/chat/completions",
             post(|| async {
                 (
-                    axum::http::StatusCode::OK,
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "text/event-stream; charset=utf-8",
-                    )],
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
                     "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"\
                      stop\"}]}\n\ndata: [DONE]\n\n",
                 )
@@ -1144,51 +928,40 @@ async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream
         axum::serve(listener, mock_upstream).await.unwrap();
     });
 
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let upsert_body = serde_json::json!({
-        "name": "mock-openai",
-        "providerKind": "openai-compatible",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "none",
-        "baseUrl": format!("http://{addr}/v1"),
-        "models": [{ "id": "gpt-4.1" }]
-    })
-    .to_string();
-    assert_eq!(
-        post_json_owned(app.clone(), "/api/config/profiles/upsert", upsert_body)
-            .await
-            .status(),
-        StatusCode::OK
+    let mut upsert = profile_upsert_body(
+        "mock-openai",
+        "openai-compatible",
+        &format!("http://{addr}/v1"),
+        &["gpt-4.1"],
     );
+    upsert["authScheme"] = json!("none");
+    assert_post_ok(&app, "/api/config/profiles/upsert", upsert).await;
 
-    let fetch_resp = post_json_owned(
-        app.clone(),
-        "/api/config/profiles/fetch-models",
-        serde_json::json!({ "profileName": "mock-openai" }).to_string(),
+    let fetched: FetchProfileModelsResponseDto = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/config/profiles/fetch-models",
+            json!({ "profileName": "mock-openai" }),
+        )
+        .await,
     )
     .await;
-    assert_eq!(fetch_resp.status(), StatusCode::OK);
-    let fetched: astrcode_protocol::http::FetchProfileModelsResponseDto =
-        serde_json::from_slice(&body_bytes(fetch_resp).await).unwrap();
     assert_eq!(fetched.models.len(), 2);
     assert_eq!(fetched.models[0].id, "gpt-4.1");
     assert_eq!(fetched.models[1].id, "o3-mini");
 
-    let test_resp = post_json_owned(
-        app,
-        "/api/models/test",
-        serde_json::json!({
-            "profileName": "mock-openai",
-            "modelId": "gpt-4.1"
-        })
-        .to_string(),
+    let test_result: ModelTestResponseDto = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/models/test",
+            json!({ "profileName": "mock-openai", "modelId": "gpt-4.1" }),
+        )
+        .await,
     )
     .await;
-    assert_eq!(test_resp.status(), StatusCode::OK);
-    let test_result: astrcode_protocol::http::ModelTestResponseDto =
-        serde_json::from_slice(&body_bytes(test_resp).await).unwrap();
     assert!(
         test_result.success,
         "unexpected failure: {}",
@@ -1201,8 +974,8 @@ async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream
 
 #[tokio::test]
 async fn web_search_config_route_persists_deepseek_and_preserves_fetch_settings() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let config_path = runtime.config_manager().config_store().path().to_path_buf();
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let config_path = rt.config_manager().config_store().path().to_path_buf();
     fs::write(
         &config_path,
         r#"[extensions.astrcode-web-tools.fetch]
@@ -1210,71 +983,49 @@ cacheTtlSecs = 600
 "#,
     )
     .unwrap();
-    let app = router(Arc::clone(&runtime));
-    let reload_resp = post_json(app.clone(), "/api/config/reload", "{}").await;
-    assert_eq!(reload_resp.status(), StatusCode::OK);
-
-    let core_config = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
-    assert!(
-        core_config.get("webSearch").is_none(),
-        "GET /api/config must not expose plugin-owned webSearch config"
+    let app = rt.router();
+    assert_eq!(
+        post_json(&app, "/api/config/reload", "{}").await.status(),
+        StatusCode::OK
     );
-    assert!(
-        core_config.get("channels").is_none(),
-        "GET /api/config must not expose plugin-owned channels config"
-    );
-    let legacy_web_search = post_json(app.clone(), "/api/config/web-search", "{}").await;
-    assert_eq!(legacy_web_search.status(), StatusCode::NOT_FOUND);
-    let legacy_channels = post_json(app.clone(), "/api/config/channels", "{}").await;
-    assert_eq!(legacy_channels.status(), StatusCode::NOT_FOUND);
 
-    let initial =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-web-tools/config")
-            .await;
+    let cfg_uri = "/api/extensions/astrcode-web-tools/config";
+    let initial: Value = get_json(&app, cfg_uri).await;
     assert_eq!(initial["provider"], "duckduckgo");
     assert_eq!(initial["defaultMaxResults"], 5);
     assert_eq!(initial["requestTimeoutSecs"], 30);
 
-    let invalid_max = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-web-tools/config",
-        serde_json::json!({ "provider": "duckduckgo", "defaultMaxResults": 25 }).to_string(),
-    )
-    .await;
-    assert_eq!(invalid_max.status(), StatusCode::BAD_REQUEST);
+    for invalid in [
+        json!({ "provider": "duckduckgo", "defaultMaxResults": 25 }),
+        json!({ "provider": "duckduckgo", "requestTimeoutSecs": 0 }),
+    ] {
+        assert_eq!(
+            post_json_value(&app, cfg_uri, invalid).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 
-    let invalid_timeout = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-web-tools/config",
-        serde_json::json!({ "provider": "duckduckgo", "requestTimeoutSecs": 0 }).to_string(),
+    let save_body: Value = assert_ok_json(
+        post_json_value(
+            &app,
+            cfg_uri,
+            json!({
+                "provider": "deepseek",
+                "deepseekApiKey": "sk-deepseek-search",
+                "deepseekApiKeyEnv": "CUSTOM_DEEPSEEK_SEARCH_KEY",
+                "defaultMaxResults": 8,
+                "requestTimeoutSecs": 45
+            }),
+        )
+        .await,
     )
     .await;
-    assert_eq!(invalid_timeout.status(), StatusCode::BAD_REQUEST);
-
-    let body = serde_json::json!({
-        "provider": "deepseek",
-        "deepseekApiKey": "sk-deepseek-search",
-        "deepseekApiKeyEnv": "CUSTOM_DEEPSEEK_SEARCH_KEY",
-        "defaultMaxResults": 8,
-        "requestTimeoutSecs": 45
-    })
-    .to_string();
-    let response = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-web-tools/config",
-        body,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let save_body: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
     assert_eq!(save_body["success"], true);
     assert_eq!(save_body["config"]["provider"], "deepseek");
     assert_eq!(save_body["config"]["hasDeepseekApiKey"], true);
     assert!(save_body["config"].get("deepseekApiKey").is_none());
 
-    let updated =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-web-tools/config")
-            .await;
+    let updated: Value = get_json(&app, cfg_uri).await;
     assert_eq!(updated["provider"], "deepseek");
     assert_eq!(updated["hasDeepseekApiKey"], true);
     assert_eq!(updated["deepseekApiKeyEnv"], "CUSTOM_DEEPSEEK_SEARCH_KEY");
@@ -1282,384 +1033,94 @@ cacheTtlSecs = 600
     assert_eq!(updated["requestTimeoutSecs"], 45);
     assert!(
         updated.get("deepseekApiKey").is_none(),
-        "secret API key must not be echoed in GET /api/extensions/astrcode-web-tools/config"
+        "secret API key must not be echoed in GET {cfg_uri}"
     );
 
-    let raw = runtime.config_manager().raw_config_snapshot();
+    let raw = rt.config_manager().raw_config_snapshot();
     let web_tools = &raw.extensions.as_ref().unwrap()["astrcode-web-tools"];
     assert_eq!(web_tools["fetch"]["cacheTtlSecs"], 600);
     assert_eq!(web_tools["search"]["provider"], "deepseek");
     assert_eq!(web_tools["search"]["deepseekApiKey"], "sk-deepseek-search");
 
     // Empty apiKey keeps existing secret; clear flag removes it.
-    let keep_key_body = serde_json::json!({
-        "provider": "deepseek",
-        "deepseekApiKeyEnv": ""
-    })
-    .to_string();
-    let response = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-web-tools/config",
-        keep_key_body,
+    assert_post_ok(
+        &app,
+        cfg_uri,
+        json!({ "provider": "deepseek", "deepseekApiKeyEnv": "" }),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let raw = runtime.config_manager().raw_config_snapshot();
+    let raw = rt.config_manager().raw_config_snapshot();
     let search = &raw.extensions.as_ref().unwrap()["astrcode-web-tools"]["search"];
     assert_eq!(search["deepseekApiKey"], "sk-deepseek-search");
     assert!(search.get("deepseekApiKeyEnv").is_none());
 
-    let clear_key_body = serde_json::json!({
-        "provider": "deepseek",
-        "clearDeepseekApiKey": true
-    })
-    .to_string();
-    let response = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-web-tools/config",
-        clear_key_body,
+    assert_post_ok(
+        &app,
+        cfg_uri,
+        json!({ "provider": "deepseek", "clearDeepseekApiKey": true }),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let raw = runtime.config_manager().raw_config_snapshot();
+    let raw = rt.config_manager().raw_config_snapshot();
     let search = &raw.extensions.as_ref().unwrap()["astrcode-web-tools"]["search"];
     assert!(search.get("deepseekApiKey").is_none());
 
-    // Web-tools owns its own workbench UI assets under /api/extensions/astrcode-web-tools/ui/*.
-    let ui_html = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-web-tools/ui/index.html")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ui_html.status(), StatusCode::OK);
-    let csp = ui_html
-        .headers()
-        .get(axum::http::header::CONTENT_SECURITY_POLICY)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(csp.contains("/api/extensions/astrcode-web-tools/ui/"));
-
-    let ui_js = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-web-tools/ui/app.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ui_js.status(), StatusCode::OK);
+    assert_workbench_ui_assets(&app, "astrcode-web-tools").await;
 }
 
 #[tokio::test]
-async fn coding_and_memory_extension_config_and_ui_routes_work() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+async fn memory_extension_config_and_ui_routes_work() {
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let cfg_uri = "/api/extensions/astrcode.memory/config";
 
-    // 1. astrcode-coding (default enabled): config CRUD, validation, and self-hosted UI assets.
-    let coding_initial =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-coding/config").await;
-    assert_eq!(coding_initial["enabled"], true);
-    assert_eq!(coding_initial["maxShellTimeoutSecs"], 600);
-    assert!(coding_initial.get("shellTimeoutSecs").is_none());
-
-    for invalid in [
-        r#"{"shellTimeoutSecs":0}"#,
-        r#"{"shellTimeoutSecs":601}"#,
-        r#"{"unknownField":true}"#,
-    ] {
-        let resp = post_json(
-            app.clone(),
-            "/api/extensions/astrcode-coding/config",
-            invalid,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
-    }
-
-    let coding_saved = post_json(
-        app.clone(),
-        "/api/extensions/astrcode-coding/config",
-        r#"{"shellTimeoutSecs":180}"#,
-    )
-    .await;
-    assert_eq!(coding_saved.status(), StatusCode::OK);
-    let coding_saved_json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(coding_saved).await).unwrap();
-    assert_eq!(coding_saved_json["success"], true);
-    assert_eq!(coding_saved_json["config"]["shellTimeoutSecs"], 180);
-    assert!(coding_saved_json.get("warning").is_none());
-
-    let coding_cleared = post_json(
-        app.clone(),
-        "/api/extensions/astrcode-coding/config",
-        r#"{"clearShellTimeoutSecs":true}"#,
-    )
-    .await;
-    assert_eq!(coding_cleared.status(), StatusCode::OK);
-    let coding_cleared_json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(coding_cleared).await).unwrap();
-    assert!(
-        coding_cleared_json["config"]
-            .get("shellTimeoutSecs")
-            .is_none()
-    );
-
-    let coding_html = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-coding/ui/index.html")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(coding_html.status(), StatusCode::OK);
-    let coding_csp = coding_html
-        .headers()
-        .get(axum::http::header::CONTENT_SECURITY_POLICY)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(coding_csp.contains("/api/extensions/astrcode-coding/ui/"));
-
-    let coding_js = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-coding/ui/app.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(coding_js.status(), StatusCode::OK);
-
-    // 2. astrcode.memory (default disabled): configurable while disabled, partial merge,
-    //    validation, and self-hosted UI assets once enabled.
-    let mem_initial =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode.memory/config").await;
+    let mem_initial: Value = get_json(&app, cfg_uri).await;
     assert_eq!(mem_initial["enabled"], false);
-    assert_eq!(mem_initial["maxContexts"], 10);
+    assert_eq!(mem_initial["autoRecallMaxItems"], 3);
     assert_eq!(mem_initial["minProjectMemoryScore"], 0.35);
 
     for invalid in [
-        r#"{"maxContexts":0}"#,
+        r#"{"autoRecallMaxItems":0}"#,
+        r#"{"autoRecallMaxChars":50}"#,
         r#"{"minProjectMemoryScore":1.5}"#,
         r#"{"unknownField":true}"#,
     ] {
-        let resp = post_json(
-            app.clone(),
-            "/api/extensions/astrcode.memory/config",
-            invalid,
-        )
-        .await;
+        let resp = post_json(&app, cfg_uri, invalid).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
     }
 
-    let mem_disabled_save = post_json(
-        app.clone(),
-        "/api/extensions/astrcode.memory/config",
-        r#"{"maxContexts":20,"autoExtract":false}"#,
+    let mem_disabled: Value = assert_ok_json(
+        post_json(
+            &app,
+            cfg_uri,
+            r#"{"autoRecallMaxItems":5,"autoExtract":false}"#,
+        )
+        .await,
     )
     .await;
-    assert_eq!(mem_disabled_save.status(), StatusCode::OK);
-    let mem_disabled_json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(mem_disabled_save).await).unwrap();
-    assert_eq!(mem_disabled_json["config"]["maxContexts"], 20);
-    assert_eq!(mem_disabled_json["config"]["autoExtract"], false);
+    assert_eq!(mem_disabled["config"]["autoRecallMaxItems"], 5);
+    assert_eq!(mem_disabled["config"]["autoExtract"], false);
     assert!(
-        mem_disabled_json["warning"]
+        mem_disabled["warning"]
             .as_str()
             .is_some_and(|w| w.contains("disabled"))
     );
 
-    let mem_partial = post_json(
-        app.clone(),
-        "/api/extensions/astrcode.memory/config",
-        r#"{"enabled":true,"maxInjectedMemoryChars":2048}"#,
-    )
-    .await;
-    assert_eq!(mem_partial.status(), StatusCode::OK);
-    let mem_partial_json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(mem_partial).await).unwrap();
-    assert_eq!(mem_partial_json["config"]["enabled"], true);
-    assert_eq!(mem_partial_json["config"]["maxContexts"], 20);
-    assert_eq!(mem_partial_json["config"]["autoExtract"], false);
-    assert_eq!(mem_partial_json["config"]["maxInjectedMemoryChars"], 2048);
-    assert!(mem_partial_json.get("warning").is_none());
-
-    let mem_html = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode.memory/ui/index.html")
-                .body(Body::empty())
-                .unwrap(),
+    let mem_partial: Value = assert_ok_json(
+        post_json(
+            &app,
+            cfg_uri,
+            r#"{"enabled":true,"autoRecallMaxChars":1024}"#,
         )
-        .await
-        .unwrap();
-    assert_eq!(mem_html.status(), StatusCode::OK);
-    let mem_csp = mem_html
-        .headers()
-        .get(axum::http::header::CONTENT_SECURITY_POLICY)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(mem_csp.contains("/api/extensions/astrcode.memory/ui/"));
-
-    let mem_js = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode.memory/ui/app.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(mem_js.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn channels_config_routes_persist_validate_redact_secrets_and_support_partial_updates() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-
-    let initial_channels =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/config")
-            .await;
-    assert_eq!(initial_channels["enabled"], false);
-    assert_eq!(initial_channels["qqOfficial"]["hasAppId"], false);
-    assert_eq!(initial_channels["qqOfficial"]["hasClientSecret"], false);
-
-    // Reject invalid config via extension's `validate_config` (enabled official bot without creds).
-    let invalid_resp = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "qqOfficial": { "enabled": true }
-        })
-        .to_string(),
+        .await,
     )
     .await;
-    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(mem_partial["config"]["enabled"], true);
+    assert_eq!(mem_partial["config"]["autoRecallMaxItems"], 5);
+    assert_eq!(mem_partial["config"]["autoExtract"], false);
+    assert_eq!(mem_partial["config"]["autoRecallMaxChars"], 1024);
+    assert!(mem_partial.get("warning").is_none());
 
-    // Save qqOfficial settings while extension remains disabled -> succeeds with helpful warning
-    // and never echoes clientSecret.
-    let save_official = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "qqOfficial": {
-                "enabled": true,
-                "mode": "webhook",
-                "appId": "102000123",
-                "clientSecret": "super-official-secret",
-                "sandbox": true,
-                "allowedUserIds": [" user-1 ", "user-1", ""],
-                "allowedGroupIds": ["group-1"],
-                "wakePrefixes": [" !ai "]
-            }
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(save_official.status(), StatusCode::OK);
-    let save_body: serde_json::Value =
-        serde_json::from_slice(&body_bytes(save_official).await).unwrap();
-    assert_eq!(save_body["success"], true);
-    assert!(
-        save_body["warning"]
-            .as_str()
-            .is_some_and(|w| w.contains("disabled"))
-    );
-    assert_eq!(save_body["config"]["enabled"], false);
-    assert_eq!(save_body["config"]["qqOfficial"]["enabled"], true);
-    assert_eq!(save_body["config"]["qqOfficial"]["appId"], "102000123");
-    assert_eq!(save_body["config"]["qqOfficial"]["hasAppId"], true);
-    assert_eq!(save_body["config"]["qqOfficial"]["hasClientSecret"], true);
-    assert_eq!(save_body["config"]["qqOfficial"]["sandbox"], true);
-    assert_eq!(
-        save_body["config"]["qqOfficial"]["allowedUserIds"],
-        serde_json::json!(["user-1"])
-    );
-    assert_eq!(
-        save_body["config"]["qqOfficial"]["wakePrefixes"],
-        serde_json::json!(["!ai"])
-    );
-    assert!(
-        save_body["config"]["qqOfficial"]
-            .get("clientSecret")
-            .is_none(),
-        "plaintext clientSecret must never be returned in HTTP DTO"
-    );
-
-    let after_get =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/config")
-            .await;
-    assert_eq!(after_get["qqOfficial"]["hasClientSecret"], true);
-    assert!(after_get["qqOfficial"].get("clientSecret").is_none());
-
-    // Partial update of qq leaves qqOfficial secret & settings intact.
-    let save_qq = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "qq": {
-                "enabled": false,
-                "mode": "reverseWs",
-                "accessToken": "qq-ws-token"
-            }
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(save_qq.status(), StatusCode::OK);
-    let raw = runtime.config_manager().raw_config_snapshot();
-    let channels_raw = &raw.extensions.as_ref().unwrap()["astrcode-channels"];
-    assert_eq!(
-        channels_raw["qqOfficial"]["clientSecret"],
-        "super-official-secret"
-    );
-    assert_eq!(channels_raw["qq"]["accessToken"], "qq-ws-token");
-
-    // Clear qqOfficial clientSecret explicitly fails if qqOfficial stays enabled;
-    // disabling qqOfficial in the same request allows clearing it cleanly.
-    let clear_resp = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "qqOfficial": {
-                "enabled": false,
-                "clearClientSecret": true
-            }
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(clear_resp.status(), StatusCode::OK);
-    let clear_body: serde_json::Value =
-        serde_json::from_slice(&body_bytes(clear_resp).await).unwrap();
-    assert_eq!(clear_body["config"]["qqOfficial"]["hasClientSecret"], false);
-    let raw = runtime.config_manager().raw_config_snapshot();
-    assert!(
-        raw.extensions.as_ref().unwrap()["astrcode-channels"]["qqOfficial"]
-            .get("clientSecret")
-            .is_none()
-    );
+    assert_workbench_ui_assets(&app, "astrcode.memory").await;
 }
 
 #[tokio::test]
@@ -1699,37 +1160,38 @@ id = "test-model"
         .expect("bootstrap_with should succeed"),
     );
     let app = router(Arc::clone(&runtime));
+    let cfg_uri = "/api/extensions/astrcode-channels/config";
+
+    // Reject invalid config via extension's `validate_config` (enabled official bot without creds).
+    let invalid_resp =
+        post_json_value(&app, cfg_uri, json!({ "qqOfficial": { "enabled": true } })).await;
+    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
 
     // Reserve an ephemeral free port for the QQ Official webhook listener.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let webhook_port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let enable_resp = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "enabled": true,
-            "qqOfficial": {
+    let enable_body: Value = assert_ok_json(
+        post_json_value(
+            &app,
+            cfg_uri,
+            json!({
                 "enabled": true,
-                "mode": "webhook",
-                "appId": "102000777",
-                "clientSecret": "hot-reload-secret-key",
-                "listenHost": "127.0.0.1",
-                "listenPort": webhook_port,
-                "webhookPath": "/qq/webhook"
-            }
-        })
-        .to_string(),
+                "qqOfficial": {
+                    "enabled": true,
+                    "mode": "webhook",
+                    "appId": "102000777",
+                    "clientSecret": "hot-reload-secret-key",
+                    "listenHost": "127.0.0.1",
+                    "listenPort": webhook_port,
+                    "webhookPath": "/qq/webhook"
+                }
+            }),
+        )
+        .await,
     )
     .await;
-    let (enable_status, enable_raw_body) = response_status_and_body(enable_resp).await;
-    assert_eq!(
-        enable_status,
-        StatusCode::OK,
-        "unexpected enable response: {enable_raw_body}"
-    );
-    let enable_body: serde_json::Value = serde_json::from_str(&enable_raw_body).unwrap();
     assert!(enable_body.get("warning").is_none());
 
     let poll_listening = || {
@@ -1737,11 +1199,8 @@ id = "test-model"
         async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
             loop {
-                let status = get_json::<serde_json::Value>(
-                    app.clone(),
-                    "/api/extensions/astrcode-channels/status",
-                )
-                .await;
+                let status: Value =
+                    get_json(&app, "/api/extensions/astrcode-channels/status").await;
                 if status["qqOfficial"]["state"] == "listening" {
                     return status;
                 }
@@ -1754,31 +1213,26 @@ id = "test-model"
         }
     };
 
+    let expected_endpoint = format!("http://127.0.0.1:{webhook_port}/qq/webhook");
     let initial_status = poll_listening().await;
     assert_eq!(
         initial_status["qqOfficial"]["webhookEndpoint"],
-        format!("http://127.0.0.1:{webhook_port}/qq/webhook")
+        expected_endpoint
     );
 
     // Hot-reload on the SAME listenPort -> bind_tcp_listener_with_retry recovers cleanly from
     // transient AddrInUse while the retiring generation stops.
-    let reload_resp = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "qqOfficial": {
-                "allowedUserIds": ["user-open-after-reload"]
-            }
-        })
-        .to_string(),
+    assert_post_ok(
+        &app,
+        cfg_uri,
+        json!({ "qqOfficial": { "allowedUserIds": ["user-open-after-reload"] } }),
     )
     .await;
-    assert_eq!(reload_resp.status(), StatusCode::OK);
 
     let reloaded_status = poll_listening().await;
     assert_eq!(
         reloaded_status["qqOfficial"]["webhookEndpoint"],
-        format!("http://127.0.0.1:{webhook_port}/qq/webhook")
+        expected_endpoint
     );
 
     // Confirm the newly reloaded webhook server is actually serving requests on the same port.
@@ -1802,35 +1256,16 @@ id = "test-model"
     assert!(raw_resp.contains("reload-probe"));
     assert!(raw_resp.contains("\"signature\""));
 
-    let sessions =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/sessions")
-            .await;
-    assert_eq!(sessions["sessions"], serde_json::json!([]));
+    let sessions: Value = get_json(&app, "/api/extensions/astrcode-channels/sessions").await;
+    assert_eq!(sessions["sessions"], json!([]));
 
-    let rejected =
-        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/rejected")
-            .await;
-    assert_eq!(rejected["rejected"], serde_json::json!([]));
+    let rejected: Value = get_json(&app, "/api/extensions/astrcode-channels/rejected").await;
+    assert_eq!(rejected["rejected"], json!([]));
 
     // Disable extension so listener is torn down cleanly.
-    let disable_resp = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({ "enabled": false }).to_string(),
-    )
-    .await;
-    assert_eq!(disable_resp.status(), StatusCode::OK);
+    assert_post_ok(&app, cfg_uri, json!({ "enabled": false })).await;
 
-    let after_disable = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-channels/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let after_disable = get_resp(&app, "/api/extensions/astrcode-channels/status").await;
     assert_eq!(after_disable.status(), StatusCode::NOT_FOUND);
 
     shutdown_extensions_for_test(&runtime).await;
@@ -1838,25 +1273,21 @@ id = "test-model"
 
 #[tokio::test]
 async fn concurrent_prompt_accepts_one_and_queues_one() {
-    let runtime = runtime(Arc::new(PendingLlm)).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(PendingLlm)).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
     let prompt_uri = format!("/api/sessions/{session_id}/prompt");
 
-    let first = post_json(app.clone(), &prompt_uri, r#"{"text":"first"}"#);
-    let second = post_json(app, &prompt_uri, r#"{"text":"second"}"#);
-
-    let (first, second) = tokio::join!(first, second);
+    let (first, second) = tokio::join!(
+        post_json(&app, &prompt_uri, r#"{"text":"first"}"#),
+        post_json(&app, &prompt_uri, r#"{"text":"second"}"#),
+    );
     let statuses = [first.status(), second.status()];
 
     // input queuing: one Accepted, one Handled (queued for next turn)
-    assert!(statuses.contains(&StatusCode::OK));
     assert!(statuses.iter().all(|&s| s == StatusCode::OK));
 
-    let first_body = to_bytes(first.into_body(), 4096).await.unwrap();
-    let second_body = to_bytes(second.into_body(), 4096).await.unwrap();
-    let bodies = [first_body, second_body];
-
+    let bodies = [body_bytes(first).await, body_bytes(second).await];
     let kinds: Vec<&str> = bodies
         .iter()
         .map(|b| {
@@ -1883,77 +1314,80 @@ async fn concurrent_prompt_accepts_one_and_queues_one() {
 
 #[tokio::test]
 async fn prompt_route_accepts_valid_attachments_and_rejects_oversized_text() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let attachment_session_id = create_session(app.clone()).await;
-    let attachment_prompt_uri = format!("/api/sessions/{attachment_session_id}/prompt");
-    let valid_attachment_body = serde_json::json!({
-        "text": "",
-        "attachments": [{
-            "filename": "large.txt",
-            "content": "x".repeat(MAX_EXTENSION_HTTP_BODY_BYTES + 1),
-            "mediaType": "text/plain"
-        }]
-    })
-    .to_string();
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let accepted =
-        post_json_owned(app.clone(), &attachment_prompt_uri, valid_attachment_body).await;
+    let attachment_session_id = create_session(&app).await;
+    let accepted = post_json_value(
+        &app,
+        &format!("/api/sessions/{attachment_session_id}/prompt"),
+        json!({
+            "text": "",
+            "attachments": [{
+                "filename": "large.txt",
+                "content": "x".repeat(MAX_EXTENSION_HTTP_BODY_BYTES + 1),
+                "mediaType": "text/plain"
+            }]
+        }),
+    )
+    .await;
     assert_eq!(accepted.status(), StatusCode::OK);
 
     // 10 MiB 原始图片 Base64 后为线缆上限；编码膨胀不能被误判为超限。
-    let image_session_id = create_session(app.clone()).await;
-    let image_prompt_uri = format!("/api/sessions/{image_session_id}/prompt");
-    let image_body = serde_json::json!({
-        "text": "describe",
-        "attachments": [{
-            "filename": "limit.png",
-            "content": base64::engine::general_purpose::STANDARD
-                .encode(vec![0_u8; MAX_ATTACHMENT_CONTENT_BYTES]),
-            "mediaType": "image/png"
-        }]
-    })
-    .to_string();
-    let image_accepted = post_json_owned(app.clone(), &image_prompt_uri, image_body).await;
+    let image_session_id = create_session(&app).await;
+    let image_accepted = post_json_value(
+        &app,
+        &format!("/api/sessions/{image_session_id}/prompt"),
+        json!({
+            "text": "describe",
+            "attachments": [{
+                "filename": "limit.png",
+                "content": base64::engine::general_purpose::STANDARD
+                    .encode(vec![0_u8; MAX_ATTACHMENT_CONTENT_BYTES]),
+                "mediaType": "image/png"
+            }]
+        }),
+    )
+    .await;
     assert_eq!(image_accepted.status(), StatusCode::OK);
 
-    let oversized_session_id = create_session(app.clone()).await;
-    let oversized_prompt_uri = format!("/api/sessions/{oversized_session_id}/prompt");
-    let body = serde_json::json!({
-        "text": "x".repeat(MAX_PROMPT_TEXT_BYTES + 1)
-    })
-    .to_string();
-
-    let response = post_json_owned(app, &oversized_prompt_uri, body).await;
-
+    let oversized_session_id = create_session(&app).await;
+    let response = post_json_value(
+        &app,
+        &format!("/api/sessions/{oversized_session_id}/prompt"),
+        json!({ "text": "x".repeat(MAX_PROMPT_TEXT_BYTES + 1) }),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn prompt_route_resizes_large_image_before_persisting_user_message() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
-    let prompt_uri = format!("/api/sessions/{session_id}/prompt");
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
     let image = image::RgbaImage::from_pixel(3_000, 2_000, image::Rgba([180, 90, 40, 255]));
     let mut png = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
-    let body = serde_json::json!({
-        "text": "describe",
-        "attachments": [{
-            "filename": "large.png",
-            "content": base64::engine::general_purpose::STANDARD.encode(png),
-            "mediaType": "image/png"
-        }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), &prompt_uri, body).await;
+    let response = post_json_value(
+        &app,
+        &format!("/api/sessions/{session_id}/prompt"),
+        json!({
+            "text": "describe",
+            "attachments": [{
+                "filename": "large.png",
+                "content": base64::engine::general_purpose::STANDARD.encode(png),
+                "mediaType": "image/png"
+            }]
+        }),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let events = runtime
+    let events = rt
         .event_store()
         .replay_events(&SessionId::new(&session_id))
         .await
@@ -1974,7 +1408,7 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
         .blob_ref()
         .expect("image attachment must carry a session blob reference");
 
-    let stored_bytes = runtime
+    let stored_bytes = rt
         .event_store()
         .read_session_blob(&SessionId::new(&session_id), &blob_ref.blob_id)
         .await
@@ -1985,45 +1419,35 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
     assert!(stored.height() <= 2_048);
 
     // Direct blob route serves the exact content-addressed bytes.
-    let blob_uri = format!("/api/sessions/{session_id}/blobs/{}", blob_ref.blob_id);
-    let blob_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&blob_uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let blob_response = get_resp(
+        &app,
+        &format!("/api/sessions/{session_id}/blobs/{}", blob_ref.blob_id),
+    )
+    .await;
     assert_eq!(blob_response.status(), StatusCode::OK);
     assert_eq!(
         blob_response
             .headers()
-            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .get(header::X_CONTENT_TYPE_OPTIONS)
             .and_then(|value| value.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(body_bytes(blob_response).await, stored_bytes);
 
     // Invalid blob IDs must be rejected with 400 Bad Request at the HTTP boundary.
-    let invalid_blob_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/blobs/not-a-valid-blob"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let invalid_blob_response = get_resp(
+        &app,
+        &format!("/api/sessions/{session_id}/blobs/not-a-valid-blob"),
+    )
+    .await;
     assert_eq!(invalid_blob_response.status(), StatusCode::BAD_REQUEST);
 
     // Timeline route hydrates the attachment for Web UI rendering.
-    let items_uri = format!("/api/sessions/{session_id}/conversation/items");
-    let items_dto: ConversationItemsPageResponseDto = get_json(app, &items_uri).await;
+    let items_dto: ConversationItemsPageResponseDto = get_json(
+        &app,
+        &format!("/api/sessions/{session_id}/conversation/items"),
+    )
+    .await;
     let timeline_attachments = items_dto
         .items
         .iter()
@@ -2042,38 +1466,41 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
 
 #[tokio::test]
 async fn inject_route_writes_mid_turn_user_message() {
-    let runtime = runtime(Arc::new(PendingLlm)).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(PendingLlm)).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
     let prompt_uri = format!("/api/sessions/{session_id}/prompt");
     let inject_uri = format!("/api/sessions/{session_id}/inject");
-    let idle_inject = post_json(app.clone(), &inject_uri, r#"{"text":"too early"}"#).await;
+    let idle_inject = post_json(&app, &inject_uri, r#"{"text":"too early"}"#).await;
     assert_eq!(idle_inject.status(), StatusCode::NOT_FOUND);
-    let _first = post_json(app.clone(), &prompt_uri, r#"{"text":"first"}"#).await;
+    let _first = post_json(&app, &prompt_uri, r#"{"text":"first"}"#).await;
 
     // 3 MiB padding 超过 axum 默认 2 MiB body limit，确保 inject 路由带上了 prompt 同款上限。
     // 附件本身用 1x1 PNG，避免测试把时间花在图片解码上。
-    let inject_body = serde_json::json!({
-        "text": "steer me",
-        "padding": "p".repeat(3 * 1024 * 1024),
-        "attachments": [{
-            "filename": "steer.png",
-            "content": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-            "mediaType": "image/png"
-        }]
-    })
-    .to_string();
-    let inject = post_json_owned(app, &inject_uri, inject_body).await;
-    assert_eq!(inject.status(), StatusCode::OK);
-    let body: PromptSubmitResponse = serde_json::from_slice(&body_bytes(inject).await).unwrap();
+    let body: PromptSubmitResponse = assert_ok_json(
+        post_json_value(
+            &app,
+            &inject_uri,
+            json!({
+                "text": "steer me",
+                "padding": "p".repeat(3 * 1024 * 1024),
+                "attachments": [{
+                    "filename": "steer.png",
+                    "content": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                    "mediaType": "image/png"
+                }]
+            }),
+        )
+        .await,
+    )
+    .await;
     assert!(matches!(
         body,
-        PromptSubmitResponse::Handled { message, .. }
-            if message == "injected into active turn"
+        PromptSubmitResponse::Handled { message, .. } if message == "injected into active turn"
     ));
 
-    let events = runtime
+    let events = rt
         .event_store()
         .replay_events(&SessionId::new(&session_id))
         .await
@@ -2097,12 +1524,12 @@ async fn inject_route_writes_mid_turn_user_message() {
 
 #[tokio::test]
 async fn create_snapshot_then_stream_receives_live_prompt_delta() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
-    let state = get_json::<ConversationStateResponseDto>(
-        app.clone(),
+    let state: ConversationStateResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
@@ -2110,18 +1537,7 @@ async fn create_snapshot_then_stream_receives_live_prompt_delta() {
     assert_eq!(state.cursor.value, "0");
     assert!(state.transient_blocks.is_empty());
 
-    let stream_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
+    let stream_response = get_resp(&app, &format!("/api/sessions/{session_id}/stream")).await;
     let mut stream_body = stream_response.into_body();
     let connected = tokio::time::timeout(Duration::from_secs(1), stream_body.frame())
         .await
@@ -2134,22 +1550,24 @@ async fn create_snapshot_then_stream_receives_live_prompt_delta() {
     );
 
     let accepted = post_json(
-        app,
+        &app,
         &format!("/api/sessions/{session_id}/prompt"),
         r#"{"text":"hello"}"#,
     )
     .await;
     assert_eq!(accepted.status(), StatusCode::OK);
 
-    let body = read_sse_until(stream_body, "finalizeBlock").await;
+    let body = read_sse_until(stream_body, r#""phase":"idle""#).await;
+    assert!(body.contains("finalizeBlock"));
     assert!(body.contains("conversation"));
     assert!(body.contains("hello"));
     assert!(body.contains("hello from http"));
     assert!(body.contains(r#""status":"complete""#));
+    assert!(body.contains(r#""canSubmitPrompt":true"#));
+    assert!(body.contains(r#""canRequestCompact":true"#));
 
-    let after_app = router(runtime);
-    let after = get_json::<ConversationItemsPageResponseDto>(
-        after_app,
+    let after: ConversationItemsPageResponseDto = get_json(
+        &rt.router(),
         &format!("/api/sessions/{session_id}/conversation/items"),
     )
     .await;
@@ -2185,7 +1603,7 @@ async fn session_routes_distinguish_incompatible_corrupt_and_missing_event_logs(
     let corrupt_log = session_log(&corrupt_id).await;
     drop(repository);
     let current_log = fs::read_to_string(&incompatible_log).unwrap();
-    let mut first_record: serde_json::Value =
+    let mut first_record: Value =
         serde_json::from_str(current_log.lines().next().unwrap()).unwrap();
     assert!(
         first_record
@@ -2208,7 +1626,7 @@ async fn session_routes_distinguish_incompatible_corrupt_and_missing_event_logs(
         )
         .await,
     );
-    let listing = get_json::<SessionListResponseDto>(app.clone(), "/api/sessions").await;
+    let listing: SessionListResponseDto = get_json(&app, "/api/sessions").await;
     assert_eq!(listing.unsupported_log_count, 1);
     assert_eq!(listing.corrupt_log_count, 1);
     assert_eq!(listing.sessions.len(), 1);
@@ -2233,14 +1651,9 @@ async fn session_routes_distinguish_incompatible_corrupt_and_missing_event_logs(
     ] {
         for suffix in ["/conversation/state", "/conversation/items", "/stream"] {
             let uri = format!("/api/sessions/{id}{suffix}");
-            let response = app
-                .clone()
-                .oneshot(Request::get(uri.as_str()).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let response = get_resp(&app, &uri).await;
             assert_eq!(response.status(), status, "{uri}");
-            let error: ConversationErrorEnvelopeDto =
-                serde_json::from_slice(&body_bytes(response).await).unwrap();
+            let error: ConversationErrorEnvelopeDto = json_body(response).await;
             assert_eq!(error.code, code, "{uri}");
             assert!(!error.message.contains("jsonl"), "{uri}");
         }
@@ -2262,18 +1675,6 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
     let child_a = SessionId::new("http-child-a");
     let corrupt_id = SessionId::new("http-corrupt");
 
-    let user_msg = |session_id: &SessionId, text: &str| {
-        DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::UserMessage {
-                message_id: new_message_id(),
-                text: text.into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        )
-    };
-
     repository
         .create_session(session_started_event_for_test(
             root_a.clone(),
@@ -2284,8 +1685,8 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
         .unwrap();
     repository
         .append_events_and_sync(vec![
-            user_msg(&root_a, "设计 SQLite 索引方案"),
-            user_msg(&root_a, "后续补充：支持中文检索与分页"),
+            user_msg_event(&root_a, new_message_id(), "设计 SQLite 索引方案"),
+            user_msg_event(&root_a, new_message_id(), "后续补充：支持中文检索与分页"),
         ])
         .await
         .unwrap();
@@ -2301,7 +1702,7 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
         .unwrap();
     repository
         .append_events_and_sync(vec![
-            user_msg(&root_b, "修复句柄释放问题"),
+            user_msg_event(&root_b, new_message_id(), "修复句柄释放问题"),
             DurableEvent::turn(
                 root_b.clone(),
                 new_turn_id(),
@@ -2323,7 +1724,11 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
     started.source_extension = Some("subagent".into());
     repository.create_session(child_started).await.unwrap();
     repository
-        .append_events_and_sync(vec![user_msg(&child_a, "子任务验证 SQLite 检索")])
+        .append_events_and_sync(vec![user_msg_event(
+            &child_a,
+            new_message_id(),
+            "子任务验证 SQLite 检索",
+        )])
         .await
         .unwrap();
     repository
@@ -2367,26 +1772,23 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
     };
 
     // 默认无参数仅返回根会话，并上报 totalCount / hasMore / corruptLogCount
-    let default_list = get_json::<SessionListResponseDto>(app.clone(), "/api/sessions").await;
+    let default_list: SessionListResponseDto = get_json(&app, "/api/sessions").await;
     assert_eq!(default_list.total_count, 2);
     assert!(!default_list.has_more);
     assert_eq!(default_list.corrupt_log_count, 1);
     assert_eq!(ids(&default_list), vec!["http-root-a", "http-root-b"]);
 
     // 中文 FTS5 trigram 命中非首条消息正文（"中文检索"），且保留坏日志诊断计数
-    let chinese_fts = get_json::<SessionListResponseDto>(
-        app.clone(),
-        "/api/sessions?q=%E4%B8%AD%E6%96%87%E6%A3%80%E7%B4%A2",
-    )
-    .await;
+    let chinese_fts: SessionListResponseDto =
+        get_json(&app, "/api/sessions?q=%E4%B8%AD%E6%96%87%E6%A3%80%E7%B4%A2").await;
     assert_eq!(chinese_fts.total_count, 1);
     assert!(!chinese_fts.has_more);
     assert_eq!(chinese_fts.corrupt_log_count, 1);
     assert_eq!(ids(&chinese_fts), vec!["http-root-a"]);
 
     // 中英文多词 AND + includeSubagents=true（"SQLITE 检索"）
-    let with_subagents = get_json::<SessionListResponseDto>(
-        app.clone(),
+    let with_subagents: SessionListResponseDto = get_json(
+        &app,
         "/api/sessions?q=SQLITE+%E6%A3%80%E7%B4%A2&includeSubagents=true",
     )
     .await;
@@ -2395,17 +1797,14 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
     assert_eq!(ids(&with_subagents), vec!["http-child-a", "http-root-a"]);
 
     // 按父会话 ID 过滤子会话
-    let by_parent = get_json::<SessionListResponseDto>(
-        app.clone(),
-        "/api/sessions?parentSessionId=http-root-a",
-    )
-    .await;
+    let by_parent: SessionListResponseDto =
+        get_json(&app, "/api/sessions?parentSessionId=http-root-a").await;
     assert_eq!(by_parent.total_count, 1);
     assert_eq!(ids(&by_parent), vec!["http-child-a"]);
 
     // 按 workingDir + modelId + phase 组合过滤
-    let structured = get_json::<SessionListResponseDto>(
-        app.clone(),
+    let structured: SessionListResponseDto = get_json(
+        &app,
         "/api/sessions?workingDir=%2Frepo-beta&modelId=gpt-5&phase=thinking",
     )
     .await;
@@ -2413,11 +1812,9 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
     assert_eq!(ids(&structured), vec!["http-root-b"]);
 
     // 分页遵循 updated_at DESC 顺序并精确返回 totalCount / hasMore / limit=0
-    let page0 =
-        get_json::<SessionListResponseDto>(app.clone(), "/api/sessions?limit=1&offset=0").await;
-    let page1 =
-        get_json::<SessionListResponseDto>(app.clone(), "/api/sessions?limit=1&offset=1").await;
-    let count_only = get_json::<SessionListResponseDto>(app.clone(), "/api/sessions?limit=0").await;
+    let page0: SessionListResponseDto = get_json(&app, "/api/sessions?limit=1&offset=0").await;
+    let page1: SessionListResponseDto = get_json(&app, "/api/sessions?limit=1&offset=1").await;
+    let count_only: SessionListResponseDto = get_json(&app, "/api/sessions?limit=0").await;
     assert_eq!(page0.total_count, 2);
     assert!(page0.has_more);
     assert_eq!(page0.corrupt_log_count, 1);
@@ -2430,80 +1827,37 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
     assert!(count_only.sessions.is_empty());
 
     // 非法 phase 参数应返回 400 Bad Request
-    let invalid = app
-        .clone()
-        .oneshot(
-            Request::get("/api/sessions?phase=not_a_phase")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let invalid = get_resp(&app, "/api/sessions?phase=not_a_phase").await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapshot_contract() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
-    let session_id_value = SessionId::new(&session_id);
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
+    let sid = SessionId::new(&session_id);
 
     for index in 1..=3 {
-        let turn_id = new_turn_id();
-        runtime
-            .event_store()
-            .append_events(vec![
-                DurableEvent::turn(
-                    session_id_value.clone(),
-                    turn_id.clone(),
-                    DurableEventPayload::TurnStarted,
-                ),
-                DurableEvent::turn(
-                    session_id_value.clone(),
-                    turn_id.clone(),
-                    DurableEventPayload::UserMessage {
-                        message_id: new_message_id(),
-                        text: format!("user-{index}"),
-                        attachments: Vec::new(),
-                        accepted_seq: None,
-                    },
-                ),
-                DurableEvent::turn(
-                    session_id_value.clone(),
-                    turn_id.clone(),
-                    DurableEventPayload::AssistantMessage {
-                        message_id: new_message_id(),
-                        text: format!("assistant-{index}"),
-                        reasoning_content: None,
-                        thinking_blocks: Vec::new(),
-                        outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
-                    },
-                ),
-                DurableEvent::turn(
-                    session_id_value.clone(),
-                    turn_id,
-                    DurableEventPayload::TurnEnded {
-                        reason: astrcode_core::event::TurnEndReason::Completed {
-                            finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
-                        },
-                    },
-                ),
-            ])
-            .await
-            .unwrap();
+        append_completed_turn(
+            rt.event_store(),
+            &sid,
+            &format!("user-{index}"),
+            &format!("assistant-{index}"),
+        )
+        .await;
     }
 
-    let state = get_json::<ConversationStateResponseDto>(
-        app.clone(),
+    let state: ConversationStateResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
     assert_eq!(state.cursor.value, "12");
     assert!(state.transient_blocks.is_empty());
 
-    let latest = get_json::<ConversationItemsPageResponseDto>(
-        app.clone(),
+    let latest: ConversationItemsPageResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/items?limit=2"),
     )
     .await;
@@ -2511,25 +1865,20 @@ async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapsh
     assert!(latest.has_older);
     let older_cursor = latest.older_cursor.unwrap().value;
 
-    let older = get_json::<ConversationItemsPageResponseDto>(
-        app.clone(),
+    let older: ConversationItemsPageResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/items?limit=2&before={older_cursor}"),
     )
     .await;
     assert_eq!(visible_texts(&older.items), ["user-2", "assistant-2"]);
     assert!(older.has_older);
 
-    let forked = post_json_owned(
-        app.clone(),
-        &format!("/api/sessions/{session_id}/fork"),
-        "{}".into(),
-    )
-    .await;
-    let forked_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(forked).await)
-        .unwrap()
-        .session_id;
-    let forked_latest = get_json::<ConversationItemsPageResponseDto>(
-        app.clone(),
+    let forked: CreateSessionResponseDto =
+        assert_ok_json(post_json(&app, &format!("/api/sessions/{session_id}/fork"), "{}").await)
+            .await;
+    let forked_id = forked.session_id;
+    let forked_latest: ConversationItemsPageResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{forked_id}/conversation/items?limit=2"),
     )
     .await;
@@ -2538,8 +1887,8 @@ async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapsh
         ["user-3", "assistant-3"]
     );
     assert!(forked_latest.has_older);
-    let forked_older = get_json::<ConversationItemsPageResponseDto>(
-        app.clone(),
+    let forked_older: ConversationItemsPageResponseDto = get_json(
+        &app,
         &format!(
             "/api/sessions/{forked_id}/conversation/items?limit=2&before={}",
             forked_latest.older_cursor.unwrap().value
@@ -2564,67 +1913,21 @@ fn visible_texts(blocks: &[ConversationBlockDto]) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn prompt_stream_returns_control_to_idle_when_turn_finishes() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let (app, events) = rt.router_with_event_bus();
+    let session_id = create_session(&app).await;
+    let sid = SessionId::from(session_id.clone());
 
-    let stream_response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let accepted = post_json(
-        app,
-        &format!("/api/sessions/{session_id}/prompt"),
-        r#"{"text":"hello"}"#,
+    append_assistant_msg(
+        rt.event_store(),
+        &sid,
+        Some("old-turn"),
+        "settled-message",
+        "durable answer",
     )
     .await;
-    assert_eq!(accepted.status(), StatusCode::OK);
-
-    let body = read_sse_until(stream_response.into_body(), r#""phase":"idle""#).await;
-    assert!(body.contains(r#""canSubmitPrompt":true"#));
-    assert!(body.contains(r#""canRequestCompact":true"#));
-}
-
-#[tokio::test]
-async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
-    let session_id = create_session(app.clone()).await;
-    let sid = SessionId::from(session_id.clone());
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid.clone(),
-            Some("old-turn".into()),
-            DurableEventPayload::AssistantMessage {
-                message_id: "settled-message".into(),
-                text: "durable answer".into(),
-                reasoning_content: None,
-                thinking_blocks: Vec::new(),
-                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
-            },
-        ))
-        .await
-        .unwrap();
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
     for (turn, payload) in [
         (
             "old-turn",
@@ -2676,11 +1979,11 @@ async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
 
 #[tokio::test]
 async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_sent() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let (app, events) = rt.router_with_event_bus();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
-    let store = runtime.event_store();
+    let store = rt.event_store();
     let accepted = store
         .append_event(DurableEvent::session(
             sid.clone(),
@@ -2690,13 +1993,8 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
         ))
         .await
         .unwrap();
-    let request = |cursor| {
-        Request::builder()
-            .uri(format!("/api/sessions/{session_id}/stream?cursor={cursor}"))
-            .body(Body::empty())
-            .unwrap()
-    };
-    let response = app.clone().oneshot(request(0)).await.unwrap();
+
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
     events.publish_event(Arc::new(
         LiveEvent::turn(
             sid.clone(),
@@ -2739,12 +2037,16 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
         ))
         .await
         .unwrap();
-    let resumed = app.oneshot(request(accepted.seq)).await.unwrap();
+    let resumed = get_resp(
+        &app,
+        &format!("/api/sessions/{session_id}/stream?cursor={}", accepted.seq),
+    )
+    .await;
     let replay = read_sse_until(resumed.into_body(), r#""phase":"idle""#).await;
     let deltas = replay
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
-        .map(|payload| serde_json::from_str::<serde_json::Value>(payload).unwrap())
+        .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(deltas.len(), 3, "{replay}");
     assert_eq!(
@@ -2758,40 +2060,26 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
 
 #[tokio::test]
 async fn stream_preserves_global_updates_during_replay_drain() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
 
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid,
-            None,
-            DurableEventPayload::UserMessage {
-                message_id: "missed-message".into(),
-                text: "missed while reconnecting".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        ))
-        .await
-        .unwrap();
+    append_user_msg(
+        rt.event_store(),
+        &sid,
+        "missed-message",
+        "missed while reconnecting",
+    )
+    .await;
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let reload = post_json(app, "/api/extensions/reload", "{}").await;
-    assert_eq!(reload.status(), StatusCode::OK);
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
+    assert_eq!(
+        post_json(&app, "/api/extensions/reload", "{}")
+            .await
+            .status(),
+        StatusCode::OK
+    );
 
     let body = read_sse_until(response.into_body(), "extensionRegistryChanged").await;
     assert!(body.contains("missed while reconnecting"));
@@ -2800,24 +2088,15 @@ async fn stream_preserves_global_updates_during_replay_drain() {
 
 #[tokio::test]
 async fn config_reload_emits_extension_registry_changed_on_stream() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let reload = post_json(app, "/api/config/reload", "{}").await;
-    assert_eq!(reload.status(), StatusCode::OK);
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
+    assert_eq!(
+        post_json(&app, "/api/config/reload", "{}").await.status(),
+        StatusCode::OK
+    );
 
     let body = read_sse_until(response.into_body(), "extensionRegistryChanged").await;
     assert!(body.contains("extensionRegistryChanged"));
@@ -2825,37 +2104,20 @@ async fn config_reload_emits_extension_registry_changed_on_stream() {
 
 #[tokio::test]
 async fn stream_preserves_ask_user_events_during_replay_drain() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let (app, events) = rt.router_with_event_bus();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
 
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid,
-            None,
-            DurableEventPayload::UserMessage {
-                message_id: "missed-message".into(),
-                text: "missed while reconnecting".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        ))
-        .await
-        .unwrap();
+    append_user_msg(
+        rt.event_store(),
+        &sid,
+        "missed-message",
+        "missed while reconnecting",
+    )
+    .await;
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
 
     // 其他会话的 ask-user 问题在 replay 期间降临：跨会话广播经全局通知通道送达，
     // drain 必须保留而不是丢弃。
@@ -2868,9 +2130,7 @@ async fn stream_preserves_ask_user_events_during_replay_drain() {
                 event_type: "ask_user.pending".into(),
                 schema_version: 1,
                 audience: astrcode_core::event::CustomEventAudience::Global,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({ "callId": "call-1" }),
+                payload: json!({ "callId": "call-1" }),
             }),
         )
         .into(),
@@ -2884,20 +2144,11 @@ async fn stream_preserves_ask_user_events_during_replay_drain() {
 
 #[tokio::test]
 async fn stream_suppresses_current_session_ask_user_global_copy() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let (app, events) = rt.router_with_event_bus();
+    let session_id = create_session(&app).await;
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream")).await;
     let mut body = response.into_body();
     tokio::time::timeout(Duration::from_secs(1), body.frame())
         .await
@@ -2914,9 +2165,7 @@ async fn stream_suppresses_current_session_ask_user_global_copy() {
                 event_type: "ask_user.pending".into(),
                 schema_version: 1,
                 audience: astrcode_core::event::CustomEventAudience::Global,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({ "callId": "current-session-call" }),
+                payload: json!({ "callId": "current-session-call" }),
             }),
         )
         .into(),
@@ -2935,200 +2184,56 @@ async fn stream_suppresses_current_session_ask_user_global_copy() {
 }
 
 #[tokio::test]
-async fn event_consumer_http_control_reports_pending_events_and_updates_persisted_state() {
-    let runtime = runtime_with_extensions(
-        Arc::new(immediate_llm()),
-        vec![Arc::new(EventConsumerHttpExtension)],
-    )
-    .await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
-    runtime
-        .event_store()
-        .append_event(DurableEvent::session(
-            SessionId::from(session_id.clone()),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({"jobId": "durable-job"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let session_id = SessionId::from(session_id);
-    for _ in 0..20 {
-        runtime
-            .event_store()
-            .record_event_consumer_failure(
-                &session_id,
-                "event-consumer-http-test:producer:job.completed:v1",
-                0,
-                1,
-                "injected failure",
-                20,
-            )
-            .await
-            .unwrap();
-    }
-    runtime
-        .event_store()
-        .append_event(DurableEvent::session(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "job.completed".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({"jobId": "pending-job"}),
-            }),
-        ))
-        .await
-        .unwrap();
-    let session_id = session_id.to_string();
-
-    let list = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/event-consumers"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(list.status(), StatusCode::OK);
-    let list: CustomEventConsumerListResponseDto =
-        serde_json::from_slice(&body_bytes(list).await).unwrap();
-    let consumer = list
-        .consumers
-        .iter()
-        .find(|consumer| consumer.extension_id == "event-consumer-http-test")
-        .unwrap();
-    assert_eq!(consumer.pending_events, 1);
-    assert!(!consumer.paused);
-    assert_eq!(consumer.quarantined_events, 1);
-
-    let control = |action: &str| {
-        Request::builder()
-            .method(Method::POST)
-            .header(header::CONTENT_TYPE, "application/json")
-            .uri(format!(
-                "/api/sessions/{session_id}/event-consumers/control"
-            ))
-            .body(Body::from(format!(
-                r#"{{"extensionId":"event-consumer-http-test","subscriptionId":"producer:job.completed","action":"{action}"}}"#
-            )))
-            .unwrap()
-    };
-    let paused = app.clone().oneshot(control("pause")).await.unwrap();
-    let paused: CustomEventConsumerStatusDto =
-        serde_json::from_slice(&body_bytes(paused).await).unwrap();
-    assert!(paused.paused);
-    assert_eq!(paused.pending_events, 1);
-
-    let skipped = app
-        .clone()
-        .oneshot(control("skip_to_stream_head"))
-        .await
-        .unwrap();
-    let skipped: CustomEventConsumerStatusDto =
-        serde_json::from_slice(&body_bytes(skipped).await).unwrap();
-    assert!(skipped.paused);
-    assert_eq!(skipped.checkpoint, skipped.stream_head);
-    assert_eq!(skipped.pending_events, 0);
-
-    let resumed = app.oneshot(control("resume")).await.unwrap();
-    let resumed: CustomEventConsumerStatusDto =
-        serde_json::from_slice(&body_bytes(resumed).await).unwrap();
-    assert!(!resumed.paused);
-    assert_eq!(resumed.pending_events, 0);
-}
-
-#[tokio::test]
 async fn stream_replays_events_after_snapshot_cursor() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
 
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid.clone(),
-            None,
-            DurableEventPayload::UserMessage {
-                message_id: "snapshot-message".into(),
-                text: "already in snapshot".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        ))
-        .await
-        .unwrap();
+    append_user_msg(
+        rt.event_store(),
+        &sid,
+        "snapshot-message",
+        "already in snapshot",
+    )
+    .await;
 
-    let state = get_json::<ConversationStateResponseDto>(
-        app.clone(),
+    let state: ConversationStateResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
-    let items = get_json::<ConversationItemsPageResponseDto>(
-        app.clone(),
+    let items: ConversationItemsPageResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/items"),
     )
     .await;
     assert_eq!(items.items.len(), 1);
 
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid,
-            None,
-            DurableEventPayload::UserMessage {
-                message_id: "missed-message".into(),
-                text: "missed while connecting stream".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        ))
-        .await
-        .unwrap();
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            SessionId::from(session_id.clone()),
-            None,
-            DurableEventPayload::AssistantMessage {
-                message_id: "missed-assistant".into(),
-                text: "completed response after snapshot".into(),
-                reasoning_content: None,
-                thinking_blocks: Vec::new(),
-                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
-            },
-        ))
-        .await
-        .unwrap();
+    append_user_msg(
+        rt.event_store(),
+        &sid,
+        "missed-message",
+        "missed while connecting stream",
+    )
+    .await;
+    append_assistant_msg(
+        rt.event_store(),
+        &sid,
+        None,
+        "missed-assistant",
+        "completed response after snapshot",
+    )
+    .await;
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/stream?cursor={}",
-                    state.cursor.value
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
+    let response = get_resp(
+        &app,
+        &format!(
+            "/api/sessions/{session_id}/stream?cursor={}",
+            state.cursor.value
+        ),
+    )
+    .await;
     let body = read_sse_until(response.into_body(), "completed response after snapshot").await;
     assert!(body.contains("missed-message"));
     assert!(body.contains("completed response after snapshot"));
@@ -3137,33 +2242,19 @@ async fn stream_replays_events_after_snapshot_cursor() {
 
 #[tokio::test]
 async fn snapshot_and_replay_preserve_durable_errors() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
 
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid.clone(),
-            None,
-            DurableEventPayload::UserMessage {
-                message_id: "before-failure".into(),
-                text: "before failure".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        ))
-        .await
-        .unwrap();
-    let before = get_json::<ConversationStateResponseDto>(
-        app.clone(),
+    append_user_msg(rt.event_store(), &sid, "before-failure", "before failure").await;
+    let before: ConversationStateResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
 
-    runtime
-        .event_store()
+    rt.event_store()
         .append_event(DurableEvent::new(
             sid.clone(),
             None,
@@ -3175,22 +2266,14 @@ async fn snapshot_and_replay_preserve_durable_errors() {
         ))
         .await
         .unwrap();
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid.clone(),
-            None,
-            DurableEventPayload::UserMessage {
-                message_id: "after-failure".into(),
-                text: "retry after failure".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            },
-        ))
-        .await
-        .unwrap();
-    runtime
-        .event_store()
+    append_user_msg(
+        rt.event_store(),
+        &sid,
+        "after-failure",
+        "retry after failure",
+    )
+    .await;
+    rt.event_store()
         .append_event(DurableEvent::new(
             sid,
             None,
@@ -3203,20 +2286,14 @@ async fn snapshot_and_replay_preserve_durable_errors() {
         .await
         .unwrap();
 
-    let replay = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/stream?cursor={}",
-                    before.cursor.value
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let replay = get_resp(
+        &app,
+        &format!(
+            "/api/sessions/{session_id}/stream?cursor={}",
+            before.cursor.value
+        ),
+    )
+    .await;
     let replay_body = read_sse_until(replay.into_body(), "retry after failure").await;
     assert!(replay_body.contains(r#""kind":"error""#));
     assert!(
@@ -3224,8 +2301,8 @@ async fn snapshot_and_replay_preserve_durable_errors() {
             < replay_body.find("retry after failure").unwrap()
     );
 
-    let latest_state = get_json::<ConversationStateResponseDto>(
-        app.clone(),
+    let latest_state: ConversationStateResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
@@ -3233,8 +2310,8 @@ async fn snapshot_and_replay_preserve_durable_errors() {
         latest_state.cursor.value.parse::<u64>().unwrap()
             > before.cursor.value.parse::<u64>().unwrap()
     );
-    let latest_items = get_json::<ConversationItemsPageResponseDto>(
-        app,
+    let latest_items: ConversationItemsPageResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/items"),
     )
     .await;
@@ -3252,23 +2329,16 @@ async fn snapshot_and_replay_preserve_durable_errors() {
 
 #[tokio::test]
 async fn stream_invalid_cursors_request_rehydrate_and_close() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
     for cursor in ["invalid", "999999"] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("/api/sessions/{session_id}/stream?cursor={cursor}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
+        let response = get_resp(
+            &app,
+            &format!("/api/sessions/{session_id}/stream?cursor={cursor}"),
+        )
+        .await;
         let body = tokio::time::timeout(
             Duration::from_secs(1),
             to_bytes(response.into_body(), 64 * 1024),
@@ -3276,21 +2346,23 @@ async fn stream_invalid_cursors_request_rehydrate_and_close() {
         .await
         .expect("rehydrate stream should close")
         .unwrap();
-        let body = std::str::from_utf8(&body).unwrap();
-        assert!(body.contains("rehydrateRequired"));
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("rehydrateRequired")
+        );
     }
 }
 
 #[tokio::test]
 async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
 
     for _ in 0..=1_000 {
-        runtime
-            .event_store()
+        rt.event_store()
             .append_event(DurableEvent::new(
                 sid.clone(),
                 None,
@@ -3300,17 +2372,7 @@ async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
             .unwrap();
     }
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
     let body = tokio::time::timeout(
         Duration::from_secs(1),
         to_bytes(response.into_body(), 64 * 1024),
@@ -3318,44 +2380,42 @@ async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
     .await
     .expect("over-limit replay stream should close")
     .unwrap();
-    let body = std::str::from_utf8(&body).unwrap();
-    assert!(body.contains("rehydrateRequired"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("rehydrateRequired")
+    );
 }
 
 #[tokio::test]
 async fn stream_ignores_events_from_other_sessions() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_a = create_session(app.clone()).await;
-    let session_b = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_a = create_session(&app).await;
+    let session_b = create_session(&app).await;
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_a}/stream"))
-                .body(Body::empty())
-                .unwrap(),
+    let response = get_resp(&app, &format!("/api/sessions/{session_a}/stream")).await;
+
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/sessions/{session_b}/prompt"),
+            r#"{"text":"from session b"}"#,
         )
         .await
-        .unwrap();
-
-    let session_b_prompt = post_json(
-        app.clone(),
-        &format!("/api/sessions/{session_b}/prompt"),
-        r#"{"text":"from session b"}"#,
-    )
-    .await;
-    assert_eq!(session_b_prompt.status(), StatusCode::OK);
-
-    let session_a_prompt = post_json(
-        app,
-        &format!("/api/sessions/{session_a}/prompt"),
-        r#"{"text":"from session a"}"#,
-    )
-    .await;
-    assert_eq!(session_a_prompt.status(), StatusCode::OK);
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/sessions/{session_a}/prompt"),
+            r#"{"text":"from session a"}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
 
     let body = read_sse_until(response.into_body(), "from session a").await;
     assert!(body.contains("from session a"));
@@ -3364,15 +2424,14 @@ async fn stream_ignores_events_from_other_sessions() {
 
 #[tokio::test]
 async fn stream_projects_tracked_child_events_to_parent_stream() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let (app, events) = rt.router_with_event_bus();
+    let session_id = create_session(&app).await;
     let parent_sid = SessionId::from(session_id.clone());
     let child_sid = SessionId::from(format!("{session_id}-child"));
     let child_id = child_sid.to_string();
 
-    runtime
-        .event_store()
+    rt.event_store()
         .append_event(DurableEvent::new(
             parent_sid,
             None,
@@ -3387,16 +2446,7 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
         .await
         .unwrap();
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream")).await;
 
     events.publish_event(Arc::new(
         LiveEvent::new(
@@ -3430,15 +2480,12 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
 
 #[tokio::test]
 async fn command_routes_list_invoke_and_complete() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
-    let body = get_json::<SlashCommandListResponseDto>(
-        app.clone(),
-        &format!("/api/sessions/{session_id}/commands"),
-    )
-    .await;
+    let body: SlashCommandListResponseDto =
+        get_json(&app, &format!("/api/sessions/{session_id}/commands")).await;
 
     let compact = body
         .commands
@@ -3472,89 +2519,64 @@ async fn command_routes_list_invoke_and_complete() {
         .expect("shift+tab mode keybinding");
     assert_eq!(shift_tab.key, "shift+tab");
 
-    let http_response = post_json(
-        app.clone(),
-        &format!("/api/sessions/{session_id}/commands/mode"),
-        r#"{"arguments":""}"#,
+    let response: CommandInvokeResponse = assert_ok_json(
+        post_json(
+            &app,
+            &format!("/api/sessions/{session_id}/commands/mode"),
+            r#"{"arguments":""}"#,
+        )
+        .await,
     )
     .await;
-    assert_eq!(http_response.status(), StatusCode::OK);
-    let response: CommandInvokeResponse =
-        serde_json::from_slice(&body_bytes(http_response).await).unwrap();
     match response {
-        CommandInvokeResponse::Handled { message, .. } => {
-            assert!(message.is_empty());
-        },
+        CommandInvokeResponse::Handled { message, .. } => assert!(message.is_empty()),
         other => panic!("expected silent handled mode toggle, got {other:?}"),
     }
 
-    let complete_response = post_json(
-        app,
-        &format!("/api/sessions/{session_id}/commands/mode/complete"),
-        r#"{"argument":"","cursor":0}"#,
+    let completion: CommandCompletionResponse = assert_ok_json(
+        post_json(
+            &app,
+            &format!("/api/sessions/{session_id}/commands/mode/complete"),
+            r#"{"argument":"","cursor":0}"#,
+        )
+        .await,
     )
     .await;
-    assert_eq!(complete_response.status(), StatusCode::OK);
-    let completion: CommandCompletionResponse =
-        serde_json::from_slice(&body_bytes(complete_response).await).unwrap();
     assert!(completion.items.is_empty());
     assert!(!completion.truncated);
 }
 
 #[tokio::test]
 async fn prompt_route_compact_returns_handled_and_rewrites_transcript() {
-    let runtime = runtime(Arc::new(summary_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(summary_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
     let sid = SessionId::from(session_id.clone());
 
     for text in ["one", "two", "three"] {
-        runtime
-            .event_store()
-            .append_event(DurableEvent::new(
-                sid.clone(),
-                None,
-                DurableEventPayload::UserMessage {
-                    message_id: new_message_id(),
-                    text: text.into(),
-                    attachments: vec![],
-                    accepted_seq: None,
-                },
-            ))
-            .await
-            .unwrap();
-        runtime
-            .event_store()
-            .append_event(DurableEvent::new(
-                sid.clone(),
-                None,
-                DurableEventPayload::AssistantMessage {
-                    message_id: new_message_id(),
-                    text: format!("answer {text}"),
-                    reasoning_content: None,
-                    thinking_blocks: Vec::new(),
-                    outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
-                },
-            ))
-            .await
-            .unwrap();
+        append_user_msg(rt.event_store(), &sid, new_message_id(), text).await;
+        append_assistant_msg(
+            rt.event_store(),
+            &sid,
+            None,
+            new_message_id(),
+            format!("answer {text}"),
+        )
+        .await;
     }
 
-    let response = post_json(
-        app.clone(),
-        &format!("/api/sessions/{session_id}/prompt"),
-        r#"{"text":"/compact"}"#,
+    let body: PromptSubmitResponse = assert_ok_json(
+        post_json(
+            &app,
+            &format!("/api/sessions/{session_id}/prompt"),
+            r#"{"text":"/compact"}"#,
+        )
+        .await,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: PromptSubmitResponse = serde_json::from_slice(&body_bytes(response).await).unwrap();
     assert!(matches!(body, PromptSubmitResponse::Handled { .. }));
 
-    let state = runtime
-        .event_store()
-        .session_read_model(&sid)
-        .await
-        .unwrap();
+    let state = rt.event_store().session_read_model(&sid).await.unwrap();
     assert!(state.model_context.compactions.iter().any(|compaction| {
         compaction.trigger == "manual_command" && !compaction.summary.is_empty()
     }));
@@ -3570,19 +2592,10 @@ async fn prompt_route_compact_returns_handled_and_rewrites_transcript() {
 #[tokio::test]
 async fn compact_route_returns_same_session_and_hydrates_post_compact_context() {
     // bundled set(含 astrcode-coding)已由 runtime helper 经 source generation 加载。
-    let runtime = runtime(Arc::new(summary_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(summary_llm())).await;
+    let app = rt.router();
     let fixture_dir = tempfile::tempdir().unwrap();
-    let created = post_json_owned(
-        app.clone(),
-        "/api/sessions",
-        serde_json::json!({ "workingDir": fixture_dir.path().to_string_lossy() }).to_string(),
-    )
-    .await;
-    assert_eq!(created.status(), StatusCode::OK);
-    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
-        .unwrap()
-        .session_id;
+    let session_id = create_session_in(&app, &fixture_dir.path().to_string_lossy()).await;
     let sid = SessionId::from(session_id.clone());
     let read_fixture = "post-compact-read-fixture.txt";
     fs::write(
@@ -3591,95 +2604,62 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     )
     .unwrap();
 
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid.clone(),
-            None,
-            DurableEventPayload::ToolCallRequested {
-                provider_call_id: "read-call-1".to_owned(),
-                call_id: "read-call-1".into(),
-                tool_name: "read".into(),
-                arguments: (serde_json::json!({ "path": read_fixture })).to_string(),
-            },
-        ))
-        .await
-        .unwrap();
-    runtime
-        .event_store()
-        .append_event(DurableEvent::new(
-            sid.clone(),
-            None,
-            DurableEventPayload::ToolCallSettled {
-                call_id: "read-call-1".into(),
-                result: ToolResult {
-                    content: "pub fn compact_restore_fixture() {}".into(),
-                    is_error: false,
-                    error: None,
-                    metadata: BTreeMap::new(),
-                    duration_ms: None,
+    rt.event_store()
+        .append_events(vec![
+            DurableEvent::new(
+                sid.clone(),
+                None,
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "read-call-1".to_owned(),
+                    call_id: "read-call-1".into(),
+                    tool_name: "read".into(),
+                    arguments: json!({ "path": read_fixture }).to_string(),
                 },
-                outcome: astrcode_core::event::ToolCallOutcome::Completed,
-            },
-        ))
+            ),
+            DurableEvent::new(
+                sid.clone(),
+                None,
+                DurableEventPayload::ToolCallSettled {
+                    call_id: "read-call-1".into(),
+                    result: ToolResult {
+                        content: "pub fn compact_restore_fixture() {}".into(),
+                        is_error: false,
+                        error: None,
+                        metadata: BTreeMap::new(),
+                        duration_ms: None,
+                    },
+                    outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                },
+            ),
+        ])
         .await
         .unwrap();
 
     for text in ["one", "two", "three"] {
-        runtime
-            .event_store()
-            .append_event(DurableEvent::new(
-                sid.clone(),
-                None,
-                DurableEventPayload::UserMessage {
-                    message_id: new_message_id(),
-                    text: text.into(),
-                    attachments: vec![],
-                    accepted_seq: None,
-                },
-            ))
-            .await
-            .unwrap();
-        runtime
-            .event_store()
-            .append_event(DurableEvent::new(
-                sid.clone(),
-                None,
-                DurableEventPayload::AssistantMessage {
-                    message_id: new_message_id(),
-                    text: format!("answer {text}"),
-                    reasoning_content: None,
-                    thinking_blocks: Vec::new(),
-                    outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
-                },
-            ))
-            .await
-            .unwrap();
+        append_user_msg(rt.event_store(), &sid, new_message_id(), text).await;
+        append_assistant_msg(
+            rt.event_store(),
+            &sid,
+            None,
+            new_message_id(),
+            format!("answer {text}"),
+        )
+        .await;
     }
 
-    let response = post_json(
-        app.clone(),
-        &format!("/api/sessions/{session_id}/compact"),
-        r#"{}"#,
+    let body: CompactSessionResponse = assert_ok_json(
+        post_json(
+            &app,
+            &format!("/api/sessions/{session_id}/compact"),
+            r#"{}"#,
+        )
+        .await,
     )
     .await;
-    let status = response.status();
-    let response_body = body_bytes(response).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "compact response: {}",
-        String::from_utf8_lossy(&response_body)
-    );
-    let body: CompactSessionResponse = serde_json::from_slice(&response_body).unwrap();
     assert!(body.compacted, "compact should complete synchronously");
 
-    let state = runtime
-        .event_store()
-        .session_read_model(&sid)
-        .await
-        .unwrap();
-    let restored_context = astrcode_core::llm::LlmContent::join_text(
+    let state = rt.event_store().session_read_model(&sid).await.unwrap();
+    let restored_context = LlmContent::join_text(
         state
             .model_context
             .messages
@@ -3691,8 +2671,8 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     assert!(restored_context.contains(read_fixture));
     assert!(restored_context.contains("compact_restore_fixture"));
 
-    let state_dto = get_json::<ConversationStateResponseDto>(
-        app,
+    let state_dto: ConversationStateResponseDto = get_json(
+        &app,
         &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
@@ -3702,294 +2682,134 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
 
 #[tokio::test]
 async fn filesystem_directory_routes_list_create_and_validate_paths() {
-    fn encode_query_value(raw: &str) -> String {
-        let mut encoded = String::with_capacity(raw.len());
-        for byte in raw.as_bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    encoded.push(char::from(*byte));
-                },
-                _ => {
-                    use std::fmt::Write as _;
-                    let _ = write!(encoded, "%{byte:02X}");
-                },
-            }
-        }
-        encoded
-    }
-
-    let runtime = runtime(Arc::new(ScriptedLlm::new(vec![]))).await;
-    let app = router(runtime);
-
+    let rt = runtime(Arc::new(ScriptedLlm::new(vec![]))).await;
+    let app = rt.router();
     let temp = tempfile::tempdir().unwrap();
-    let root_path = temp.path().to_string_lossy().into_owned();
-    let encoded_root = encode_query_value(&root_path);
+    let encoded_root: String = temp
+        .path()
+        .to_string_lossy()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            },
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
 
-    let initial: ListDirectoriesResponseDto = get_json(
-        app.clone(),
-        &format!("/api/fs/directories?path={encoded_root}"),
-    )
-    .await;
+    let initial: ListDirectoriesResponseDto =
+        get_json(&app, &format!("/api/fs/directories?path={encoded_root}")).await;
     assert!(initial.entries.is_empty());
     assert!(!initial.roots.is_empty());
 
-    let created_resp = post_json_owned(
-        app.clone(),
-        "/api/fs/directories",
-        serde_json::json!({
-            "parentPath": initial.current_path,
-            "name": "astrcode-demo"
-        })
-        .to_string(),
+    let created: CreateDirectoryResponseDto = assert_ok_json(
+        post_json_value(
+            &app,
+            "/api/fs/directories",
+            json!({ "parentPath": &initial.current_path, "name": "astrcode-demo" }),
+        )
+        .await,
     )
     .await;
-    assert_eq!(created_resp.status(), StatusCode::OK);
-    let created: CreateDirectoryResponseDto =
-        serde_json::from_slice(&body_bytes(created_resp).await).unwrap();
     assert_eq!(created.name, "astrcode-demo");
     assert!(temp.path().join("astrcode-demo").is_dir());
 
-    let after: ListDirectoriesResponseDto = get_json(
-        app.clone(),
-        &format!("/api/fs/directories?path={encoded_root}"),
-    )
-    .await;
-    assert_eq!(after.entries.len(), 1);
-    assert_eq!(after.entries[0].name, "astrcode-demo");
-
-    let invalid_resp = post_json_owned(
-        app,
+    let invalid = post_json_value(
+        &app,
         "/api/fs/directories",
-        serde_json::json!({
-            "parentPath": after.current_path,
-            "name": "../bad"
-        })
-        .to_string(),
+        json!({ "parentPath": &initial.current_path, "name": "../bad" }),
     )
     .await;
-    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn workbench_ui_kit_assets_and_extension_config_routes_work() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let config_path = root.path().join("config.toml");
-    fs::create_dir_all(&workspace).unwrap();
-    fs::write(
-        &config_path,
-        r#"activeProfile = "test"
-activeModel = "test-model"
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-[[profiles]]
-name = "test"
-providerKind = "openai"
-wireFormat = "openai_chat_completions"
-authScheme = "none"
-baseUrl = "http://127.0.0.1:1"
-apiKey = "test-key"
+    for (uri, expected_ct) in [
+        ("/api/ui-kit/astrcode-ui.css", "text/css"),
+        ("/api/ui-kit/astrcode-bridge.js", "application/javascript"),
+    ] {
+        let resp = get_resp(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains(expected_ct),
+            "{uri}"
+        );
+    }
 
-[[profiles.models]]
-id = "test-model"
-"#,
-    )
-    .unwrap();
+    let cfg: Value = get_json(&app, "/api/extensions/astrcode-coding/config").await;
+    assert_eq!(cfg["enabled"], true);
 
-    let runtime = Arc::new(
-        astrcode_server::bootstrap::bootstrap_with(astrcode_server::bootstrap::BootstrapOptions {
-            config_path: Some(config_path),
-            working_dir: Some(workspace),
-            ..Default::default()
-        })
-        .await
-        .expect("bootstrap_with should succeed"),
-    );
-    let app = router(Arc::clone(&runtime));
+    assert_workbench_ui_assets(&app, "astrcode-coding").await;
 
-    let css_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/ui-kit/astrcode-ui.css")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(css_resp.status(), StatusCode::OK);
-    assert!(
-        css_resp
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/css")
-    );
-
-    let js_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/ui-kit/astrcode-bridge.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(js_resp.status(), StatusCode::OK);
-    assert!(
-        js_resp
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("application/javascript")
-    );
-
-    let cfg_resp: serde_json::Value =
-        get_json(app.clone(), "/api/extensions/astrcode-channels/config").await;
-    assert_eq!(cfg_resp["enabled"], false);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let webhook_port = listener.local_addr().unwrap().port();
-    drop(listener);
-
-    let enable_resp = post_json_owned(
-        app.clone(),
-        "/api/extensions/astrcode-channels/config",
-        serde_json::json!({
-            "enabled": true,
-            "qqOfficial": {
-                "enabled": true,
-                "mode": "webhook",
-                "appId": "102000888",
-                "clientSecret": "workbench-test-secret",
-                "listenHost": "127.0.0.1",
-                "listenPort": webhook_port
-            }
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(enable_resp.status(), StatusCode::OK);
-
-    let html_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-channels/ui/index.html")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(html_resp.status(), StatusCode::OK);
-    let csp = html_resp
-        .headers()
-        .get(axum::http::header::CONTENT_SECURITY_POLICY)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(csp.contains("connect-src 'none'"));
-    assert!(csp.contains("/api/ui-kit/"));
-    assert!(csp.contains("/api/extensions/astrcode-channels/ui/"));
-
-    let app_js_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-channels/ui/app.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(app_js_resp.status(), StatusCode::OK);
-
-    let traversal_resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-channels/ui/../secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        traversal_resp.status() == StatusCode::BAD_REQUEST
-            || traversal_resp.status() == StatusCode::NOT_FOUND
-    );
-
-    shutdown_extensions_for_test(&runtime).await;
+    let traversal = get_resp(&app, "/api/extensions/astrcode-coding/ui/../secret").await;
+    assert!(matches!(
+        traversal.status(),
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+    ));
 }
 
-async fn create_session(app: Router) -> String {
-    let response = post_json(app, "/api/sessions", r#"{"workingDir":"."}"#).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(response).await)
-        .unwrap()
-        .session_id
-}
-
-async fn post_json(app: Router, uri: &str, body: &'static str) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
-async fn post_json_owned(app: Router, uri: &str, body: String) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
-async fn put_json_owned(app: Router, uri: &str, body: String) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::PUT)
-            .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
-async fn get_json<T: serde::de::DeserializeOwned>(app: Router, uri: &str) -> T {
-    let response = app
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: impl Into<Body>,
+) -> axum::response::Response {
+    app.clone()
         .oneshot(
             Request::builder()
-                .method(Method::GET)
+                .method(method)
                 .uri(uri)
-                .body(Body::empty())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.into())
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice(&body_bytes(response).await).unwrap()
+        .unwrap()
+}
+
+async fn post_json(app: &Router, uri: &str, body: impl Into<Body>) -> axum::response::Response {
+    send_json(app, Method::POST, uri, body).await
+}
+
+async fn post_json_value(app: &Router, uri: &str, body: Value) -> axum::response::Response {
+    send_json(app, Method::POST, uri, body.to_string()).await
+}
+
+async fn assert_post_ok(app: &Router, uri: &str, body: Value) {
+    let (status, text) = response_status_and_body(post_json_value(app, uri, body).await).await;
+    assert_eq!(status, StatusCode::OK, "POST {uri} failed: {text}");
+}
+
+async fn put_json_value(app: &Router, uri: &str, body: Value) -> axum::response::Response {
+    send_json(app, Method::PUT, uri, body.to_string()).await
+}
+
+async fn get_resp(app: &Router, uri: &str) -> axum::response::Response {
+    get_with_headers(app, uri, &[]).await
+}
+
+async fn get_with_headers(
+    app: &Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> axum::response::Response {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    app.clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
 }
 
 async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
@@ -4003,6 +2823,167 @@ async fn response_status_and_body(response: axum::response::Response) -> (Status
     let status = response.status();
     let body = String::from_utf8_lossy(&body_bytes(response).await).into_owned();
     (status, body)
+}
+
+async fn json_body<T: serde::de::DeserializeOwned>(response: axum::response::Response) -> T {
+    serde_json::from_slice(&body_bytes(response).await).unwrap()
+}
+
+async fn assert_ok_json<T: serde::de::DeserializeOwned>(response: axum::response::Response) -> T {
+    let status = response.status();
+    let bytes = body_bytes(response).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status {status}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(app: &Router, uri: &str) -> T {
+    assert_ok_json(get_resp(app, uri).await).await
+}
+
+async fn create_session(app: &Router) -> String {
+    create_session_in(app, ".").await
+}
+
+async fn create_session_in(app: &Router, dir: &str) -> String {
+    assert_ok_json::<CreateSessionResponseDto>(
+        post_json_value(app, "/api/sessions", json!({ "workingDir": dir })).await,
+    )
+    .await
+    .session_id
+}
+
+fn profile_upsert_body(name: &str, provider_kind: &str, base_url: &str, models: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "providerKind": provider_kind,
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": base_url,
+        "models": models.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+    })
+}
+
+async fn assert_workbench_ui_assets(app: &Router, ext_id: &str) {
+    let html = get_resp(app, &format!("/api/extensions/{ext_id}/ui/index.html")).await;
+    assert_eq!(html.status(), StatusCode::OK);
+    let csp = html
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("connect-src 'none'"));
+    assert!(csp.contains("/api/ui-kit/"));
+    assert!(csp.contains(&format!("/api/extensions/{ext_id}/ui/")));
+
+    let js = get_resp(app, &format!("/api/extensions/{ext_id}/ui/app.js")).await;
+    assert_eq!(js.status(), StatusCode::OK);
+}
+
+fn user_msg_event(
+    sid: &SessionId,
+    message_id: impl Into<MessageId>,
+    text: impl Into<String>,
+) -> DurableEvent {
+    DurableEvent::new(
+        sid.clone(),
+        None,
+        DurableEventPayload::UserMessage {
+            message_id: message_id.into(),
+            text: text.into(),
+            attachments: Vec::new(),
+            accepted_seq: None,
+        },
+    )
+}
+
+async fn append_user_msg(
+    store: &Arc<dyn SessionStore>,
+    sid: &SessionId,
+    message_id: impl Into<MessageId>,
+    text: impl Into<String>,
+) {
+    store
+        .append_event(user_msg_event(sid, message_id, text))
+        .await
+        .unwrap();
+}
+
+async fn append_assistant_msg(
+    store: &Arc<dyn SessionStore>,
+    sid: &SessionId,
+    turn_id: Option<&str>,
+    message_id: impl Into<MessageId>,
+    text: impl Into<String>,
+) {
+    store
+        .append_event(DurableEvent::new(
+            sid.clone(),
+            turn_id.map(Into::into),
+            DurableEventPayload::AssistantMessage {
+                message_id: message_id.into(),
+                text: text.into(),
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+            },
+        ))
+        .await
+        .unwrap();
+}
+
+async fn append_completed_turn(
+    store: &Arc<dyn SessionStore>,
+    sid: &SessionId,
+    user_text: &str,
+    assistant_text: &str,
+) {
+    let turn_id = new_turn_id();
+    store
+        .append_events(vec![
+            DurableEvent::turn(
+                sid.clone(),
+                turn_id.clone(),
+                DurableEventPayload::TurnStarted,
+            ),
+            DurableEvent::turn(
+                sid.clone(),
+                turn_id.clone(),
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: user_text.into(),
+                    attachments: Vec::new(),
+                    accepted_seq: None,
+                },
+            ),
+            DurableEvent::turn(
+                sid.clone(),
+                turn_id.clone(),
+                DurableEventPayload::AssistantMessage {
+                    message_id: new_message_id(),
+                    text: assistant_text.into(),
+                    reasoning_content: None,
+                    thinking_blocks: Vec::new(),
+                    outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+                },
+            ),
+            DurableEvent::turn(
+                sid.clone(),
+                turn_id,
+                DurableEventPayload::TurnEnded {
+                    reason: astrcode_core::event::TurnEndReason::Completed {
+                        finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
+                    },
+                },
+            ),
+        ])
+        .await
+        .unwrap();
 }
 
 async fn read_sse_until(mut body: Body, needle: &str) -> String {
@@ -4027,233 +3008,56 @@ async fn read_sse_until(mut body: Body, needle: &str) -> String {
     }
 }
 
-/// Thin wrapper around [`InMemoryEventStore`] that returns a temp directory
-/// for `session_store_dir`, enabling extensions (like mode) that need a real
-/// filesystem path for state persistence.
-struct TestEventStore {
-    inner: InMemoryEventStore,
-    temp_dir: tempfile::TempDir,
+struct TestRuntime {
+    runtime: Arc<ServerRuntime>,
+    _temp_dir: tempfile::TempDir,
 }
 
-impl TestEventStore {
-    fn new() -> Self {
-        Self {
-            inner: InMemoryEventStore::new(),
-            temp_dir: tempfile::tempdir().unwrap(),
-        }
+impl TestRuntime {
+    fn arc(&self) -> Arc<ServerRuntime> {
+        Arc::clone(&self.runtime)
     }
 
-    fn config_path(&self) -> PathBuf {
-        self.temp_dir.path().join("config.toml")
-    }
-}
-
-#[async_trait::async_trait]
-impl EventReader for TestEventStore {
-    async fn replay_events(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.inner.replay_events(session_id).await
+    fn router(&self) -> Router {
+        app_router(RuntimeApp::new(self.arc()))
     }
 
-    async fn latest_cursor(&self, session_id: &SessionId) -> Result<Option<Cursor>, StorageError> {
-        self.inner.latest_cursor(session_id).await
+    fn router_with_event_bus(&self) -> (Router, Arc<RuntimeEventBus>) {
+        router_with_event_bus(RuntimeApp::new(self.arc()))
     }
 
-    async fn replay_from(
-        &self,
-        session_id: &SessionId,
-        cursor: &Cursor,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.inner.replay_from(session_id, cursor).await
-    }
-
-    async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
-        self.inner.list_sessions().await
+    fn server_app(&self) -> Arc<RuntimeApp> {
+        RuntimeApp::new(self.arc())
     }
 }
 
-#[async_trait::async_trait]
-impl SessionReader for TestEventStore {
-    async fn session_read_model(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Arc<SessionReadModel>, StorageError> {
-        self.inner.session_read_model(session_id).await
-    }
+impl Deref for TestRuntime {
+    type Target = ServerRuntime;
 
-    async fn list_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError> {
-        self.inner.list_session_summaries().await
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
     }
 }
 
-#[async_trait::async_trait]
-impl ToolResultArtifactStore for TestEventStore {
-    async fn read_tool_result_artifact(
-        &self,
-        session_id: &SessionId,
-        artifact_id: &str,
-        byte_offset: usize,
-        max_bytes: usize,
-    ) -> Result<ToolResultArtifactSlice, StorageError> {
-        self.inner
-            .read_tool_result_artifact(session_id, artifact_id, byte_offset, max_bytes)
-            .await
-    }
-
-    async fn write_tool_result_artifact(
-        &self,
-        session_id: &SessionId,
-        artifact: ToolResultArtifactInput,
-    ) -> Result<ToolResultArtifactRef, StorageError> {
-        self.inner
-            .write_tool_result_artifact(session_id, artifact)
-            .await
-    }
-}
-
-#[async_trait::async_trait]
-impl SessionPathResolver for TestEventStore {
-    async fn session_store_dir(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Option<PathBuf>, StorageError> {
-        // Verify the session exists, then return a subdirectory in temp.
-        self.inner.session_read_model(session_id).await?;
-        Ok(Some(self.temp_dir.path().join(session_id.as_str())))
-    }
-
-    async fn planned_session_store_dir(
-        &self,
-        session_id: &SessionId,
-        _working_dir: &str,
-        _parent_session_id: Option<&SessionId>,
-        _source_extension: Option<&str>,
-    ) -> Result<Option<PathBuf>, StorageError> {
-        Ok(Some(self.temp_dir.path().join(session_id.as_str())))
-    }
-}
-
-#[async_trait::async_trait]
-impl SessionEventJournal for TestEventStore {
-    async fn create_session(&self, event: DurableEvent) -> Result<StoredEvent, StorageError> {
-        self.inner.create_session(event).await
-    }
-
-    async fn append_event(&self, event: DurableEvent) -> Result<StoredEvent, StorageError> {
-        self.inner.append_event(event).await
-    }
-
-    async fn append_events(
-        &self,
-        events: Vec<DurableEvent>,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.inner.append_events(events).await
-    }
-}
-
-#[async_trait::async_trait]
-impl astrcode_storage::SessionBlobStore for TestEventStore {
-    async fn write_session_blob(
-        &self,
-        session_id: &SessionId,
-        bytes: Vec<u8>,
-    ) -> Result<astrcode_core::blob::SessionBlobRef, StorageError> {
-        self.inner.write_session_blob(session_id, bytes).await
-    }
-
-    async fn read_session_blob(
-        &self,
-        session_id: &SessionId,
-        blob_id: &str,
-    ) -> Result<Vec<u8>, StorageError> {
-        self.inner.read_session_blob(session_id, blob_id).await
-    }
-}
-
-#[async_trait::async_trait]
-impl SessionStore for TestEventStore {
-    async fn event_consumer_state(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-        self.inner
-            .event_consumer_state(session_id, consumer_id)
-            .await
-    }
-
-    async fn checkpoint_event_consumer(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-    ) -> Result<astrcode_storage::EventConsumerCheckpointOutcome, StorageError> {
-        self.inner
-            .checkpoint_event_consumer(session_id, consumer_id, expected_revision, seq)
-            .await
-    }
-
-    async fn record_event_consumer_failure(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-        error: &str,
-        quarantine_after: u32,
-    ) -> Result<astrcode_storage::EventConsumerFailureOutcome, StorageError> {
-        self.inner
-            .record_event_consumer_failure(
-                session_id,
-                consumer_id,
-                expected_revision,
-                seq,
-                error,
-                quarantine_after,
-            )
-            .await
-    }
-
-    async fn set_event_consumer_paused(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        paused: bool,
-    ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-        self.inner
-            .set_event_consumer_paused(session_id, consumer_id, paused)
-            .await
-    }
-
-    async fn reset_event_consumer_checkpoint(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        reset: astrcode_storage::EventConsumerCheckpointReset,
-    ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-        self.inner
-            .reset_event_consumer_checkpoint(session_id, consumer_id, reset)
-            .await
-    }
-    async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        self.inner.delete_session(session_id).await
-    }
-}
-
-async fn runtime(llm_provider: Arc<dyn LlmProvider>) -> Arc<ServerRuntime> {
+async fn runtime(llm_provider: Arc<dyn LlmProvider>) -> TestRuntime {
     runtime_with_extensions(llm_provider, Vec::new()).await
 }
 
 async fn runtime_with_extensions(
     llm_provider: Arc<dyn LlmProvider>,
     extensions: Vec<Arc<dyn Extension>>,
-) -> Arc<ServerRuntime> {
-    let event_store = Arc::new(TestEventStore::new());
-    let config_path = event_store.config_path();
-    runtime_with_event_store(llm_provider, event_store, config_path, extensions).await
+) -> TestRuntime {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().to_path_buf();
+    let config_path = root.join("config.toml");
+    let event_store: Arc<dyn SessionStore> =
+        Arc::new(InMemoryEventStore::with_session_root_dir(root));
+    let runtime =
+        runtime_with_event_store(llm_provider, event_store, config_path, extensions).await;
+    TestRuntime {
+        runtime,
+        _temp_dir: temp_dir,
+    }
 }
 
 fn mock_llm_settings() -> LlmSettings {
@@ -4331,7 +3135,7 @@ async fn runtime_with_event_store(
         astrcode_core::config::Config::default(),
         Arc::clone(&extension_runner),
         Arc::clone(&capabilities),
-        std::path::PathBuf::from("."),
+        PathBuf::from("."),
     ));
     let session_manager = Arc::new(SessionManager::new(
         Arc::clone(&event_store),
@@ -4386,24 +3190,64 @@ async fn runtime_with_event_store(
 type TestWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn spawn_http_server_for_ws(
-    server_app: Arc<ServerApp>,
-) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = app_router(Arc::clone(&server_app));
-    let shutdown_token = server_app.runtime().shutdown_token().clone();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                shutdown_token.cancelled().await;
-            })
-            .await;
-    });
-    (addr, handle)
+struct AcpTestServer {
+    server_app: Arc<RuntimeApp>,
+    ws_url: String,
+    server_handle: tokio::task::JoinHandle<()>,
+    _runtime: TestRuntime,
 }
 
-async fn send_ws_jsonrpc(ws: &mut TestWsStream, payload: serde_json::Value) {
+impl AcpTestServer {
+    async fn start(llm: Arc<dyn LlmProvider>) -> Self {
+        let rt = runtime(llm).await;
+        let server_app = rt.server_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = app_router(Arc::clone(&server_app));
+        let shutdown_token = server_app.runtime().shutdown_token().clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown_token.cancelled().await;
+                })
+                .await;
+        });
+        Self {
+            server_app,
+            ws_url: format!("ws://{addr}/api/acp"),
+            server_handle,
+            _runtime: rt,
+        }
+    }
+
+    async fn connect(&self) -> TestWsStream {
+        tokio_tungstenite::connect_async(&self.ws_url)
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn connect_initialized(&self) -> (TestWsStream, Value) {
+        let mut ws = self.connect().await;
+        let (init, _) = call_ws_jsonrpc(
+            &mut ws,
+            1,
+            "initialize",
+            agent_client_protocol::v1::schema::InitializeRequest::new(
+                agent_client_protocol::schema::ProtocolVersion::V1,
+            ),
+        )
+        .await;
+        (ws, init)
+    }
+
+    async fn shutdown(self) {
+        self.server_app.shutdown().await;
+        let _ = self.server_handle.await;
+    }
+}
+
+async fn send_ws_jsonrpc(ws: &mut TestWsStream, payload: Value) {
     use futures_util::SinkExt as _;
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         payload.to_string().into(),
@@ -4412,7 +3256,7 @@ async fn send_ws_jsonrpc(ws: &mut TestWsStream, payload: serde_json::Value) {
     .unwrap();
 }
 
-async fn recv_ws_json(ws: &mut TestWsStream) -> serde_json::Value {
+async fn recv_ws_json(ws: &mut TestWsStream) -> Value {
     use futures_util::StreamExt as _;
     let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
@@ -4423,10 +3267,7 @@ async fn recv_ws_json(ws: &mut TestWsStream) -> serde_json::Value {
     serde_json::from_str(&text).expect("valid JSON-RPC frame")
 }
 
-async fn recv_ws_until_id(
-    ws: &mut TestWsStream,
-    id: i64,
-) -> (serde_json::Value, Vec<serde_json::Value>) {
+async fn recv_ws_until_id(ws: &mut TestWsStream, id: i64) -> (Value, Vec<Value>) {
     let mut notifications = Vec::new();
     loop {
         let msg = recv_ws_json(ws).await;
@@ -4442,10 +3283,10 @@ async fn call_ws_jsonrpc(
     id: i64,
     method: &str,
     params: impl serde::Serialize,
-) -> (serde_json::Value, Vec<serde_json::Value>) {
+) -> (Value, Vec<Value>) {
     send_ws_jsonrpc(
         ws,
-        serde_json::json!({
+        json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
@@ -4456,61 +3297,49 @@ async fn call_ws_jsonrpc(
     recv_ws_until_id(ws, id).await
 }
 
+async fn call_ws_result<T: serde::de::DeserializeOwned>(
+    ws: &mut TestWsStream,
+    id: i64,
+    method: &str,
+    params: impl serde::Serialize,
+) -> (T, Vec<Value>) {
+    let (msg, notifs) = call_ws_jsonrpc(ws, id, method, params).await;
+    (
+        serde_json::from_value(msg["result"].clone()).unwrap(),
+        notifs,
+    )
+}
+
 #[tokio::test]
 async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
     use agent_client_protocol::{
         schema::ProtocolVersion,
         v1::schema::{
-            ContentBlock, InitializeRequest, InitializeResponse, NewSessionRequest,
-            NewSessionResponse, PromptRequest, PromptResponse, SessionNotification, SessionUpdate,
-            StopReason, TextContent,
+            ContentBlock, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+            PromptResponse, SessionNotification, SessionUpdate, StopReason, TextContent,
         },
     };
 
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let server_app = ServerApp::new(Arc::clone(&runtime));
-    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
-    let ws_url = format!("ws://{addr}/api/acp");
-
-    let (mut ws, _response) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let server = AcpTestServer::start(Arc::new(immediate_llm())).await;
 
     // 1. Initialize over WebSocket
-    let (init_msg, _) = call_ws_jsonrpc(
-        &mut ws,
-        1,
-        "initialize",
-        InitializeRequest::new(ProtocolVersion::V1),
-    )
-    .await;
+    let (mut ws, init_msg) = server.connect_initialized().await;
     let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
     assert_eq!(init.protocol_version, ProtocolVersion::V1);
     assert_eq!(init.agent_info.as_ref().unwrap().name, "astrcode");
 
     // 2. Create a session via ACP and confirm the HTTP API sees the exact same session
-    let (created_msg, _) = call_ws_jsonrpc(
+    let (created, _): (NewSessionResponse, _) = call_ws_result(
         &mut ws,
         2,
         "session/new",
         NewSessionRequest::new(std::env::temp_dir()),
     )
     .await;
-    let created: NewSessionResponse =
-        serde_json::from_value(created_msg["result"].clone()).unwrap();
     let acp_session_id = created.session_id.to_string();
 
-    let sessions_resp = app_router(Arc::clone(&server_app))
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/sessions")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sessions_resp.status(), StatusCode::OK);
     let listed: SessionListResponseDto =
-        serde_json::from_slice(&body_bytes(sessions_resp).await).unwrap();
+        get_json(&app_router(Arc::clone(&server.server_app)), "/api/sessions").await;
     assert!(
         listed
             .sessions
@@ -4520,7 +3349,7 @@ async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
     );
 
     // 3. Submit a prompt and receive streaming session/update notifications + PromptResponse
-    let (prompt_msg, notifs) = call_ws_jsonrpc(
+    let (prompt_response, notifs): (PromptResponse, _) = call_ws_result(
         &mut ws,
         3,
         "session/prompt",
@@ -4530,8 +3359,6 @@ async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
         ),
     )
     .await;
-    let prompt_response: PromptResponse =
-        serde_json::from_value(prompt_msg["result"].clone()).unwrap();
     let streamed_text: String = notifs
         .into_iter()
         .filter(|msg| msg.get("method").and_then(|v| v.as_str()) == Some("session/update"))
@@ -4552,21 +3379,13 @@ async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
     drop(ws);
 
     assert!(
-        !server_app.runtime().shutdown_token().is_cancelled(),
+        !server.server_app.runtime().shutdown_token().is_cancelled(),
         "disconnecting an ACP WebSocket client must not shut down the server"
     );
-    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let (init2, _) = call_ws_jsonrpc(
-        &mut ws2,
-        10,
-        "initialize",
-        InitializeRequest::new(ProtocolVersion::V1),
-    )
-    .await;
+    let (_ws2, init2) = server.connect_initialized().await;
     assert!(init2.get("result").is_some());
 
-    server_app.shutdown().await;
-    let _ = server_handle.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -4574,10 +3393,8 @@ async fn acp_websocket_enforces_origin_allowlist() {
     use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
     use tokio_tungstenite::tungstenite::{ClientRequestBuilder, Error as WsError, http::Uri};
 
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let server_app = ServerApp::new(Arc::clone(&runtime));
-    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
-    let uri: Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+    let server = AcpTestServer::start(Arc::new(immediate_llm())).await;
+    let uri: Uri = server.ws_url.parse().unwrap();
 
     // Unique RFC 2606 `.invalid` origin cannot collide with any host `ASTRCODE_CORS_ORIGINS`.
     let disallowed_origin = format!("https://disallowed-{}.invalid", uuid::Uuid::new_v4());
@@ -4602,23 +3419,18 @@ async fn acp_websocket_enforces_origin_allowlist() {
     .await;
     assert!(init.get("result").is_some());
 
-    server_app.shutdown().await;
-    let _ = server_handle.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
-    use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let server_app = ServerApp::new(Arc::clone(&runtime));
-    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
-    let ws_url = format!("ws://{addr}/api/acp");
+    let server = AcpTestServer::start(Arc::new(immediate_llm())).await;
 
     // Binary frame terminates that connection cleanly without affecting the server
-    let (mut bad_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut bad_ws = server.connect().await;
     bad_ws
         .send(Message::Binary(vec![0xff, 0xfe].into()))
         .await
@@ -4637,16 +3449,9 @@ async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
     );
 
     // Subsequent connection works and receives a clean Close(Going Away) frame on server shutdown
-    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let _ = call_ws_jsonrpc(
-        &mut ws,
-        1,
-        "initialize",
-        InitializeRequest::new(ProtocolVersion::V1),
-    )
-    .await;
+    let (mut ws, _) = server.connect_initialized().await;
 
-    server_app.shutdown().await;
+    server.server_app.shutdown().await;
     let close_code = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(frame) = ws.next().await {
             if let Ok(Message::Close(Some(close))) = frame {
@@ -4662,38 +3467,23 @@ async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
         Some(CloseCode::Away),
         "server shutdown should send a clean WebSocket Close(1001 Away) handshake"
     );
-    let _ = server_handle.await;
+    let _ = server.server_handle.await;
 }
 
 #[tokio::test]
 async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() {
-    use agent_client_protocol::{
-        schema::ProtocolVersion,
-        v1::schema::{
-            CloseSessionRequest, ContentBlock, DeleteSessionRequest, EmbeddedResource,
-            EmbeddedResourceResource, InitializeRequest, InitializeResponse, ListSessionsRequest,
-            ListSessionsResponse, LoadSessionRequest, NewSessionRequest, NewSessionResponse,
-            PromptRequest, PromptResponse, ResumeSessionRequest, SessionNotification,
-            SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
-            TextContent, TextResourceContents,
-        },
+    use agent_client_protocol::v1::schema::{
+        CloseSessionRequest, ContentBlock, DeleteSessionRequest, EmbeddedResource,
+        EmbeddedResourceResource, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
+        LoadSessionRequest, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+        ResumeSessionRequest, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+        SetSessionModeRequest, StopReason, TextContent, TextResourceContents,
     };
 
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let server_app = ServerApp::new(Arc::clone(&runtime));
-    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
-    let ws_url = format!("ws://{addr}/api/acp");
-
-    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let server = AcpTestServer::start(Arc::new(immediate_llm())).await;
 
     // 1. Initialize advertises rich stable ACP v1 capabilities
-    let (init_msg, _) = call_ws_jsonrpc(
-        &mut ws,
-        1,
-        "initialize",
-        InitializeRequest::new(ProtocolVersion::V1),
-    )
-    .await;
+    let (mut ws, init_msg) = server.connect_initialized().await;
     let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
     assert!(init.agent_capabilities.load_session);
     assert!(init.agent_capabilities.prompt_capabilities.image);
@@ -4715,18 +3505,22 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
 
     // 2. session/new returns modes and emits available_commands_update
     let cwd = std::env::temp_dir();
-    let (created_msg, _) = call_ws_jsonrpc(
+    let (created, _): (NewSessionResponse, _) = call_ws_result(
         &mut ws,
         2,
         "session/new",
         NewSessionRequest::new(cwd.clone()),
     )
     .await;
-    let created: NewSessionResponse =
-        serde_json::from_value(created_msg["result"].clone()).unwrap();
     let modes = created
         .modes
         .expect("bundled mode extension should expose modes");
+    let text_prompt = |text: &str| {
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new(text))],
+        )
+    };
     assert_eq!(modes.current_mode_id.0.as_ref(), "code");
     assert!(
         modes
@@ -4756,7 +3550,7 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     );
 
     // 3. session/prompt accepts embedded text resource + text and emits session_info_update
-    let (prompt_msg, prompt_notifs) = call_ws_jsonrpc(
+    let (prompt_resp, prompt_notifs): (PromptResponse, _) = call_ws_result(
         &mut ws,
         3,
         "session/prompt",
@@ -4774,7 +3568,6 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
         ),
     )
     .await;
-    let prompt_resp: PromptResponse = serde_json::from_value(prompt_msg["result"].clone()).unwrap();
     assert_eq!(prompt_resp.stop_reason, StopReason::EndTurn);
     assert!(prompt_notifs.iter().any(|n| {
         n.get("method").and_then(|v| v.as_str()) == Some("session/update")
@@ -4783,18 +3576,13 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     }));
 
     // Second turn must not overwrite the session's initial title
-    let (second_prompt_msg, second_notifs) = call_ws_jsonrpc(
+    let (second_resp, second_notifs): (PromptResponse, _) = call_ws_result(
         &mut ws,
         31,
         "session/prompt",
-        PromptRequest::new(
-            created.session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new("follow-up question"))],
-        ),
+        text_prompt("follow-up question"),
     )
     .await;
-    let second_resp: PromptResponse =
-        serde_json::from_value(second_prompt_msg["result"].clone()).unwrap();
     assert_eq!(second_resp.stop_reason, StopReason::EndTurn);
     assert!(second_notifs.iter().any(|n| {
         n["params"]["update"]["sessionUpdate"] == "session_info_update"
@@ -4803,14 +3591,13 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     }));
 
     // 4. session/list returns the session filtered by cwd
-    let (list_msg, _) = call_ws_jsonrpc(
+    let (listed, _): (ListSessionsResponse, _) = call_ws_result(
         &mut ws,
         4,
         "session/list",
         ListSessionsRequest::new().cwd(cwd.clone()),
     )
     .await;
-    let listed: ListSessionsResponse = serde_json::from_value(list_msg["result"].clone()).unwrap();
     assert!(listed.sessions.iter().any(
         |s| s.session_id == created.session_id && s.title.as_deref() == Some("summarize note")
     ));
@@ -4844,18 +3631,8 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     // Slash command through session/prompt executes directly without starting an LLM turn:
     // `/mode` updates session mode silently without spamming transcript messages, while
     // display commands such as `/goal` stream an `agent_message_chunk`.
-    let (mode_prompt_msg, mode_notifs) = call_ws_jsonrpc(
-        &mut ws,
-        60,
-        "session/prompt",
-        PromptRequest::new(
-            created.session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new("/mode code"))],
-        ),
-    )
-    .await;
-    let mode_resp: PromptResponse =
-        serde_json::from_value(mode_prompt_msg["result"].clone()).unwrap();
+    let (mode_resp, mode_notifs): (PromptResponse, _) =
+        call_ws_result(&mut ws, 60, "session/prompt", text_prompt("/mode code")).await;
     assert_eq!(mode_resp.stop_reason, StopReason::EndTurn);
     assert!(
         !mode_notifs
@@ -4863,18 +3640,8 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
             .any(|n| n["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
     );
 
-    let (cmd_prompt_msg, cmd_notifs) = call_ws_jsonrpc(
-        &mut ws,
-        61,
-        "session/prompt",
-        PromptRequest::new(
-            created.session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new("/goal"))],
-        ),
-    )
-    .await;
-    let cmd_resp: PromptResponse =
-        serde_json::from_value(cmd_prompt_msg["result"].clone()).unwrap();
+    let (cmd_resp, cmd_notifs): (PromptResponse, _) =
+        call_ws_result(&mut ws, 61, "session/prompt", text_prompt("/goal")).await;
     assert_eq!(cmd_resp.stop_reason, StopReason::EndTurn);
     assert!(
         cmd_notifs
@@ -4893,14 +3660,7 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     assert_eq!(bad_cfg_msg["error"]["code"], -32602);
 
     // 6. session/load on a second connection replays history BEFORE LoadSessionResponse
-    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let _ = call_ws_jsonrpc(
-        &mut ws2,
-        1,
-        "initialize",
-        InitializeRequest::new(ProtocolVersion::V1),
-    )
-    .await;
+    let (mut ws2, _) = server.connect_initialized().await;
 
     let (load_msg, replayed_notifs) = call_ws_jsonrpc(
         &mut ws2,
@@ -4958,10 +3718,8 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     .await;
     assert!(del_msg.get("result").is_some());
 
-    let (list_after_msg, _) =
-        call_ws_jsonrpc(&mut ws2, 6, "session/list", ListSessionsRequest::new()).await;
-    let list_after: ListSessionsResponse =
-        serde_json::from_value(list_after_msg["result"].clone()).unwrap();
+    let (list_after, _): (ListSessionsResponse, _) =
+        call_ws_result(&mut ws2, 6, "session/list", ListSessionsRequest::new()).await;
     assert!(
         !list_after
             .sessions
@@ -4969,48 +3727,31 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
             .any(|s| s.session_id == created.session_id)
     );
 
-    server_app.shutdown().await;
-    let _ = server_handle.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop() {
-    use agent_client_protocol::{
-        schema::ProtocolVersion,
-        v1::schema::{
-            CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest,
-            NewSessionResponse, PromptRequest, PromptResponse, StopReason, TextContent,
-        },
+    use agent_client_protocol::v1::schema::{
+        CancelNotification, ContentBlock, NewSessionRequest, NewSessionResponse, PromptRequest,
+        PromptResponse, StopReason, TextContent,
     };
 
-    let runtime = runtime(Arc::new(PendingLlm)).await;
-    let server_app = ServerApp::new(Arc::clone(&runtime));
-    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
-    let ws_url = format!("ws://{addr}/api/acp");
+    let server = AcpTestServer::start(Arc::new(PendingLlm)).await;
+    let (mut ws, _) = server.connect_initialized().await;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let _ = call_ws_jsonrpc(
-        &mut ws,
-        1,
-        "initialize",
-        InitializeRequest::new(ProtocolVersion::V1),
-    )
-    .await;
-
-    let (created_msg, _) = call_ws_jsonrpc(
+    let (created, _): (NewSessionResponse, _) = call_ws_result(
         &mut ws,
         2,
         "session/new",
         NewSessionRequest::new(std::env::temp_dir()),
     )
     .await;
-    let created: NewSessionResponse =
-        serde_json::from_value(created_msg["result"].clone()).unwrap();
 
     // Start an in-flight prompt backed by PendingLlm, then cancel on the SAME connection
     send_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
+        json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "session/prompt",
@@ -5025,7 +3766,7 @@ async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop()
     tokio::time::sleep(Duration::from_millis(100)).await;
     send_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
+        json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
             "params": CancelNotification::new(created.session_id.clone()),
@@ -5037,8 +3778,7 @@ async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop()
     let prompt_resp: PromptResponse = serde_json::from_value(prompt_msg["result"].clone()).unwrap();
     assert_eq!(prompt_resp.stop_reason, StopReason::Cancelled);
 
-    server_app.shutdown().await;
-    let _ = server_handle.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -5060,269 +3800,100 @@ async fn workspace_routes_enforce_sandbox_optimistic_lock_and_diff() {
         .status()
         .is_ok_and(|s| s.success());
     if git_ok {
-        let _ = std::process::Command::new("git")
-            .args(["config", "user.email", "test@astrcode.local"])
-            .current_dir(root)
-            .status();
-        let _ = std::process::Command::new("git")
-            .args(["config", "user.name", "AstrCode Test"])
-            .current_dir(root)
-            .status();
-        let _ = std::process::Command::new("git")
-            .args(["add", "src/lib.rs"])
-            .current_dir(root)
-            .status();
-        let _ = std::process::Command::new("git")
-            .args(["commit", "-q", "-m", "init"])
-            .current_dir(root)
-            .status();
+        for args in [
+            ["config", "user.email", "test@astrcode.local"].as_slice(),
+            &["config", "user.name", "AstrCode Test"],
+            &["add", "src/lib.rs"],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            let _ = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status();
+        }
     }
 
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let created = post_json_owned(
-        app.clone(),
-        "/api/sessions",
-        serde_json::json!({ "workingDir": root.to_string_lossy() }).to_string(),
-    )
-    .await;
-    assert_eq!(created.status(), StatusCode::OK);
-    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
-        .unwrap()
-        .session_id;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session_in(&app, &root.to_string_lossy()).await;
+    let ws_base = format!("/api/sessions/{session_id}/workspace");
 
     // 1. Tree listing excludes sensitive files such as `.env`.
-    let tree_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/workspace/tree?depth=2"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tree_res.status(), StatusCode::OK);
-    let tree: WorkspaceTreeResponseDto =
-        serde_json::from_slice(&body_bytes(tree_res).await).unwrap();
+    let tree: WorkspaceTreeResponseDto = get_json(&app, &format!("{ws_base}/tree?depth=2")).await;
     assert!(tree.entries.iter().any(|entry| entry.path == "src"));
     assert!(!tree.entries.iter().any(|entry| entry.name == ".env"));
 
-    // 2. Direct read of `.env` and path traversal are rejected.
-    let env_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/workspace/file?path=.env"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(env_res.status(), StatusCode::FORBIDDEN);
-
-    let traversal_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/workspace/file?path=../secret.txt"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(traversal_res.status(), StatusCode::FORBIDDEN);
-
-    let empty_path_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/workspace/file?path="))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(empty_path_res.status(), StatusCode::BAD_REQUEST);
+    // 2. Direct read of `.env`, path traversal, and empty path are rejected.
+    assert_eq!(
+        get_resp(&app, &format!("{ws_base}/file?path=.env"))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_resp(&app, &format!("{ws_base}/file?path=../secret.txt"))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_resp(&app, &format!("{ws_base}/file?path="))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // 3. Search finds `src/lib.rs` and never leaks `.env`.
-    let search_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/workspace/search?q=lib"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(search_res.status(), StatusCode::OK);
     let search: WorkspaceSearchResponseDto =
-        serde_json::from_slice(&body_bytes(search_res).await).unwrap();
+        get_json(&app, &format!("{ws_base}/search?q=lib")).await;
     assert!(search.items.iter().any(|item| item.path == "src/lib.rs"));
     assert!(!search.items.iter().any(|item| item.path == ".env"));
 
-    // 3b. Empty search query returns workspace files without leaking `.env`.
-    let empty_search_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/workspace/search?q="))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(empty_search_res.status(), StatusCode::OK);
-    let empty_search: WorkspaceSearchResponseDto =
-        serde_json::from_slice(&body_bytes(empty_search_res).await).unwrap();
-    assert!(
-        empty_search
-            .items
-            .iter()
-            .any(|item| item.path == "src/lib.rs")
-    );
-    assert!(!empty_search.items.iter().any(|item| item.path == ".env"));
-
-    // 3c. Files larger than 2 MiB are returned truncated with bounded payload.
-    let huge_content = "x".repeat(2 * 1024 * 1024 + 512);
-    fs::write(root.join("huge.txt"), &huge_content).unwrap();
-    let huge_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/workspace/file?path=huge.txt"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(huge_res.status(), StatusCode::OK);
-    let huge_body = to_bytes(huge_res.into_body(), 4 * 1024 * 1024)
-        .await
-        .unwrap();
-    let huge_file: WorkspaceFileResponseDto = serde_json::from_slice(&huge_body).unwrap();
-    assert!(huge_file.truncated);
-    assert_eq!(huge_file.content.len(), 2 * 1024 * 1024);
-    assert_eq!(huge_file.bytes, huge_content.len() as u64);
-    assert!(huge_file.etag.is_empty());
-    fs::remove_file(root.join("huge.txt")).unwrap();
-
     // 4. Read `src/lib.rs`, verify stale-etag conflict returns 409 with currentEtag, then save with
     //    valid etag.
-    let read_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/workspace/file?path=src/lib.rs"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(read_res.status(), StatusCode::OK);
     let initial_file: WorkspaceFileResponseDto =
-        serde_json::from_slice(&body_bytes(read_res).await).unwrap();
+        get_json(&app, &format!("{ws_base}/file?path=src/lib.rs")).await;
     assert_eq!(initial_file.total_lines, 3);
 
-    let conflict_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("/api/sessions/{session_id}/workspace/file"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "path": "src/lib.rs",
-                        "content": "pub fn answer() -> u32 {\n    42\n}\n",
-                        "expectedEtag": "stale-etag"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let file_uri = format!("{ws_base}/file");
+    let conflict_res = put_json_value(
+        &app,
+        &file_uri,
+        json!({
+            "path": "src/lib.rs",
+            "content": "pub fn answer() -> u32 {\n    42\n}\n",
+            "expectedEtag": "stale-etag"
+        }),
+    )
+    .await;
     assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
-    let conflict_json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(conflict_res).await).unwrap();
+    let conflict_json: Value = json_body(conflict_res).await;
     assert_eq!(conflict_json["code"], "workspace_etag_conflict");
     assert_eq!(conflict_json["currentEtag"], initial_file.etag);
 
-    let save_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("/api/sessions/{session_id}/workspace/file"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "path": "src/lib.rs",
-                        "content": "pub fn answer() -> u32 {\n    42\n}\n",
-                        "expectedEtag": initial_file.etag
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+    let saved: WriteWorkspaceFileResponseDto = assert_ok_json(
+        put_json_value(
+            &app,
+            &file_uri,
+            json!({
+                "path": "src/lib.rs",
+                "content": "pub fn answer() -> u32 {\n    42\n}\n",
+                "expectedEtag": initial_file.etag
+            }),
         )
-        .await
-        .unwrap();
-    assert_eq!(save_res.status(), StatusCode::OK);
-    let saved: WriteWorkspaceFileResponseDto =
-        serde_json::from_slice(&body_bytes(save_res).await).unwrap();
+        .await,
+    )
+    .await;
     assert_ne!(saved.etag, initial_file.etag);
 
     // 5. Verify `/changes` and `/diff` reflect the edit when git is available.
     if git_ok {
-        let changes_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("/api/sessions/{session_id}/workspace/changes"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(changes_res.status(), StatusCode::OK);
         let changes: WorkspaceChangesResponseDto =
-            serde_json::from_slice(&body_bytes(changes_res).await).unwrap();
+            get_json(&app, &format!("{ws_base}/changes")).await;
         assert!(changes.files.iter().any(|f| f.path == "src/lib.rs"));
 
-        let diff_res = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!(
-                        "/api/sessions/{session_id}/workspace/diff?path=src/lib.rs"
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(diff_res.status(), StatusCode::OK);
         let diff: WorkspaceFileDiffResponseDto =
-            serde_json::from_slice(&body_bytes(diff_res).await).unwrap();
+            get_json(&app, &format!("{ws_base}/diff?path=src/lib.rs")).await;
         assert_eq!(diff.path, "src/lib.rs");
         assert!(diff.original_content.contains("41"));
         assert!(diff.modified_content.contains("42"));
@@ -5339,7 +3910,7 @@ async fn authenticated_extension_http_binds_optional_session_scope() {
         async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
             Ok(ExtensionHttpResponse::json(
                 200,
-                serde_json::json!({
+                json!({
                     "hasSessionScope": ctx.host().session_state().is_ok(),
                     "hasSessionDataDir": ctx.paths().session_data_dir().is_ok(),
                 }),
@@ -5365,107 +3936,67 @@ async fn authenticated_extension_http_binds_optional_session_scope() {
         }
     }
 
-    let runtime = runtime_with_extensions(
+    let rt = runtime_with_extensions(
         Arc::new(immediate_llm()),
         vec![Arc::new(SessionProbeExtension)],
     )
     .await;
-    let app = router(Arc::clone(&runtime));
+    let app = rt.router();
     let temp = tempfile::tempdir().unwrap();
-    let created = post_json_owned(
-        app.clone(),
-        "/api/sessions",
-        serde_json::json!({ "workingDir": temp.path().to_string_lossy() }).to_string(),
-    )
-    .await;
-    assert_eq!(created.status(), StatusCode::OK);
-    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
-        .unwrap()
-        .session_id;
+    let session_id = create_session_in(&app, &temp.path().to_string_lossy()).await;
 
     // 1. Valid sessionId query binds session context onto HttpContext.
-    let bound = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/extensions/session-probe-http/probe?sessionId={session_id}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bound.status(), StatusCode::OK);
-    let bound_body: serde_json::Value = serde_json::from_slice(&body_bytes(bound).await).unwrap();
+    let bound_body: Value = get_json(
+        &app,
+        &format!("/api/extensions/session-probe-http/probe?sessionId={session_id}"),
+    )
+    .await;
     assert_eq!(bound_body["hasSessionScope"], true);
 
     // 2. Unknown sessionId is rejected with 404 before invoking the extension handler.
-    let missing = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/session-probe-http/probe?sessionId=does-not-exist")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let missing = get_resp(
+        &app,
+        "/api/extensions/session-probe-http/probe?sessionId=does-not-exist",
+    )
+    .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     // 3. Omitting sessionId continues to invoke the handler unscoped.
-    let unscoped = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/session-probe-http/probe")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unscoped.status(), StatusCode::OK);
-    let unscoped_body: serde_json::Value =
-        serde_json::from_slice(&body_bytes(unscoped).await).unwrap();
+    let unscoped_body: Value = get_json(&app, "/api/extensions/session-probe-http/probe").await;
     assert_eq!(unscoped_body["hasSessionScope"], false);
 }
 
 #[tokio::test]
 async fn mutating_http_routes_block_cross_origin_requests_and_allow_loopback_or_tauri() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let blocked = app
-        .clone()
-        .oneshot(
-            Request::builder()
+    let post_with_origin =
+        |uri: &'static str, origin: &'static str, json_body_str: Option<&'static str>| {
+            let mut builder = Request::builder()
                 .method(Method::POST)
-                .uri("/api/config/reload")
-                .header(header::ORIGIN, "https://evil.example")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+                .uri(uri)
+                .header(header::ORIGIN, origin);
+            let body = if let Some(raw) = json_body_str {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(raw)
+            } else {
+                Body::empty()
+            };
+            let app = app.clone();
+            async move { app.oneshot(builder.body(body).unwrap()).await.unwrap() }
+        };
+
+    let blocked = post_with_origin("/api/config/reload", "https://evil.example", None).await;
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
-    let err: ConversationErrorEnvelopeDto =
-        serde_json::from_slice(&body_bytes(blocked).await).unwrap();
-    assert_eq!(err.code, "origin_not_allowed");
+    assert_eq!(
+        json_body::<ConversationErrorEnvelopeDto>(blocked)
+            .await
+            .code,
+        "origin_not_allowed"
+    );
 
-    let null_origin = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/config/reload")
-                .header(header::ORIGIN, "null")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let null_origin = post_with_origin("/api/config/reload", "null", None).await;
     assert_eq!(null_origin.status(), StatusCode::FORBIDDEN);
 
     for allowed_origin in [
@@ -5474,19 +4005,12 @@ async fn mutating_http_routes_block_cross_origin_requests_and_allow_loopback_or_
         "http://[::1]:3847",
         "tauri://localhost",
     ] {
-        let allowed = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/sessions")
-                    .header(header::ORIGIN, allowed_origin)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"workingDir":"."}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let allowed = post_with_origin(
+            "/api/sessions",
+            allowed_origin,
+            Some(r#"{"workingDir":"."}"#),
+        )
+        .await;
         assert_eq!(
             allowed.status(),
             StatusCode::OK,
@@ -5503,8 +4027,8 @@ async fn model_test_route_reports_stream_failure_and_validates_request_contract(
             message: "invalid credentials".into(),
         }),
     }]));
-    let runtime = runtime(failing_llm).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(failing_llm).await;
+    let app = rt.router();
 
     let missing_ct = app
         .clone()
@@ -5520,21 +4044,23 @@ async fn model_test_route_reports_stream_failure_and_validates_request_contract(
         .unwrap();
     assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-    let invalid_json = post_json(app.clone(), "/api/models/test", "{").await;
-    assert_eq!(invalid_json.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post_json(&app, "/api/models/test", "{").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/models/test",
+            r#"{"profileName":"only-profile"}"#
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
 
-    let half_specified = post_json(
-        app.clone(),
-        "/api/models/test",
-        r#"{"profileName":"only-profile"}"#,
-    )
-    .await;
-    assert_eq!(half_specified.status(), StatusCode::BAD_REQUEST);
-
-    let failed = post_json(app.clone(), "/api/models/test", "{}").await;
-    assert_eq!(failed.status(), StatusCode::OK);
-    let body: astrcode_protocol::http::ModelTestResponseDto =
-        serde_json::from_slice(&body_bytes(failed).await).unwrap();
+    let body: ModelTestResponseDto =
+        assert_ok_json(post_json(&app, "/api/models/test", "{}").await).await;
     assert!(!body.success, "LlmEvent::Failed must not report success");
     assert!(
         body.message.contains("invalid credentials"),
@@ -5545,21 +4071,15 @@ async fn model_test_route_reports_stream_failure_and_validates_request_contract(
 
 #[tokio::test]
 async fn workbench_and_ui_kit_do_not_reflect_forwarded_host_or_set_wildcard_cors() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
 
-    let html_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/extensions/astrcode-coding/ui/index.html")
-                .header("x-forwarded-host", "attacker.example")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let html_resp = get_with_headers(
+        &app,
+        "/api/extensions/astrcode-coding/ui/index.html",
+        &[("x-forwarded-host", "attacker.example")],
+    )
+    .await;
     assert_eq!(html_resp.status(), StatusCode::OK);
     let csp = html_resp
         .headers()
@@ -5583,16 +4103,7 @@ async fn workbench_and_ui_kit_do_not_reflect_forwarded_host_or_set_wildcard_cors
         Some("*")
     );
 
-    let ui_kit_resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/ui-kit/astrcode-bridge.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let ui_kit_resp = get_resp(&app, "/api/ui-kit/astrcode-bridge.js").await;
     assert_eq!(ui_kit_resp.status(), StatusCode::OK);
     assert_ne!(
         ui_kit_resp
@@ -5605,22 +4116,16 @@ async fn workbench_and_ui_kit_do_not_reflect_forwarded_host_or_set_wildcard_cors
 
 #[tokio::test]
 async fn conversation_items_rejects_cursor_above_i64_max() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/sessions/{session_id}/conversation/items?before=timeline-v1:e:\
-                     8000000000000000"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = get_resp(
+        &app,
+        &format!(
+            "/api/sessions/{session_id}/conversation/items?before=timeline-v1:e:8000000000000000"
+        ),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

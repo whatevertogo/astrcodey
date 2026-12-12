@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,14 +24,9 @@ use astrcode_session_projection::{
 use parking_lot::Mutex;
 
 use crate::{
-    EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventConsumerFailureOutcome,
-    EventConsumerState, EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver,
-    SessionReader, SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
+    EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader,
+    SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
     ToolResultArtifactStore,
-    event_consumer::{
-        ConsumerStateEdit, validate_consumer_seq_bound, validate_event_consumer_id,
-        validate_quarantine_after,
-    },
     session_blobs::blob_id_for_bytes,
     tool_artifacts::{slice_tool_result_content, tool_result_artifact_id},
     traits::parse_cursor,
@@ -46,6 +42,7 @@ pub struct InMemoryEventStore {
     fail_next_sync: AtomicBool,
     sync_count: AtomicUsize,
     journal_observer: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    session_root_dir: Option<PathBuf>,
 }
 
 struct InMemorySession {
@@ -53,13 +50,20 @@ struct InMemorySession {
     projection: SessionReadModel,
     tool_results: HashMap<String, String>,
     blobs: HashMap<String, Vec<u8>>,
-    event_consumers: HashMap<String, EventConsumerState>,
 }
 
 impl InMemoryEventStore {
     /// 创建新的空内存存储。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 创建绑定会话存储根目录的内存存储，供需要磁盘 `session_store_dir` 的集成测试使用。
+    pub fn with_session_root_dir(session_root_dir: PathBuf) -> Self {
+        Self {
+            session_root_dir: Some(session_root_dir),
+            ..Self::default()
+        }
     }
 
     pub fn with_journal_observer(
@@ -119,34 +123,6 @@ impl InMemoryEventStore {
         let stored_events = prepared.apply_to_model(&mut session.projection);
         session.events.extend(stored_events.iter().cloned());
         Ok(stored_events)
-    }
-
-    async fn edit_consumer_state<T, F>(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        seq_bound: Option<(&'static str, u64)>,
-        edit: F,
-    ) -> Result<T, StorageError>
-    where
-        F: FnOnce(&mut EventConsumerState, u64) -> Result<ConsumerStateEdit<T>, StorageError>,
-    {
-        validate_event_consumer_id(consumer_id)?;
-        let mut sessions = self.sessions.lock();
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let event_count = u64::try_from(session.events.len()).map_err(|_| {
-            StorageError::CorruptLog("session event count exceeds consumer checkpoint range".into())
-        })?;
-        if let Some((noun, seq)) = seq_bound {
-            validate_consumer_seq_bound(noun, seq, event_count)?;
-        }
-        let state = session
-            .event_consumers
-            .entry(consumer_id.to_owned())
-            .or_default();
-        Ok(edit(state, event_count)?.into_value())
     }
 }
 
@@ -295,20 +271,28 @@ impl ToolResultArtifactStore for InMemoryEventStore {
 impl SessionPathResolver for InMemoryEventStore {
     async fn session_store_dir(
         &self,
-        _session_id: &SessionId,
-    ) -> Result<Option<std::path::PathBuf>, StorageError> {
-        // 内存实现没有磁盘目录；与磁盘实现的「缺失 → Ok(None)」语义一致。
-        Ok(None)
+        session_id: &SessionId,
+    ) -> Result<Option<PathBuf>, StorageError> {
+        let Some(root) = &self.session_root_dir else {
+            return Ok(None);
+        };
+        if !self.sessions.lock().contains_key(session_id) {
+            return Ok(None);
+        }
+        Ok(Some(root.join(session_id.as_str())))
     }
 
     async fn planned_session_store_dir(
         &self,
-        _session_id: &SessionId,
+        session_id: &SessionId,
         _working_dir: &str,
         _parent_session_id: Option<&SessionId>,
         _source_extension: Option<&str>,
-    ) -> Result<Option<std::path::PathBuf>, StorageError> {
-        Ok(None)
+    ) -> Result<Option<PathBuf>, StorageError> {
+        Ok(self
+            .session_root_dir
+            .as_ref()
+            .map(|root| root.join(session_id.as_str())))
     }
 }
 
@@ -342,7 +326,6 @@ impl SessionEventJournal for InMemoryEventStore {
                 projection,
                 tool_results: HashMap::new(),
                 blobs: HashMap::new(),
-                event_consumers: HashMap::new(),
             },
         );
         Ok(stored)
@@ -417,82 +400,6 @@ impl SessionBlobStore for InMemoryEventStore {
 
 #[async_trait::async_trait]
 impl SessionStore for InMemoryEventStore {
-    async fn event_consumer_state(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Result<EventConsumerState, StorageError> {
-        validate_event_consumer_id(consumer_id)?;
-        let sessions = self.sessions.lock();
-        let session = sessions
-            .get(session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        Ok(session
-            .event_consumers
-            .get(consumer_id)
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    async fn checkpoint_event_consumer(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-    ) -> Result<EventConsumerCheckpointOutcome, StorageError> {
-        self.edit_consumer_state(
-            session_id,
-            consumer_id,
-            Some(("checkpoint", seq)),
-            |state, _| state.checkpoint(expected_revision, seq),
-        )
-        .await
-    }
-
-    async fn record_event_consumer_failure(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-        error: &str,
-        quarantine_after: u32,
-    ) -> Result<EventConsumerFailureOutcome, StorageError> {
-        validate_quarantine_after(quarantine_after)?;
-        self.edit_consumer_state(
-            session_id,
-            consumer_id,
-            Some(("failure seq", seq)),
-            |state, _| state.record_failure(expected_revision, seq, error, quarantine_after),
-        )
-        .await
-    }
-
-    async fn set_event_consumer_paused(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        paused: bool,
-    ) -> Result<EventConsumerState, StorageError> {
-        self.edit_consumer_state(session_id, consumer_id, None, |state, _| {
-            Ok(state.set_paused(paused))
-        })
-        .await
-    }
-
-    async fn reset_event_consumer_checkpoint(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        reset: EventConsumerCheckpointReset,
-    ) -> Result<EventConsumerState, StorageError> {
-        self.edit_consumer_state(session_id, consumer_id, None, |state, event_count| {
-            state.reset_checkpoint(reset, event_count)
-        })
-        .await
-    }
-
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         self.sessions.lock().remove(session_id);
         Ok(())

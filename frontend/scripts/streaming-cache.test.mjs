@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 
 import {
   fenceCount,
@@ -7,15 +6,7 @@ import {
   safeStreamingMarkdownCommit,
   updateStreamingMarkdownSplit,
 } from '../../target/frontend-streaming/markdownStreaming.js'
-import {
-  cachedThinkingExtraction,
-  extractThinkingBlocks,
-  updateThinkingExtractionState,
-} from '../../target/frontend-streaming/thinkingExtraction.js'
-import {
-  defaultToolResultText,
-  previewText,
-} from '../../target/frontend-streaming/tools/helpers.js'
+import { previewText } from '../../target/frontend-streaming/tools/helpers.js'
 
 function legacyFenceCount(text) {
   return text.match(/```/g)?.length ?? 0
@@ -37,43 +28,6 @@ function legacyCommitIndex(text) {
   if (paragraphBreak !== -1) return paragraphBreak + 1
 
   return text.lastIndexOf('\n')
-}
-
-function stripTrailingPartialTag(text, tag) {
-  if (text.length < 2) return text
-  const lower = text.toLowerCase()
-  const maxLen = Math.min(lower.length, tag.length - 1)
-  for (let len = maxLen; len >= 2; len -= 1) {
-    if (tag.startsWith(lower.slice(lower.length - len))) {
-      return text.slice(0, text.length - len)
-    }
-  }
-  return text
-}
-
-function legacyThinkingExtraction(text) {
-  const thinkingBlocks = []
-  const push = (content) => {
-    const normalized = content.trim()
-    if (normalized && !thinkingBlocks.includes(normalized)) {
-      thinkingBlocks.push(normalized)
-    }
-  }
-  let visible = text.replace(
-    /<think-block>([\s\S]*?)<\/think-block>/gi,
-    (_match, content) => {
-      push(content)
-      return ''
-    }
-  )
-  const openMatch = /<think-block>([\s\S]*)$/i.exec(visible)
-  if (openMatch) {
-    push(stripTrailingPartialTag(openMatch[1], '</think-block>'))
-    visible = visible.slice(0, openMatch.index)
-  } else {
-    visible = stripTrailingPartialTag(visible, '<think-block>')
-  }
-  return { visibleText: visible.trim(), thinkingBlocks }
 }
 
 const markdownCases = [
@@ -138,48 +92,6 @@ assert.equal(
   }
 }
 
-const thinkingCases = [
-  'plain answer',
-  'plain emoji 🚀🎉 without angle brackets across chunks',
-  'emoji🙂 before <think-block> hidden 🚀 </think-block> after',
-  'before <think-block> hidden </think-block> after',
-  'math x < y before <think-block> inner </think-block> done',
-  '<think-block> first </think-block>\nvisible\n<think-block> first </think-block>',
-  'start <think-block> still open',
-  'a <THINK-BLOCK> caps </THINK-BLOCK> z',
-]
-
-for (const text of thinkingCases) {
-  let state = null
-  for (let index = 0; index <= text.length; index++) {
-    const prefix = text.slice(0, index)
-    state = updateThinkingExtractionState(state, prefix)
-    assert.deepEqual(
-      {
-        visibleText: state.visibleText,
-        thinkingBlocks: state.thinkingBlocks,
-      },
-      legacyThinkingExtraction(prefix),
-      prefix
-    )
-    assert.deepEqual(
-      cachedThinkingExtraction('stream-block', prefix),
-      legacyThinkingExtraction(prefix),
-      prefix
-    )
-    assert.deepEqual(
-      extractThinkingBlocks(prefix),
-      legacyThinkingExtraction(prefix)
-    )
-  }
-}
-
-assert.deepEqual(
-  extractThinkingBlocks('start <think-block> still open'),
-  { visibleText: 'start', thinkingBlocks: ['still open'] },
-  'unclosed inline think-block must not leak raw tags into visibleText'
-)
-
 const longToolOutput = Array.from(
   { length: 80 },
   (_, index) => `${index + 1}\tline ${index + 1}`
@@ -190,23 +102,4 @@ assert.equal(boundedPreview.content.split('\n').length, 24)
 assert.equal(
   boundedPreview.omittedCharacters,
   longToolOutput.length - boundedPreview.content.length
-)
-
-assert.equal(
-  defaultToolResultText({
-    kind: 'toolCall',
-    id: 'unknown-tool',
-    name: 'thirdPartyTool',
-    arguments: '{}',
-    text: 'plain fallback',
-    status: 'complete',
-    metadata: JSON.parse(
-      fs.readFileSync(
-        new URL('./fixtures/legacy-tool-metadata.json', import.meta.url),
-        'utf8'
-      )
-    ),
-  }),
-  'plain fallback',
-  'unknown tools must render their text and ignore legacy backend UI metadata'
 )

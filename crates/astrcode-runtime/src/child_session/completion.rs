@@ -105,6 +105,12 @@ impl ChildSessionCompletionGuard {
                     let outcome = match result.output {
                         Ok(output) => ChildOutcome::Completed {
                             output: output.text,
+                            user_message_id: output
+                                .user_message_id
+                                .map(|id| id.as_str().to_owned()),
+                            assistant_message_id: output
+                                .assistant_message_id
+                                .map(|id| id.as_str().to_owned()),
                         },
                         Err(TurnError::Aborted) => ChildOutcome::Aborted,
                         Err(error) => ChildOutcome::Failed {
@@ -257,7 +263,7 @@ pub(super) async fn build_background_agent_notification(
 ) -> String {
     let outcome = guard.outcome().await;
     let (status, error, output_body, output_truncated) = match &outcome {
-        ChildOutcome::Completed { output } => {
+        ChildOutcome::Completed { output, .. } => {
             let (body, truncated) = truncate_notification_output(output);
             ("completed", None, body, truncated)
         },
@@ -373,6 +379,8 @@ mod tests {
             ChildCompletion {
                 outcome: ChildOutcome::Completed {
                     output: "first".into(),
+                    user_message_id: None,
+                    assistant_message_id: None,
                 },
                 finalization: None,
             },
@@ -392,6 +400,8 @@ mod tests {
                 .map(|completion| completion.outcome.clone()),
             Some(ChildOutcome::Completed {
                 output: "first".into(),
+                user_message_id: None,
+                assistant_message_id: None,
             })
         );
     }

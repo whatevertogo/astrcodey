@@ -11,12 +11,12 @@ pub use astrcode_core::{
     hooks::{
         ContinueAfterStopPayload, HookInput, LifecyclePayload, PostCompactPayload,
         PostToolUsePayload, PreCompactPayload, PreToolUsePayload, PromptBuildPayload,
-        ProviderPayload, ProviderRequestErrorPayload, RuntimeContinueAfterStopContext,
-        RuntimeHookCallContext, RuntimeLifecycleContext, RuntimePostCompactContext,
-        RuntimePostToolUseContext, RuntimePreCompactContext, RuntimePreToolUseContext,
-        RuntimePromptBuildContext, RuntimeProviderContext, RuntimeProviderRequestErrorContext,
-        RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
-        UserMessageEnvelopePayload, narrow_provider_tools,
+        ProviderPayload, ProviderRequestErrorPayload, ProviderSettlementRuntimePayload,
+        RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
+        RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
+        RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
+        RuntimeProviderRequestErrorContext, RuntimeProviderSettlementContext,
+        RuntimeUserMessageEnvelopeContext, UserMessageEnvelopePayload, narrow_provider_tools,
     },
     types::{EventId, SessionId},
 };
@@ -24,18 +24,16 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 pub use super::registration_validation::{
-    canonical_registration_name, canonicalize_command_name, custom_event_subscription_matches,
-    extension_http_route_patterns_conflict, fixed_hook_mode, hook_mode_is_supported,
-    match_extension_http_route, normalize_custom_event_subscription,
-    validate_custom_event_subscription, validate_extension_http_route,
+    canonical_registration_name, canonicalize_command_name, extension_http_route_patterns_conflict,
+    fixed_hook_mode, hook_mode_is_supported, match_extension_http_route,
+    validate_extension_http_route,
 };
 use super::{
-    CommandCompletionContext, CommandContext, CommandDiscoveryContext, CustomEventContext,
-    CustomEventDeclaration, CustomEventDelivery, CustomEventEmitter, ExtensionCallContext,
-    ExtensionConfig, ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths,
-    ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookContext, HttpContext,
-    ProviderContributionId, ProviderSettlementPayload, StopReason, ToolContext,
-    ToolDiscoveryContext, ToolPlanContext,
+    CommandCompletionContext, CommandContext, CommandDiscoveryContext, CustomEventDeclaration,
+    CustomEventDelivery, CustomEventEmitter, ExtensionCallContext, ExtensionConfig,
+    ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths, ExtensionStartContext,
+    ExtensionStopContext, ExtensionTasks, HookContext, HttpContext, ProviderContributionId,
+    ProviderSettlementPayload, StopReason, ToolContext, ToolDiscoveryContext, ToolPlanContext,
 };
 use crate::{config::ModelSelection, host::ExtensionHost, tool::ToolDefinition};
 
@@ -132,35 +130,6 @@ pub fn custom_event_emitter(
     CustomEventEmitter::from_runtime(declarations, sink)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn custom_event_context(
-    call: ExtensionCallContext,
-    session_id: SessionId,
-    turn_id: Option<String>,
-    event_id: EventId,
-    seq: Option<u64>,
-    source_extension_id: String,
-    event_type: String,
-    schema_version: u32,
-    causation_id: Option<EventId>,
-    cascade_depth: u8,
-    payload: serde_json::Value,
-) -> CustomEventContext {
-    CustomEventContext::from_runtime(
-        call,
-        session_id,
-        turn_id,
-        event_id,
-        seq,
-        source_extension_id,
-        event_type,
-        schema_version,
-        causation_id,
-        cascade_depth,
-        payload,
-    )
-}
-
 pub fn http_context(
     call: ExtensionCallContext,
     route: ExtensionHttpRoute,
@@ -184,7 +153,8 @@ pub fn author_provider_settlement_context(
 ) -> super::ProviderSettlementContext {
     let input = HookInput::new(
         runtime.call().clone(),
-        ProviderSettlementPayload::new(runtime.request_id().clone(), contribution_id),
+        ProviderSettlementPayload::new(runtime.request_id().clone(), contribution_id)
+            .with_assistant_message_id(runtime.assistant_message_id().cloned()),
     );
     HookContext::from_runtime(call, &input)
 }

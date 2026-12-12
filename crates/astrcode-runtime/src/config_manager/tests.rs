@@ -336,7 +336,7 @@ async fn disabled_bundled_extension_configs_validate_before_commit() {
     let initial_effective = manager.read_effective();
 
     for (extension_id, invalid_config) in [
-        ("astrcode.memory", json!({ "maxContexts": "many" })),
+        ("astrcode.memory", json!({ "autoRecallMaxItems": "many" })),
         ("astrcode-channels", json!({ "unexpected": true })),
     ] {
         let result: Result<(), ConfigUpdateError<()>> = manager

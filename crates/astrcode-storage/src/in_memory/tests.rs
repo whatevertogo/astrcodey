@@ -2,8 +2,8 @@ use astrcode_core::types::SessionId;
 
 use super::InMemoryEventStore;
 use crate::{
-    EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventReader, SessionEventJournal,
-    SessionReader, SessionStore, StorageError,
+    EventReader, SessionEventJournal, SessionPathResolver, SessionReader, SessionStore,
+    StorageError,
     test_support::{started_event, user_event},
 };
 
@@ -35,54 +35,6 @@ async fn in_memory_store_enforces_creation_and_updates_projection_atomically() {
         store.latest_cursor(&session_id).await.unwrap(),
         Some("1".into())
     );
-
-    assert_eq!(
-        store
-            .event_consumer_state(&session_id, "extension:subscription")
-            .await
-            .unwrap()
-            .checkpoint,
-        None
-    );
-    for seq in [1, 0] {
-        assert_eq!(
-            store
-                .checkpoint_event_consumer(&session_id, "extension:subscription", 0, seq)
-                .await
-                .unwrap(),
-            EventConsumerCheckpointOutcome::Accepted
-        );
-    }
-    assert_eq!(
-        store
-            .event_consumer_state(&session_id, "extension:subscription")
-            .await
-            .unwrap()
-            .checkpoint,
-        Some(1)
-    );
-    let paused = store
-        .set_event_consumer_paused(&session_id, "extension:subscription", true)
-        .await
-        .unwrap();
-    assert!(paused.paused);
-    let reset = store
-        .reset_event_consumer_checkpoint(
-            &session_id,
-            "extension:subscription",
-            EventConsumerCheckpointReset::Beginning,
-        )
-        .await
-        .unwrap();
-    assert_eq!(reset.checkpoint, None);
-    assert_eq!(reset.revision, 1);
-    assert_eq!(
-        store
-            .checkpoint_event_consumer(&session_id, "extension:subscription", 0, 1)
-            .await
-            .unwrap(),
-        EventConsumerCheckpointOutcome::StaleRevision
-    );
 }
 
 #[tokio::test]
@@ -112,4 +64,44 @@ async fn in_memory_batch_rejects_all_events_when_one_transition_is_invalid() {
             .last_seq,
         0
     );
+}
+
+#[tokio::test]
+async fn in_memory_store_resolves_session_dirs_when_root_configured() {
+    let session_id = SessionId::new("session-dir-1");
+    let default_store = InMemoryEventStore::new();
+    assert_eq!(
+        default_store.session_store_dir(&session_id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        default_store
+            .planned_session_store_dir(&session_id, "/ws", None, None)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let root = std::path::PathBuf::from("/tmp/astrcode-test-sessions");
+    let store = InMemoryEventStore::with_session_root_dir(root.clone());
+    assert_eq!(
+        store
+            .planned_session_store_dir(&session_id, "/ws", None, None)
+            .await
+            .unwrap(),
+        Some(root.join(session_id.as_str()))
+    );
+    assert_eq!(store.session_store_dir(&session_id).await.unwrap(), None);
+
+    store
+        .create_session(started_event(&session_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.session_store_dir(&session_id).await.unwrap(),
+        Some(root.join(session_id.as_str()))
+    );
+
+    store.delete_session(&session_id).await.unwrap();
+    assert_eq!(store.session_store_dir(&session_id).await.unwrap(), None);
 }

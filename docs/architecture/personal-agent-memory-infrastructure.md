@@ -20,9 +20,9 @@
 3. **中文检索弱、短实体误匹配、过度个性化误注入（Over-Personalization）**：
    - 旧版依赖 `split_whitespace()` 与 `w.len() > 2`，中文几乎失效，实体采用无词边界子串匹配，且在 `TurnEnd` 滞后预计算。现已替换为内存多视图混合索引 `src/memory_index.rs` + `src/tokenizer.rs` 与当轮实时 `ProviderContribution` 召回。
 4. **多文件双写漂移 & 覆写脆弱**：
-   - 旧版分散在 `MEMORY.md`、`memory_index.json`、`entities_index.json`、`contexts/*.md`，无事务保证。现已收敛到单文件 SQLite `memory.db`（`src/db.rs`）并支持旧版数据一次性自动迁移。
+   - 旧版分散在多文件 Markdown 与 JSON 索引中，无事务保证。现已收敛到单文件 SQLite `memory.db`（`src/db.rs`）。
 5. **黑盒运维与不可复用**：
-   - 旧版 WebUI 只有配置开关表单，且跨插件仅暴露只读 `memory.entries.list@1`。现已升级为 6 标签 Workbench 控制台（27 条 HTTP 路由，`src/http_api.rs` + `ui/`）与 18 个版本化 `memory.*@1` 插件服务（`src/service.rs`）。
+   - 旧版 WebUI 只有配置开关表单，缺少结构化运维与多租户服务能力。现已升级为 6 标签 Workbench 控制台（27 条 HTTP 路由，`src/http_api.rs` + `ui/`）与 17 个版本化 `memory.*@1` 插件服务（`src/service.rs`）。
 
 ### 1.2 核心设计目标
 
@@ -144,7 +144,7 @@
 - **单文件权威存储**：`<extension_global_data_dir>/memory.db`（WAL 模式、`foreign_keys = ON`、`busy_timeout`），写入、槽位覆写、图谱边关闭、向量更新全部在**同一 SQLite 事务**内完成，彻底消灭多文件双写漂移。
 - **进程内多视图索引**：按 `namespace` 懒加载活跃记录到内存（带可配 LRU 上限），写操作采用**事务提交后同步写穿更新内存视图**，查询全在内存中完成（桌面端百微秒级）。
 - **零原文重复拷贝（Index-to-Raw）**：`Episodic` 和 `Profile` 证据链只存 `(source_session_id, source_seq_from, source_seq_to)`（对应 `SessionInspectSequencedMessage.updated_seq`），按需通过宿主 `SessionInspect` 回溯原话——既消除摘要幻觉，又根治数据库膨胀。
-- **`MEMORY.md` 定位降级**：不再作为权威读写源，改为可选的**单向只读导出视图**（供用户浏览或备份）；首次启动检测到旧版 `MEMORY.md` + `memory_index.json` + `entities_index.json` 时自动执行一次性无损迁移并备份旧文件。
+- **只读 Markdown 导出视图**：不再以 Markdown 文件作为权威读写源，改为可选的**单向只读导出视图**（供用户浏览或备份）。
 
 ### 4.2 SQLite 核心 Schema（供实现直接参照）
 
@@ -536,16 +536,14 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 - **命名空间授权矩阵**：
   - `custom:<caller_ext_id>:*`：调用方自动拥有读写全权；
   - `owner` / `person:*` / `group:*` / `project:*`：默认仅 `astrcode.memory` 自身拥有全权；其他插件需在 `astrcode.memory` 配置的 `serviceAccessPolicy` 中显式授权，读写权限分离（默认策略已预授权 `astrcode-channels` 写 `owner`、读写 `group:*` 与 `person:*`）；
-- 保留既有 `memory.entries.list@1` 向后兼容（映射到当前 workspace 的 `owner + project` 视图）；
 - **行为开关**：当前 `MemoryConfig` 提供 `autoExtract`、`autoExtractAfterSave`、`injectProjectMemoriesPerTurn`、`includeChannelSessions`、`exportMarkdownView` 等运行开关（见 [configuration.md](../configuration.md)）。
 
-### 8.2 服务清单（共 18 个 `@1` 服务）
+### 8.2 服务清单（共 17 个 `@1` 服务）
 
 所有服务输入均受 `#[serde(deny_unknown_fields)]` 严格校验（字段使用 `camelCase`）：
 
 | Service Key | 职责 | 关键入参 | 关键出参 |
 | :--- | :--- | :--- | :--- |
-| `memory.entries.list@1` | 兼容旧版只读列出/搜索当前 workspace 的 `owner + project` 记忆 | `query?, limit?` | `{ entries[] }` |
 | `memory.namespace.ensure@1` | 注册/更新命名空间（`kind` 由 `namespace` 前缀自动推导，不接受 `kind` 字段） | `namespace, displayName?, trustLevel?` | `{ namespace: NamespaceInfo, created }` |
 | `memory.session.bind@1` | 绑定 `sessionId -> namespace`、叠加只读域与参与者（渠道插件核心入口） | `sessionId, namespace, overlayScopes?, chatKind?, primarySubject?` | `{ bound: true }` |
 | `memory.record.upsert@1` | 写入或按 `memoryKey` 同事务覆写记忆（`source` 固定归属为 `service`，不接受入参 `source`） | `namespace, kind, domain?, subjectId?, actorId?, memoryKey?, content, importance?, confidence?, softInferred?, occurredAt?, replaces?, entities?, triples?, rawRef?` | `{ id, action: "added"\|"updated"\|"unchanged", previousId? }` |
@@ -580,7 +578,7 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 
 | 工具名 | 作用 |
 | :--- | :--- |
-| `memory_search` / `memory_list` | 显式高召回搜索（参数为 `query`、`scope`、`limit`；`memory_list` 作为独立注册工具别名与 `memory_search` 共用实现） |
+| `memory_search` | 显式高召回搜索（参数为 `query`、`scope`、`limit`） |
 | `memory_trace_raw` | 传入 `memory_id` 回溯该记忆对应的原始对话片段，防幻觉 |
 | `memory_save` | 显式保存/覆写事实或教训（参数支持 `category`、`kind`、`memory_key`、`importance`、`entities`、`replace_match`） |
 | `memory_delete` | 按 ID 或匹配模式软删除（返回 `batch_id` 可撤销） |
@@ -639,10 +637,10 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 
 ## 11. 落地状态总览（Phase 1–4 均已实现）
 
-- **Phase 1（已完成）**：单文件 SQLite `memory.db`（11 张表 + schema 迁移 + 旧版 Markdown 一次性自动迁移）、`consolidation_cursors` 增量游标巩固（纳入 `astrcode-channels` 渠道会话与活跃会话）、`PreCompact` 触发与 `consolidationModel` / `profileModel` 辅助模型路由。
-- **Phase 2（已完成）**：内存多视图索引（`src/memory_index.rs` + `src/tokenizer.rs`）、当轮实时 `ProviderContribution` 召回与 `acknowledge` 去重冷却、6 道防误注入门控 + `UNTRUSTED DATA` 包装、常驻区冻结与 7 个 LLM 工具（`memory_save`、`memory_delete`、`memory_search`、`memory_list`、`memory_trace_raw`、`memory_soul_update`、`memory_memo`）。
+- **Phase 1（已完成）**：单文件 SQLite `memory.db`（11 张表 + schema 迁移）、`consolidation_cursors` 增量游标巩固（纳入 `astrcode-channels` 渠道会话与活跃会话）、`PreCompact` 触发与 `consolidationModel` / `profileModel` 辅助模型路由。
+- **Phase 2（已完成）**：内存多视图索引（`src/memory_index.rs` + `src/tokenizer.rs`）、当轮实时 `ProviderContribution` 召回与 `acknowledge` 去重冷却、6 道防误注入门控 + `UNTRUSTED DATA` 包装、常驻区冻结与 6 个 LLM 工具（`memory_save`、`memory_delete`、`memory_search`、`memory_trace_raw`、`memory_soul_update`、`memory_memo`）。
 - **Phase 3（已完成）**：双路线 Embedding（`src/embedding.rs`：OpenAI/Ollama API + 本地 `potion-i8.cache` / `potion-tok.cache`）、按 `model_id` 隔离的 `memory_vectors`、轻量双时态图谱 PPR、软偏好状态机、同轮拒存传播与画像快照回滚。
-- **Phase 4（已完成）**：18 个 `memory.*@1` 插件服务（`src/service.rs`）、`astrcode-channels` 可选接入 `memory.session.bind@1`、6 标签 27 路由 Workbench 控制台（`src/http_api.rs` + `ui/`）与确定性回归套件（`crates/astrcode-extension-memory/tests/memory_regression.rs`）。
+- **Phase 4（已完成）**：17 个 `memory.*@1` 插件服务（`src/service.rs`）、`astrcode-channels` 可选接入 `memory.session.bind@1`、6 标签 27 路由 Workbench 控制台（`src/http_api.rs` + `ui/`）与确定性回归套件（`crates/astrcode-extension-memory/tests/memory_regression.rs`）。
 
 ---
 

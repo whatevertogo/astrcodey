@@ -38,17 +38,19 @@ pub(crate) struct OneBotActionResponse {
     pub(crate) retcode: i64,
     pub(crate) echo: String,
     #[serde(default)]
+    pub(crate) data: Option<Value>,
+    #[serde(default)]
     pub(crate) message: Option<String>,
     #[serde(default)]
     pub(crate) wording: Option<String>,
 }
 
 impl OneBotActionResponse {
-    pub(crate) fn into_result(self) -> Result<(), OneBotError> {
+    pub(crate) fn into_result(self) -> Result<Option<Value>, OneBotError> {
         let ok_status = self.status == "ok" || self.status == "async";
         let ok_retcode = self.retcode == 0 || self.retcode == 1;
         if ok_status && ok_retcode {
-            return Ok(());
+            return Ok(self.data);
         }
         let message = self
             .wording
@@ -147,7 +149,6 @@ pub(crate) fn decode_inbound(
     Some(InboundEnvelope {
         origin: ChannelOrigin::new(ChannelPlatform::Qq, instance_id, chat_kind, chat_id),
         account_scope: format!("qq:{instance_id}:{}", event.self_id),
-        legacy_chat_key: None,
         sender_id,
         message_id: event.message_id,
         self_id: Some(event.self_id),
@@ -381,6 +382,13 @@ where
     D: Deserializer<'de>,
 {
     Option::<OneBotIdRepr>::deserialize(deserializer).map(|opt| opt.map(OneBotIdRepr::into_string))
+}
+
+pub(crate) fn extract_action_message_id(data: Option<&Value>) -> Option<String> {
+    value_as_id(data?.get("message_id")).and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
 }
 
 fn value_as_id(value: Option<&Value>) -> Option<String> {

@@ -437,7 +437,6 @@ import {
       capabilities: {
         promptCacheKey: false,
         streamUsage: false,
-        reasoningEffort: false,
         strictToolUse: false,
       },
     },

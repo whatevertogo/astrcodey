@@ -574,12 +574,6 @@ class BackgroundHost:
 class BackgroundRootSessionClient(_RootSessionClientBase):
     """Root-session domain of `BackgroundHost` (no session-scoped methods)."""
 
-    async def list_models(self) -> Any:
-        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
-
-    async def configure_model(self, request: Mapping[str, Any]) -> Any:
-        return await self.configure_root_model(request)
-
 
 _EVENTS = EventClient()
 _MODELS = ModelClient()

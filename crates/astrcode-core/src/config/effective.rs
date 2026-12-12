@@ -59,7 +59,7 @@ pub struct LlmSettings {
     pub supports_strict_tool_use: bool,
     /// 可选的 OpenAI prompt cache retention。
     pub prompt_cache_retention: Option<crate::llm::PromptCacheRetention>,
-    /// 标准化 thinking 配置（`raw` 中遗留的 `reasoning`/`thinkingLevel` 已在此归一化）。
+    /// 标准化 thinking 配置。
     pub thinking: crate::llm::thinking::ThinkingConfig,
     /// 当前模型已解析的 thinking 能力；None 表示不得发送 thinking 参数。
     pub thinking_capability: Option<crate::llm::thinking::ThinkingCapability>,

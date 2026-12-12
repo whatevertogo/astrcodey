@@ -316,8 +316,17 @@ pub struct HostSessionEventsPageOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostSubmitTurnOutput {
-    Completed { content: String },
-    Backgrounded { task_id: String, session_id: String },
+    Completed {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistant_message_id: Option<String>,
+    },
+    Backgrounded {
+        task_id: String,
+        session_id: String,
+    },
 }
 
 #[cfg(test)]
@@ -405,6 +414,8 @@ mod tests {
         for output in [
             HostSubmitTurnOutput::Completed {
                 content: "done".into(),
+                user_message_id: Some("msg-u1".into()),
+                assistant_message_id: Some("msg-a1".into()),
             },
             HostSubmitTurnOutput::Backgrounded {
                 task_id: "turn-1".into(),

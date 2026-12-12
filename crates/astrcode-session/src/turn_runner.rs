@@ -22,8 +22,8 @@ use astrcode_core::{
     hooks::{
         ContinueAfterStopPayload, ContinueAfterStopResult, HookInput, LifecycleEvent,
         LlmErrorSummary, MessagesRewrite, ProviderRequestChain, ProviderRequestErrorEffect,
-        ProviderRequestId, RuntimeLifecycleContext, RuntimeProviderSettlementContext,
-        narrow_provider_tools,
+        ProviderRequestId, ProviderSettlementRuntimePayload, RuntimeLifecycleContext,
+        RuntimeProviderSettlementContext, narrow_provider_tools,
     },
     llm::{
         ConfiguredModelInfo, LlmCachePolicy, LlmError, LlmEvent, LlmMessage, LlmProvider,
@@ -65,10 +65,13 @@ use crate::{
 pub(crate) async fn drive_agent(
     agent: &mut TurnLoop,
     user_text: &str,
+    user_message_id: Option<MessageId>,
     turn_id: &TurnId,
 ) -> (Result<TurnOutput, TurnError>, bool) {
     let publisher = Arc::new(TurnEvents::new(agent.session().clone(), turn_id.clone()));
-    let output = agent.process_prompt(user_text, &publisher).await;
+    let output = agent
+        .process_prompt(user_text, user_message_id, &publisher)
+        .await;
     (output, publisher.emitted_error())
 }
 
@@ -162,11 +165,14 @@ impl TurnLoop {
     pub(crate) async fn process_prompt(
         &mut self,
         user_text: &str,
+        user_message_id: Option<MessageId>,
         publisher: &Arc<TurnEvents>,
     ) -> Result<TurnOutput, TurnError> {
         let event_ingress = TurnEventIngress::start(Arc::clone(publisher), self.tools.shared_mut());
         let mut step_count = 0u32;
-        let result = self.process_prompt_inner(publisher, &mut step_count).await;
+        let result = self
+            .process_prompt_inner(publisher, user_message_id, &mut step_count)
+            .await;
         let end_reason = turn_end_reason(&result);
         if matches!(result, Err(TurnError::Aborted)) {
             emit_lifecycle_best_effort(
@@ -177,9 +183,12 @@ impl TurnLoop {
             .await;
         }
         let end_ctx = match &result {
-            Ok(output) => self
-                .shared()
-                .cleanup_lifecycle_ctx_with_exchange(user_text.to_string(), output.text.clone()),
+            Ok(output) => self.shared().cleanup_lifecycle_ctx_with_exchange(
+                user_text.to_string(),
+                output.text.clone(),
+                output.user_message_id.clone(),
+                output.assistant_message_id.clone(),
+            ),
             Err(_) => self.shared().cleanup_lifecycle_ctx(),
         }
         .map_payload(|payload| payload.with_turn_end(end_reason, step_count));
@@ -207,6 +216,7 @@ impl TurnLoop {
     async fn process_prompt_inner(
         &mut self,
         publisher: &Arc<TurnEvents>,
+        user_message_id: Option<MessageId>,
         step_count: &mut u32,
     ) -> Result<TurnOutput, TurnError> {
         let all_tools = self.tools.list_tool_snapshots();
@@ -238,7 +248,10 @@ impl TurnLoop {
                 .await?
             {
                 StepOutcome::Continue => continue,
-                StepOutcome::Finished(output) => return Ok(output),
+                StepOutcome::Finished(mut output) => {
+                    output.user_message_id = user_message_id;
+                    return Ok(output);
+                },
             }
         }
     }
@@ -390,18 +403,23 @@ impl TurnLoop {
         } = outcome;
         let response_usage = response.usage.clone();
         let StreamResponse {
+            message_id,
             text,
             reasoning_content,
             thinking_blocks,
             ..
         } = response;
         let reasoning_content = non_empty_reasoning_content(reasoning_content);
-        state
-            .transcript
-            .record_assistant_text(&text, reasoning_content, thinking_blocks);
+        state.transcript.record_assistant_text(
+            message_id.clone(),
+            &text,
+            reasoning_content,
+            thinking_blocks,
+        );
         self.acknowledge_provider_request(
             publisher,
             &prepared.request_id,
+            Some(message_id),
             &prepared.model,
             &prepared.acknowledgements,
         )
@@ -434,9 +452,12 @@ impl TurnLoop {
         }
 
         let text = state.transcript.take_output_text();
+        let assistant_message_id = state.transcript.take_last_assistant_message_id();
         Ok(StepOutcome::Finished(TurnOutput {
             text,
             finish_reason,
+            user_message_id: None,
+            assistant_message_id,
         }))
     }
 
@@ -450,6 +471,7 @@ impl TurnLoop {
         let finish_reason = outcome.finish_reason;
         let response_usage = outcome.response.usage.clone();
         let StreamResponse {
+            message_id,
             text,
             reasoning_content,
             thinking_blocks,
@@ -457,6 +479,7 @@ impl TurnLoop {
             ..
         } = outcome.response;
         state.transcript.record_assistant_tool_calls(
+            message_id,
             &text,
             non_empty_reasoning_content(reasoning_content),
             thinking_blocks,
@@ -806,6 +829,7 @@ impl TurnLoop {
         &self,
         publisher: &TurnEvents,
         request_id: &ProviderRequestId,
+        assistant_message_id: Option<MessageId>,
         effective_model: &ModelSelection,
         acknowledgements: &ProviderRequestAcknowledgements,
     ) -> Result<(), TurnError> {
@@ -817,7 +841,7 @@ impl TurnLoop {
             self.shared()
                 .hook_call_context()
                 .with_model(effective_model.clone()),
-            request_id.clone(),
+            ProviderSettlementRuntimePayload::new(request_id.clone(), assistant_message_id),
         );
         if let Err(error) = self
             .extension_hooks
@@ -919,6 +943,7 @@ impl TurnLoop {
             acknowledgements,
             ..
         } = prepared;
+        let assistant_message_id = state.transcript.last_assistant_message_id();
         let hook_messages = state.transcript.provider_response_messages(messages);
         self.dispatch_after_provider_response(
             request_id.clone(),
@@ -936,8 +961,14 @@ impl TurnLoop {
             .prepare_tool_batch(tool_calls, &visible_tools, state, response_finish_reason)
             .await?;
         self.tools.declare_tool_batch(&plan, publisher).await?;
-        self.acknowledge_provider_request(publisher, &request_id, &model, &acknowledgements)
-            .await?;
+        self.acknowledge_provider_request(
+            publisher,
+            &request_id,
+            assistant_message_id,
+            &model,
+            &acknowledgements,
+        )
+        .await?;
 
         self.tools
             .execute_and_commit(plan, visible_tools, state, publisher)
@@ -1293,6 +1324,8 @@ async fn timed_stage<T>(stage: &'static str, future: impl std::future::Future<Ou
 pub struct TurnOutput {
     pub text: String,
     pub finish_reason: TurnCompletionReason,
+    pub user_message_id: Option<MessageId>,
+    pub assistant_message_id: Option<MessageId>,
 }
 
 /// 单个 agent step 的结果：`Continue` 进入下一 step，`Finished` 结束 turn。
@@ -1338,9 +1371,10 @@ pub(crate) fn turn_end_reason(result: &Result<TurnOutput, TurnError>) -> TurnEnd
 pub(crate) async fn run_turn(
     agent: &mut TurnLoop,
     user_text: &str,
+    user_message_id: Option<MessageId>,
     turn_id: &TurnId,
 ) -> RunTurnResult {
-    let (output, emitted_error) = drive_agent(agent, user_text, turn_id).await;
+    let (output, emitted_error) = drive_agent(agent, user_text, user_message_id, turn_id).await;
     let reason = turn_end_reason(&output);
     // 三种组合都不需要 finalizer 补发 durable ErrorOccurred：
     // - 用户中止：finalize_aborted_turn 自行处理；
@@ -1577,7 +1611,7 @@ mod tests {
         let publisher = Arc::new(TurnEvents::new(session, new_turn_id()));
         let mut step_count = 0;
         let err = agent
-            .process_prompt_inner(&publisher, &mut step_count)
+            .process_prompt_inner(&publisher, None, &mut step_count)
             .await
             .unwrap_err();
         assert_eq!(step_count, 0, "must fail before entering step 0");

@@ -635,10 +635,8 @@ fn tool_name_tokens(tool_name: &str) -> Vec<String> {
 fn infer_tool_kind(tool_name: &str) -> ToolKind {
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
-        "switchmode" | "switch_mode" => return ToolKind::SwitchMode,
-        "todowrite" | "todo_write" | "upsertsessionplan" | "upsert_session_plan" => {
-            return ToolKind::Think;
-        },
+        "switchmode" => return ToolKind::SwitchMode,
+        "todowrite" | "upsertsessionplan" => return ToolKind::Think,
         "list_dir" | "ls" => return ToolKind::Read,
         _ => {},
     }
@@ -707,8 +705,8 @@ fn extract_tool_locations(args: &serde_json::Value) -> Vec<ToolCallLocation> {
     };
     let line = args
         .get("line")
+        .or_else(|| args.get("startLine"))
         .or_else(|| args.get("start_line"))
-        .or_else(|| args.get("offset"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value > 0);
@@ -853,7 +851,7 @@ mod tests {
                 call_id: "call-read".into(),
                 provider_call_id: "p1".into(),
                 tool_name: "read_file".into(),
-                arguments: r#"{"file_path":"/workspace/src/main.rs","offset":42}"#.into(),
+                arguments: r#"{"file_path":"/workspace/src/main.rs","startLine":42}"#.into(),
             }),
             ClientUpdateCapabilities::default(),
         )

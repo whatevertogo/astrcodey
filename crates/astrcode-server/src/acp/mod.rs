@@ -34,16 +34,16 @@ use parking_lot::RwLock;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use self::events::ClientUpdateCapabilities;
-use crate::{bootstrap::ServerApp, http::ConversationTimelineReader};
+use crate::{bootstrap::RuntimeApp, http::ConversationTimelineReader};
 
 /// Serve a single ACP connection over any transport (stdio, WebSocket, or in-memory channel)
-/// against an already-owned [`ServerApp`].
+/// against an already-owned [`RuntimeApp`].
 ///
 /// Unlike [`run_acp_server`], closing this connection does not shut down `server_app`,
 /// allowing shared servers (such as HTTP/desktop sidecar) to accept multiple ACP clients
 /// concurrently. If `server_app`'s shutdown token is cancelled, the connection exits cleanly.
 pub(crate) async fn serve_acp_connection<T>(
-    server_app: Arc<ServerApp>,
+    server_app: Arc<RuntimeApp>,
     timeline: Option<Arc<dyn ConversationTimelineReader>>,
     transport: T,
 ) -> agent_client_protocol::Result<()>
@@ -224,7 +224,7 @@ where
 ///
 /// This function blocks until the connection is closed or an unrecoverable
 /// error occurs, then shuts down `server_app`.
-pub async fn run_acp_server(server_app: Arc<ServerApp>) -> agent_client_protocol::Result<()> {
+pub async fn run_acp_server(server_app: Arc<RuntimeApp>) -> agent_client_protocol::Result<()> {
     let result = serve_acp_connection(
         Arc::clone(&server_app),
         None,

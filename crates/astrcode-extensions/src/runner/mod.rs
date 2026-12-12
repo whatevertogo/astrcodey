@@ -37,8 +37,6 @@ use futures_util::FutureExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, mpsc};
 
 mod commands;
-mod custom_event_control;
-mod custom_event_delivery;
 mod dependency;
 mod diagnostics;
 mod failure;
@@ -56,11 +54,6 @@ mod tool_catalog_cache;
 
 use commands::CommandSurfaceCache;
 pub use commands::{ResolvedCommandSurface, ResolvedSlashCommand, ShadowedSlashCommand};
-pub use custom_event_control::{
-    CustomEventConsumerAction, CustomEventConsumerControlError, CustomEventConsumerStatus,
-};
-use custom_event_delivery::CustomEventBroker;
-pub use custom_event_delivery::CustomEventSession;
 use diagnostics::{
     ExtensionDiagnosticStage as DiagnosticStage, ExtensionStageOutcome as StageOutcome,
 };
@@ -102,7 +95,6 @@ pub struct ExtensionRunner {
     operation_timeout: Duration,
     retirements: RetirementSupervisor,
     failure_observers: parking_lot::Mutex<tokio::task::JoinSet<()>>,
-    custom_events: CustomEventBroker,
     shutting_down: AtomicBool,
     command_surface_cache: CommandSurfaceCache,
 }
@@ -210,7 +202,6 @@ impl ExtensionRunnerBuilder {
             operation_timeout: self.operation_timeout,
             retirements: RetirementSupervisor::new(),
             failure_observers: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
-            custom_events: CustomEventBroker::default(),
             shutting_down: AtomicBool::new(false),
             command_surface_cache: CommandSurfaceCache::default(),
         }

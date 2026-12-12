@@ -285,7 +285,7 @@ pipeline 不再接收第二份 `turn_id`。前端同样不复制 conversation ph
 
 - `lib`：公开入口 `run_stdio` 与 `run_transport`，驱动 `impl Extension` 的握手、激活、后台任务和关闭。
 - `manifest`：调用 `Extension::manifest` 与 `Registrar::finish` 生成严格类型的 `InitializeManifest` 与本地 handler 索引。
-- `dispatch`：实现 `PeerInvokeHandler`，处理 `handler.invoke`（工具/命令/hook/custom event/service/HTTP）、配置接口（`s5r.config.view` / `s5r.config.update`）以及 `testing` 特性下的一致性探针。
+- `dispatch`：实现 `PeerInvokeHandler`，处理 `handler.invoke`（工具/命令/hook/service/HTTP）、配置接口（`s5r.config.view` / `s5r.config.update`）以及 `testing` 特性下的一致性探针。
 - `host`：将 `PeerHandle` 适配为 `ExtensionHost`（`HostInvoker`）与 `CustomEventSink`，并为 `ExtensionStartContext::tasks()` 中的后台任务提供激活后延迟就绪的 `DeferredPeerHostApi`。
 - `error`：将 `RegistrationError` / `ExtensionError` / `PeerError` 无损映射为 S5R `ErrorPayload`。
 - `testing`：只在 `testing` feature 下导出的 `HostApi`、`host_from_api` 与 `invoke_host` 测试接缝；不进入默认生产 API。
@@ -462,10 +462,10 @@ Feature：
 - `embedding`：可插拔双路线 Embedding（OpenAI 兼容 / Ollama 远程 API 与纯 Rust 本地 `potion-i8`）。
 - `engine`、`consolidation`、`profile`、`workers`：核心读写与混合召回引擎、后台巩固/去重任务与受管 worker 生命周期。
 - `service`：向下游群聊/个人扩展暴露可复用的版本化插件服务族（`memory.*@1`，如 `memory.session.bind@1`、`memory.recall@1`、`memory.record.upsert@1` 等）。
-- `handlers`：注册 `memory_save`、`memory_delete`、`memory_search`、`memory_trace_raw`、`memory_soul_update`、`memory_memo` 工具，以及 `SessionStart`、`PromptBuild`、实时召回 `ProviderContribution`、`TurnEnd`、`PreCompact` / `PostCompact` 钩子。
+- `handlers`：注册 `memory_save`、`memory_delete`、`memory_search`、`memory_trace_raw`、`memory_soul_update`、`memory_memo` 工具，以及 `SessionStart`、`SessionDeleted`、`PromptBuild`、实时召回 `ProviderContribution`、`TurnEnd`、`PreCompact` / `PostCompact` 钩子。
 - `http_api` 与 `ui/`：鉴权 HTTP 管理接口与内置 6 页签 Workbench 记忆控制台 + 召回调试器。
 
-能力声明：`Model`、`SessionHistory`、`SessionInspect`、`EmitCustomEvents`、`ProviderRequest`、`NetworkClient`、`AuthenticatedHttp`。
+能力声明：`Model`、`SessionHistory`、`SessionInspect`、`ProviderRequest`、`NetworkClient`、`AuthenticatedHttp`。
 
 依赖边界：workspace 内只依赖 `astrcode-extension-sdk`。
 
@@ -480,18 +480,19 @@ Feature：
 主要模块：
 
 - `config`：`ChannelsConfig` 嵌套配置校验、环境变量密钥解析与热更新（含 `telegram`、`qq`、`qqOfficial` 三段配置）。
-- `origin`、`router`、`session_store`：统一来源标识（UMO）规范化、来源白名单/群聊提及唤醒门控、UMO 到会话的持久化绑定路由，以及可选接入 `memory.session.bind@1` 服务。
-- `telegram`：Telegram Bot API `getUpdates` 长轮询、typing 状态与消息收发实现。
-- `qq`：OneBot v11 WebSocket 连接中心（`OneBotConnectionHub`）、协议解析与收发实现。
-- `qq_official`：QQ 官方机器人网关鉴权、事件加解密与 API 传输实现。
+- `origin`、`router`、`session_store`：统一来源标识（UMO）规范化、来源白名单/群聊提及唤醒门控、UMO 到会话的持久化绑定路由、`LifecycleEvent::SessionDeleted` 级联清理，以及可选接入 `memory.session.bind@1` 服务。
+- `message_store`、`service`：插件自持的 SQLite WAL 消息绑定表（`channel-messages.db`，启用 `auto_vacuum = INCREMENTAL`，仅保存 `(session_id, message_id)` 外键与外部平台消息元数据、不复制消息正文），向下游扩展暴露版本化查询服务 `channels.message.batch_get@1` 与 `channels.message.resolve@1`。
+- `telegram`：Telegram Bot API `getUpdates` 长轮询、typing 状态与消息收发（含出站 `message_id` 捕获）实现。
+- `qq`：OneBot v11 WebSocket 连接中心（`OneBotConnectionHub`）、协议解析与收发（含出站 `data.message_id` 捕获）实现。
+- `qq_official`：QQ 官方机器人网关鉴权、事件加解密与 API 传输（含出站 `id` 捕获）实现。
 - `chunking`、`status`：按平台字数上限智能切分长回复，以及通道运行计数、连接健康度与未授权拦截审计。
 - `http_api` 与内置 Workbench 视图：暴露 `/status`、`/sessions`、`/sessions/unbind`、`/rejected` 等鉴权管理路由与通道状态面板。
 
-能力声明：`InputDelivery`、`NetworkClient`、`AuthenticatedHttp`（并声明对 `memory.session.bind@1` 的可选服务依赖）。
+能力声明：`InputDelivery`、`NetworkClient`、`AuthenticatedHttp`（并声明对 `memory.session.bind@1` 的可选服务依赖，对外提供 `channels.message.batch_get@1` 与 `channels.message.resolve@1` 服务）。
 
 依赖边界：workspace 内只依赖 `astrcode-extension-sdk`。
 
-测试线索：单元与异步集成测试覆盖三类平台配置校验、密钥脱敏、UMO 路由与解绑、未授权拦截记录、群聊唤醒规则与长消息分片。
+测试线索：单元与异步集成测试覆盖三类平台配置校验、密钥脱敏、UMO 路由与解绑、未授权拦截记录、群聊唤醒规则、长消息分片、出站平台消息 ID 捕获、`channels.message.*@1` 服务契约与 `SessionDeleted` 级联清理。
 
 ## `astrcode-extension-web-tools`
 
@@ -561,7 +562,7 @@ Feature：
 
 主要模块：
 
-- `bootstrap`：重导出 `astrcode-runtime` 引导原语，并定义网关门面别名 `pub type ServerApp = RuntimeApp`。
+- `bootstrap`：重导出 `astrcode-runtime` 引导原语（`RuntimeApp`、`BootstrapOptions`、`bootstrap_with` 等）。
 - `protocol_mapping`：将内核模型/命令面映射为 HTTP DTO。
 - `acp`：Agent Client Protocol v1 网关核心（`serve_acp_connection` 供 stdio 与 WebSocket 复用，`run_acp_server` 供独立 stdio 使用），覆盖会话生命周期（`new`/`list`/`load`/`resume`/`close`/`delete`）、模式/模型配置、多模态 prompt、工具审批桥接、历史回放与富 `SessionUpdate` 事件映射。
 - `http`：Axum HTTP server、loopback `Host` 校验、共享 daemon 生命周期与租约协调（`GET /api/daemon/status`、`GET /api/daemon/lease`）、SQLite WAL 物化分页读模型（`http/conversation_timeline`）、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、WebSocket ACP（`GET /api/acp`）、REST routes 与 conversation projection。

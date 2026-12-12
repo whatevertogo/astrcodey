@@ -20,7 +20,8 @@ pub use outcome::{
 };
 pub use payload::{
     AssistantDelta, CompactionDetails, CustomEventAudience, CustomEventData, DurableEventPayload,
-    LiveEventPayload, ParentSessionRef, SessionStarted, TranscriptRewriteReason,
+    LegacyCustomEventData, LiveEventPayload, ParentSessionRef, SessionStarted,
+    TranscriptRewriteReason,
 };
 use serde::{Deserialize, Serialize};
 

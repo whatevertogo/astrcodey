@@ -114,7 +114,7 @@ fn durable_payload_type(payload: &DurableEventPayload) -> &'static str {
         DurableEventPayload::TranscriptRewritten { .. } => "transcript_rewritten",
         DurableEventPayload::SessionForked { .. } => "session_forked",
         DurableEventPayload::ErrorOccurred { .. } => "error_occurred",
-        DurableEventPayload::CustomEvent(_) => "custom_event",
+        DurableEventPayload::LegacyCustomEvent(_) => "custom_event",
     }
 }
 
@@ -203,9 +203,9 @@ fn durable_payload_details(payload: &DurableEventPayload) -> String {
         DurableEventPayload::ErrorOccurred {
             code, recoverable, ..
         } => format!("code={code} recoverable={recoverable}"),
-        DurableEventPayload::CustomEvent(event) => {
+        DurableEventPayload::LegacyCustomEvent(event) => {
             format!(
-                "extension={} event={}",
+                "legacy_extension={} event={}",
                 event.extension_id, event.event_type
             )
         },

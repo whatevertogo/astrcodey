@@ -89,7 +89,6 @@ pub(crate) struct GoalState {
     pub budget_limit_prompt_pending: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_limit_turn_id: Option<String>,
-    #[serde(default)]
     pub continuation_count: u64,
 }
 
@@ -738,7 +737,8 @@ mod tests {
             "schemaVersion": 1, "revision": 3, "goalId": "old", "objective": "Finish",
             "status": "active", "tokenBudget": 50, "tokenUsageBaseline": 5,
             "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:15Z",
-            "continuationPromptPending": "old-delivery", "budgetLimitPromptPending": null
+            "continuationPromptPending": "old-delivery", "budgetLimitPromptPending": null,
+            "continuationCount": 0
         });
         hostpaths::write_json_state_async(store.state_path(), &legacy)
             .await

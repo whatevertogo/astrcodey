@@ -5,7 +5,6 @@
 pub mod config_store;
 mod durable_write;
 mod error;
-mod event_consumer;
 mod event_log;
 #[cfg(feature = "testing")]
 pub mod in_memory;
@@ -23,7 +22,6 @@ pub(crate) mod zstd_file;
 mod test_support;
 
 pub use error::StorageError;
-pub use event_consumer::*;
 pub use traits::{
     EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader,
     SessionStore, ToolResultArtifactStore,

@@ -290,30 +290,11 @@ fn is_astrcode_log_file(path: &Path) -> bool {
         return false;
     };
 
-    is_process_log_file(path, file_name) || is_legacy_daily_log_file(file_name)
-}
-
-fn is_process_log_file(path: &Path, file_name: &str) -> bool {
     file_name.starts_with(LOG_FILE_PREFIX)
         && path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension == LOG_FILE_EXTENSION)
-}
-
-fn is_legacy_daily_log_file(file_name: &str) -> bool {
-    let Some(date) = file_name.strip_prefix("astrcode.") else {
-        return false;
-    };
-    let bytes = date.as_bytes();
-
-    date.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -378,11 +359,9 @@ mod tests {
     fn cleanup_old_logs_keeps_recent_and_foreign_files() {
         let dir = tempfile::tempdir().unwrap();
         let old_log = dir.path().join("astrcode-20240101-000000-1.log");
-        let legacy_log = dir.path().join("astrcode.2024-01-01");
         let recent_log = dir.path().join("astrcode-20260504-120000-1.log");
         let foreign = dir.path().join("other.log");
         File::create(&old_log).unwrap();
-        File::create(&legacy_log).unwrap();
         let cutoff = SystemTime::now();
         thread::sleep(Duration::from_millis(20));
         File::create(&recent_log).unwrap();
@@ -391,7 +370,6 @@ mod tests {
         cleanup_logs_before(dir.path(), cutoff);
 
         assert!(!old_log.exists());
-        assert!(!legacy_log.exists());
         assert!(recent_log.exists());
         assert!(foreign.exists());
     }

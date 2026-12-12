@@ -318,7 +318,15 @@ fn create_session_output(handle: SessionHandle) -> HostCreateSessionOutput {
 
 fn submit_turn_output(result: SubmitTurnResult) -> HostSubmitTurnOutput {
     match result {
-        SubmitTurnResult::Completed { content } => HostSubmitTurnOutput::Completed { content },
+        SubmitTurnResult::Completed {
+            content,
+            user_message_id,
+            assistant_message_id,
+        } => HostSubmitTurnOutput::Completed {
+            content,
+            user_message_id,
+            assistant_message_id,
+        },
         SubmitTurnResult::Backgrounded {
             task_id,
             session_id,

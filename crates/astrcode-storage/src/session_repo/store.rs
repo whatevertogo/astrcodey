@@ -1,4 +1,4 @@
-//! Repository 门面实现:[`SessionStore`](consumer 状态、checkpoint、生命周期、compact 快照)。
+//! Repository 门面实现:[`SessionStore`](生命周期、compact 快照)。
 
 use std::{
     ffi::OsStr,
@@ -12,18 +12,10 @@ use jiff::Timestamp;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{
-    FileSystemSessionRepository,
-    consumer_state::{event_consumer_state_path, read_event_consumer_state},
-    dir_scan::is_subagent_dir,
-    validate_storage_session_id,
-};
+use super::{FileSystemSessionRepository, dir_scan::is_subagent_dir, validate_storage_session_id};
 use crate::{
-    CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
-    EventConsumerFailureOutcome, EventConsumerState, SessionEventJournal, SessionStore,
-    StorageError,
+    CompactSnapshotInput, SessionEventJournal, SessionStore, StorageError,
     durable_write::spawn_blocking_storage,
-    event_consumer::validate_quarantine_after,
     event_log::MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
     zstd_file::{
         compress_file_to_zstd_and_remove, decompress_zstd_file_to_plain_and_remove,
@@ -91,80 +83,6 @@ impl FileSystemSessionRepository {
 
 #[async_trait::async_trait]
 impl SessionStore for FileSystemSessionRepository {
-    async fn event_consumer_state(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Result<EventConsumerState, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        let path = event_consumer_state_path(&meta.dir, consumer_id)?;
-        read_event_consumer_state(path).await
-    }
-
-    async fn checkpoint_event_consumer(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-    ) -> Result<EventConsumerCheckpointOutcome, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        meta.edit_consumer_state(
-            session_id,
-            consumer_id,
-            Some(("checkpoint", seq)),
-            move |state, _| state.checkpoint(expected_revision, seq),
-        )
-        .await
-    }
-
-    async fn record_event_consumer_failure(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-        error: &str,
-        quarantine_after: u32,
-    ) -> Result<EventConsumerFailureOutcome, StorageError> {
-        validate_quarantine_after(quarantine_after)?;
-        let meta = self.get_or_open_meta(session_id).await?;
-        let error = error.to_owned();
-        meta.edit_consumer_state(
-            session_id,
-            consumer_id,
-            Some(("failure seq", seq)),
-            move |state, _| state.record_failure(expected_revision, seq, &error, quarantine_after),
-        )
-        .await
-    }
-
-    async fn set_event_consumer_paused(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        paused: bool,
-    ) -> Result<EventConsumerState, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        meta.edit_consumer_state(session_id, consumer_id, None, move |state, _| {
-            Ok(state.set_paused(paused))
-        })
-        .await
-    }
-
-    async fn reset_event_consumer_checkpoint(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        reset: EventConsumerCheckpointReset,
-    ) -> Result<EventConsumerState, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        meta.edit_consumer_state(session_id, consumer_id, None, move |state, event_count| {
-            state.reset_checkpoint(reset, event_count)
-        })
-        .await
-    }
-
     async fn open_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         self.ensure_no_uncertain_durability(session_id).await
     }

@@ -5,8 +5,4 @@ interface Window {
     invoke?: unknown
     transformCallback?: unknown
   }
-  __ASTRCODE_BOOTSTRAP__?: {
-    isDesktopHost?: boolean
-    serverOrigin?: string
-  }
 }

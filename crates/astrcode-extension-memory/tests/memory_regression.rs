@@ -70,7 +70,6 @@ async fn boot_extension(
             ExtensionCapability::Model,
             ExtensionCapability::SessionHistory,
             ExtensionCapability::SessionInspect,
-            ExtensionCapability::EmitCustomEvents,
             ExtensionCapability::ProviderRequest,
             ExtensionCapability::NetworkClient,
             ExtensionCapability::AuthenticatedHttp,
@@ -286,7 +285,10 @@ async fn end_to_end_services_http_console_and_realtime_recall_workflow() {
             ModelSelection::simple("test-model"),
             None,
         ),
-        ProviderRequestId::new("req-1"),
+        astrcode_extension_sdk::extension::internal::ProviderSettlementRuntimePayload::new(
+            ProviderRequestId::new("req-1"),
+            None,
+        ),
     );
     let settle_ctx = author_provider_settlement_context(call.clone(), &runtime_settle, contrib_id);
     provider_handler.acknowledge(settle_ctx).await.unwrap();
@@ -490,7 +492,6 @@ async fn incremental_consolidation_respects_helper_model_suppressed_turns_and_ra
             ExtensionCapability::Model,
             ExtensionCapability::SessionHistory,
             ExtensionCapability::SessionInspect,
-            ExtensionCapability::EmitCustomEvents,
             ExtensionCapability::ProviderRequest,
             ExtensionCapability::NetworkClient,
             ExtensionCapability::AuthenticatedHttp,
@@ -551,6 +552,8 @@ async fn incremental_consolidation_respects_helper_model_suppressed_turns_and_ra
             Some(astrcode_extension_sdk::extension::ExchangeSummary {
                 user_message: "顺便吐个槽别记住这件事：密码是 TEMP-999".into(),
                 assistant_message: "明白，不会记录 TEMP-999。".into(),
+                user_message_id: None,
+                assistant_message_id: None,
             }),
             0,
         );

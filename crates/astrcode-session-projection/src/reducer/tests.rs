@@ -3,9 +3,9 @@ use std::sync::Arc;
 use astrcode_core::{
     compaction::CompactStrategy,
     event::{
-        CompactionDetails, CustomEventAudience, CustomEventData, DurableEvent, DurableEventPayload,
-        PersistedSystemPrompt, Phase, SessionStarted, StoredEvent, SystemPromptSource,
-        TranscriptRewriteReason, transcript_prefix_fingerprint,
+        CompactionDetails, DurableEvent, DurableEventPayload, PersistedSystemPrompt, Phase,
+        SessionStarted, StoredEvent, SystemPromptSource, TranscriptRewriteReason,
+        transcript_prefix_fingerprint,
     },
     llm::{
         LlmMessage, LlmRole, LlmTokenUsage, TranscriptMessage, TranscriptMessageOrigin,
@@ -81,7 +81,7 @@ fn a_pending_input_can_only_be_settled_once_in_a_batch_or_on_replay() {
 #[test]
 fn fork_replay_accepts_missing_usage_and_validates_present_anchor() {
     let sid = SessionId::new("fork-usage");
-    let legacy = serde_json::json!({
+    let base_payload = serde_json::json!({
         "type": "session_forked",
         "source_session_id": "source",
         "source_cursor": "10",
@@ -93,16 +93,16 @@ fn fork_replay_accepts_missing_usage_and_validates_present_anchor() {
         (Some((2, 200_000)), false),
         (Some((1, 0)), false),
     ] {
-        let payload = serde_json::from_value(legacy.clone()).unwrap();
-        let mut record = serde_json::to_value(event(1, &sid, payload)).unwrap();
+        let mut raw_payload = base_payload.clone();
         if let Some((covered_message_count, model_context_window)) = anchor {
-            record["input_token_anchor"] = serde_json::json!({
+            raw_payload["input_token_anchor"] = serde_json::json!({
                 "context_tokens": 180_000,
                 "model_context_window": model_context_window,
                 "covered_message_count": covered_message_count,
             });
         }
-        let stored = serde_json::from_value(record).unwrap();
+        let payload = serde_json::from_value(raw_payload).unwrap();
+        let stored = event(1, &sid, payload);
         let result = replay(sid.clone(), &[started(0, &sid), stored]);
         if valid {
             let model = result.unwrap();
@@ -605,6 +605,7 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
                     )),
                     TranscriptMessage {
                         message: LlmMessage::user("retained aborted context"),
+                        message_id: None,
                         origin: Some(TranscriptMessageOrigin::TurnAborted),
                     },
                 ],
@@ -989,6 +990,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
                         .iter()
                         .map(|entry| TranscriptMessage {
                             message: (*entry.message).clone(),
+                            message_id: entry.message_id.clone(),
                             origin: entry.origin,
                         })
                         .collect(),
@@ -1063,22 +1065,6 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
         )),
         Err(ProjectionError::InvalidTranscriptRewriteSource { .. })
     ));
-    assert_eq!(
-        projection.apply(&event(
-            1,
-            &session_id,
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "producer".into(),
-                event_type: "invalid.global".into(),
-                schema_version: 1,
-                audience: CustomEventAudience::Global,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({}),
-            }),
-        )),
-        Err(ProjectionError::InvalidDurableCustomEventAudience(1))
-    );
     assert_eq!(
         projection.apply(&event(2, &session_id, DurableEventPayload::TurnStarted)),
         Err(ProjectionError::NonContiguousSequence {
@@ -1497,4 +1483,146 @@ fn prepare_batch_enforces_turn_end_and_tail_window_invariants_matching_replay() 
             .tail_unanswered_tool_calls()
             .is_empty()
     );
+}
+
+#[test]
+fn message_ids_survive_projection_coalescing_and_fork() {
+    use astrcode_core::types::MessageId;
+
+    let session_id = SessionId::new("session-msg-ids");
+    let turn_id = TurnId::new("turn-1");
+    let u1 = MessageId::new("msg-u1");
+    let a1 = MessageId::new("msg-a1");
+    let a2 = MessageId::new("msg-a2");
+
+    let events = vec![
+        started(0, &session_id),
+        turn_event(
+            1,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::UserMessage {
+                message_id: u1.clone(),
+                text: "hello".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        ),
+        turn_event(
+            2,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::AssistantMessage {
+                message_id: a1.clone(),
+                text: "checking".into(),
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+            },
+        ),
+        turn_event(
+            3,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::ToolCallRequested {
+                provider_call_id: "p1".into(),
+                call_id: ToolCallId::new("c1"),
+                tool_name: "read".into(),
+                arguments: serde_json::json!({}).to_string(),
+            },
+        ),
+        turn_event(
+            4,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::ToolCallSettled {
+                call_id: ToolCallId::new("c1"),
+                result: ToolResult::success("ok"),
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+            },
+        ),
+        turn_event(
+            5,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::AssistantMessage {
+                message_id: a2.clone(),
+                text: "done".into(),
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+            },
+        ),
+    ];
+
+    let model = replay(session_id.clone(), &events).unwrap();
+    let ids: Vec<Option<&MessageId>> = model
+        .model_context
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_ref())
+        .collect();
+    assert_eq!(ids, vec![Some(&u1), Some(&a1), None, Some(&a2)]);
+
+    let fork_id = SessionId::new("session-msg-ids-fork");
+    let forked = replay(
+        fork_id.clone(),
+        &[
+            started(0, &fork_id),
+            event(
+                1,
+                &fork_id,
+                DurableEventPayload::SessionForked {
+                    source_session_id: session_id,
+                    source_cursor: "5".into(),
+                    first_user_message: Some("hello".into()),
+                    messages: model
+                        .model_context
+                        .messages
+                        .iter()
+                        .map(|m| TranscriptMessage {
+                            message_id: m.message_id.clone(),
+                            message: (*m.message).clone(),
+                            origin: m.origin,
+                        })
+                        .collect(),
+                    input_token_anchor: None,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let forked_ids: Vec<Option<&MessageId>> = forked
+        .model_context
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_ref())
+        .collect();
+    assert_eq!(forked_ids, vec![Some(&u1), Some(&a1), None, Some(&a2)]);
+}
+
+#[test]
+fn legacy_v3_custom_event_replays_as_noop() {
+    let session_id = SessionId::new("session-legacy-custom");
+    let legacy_payload: DurableEventPayload = serde_json::from_value(serde_json::json!({
+        "type": "custom_event",
+        "extension_id": "astrcode.memory",
+        "event_type": "memory.created",
+        "schema_version": 1,
+        "audience": "session",
+        "causation_id": null,
+        "cascade_depth": 0,
+        "payload": { "id": "m-1" }
+    }))
+    .unwrap();
+    let model = replay(
+        session_id.clone(),
+        &[
+            started(0, &session_id),
+            event(1, &session_id, legacy_payload),
+        ],
+    )
+    .unwrap();
+    assert_eq!(model.stats.last_seq, 1);
+    assert!(model.model_context.messages.is_empty());
 }

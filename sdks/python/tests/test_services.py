@@ -8,7 +8,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_service_registration_negotiation_and_invocation(self):
         worker = Worker(EXT_ID, "1")
         self.assertNotIn("services", worker._manifest_json())
-        key = ServiceKey.parse("memory.entries.list@1")
+        key = ServiceKey.parse("memory.recall@1")
         for invalid in ("x@0", "x@01", "x..y@1", "x@4294967296"):
             with self.assertRaises(ValueError):
                 ServiceKey.parse(invalid)

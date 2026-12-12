@@ -13,7 +13,7 @@ use astrcode_core::{
         LlmContent, LlmMessage, LlmRole, TranscriptMessage, TranscriptMessageOrigin,
         provider_transcript_shared, turn_aborted_context_message,
     },
-    types::ToolCallId,
+    types::{MessageId, ToolCallId},
 };
 
 use crate::ProjectionError;
@@ -38,6 +38,8 @@ pub struct CompactionView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequencedLlmMessage {
     pub message: Arc<LlmMessage>,
+    /// 对应 `UserMessage` / `AssistantMessage` 的稳定消息 ID；工具结果或合成上下文消息为空。
+    pub message_id: Option<MessageId>,
     /// 普通消息记录最近更新它的事件 seq；rewrite 输出锚定到其 source seq。
     pub updated_seq: u64,
     /// provider 不可见的投影来源元数据。
@@ -48,6 +50,7 @@ impl SequencedLlmMessage {
     fn plain(message: LlmMessage, updated_seq: u64) -> Self {
         Self {
             message: Arc::new(message),
+            message_id: None,
             updated_seq,
             origin: None,
         }
@@ -279,22 +282,28 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
     let event_seq = event.seq;
     match &event.payload {
         DurableEventPayload::UserMessage {
-            text, attachments, ..
-        } => messages.push(SequencedLlmMessage::plain(
-            LlmMessage::user_with_attachments(text, attachments),
-            event_seq,
-        )),
+            message_id,
+            text,
+            attachments,
+            ..
+        } => messages.push(SequencedLlmMessage {
+            message: Arc::new(LlmMessage::user_with_attachments(text, attachments)),
+            message_id: Some(message_id.clone()),
+            updated_seq: event_seq,
+            origin: None,
+        }),
         DurableEventPayload::TurnAbortedContext => messages.push(SequencedLlmMessage {
             message: Arc::new(turn_aborted_context_message()),
+            message_id: None,
             updated_seq: event_seq,
             origin: Some(TranscriptMessageOrigin::TurnAborted),
         }),
         DurableEventPayload::AssistantMessage {
+            message_id,
             text,
             reasoning_content,
             thinking_blocks,
             outcome,
-            ..
         } => {
             let mut content =
                 Vec::with_capacity(thinking_blocks.len() + usize::from(!text.is_empty()));
@@ -310,6 +319,7 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
             };
             messages.push(SequencedLlmMessage {
                 message: Arc::new(message),
+                message_id: Some(message_id.clone()),
                 updated_seq: event_seq,
                 origin: match outcome {
                     AssistantAttemptOutcome::Completed => None,
@@ -412,6 +422,7 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
                 .iter()
                 .map(|entry| SequencedLlmMessage {
                     message: Arc::new(entry.message.clone()),
+                    message_id: entry.message_id.clone(),
                     updated_seq: event_seq,
                     origin: entry.origin,
                 })
@@ -434,6 +445,7 @@ fn apply_transcript_rewrite(
         .iter()
         .map(|entry| SequencedLlmMessage {
             message: Arc::new(entry.message.clone()),
+            message_id: entry.message_id.clone(),
             updated_seq: source_seq,
             origin: entry.origin,
         })
@@ -472,6 +484,7 @@ fn apply_tool_terminal(
             name: tool_name,
             reasoning_content: None,
         }),
+        message_id: None,
         updated_seq: event_seq,
         origin,
     });
@@ -907,6 +920,7 @@ mod tests {
                 name: None,
                 reasoning_content: None,
             }),
+            message_id: None,
             updated_seq: 1,
             origin: None,
         });
@@ -915,6 +929,7 @@ mod tests {
 
         ctx.messages.push(SequencedLlmMessage {
             message: Arc::new(LlmMessage::tool("read", "c1", "ok", false)),
+            message_id: None,
             updated_seq: 2,
             origin: None,
         });
@@ -925,6 +940,7 @@ mod tests {
         // 非 Tool 消息（例如纯文本 assistant 回复）结束尾窗后，不再视为尾窗未结算调用。
         ctx.messages.push(SequencedLlmMessage {
             message: Arc::new(LlmMessage::assistant("final answer")),
+            message_id: None,
             updated_seq: 3,
             origin: None,
         });
@@ -933,6 +949,7 @@ mod tests {
         // 中间夹杂纯文本 assistant 后又出现孤立 Tool 消息同样不构成合法尾窗。
         ctx.messages.push(SequencedLlmMessage {
             message: Arc::new(LlmMessage::tool("grep", "c2", "late", false)),
+            message_id: None,
             updated_seq: 4,
             origin: None,
         });

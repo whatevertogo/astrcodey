@@ -35,7 +35,7 @@ mod queue;
 use std::{future::Future, sync::Arc};
 
 use astrcode_core::{event::Phase, types::*, user_input::UserInput};
-use astrcode_session::{SessionError, TurnFinalization, TurnHandle};
+use astrcode_session::{SessionError, TurnFinalization, TurnHandle, TurnOutput};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -175,7 +175,7 @@ struct StartExecutionFailure {
 struct CompletionWatch {
     source: &'static str,
     completion_tx: Option<oneshot::Sender<TurnCompletion>>,
-    output_tx: Option<oneshot::Sender<Result<String, TurnScheduleError>>>,
+    output_tx: Option<oneshot::Sender<Result<TurnOutput, TurnScheduleError>>>,
 }
 
 /// Turn 完成结果，供等待请求完成的传输层与空闲 recap 监听器使用。
@@ -478,13 +478,18 @@ impl TurnScheduler {
         Ok((turn_id, completion_rx))
     }
 
-    /// 启动由 scheduler 持有 completion owner 的 turn，并在 durable 收口后返回文本输出。
+    /// 启动由 scheduler 持有 completion owner 的 turn，并在 durable 收口后返回 turn 输出。
     pub(crate) async fn start_tracked_with_output(
         &self,
         session_id: SessionId,
         input: UserInput,
-    ) -> Result<(TurnId, oneshot::Receiver<Result<String, TurnScheduleError>>), TurnScheduleError>
-    {
+    ) -> Result<
+        (
+            TurnId,
+            oneshot::Receiver<Result<TurnOutput, TurnScheduleError>>,
+        ),
+        TurnScheduleError,
+    > {
         let operation = self.begin_session_operation(&session_id).await?;
         let (output_tx, output_rx) = oneshot::channel();
         let turn_id = self
@@ -716,8 +721,7 @@ impl TurnScheduler {
                     let (completion, tracked_output) = match result.output {
                         Ok(output) => {
                             let finish_reason = output.finish_reason.to_string();
-                            let tracked_output =
-                                watch.output_tx.is_some().then_some(Ok(output.text));
+                            let tracked_output = watch.output_tx.is_some().then_some(Ok(output));
                             (TurnCompletion::Completed { finish_reason }, tracked_output)
                         },
                         Err(error) => {

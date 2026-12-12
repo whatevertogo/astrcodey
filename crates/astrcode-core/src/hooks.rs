@@ -23,7 +23,7 @@ use crate::{
     message_attachment::MessageAttachment,
     permission::ApprovalMode,
     tool::{ToolDefinition, ToolResult, access::ResourceAccess},
-    types::{SessionId, ToolCallId},
+    types::{MessageId, SessionId, ToolCallId},
 };
 
 /// Extension hook execution mode.
@@ -52,6 +52,7 @@ pub enum LifecycleEvent {
     SessionStart,
     SessionResume,
     SessionShutdown,
+    SessionDeleted,
     TurnStart,
     TurnEnd,
     TurnAborted,
@@ -83,6 +84,7 @@ impl LifecycleEvent {
             Self::SessionStart => "session_start",
             Self::SessionResume => "session_resume",
             Self::SessionShutdown => "session_shutdown",
+            Self::SessionDeleted => "session_deleted",
             Self::TurnStart => "turn_start",
             Self::TurnEnd => "turn_end",
             Self::TurnAborted => "turn_aborted",
@@ -289,6 +291,8 @@ crate::types::id_newtype! {
 pub struct ExchangeSummary {
     pub user_message: String,
     pub assistant_message: String,
+    pub user_message_id: Option<MessageId>,
+    pub assistant_message_id: Option<MessageId>,
 }
 
 /// Request-local message effect attached to a contribution needing durable acknowledgement.
@@ -1081,6 +1085,7 @@ impl RuntimeProviderContext {
 pub struct ProviderSettlementPayload {
     request_id: ProviderRequestId,
     contribution_id: ProviderContributionId,
+    assistant_message_id: Option<MessageId>,
 }
 
 impl ProviderSettlementPayload {
@@ -1088,7 +1093,13 @@ impl ProviderSettlementPayload {
         Self {
             request_id,
             contribution_id,
+            assistant_message_id: None,
         }
+    }
+
+    pub fn with_assistant_message_id(mut self, assistant_message_id: Option<MessageId>) -> Self {
+        self.assistant_message_id = assistant_message_id;
+        self
     }
 
     pub fn request_id(&self) -> &ProviderRequestId {
@@ -1098,15 +1109,48 @@ impl ProviderSettlementPayload {
     pub fn contribution_id(&self) -> &ProviderContributionId {
         &self.contribution_id
     }
+
+    pub fn assistant_message_id(&self) -> Option<&MessageId> {
+        self.assistant_message_id.as_ref()
+    }
+}
+
+/// Runtime facts carried by [`RuntimeProviderSettlementContext`].
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ProviderSettlementRuntimePayload {
+    request_id: ProviderRequestId,
+    assistant_message_id: Option<MessageId>,
+}
+
+impl ProviderSettlementRuntimePayload {
+    pub fn new(request_id: ProviderRequestId, assistant_message_id: Option<MessageId>) -> Self {
+        Self {
+            request_id,
+            assistant_message_id,
+        }
+    }
+
+    pub fn request_id(&self) -> &ProviderRequestId {
+        &self.request_id
+    }
+
+    pub fn assistant_message_id(&self) -> Option<&MessageId> {
+        self.assistant_message_id.as_ref()
+    }
 }
 
 /// Runtime facts needed to attribute provider acknowledgements to their original handlers.
 #[doc(hidden)]
-pub type RuntimeProviderSettlementContext = HookInput<ProviderRequestId>;
+pub type RuntimeProviderSettlementContext = HookInput<ProviderSettlementRuntimePayload>;
 
 impl RuntimeProviderSettlementContext {
     pub fn request_id(&self) -> &ProviderRequestId {
-        &self.payload
+        self.payload.request_id()
+    }
+
+    pub fn assistant_message_id(&self) -> Option<&MessageId> {
+        self.payload.assistant_message_id()
     }
 }
 

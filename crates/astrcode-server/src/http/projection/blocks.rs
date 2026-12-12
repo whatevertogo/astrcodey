@@ -417,10 +417,12 @@ mod tests {
     fn persisted_transcript_blocks_interprets_message_origins() {
         let messages = vec![
             TranscriptMessage {
+                message_id: None,
                 message: LlmMessage::user("visible"),
                 origin: None,
             },
             TranscriptMessage {
+                message_id: None,
                 message: turn_aborted_context_message(),
                 origin: Some(TranscriptMessageOrigin::TurnAborted),
             },
@@ -456,6 +458,7 @@ mod tests {
             ),
         ];
         let mut messages = vec![TranscriptMessage {
+            message_id: None,
             message: LlmMessage {
                 role: LlmRole::Assistant,
                 content: cases
@@ -477,6 +480,7 @@ mod tests {
             cases
                 .iter()
                 .map(|(call_id, origin, is_error, _)| TranscriptMessage {
+                    message_id: None,
                     message: LlmMessage::tool("probe", *call_id, *call_id, *is_error),
                     origin: *origin,
                 }),
@@ -510,6 +514,7 @@ mod tests {
             ),
         ] {
             let messages = [TranscriptMessage {
+                message_id: None,
                 message: LlmMessage::assistant("partial answer"),
                 origin: Some(origin),
             }];

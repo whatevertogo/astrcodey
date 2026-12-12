@@ -204,8 +204,6 @@ pub(crate) fn default_service_access_policy() -> Vec<ServiceNamespaceRule> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct MemoryConfig {
-    /// Legacy cap retained for backwards compatibility (maps to archived retention hint).
-    pub max_contexts: usize,
     /// Whether SessionStart / incremental auto-extraction runs.
     pub auto_extract: bool,
     /// Whether `memory_save` triggers a background sync of changed sessions.
@@ -218,12 +216,8 @@ pub(crate) struct MemoryConfig {
     pub max_context_age_days: u64,
     /// Enable per-turn automatic memory recall and injection.
     pub inject_project_memories_per_turn: bool,
-    /// Legacy alias / upper bound for per-turn project memories.
-    pub max_injected_project_memories: usize,
     /// Minimum relevance score (0–1) for automatic recall admission.
     pub min_project_memory_score: f64,
-    /// Legacy max total characters for injected memory block.
-    pub max_injected_memory_chars: usize,
     /// Skip auto recall when the user query text is shorter than this (characters).
     pub min_recall_query_chars: usize,
 
@@ -258,16 +252,13 @@ pub(crate) struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            max_contexts: 10,
             auto_extract: true,
             auto_extract_after_save: true,
             max_changed_sessions: 5,
             min_conversation_chars: 200,
             max_context_age_days: 90,
             inject_project_memories_per_turn: true,
-            max_injected_project_memories: 5,
             min_project_memory_score: 0.35,
-            max_injected_memory_chars: 1500,
             min_recall_query_chars: 12,
             consolidation_model: ModelOverrideConfig::default(),
             profile_model: ModelOverrideConfig::default(),
@@ -302,9 +293,6 @@ impl MemoryConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ExtensionError> {
-        if self.max_contexts == 0 {
-            return Err(invalid_memory_config("maxContexts must be at least 1"));
-        }
         if self.max_changed_sessions == 0 {
             return Err(invalid_memory_config(
                 "maxChangedSessions must be at least 1",
@@ -315,21 +303,11 @@ impl MemoryConfig {
                 "maxContextAgeDays must be at least 1",
             ));
         }
-        if self.max_injected_project_memories == 0 {
-            return Err(invalid_memory_config(
-                "maxInjectedProjectMemories must be at least 1",
-            ));
-        }
         if !self.min_project_memory_score.is_finite()
             || !(0.0..=1.0).contains(&self.min_project_memory_score)
         {
             return Err(invalid_memory_config(
                 "minProjectMemoryScore must be a finite number between 0.0 and 1.0",
-            ));
-        }
-        if self.max_injected_memory_chars == 0 {
-            return Err(invalid_memory_config(
-                "maxInjectedMemoryChars must be at least 1",
             ));
         }
         if self.profile_budget_chars < 200 {
@@ -414,8 +392,6 @@ struct UpdateMemoryConfigPatch {
     #[serde(skip_serializing)]
     enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_contexts: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     auto_extract: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_extract_after_save: Option<bool>,
@@ -428,11 +404,7 @@ struct UpdateMemoryConfigPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     inject_project_memories_per_turn: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_injected_project_memories: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     min_project_memory_score: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_injected_memory_chars: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     min_recall_query_chars: Option<usize>,
     #[serde(skip_serializing)]
@@ -586,15 +558,13 @@ mod tests {
         assert!(MemoryConfig::from_extension_config(&config).is_err());
 
         for invalid in [
-            json!({ "maxContexts": 0 }),
             json!({ "maxChangedSessions": 0 }),
             json!({ "maxContextAgeDays": 0 }),
-            json!({ "maxInjectedProjectMemories": 0 }),
             json!({ "minProjectMemoryScore": -0.1 }),
             json!({ "minProjectMemoryScore": 1.1 }),
-            json!({ "maxInjectedMemoryChars": 0 }),
             json!({ "profileBudgetChars": 100 }),
             json!({ "autoRecallMaxItems": 0 }),
+            json!({ "autoRecallMaxChars": 79 }),
             json!({ "embedding": { "apiBaseUrl": "ftp://invalid.local" } }),
         ] {
             let cfg = extension_config(EXTENSION_ID, invalid.clone());
@@ -619,14 +589,18 @@ mod tests {
         let mut raw = Value::Null;
         let defaults = config_view(&raw, false);
         assert_eq!(defaults["enabled"], false);
-        assert_eq!(defaults["maxContexts"], 10);
+        assert_eq!(defaults["autoRecallMaxItems"], 3);
+        assert_eq!(defaults["autoRecallMaxChars"], 500);
+        assert_eq!(defaults["maxContextAgeDays"], 90);
         assert_eq!(defaults["minProjectMemoryScore"], 0.35);
         assert_eq!(defaults["embedding"]["mode"], "auto");
 
         let update = apply_config_update(
             &mut raw,
             &json!({
-                "maxContexts": 25,
+                "autoRecallMaxItems": 5,
+                "autoRecallMaxChars": 800,
+                "maxContextAgeDays": 120,
                 "minProjectMemoryScore": 0.5,
                 "autoExtract": false,
                 "consolidationModel": { "profileName": "fast", "modelId": "gemini-flash" },
@@ -649,6 +623,9 @@ mod tests {
         );
 
         let view = config_view(&raw, true);
+        assert_eq!(view["autoRecallMaxItems"], 5);
+        assert_eq!(view["autoRecallMaxChars"], 800);
+        assert_eq!(view["maxContextAgeDays"], 120);
         assert_eq!(view["embedding"]["apiKeyConfigured"], true);
         assert_eq!(view["embedding"]["apiKeyPreview"], "sk-***789");
         assert!(view["embedding"].get("apiKey").is_none());

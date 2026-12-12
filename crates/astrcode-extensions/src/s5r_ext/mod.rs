@@ -19,16 +19,15 @@ use astrcode_extension_sdk::{
     extension::{
         AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandCompletionContext,
         CommandCompletions, CommandContext, CommandHandler, ContinueAfterStopContext,
-        ContinueAfterStopHandler, ContinueAfterStopResult, CustomEventContext,
-        CustomEventDisposition, CustomEventHandler, Extension, ExtensionCall, ExtensionCallContext,
-        ExtensionCommandResult, ExtensionConfigUpdate, ExtensionError, ExtensionHttpHandler,
-        ExtensionHttpResponse, ExtensionPackageManifest, ExtensionStartContext,
-        ExtensionStopContext, HookResult, HttpContext, LifecycleContext, LifecycleEvent,
-        LifecycleHandler, PostCompactContext, PostCompactHandler, PostToolUseContext,
-        PostToolUseHandler, PostToolUseResult, PreCompactContext, PreCompactHandler,
-        PreCompactResult, PreToolUseContext, PreToolUseHandler, PreToolUseResult,
-        PreparedProviderContribution, PromptBuildContext, PromptBuildHandler, PromptContributions,
-        ProviderContext, ProviderContributionHandler, ProviderRequestEffect,
+        ContinueAfterStopHandler, ContinueAfterStopResult, Extension, ExtensionCall,
+        ExtensionCallContext, ExtensionCommandResult, ExtensionConfigUpdate, ExtensionError,
+        ExtensionHttpHandler, ExtensionHttpResponse, ExtensionPackageManifest,
+        ExtensionStartContext, ExtensionStopContext, HookResult, HttpContext, LifecycleContext,
+        LifecycleEvent, LifecycleHandler, PostCompactContext, PostCompactHandler,
+        PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
+        PreCompactHandler, PreCompactResult, PreToolUseContext, PreToolUseHandler,
+        PreToolUseResult, PreparedProviderContribution, PromptBuildContext, PromptBuildHandler,
+        PromptContributions, ProviderContext, ProviderContributionHandler, ProviderRequestEffect,
         ProviderRequestErrorContext, ProviderRequestErrorEffect, ProviderRequestErrorHandler,
         ProviderSettlementContext, Registrar, SlashCommand, ToolContext, ToolHandler,
         ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
@@ -178,17 +177,6 @@ impl Extension for S5rExtension {
         }
         for decl in &registration.custom_events {
             reg.declare_custom_event(decl.clone());
-        }
-        for subscription in &registration.custom_event_subscriptions {
-            reg.on_custom_event(
-                subscription.clone(),
-                0,
-                Arc::new(S5rCustomEventHandler {
-                    session: Arc::clone(&self.session),
-                    ext_id: registration.extension_id.clone(),
-                    subscription_id: subscription.id.clone(),
-                }),
-            );
         }
         for tool_def in &registration.tools {
             let mut execution_policy = tool_def.execution_policy();
@@ -897,6 +885,7 @@ impl ProviderContributionHandler for S5rHookHandler {
             session_id: ctx.session_id().to_string(),
             working_dir: ctx.working_dir().display().to_string(),
             model: ctx.model().clone(),
+            assistant_message_id: ctx.assistant_message_id().map(|id| id.as_str().to_owned()),
         })?;
         let response =
             invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
@@ -1009,47 +998,6 @@ s5r_hook_impl!(
             .collect(),
     }
 );
-
-struct S5rCustomEventHandler {
-    session: Arc<S5rSession>,
-    ext_id: String,
-    subscription_id: String,
-}
-
-#[async_trait::async_trait]
-impl CustomEventHandler for S5rCustomEventHandler {
-    async fn handle(
-        &self,
-        ctx: CustomEventContext,
-    ) -> Result<CustomEventDisposition, ExtensionError> {
-        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let handler = handler_id(&self.ext_id, HandlerKind::Event, &self.subscription_id)?;
-        let result = self
-            .session
-            .invoke_sequential(
-                &handler,
-                json!({
-                    "input": {
-                        "event_id": ctx.event_id(),
-                        "session_id": ctx.session_id(),
-                        "turn_id": ctx.turn_id(),
-                        "seq": ctx.seq(),
-                        "source_extension_id": ctx.source_extension_id(),
-                        "event_type": ctx.event_type(),
-                        "schema_version": ctx.schema_version(),
-                        "causation_id": ctx.causation_id(),
-                        "cascade_depth": ctx.cascade_depth(),
-                        "durable": ctx.is_durable(),
-                        "payload": ctx.payload(),
-                    }
-                }),
-                &invoke_ctx,
-                DEFAULT_INVOKE_TIMEOUT,
-            )
-            .await?;
-        CustomEventDisposition::try_from(&result)
-    }
-}
 
 struct S5rServiceHandler {
     session: Arc<S5rSession>,

@@ -37,11 +37,9 @@ pub use call_context::{
     WorkspaceCallContext,
 };
 pub use events::{
-    CustomEventContext, CustomEventDeclaration, CustomEventDelivery, CustomEventDisposition,
-    CustomEventEmitError, CustomEventEmitter, CustomEventHandler, CustomEventSourceFilter,
-    CustomEventSubscription, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
-    DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, LifecycleEvent, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
-    MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN,
+    CustomEventDeclaration, CustomEventDelivery, CustomEventEmitError, CustomEventEmitter,
+    DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES, DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, LifecycleEvent,
+    MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
 };
 pub use hooks::{
     AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandAvailability,
@@ -77,8 +75,7 @@ pub use lifecycle::{Extension, ExtensionConfigUpdate};
 pub use package_manifest::{ExtensionPackageManifest, ExtensionPackageProtocol};
 pub use paths::{ExtensionPathError, ExtensionPaths};
 pub use registrar::{
-    CustomEventRegistration, ExtensionRegistrations, Keybinding, Registrar, RegistrationError,
-    ToolRegistration,
+    ExtensionRegistrations, Keybinding, Registrar, RegistrationError, ToolRegistration,
 };
 pub use runtime::{
     ExtensionCapability, ExtensionConfig, ExtensionConfigError, ExtensionStopContext,

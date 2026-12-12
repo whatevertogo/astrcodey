@@ -33,7 +33,7 @@ use super::{
     events::{self, ClientUpdateCapabilities, CompactionTracker},
     handler_error_to_acp, send_session_notification, session,
 };
-use crate::bootstrap::ServerApp;
+use crate::bootstrap::RuntimeApp;
 
 const APPROVAL_OPTION_ALLOW_ONCE: &str = "allow_once";
 const APPROVAL_OPTION_ALLOW_ALWAYS: &str = "allow_always";
@@ -45,7 +45,7 @@ const MAX_SESSION_TITLE_CHARS: usize = 120;
 /// `session/request_permission` replies, and concurrent session requests remain
 /// responsive while a turn is running.
 pub(super) fn spawn_prompt(
-    server_app: Arc<ServerApp>,
+    server_app: Arc<RuntimeApp>,
     client_caps: ClientUpdateCapabilities,
     req: PromptRequest,
     responder: Responder<PromptResponse>,
@@ -67,7 +67,7 @@ pub(super) fn spawn_prompt(
 
 async fn handle_prompt(
     req: PromptRequest,
-    server_app: &Arc<ServerApp>,
+    server_app: &Arc<RuntimeApp>,
     client_caps: ClientUpdateCapabilities,
     cx: &ConnectionTo<Client>,
 ) -> Result<StopReason, Error> {
@@ -182,7 +182,7 @@ async fn wait_for_turn_completion(
 
 struct PromptForwarder<'a> {
     acp_session_id: &'a SessionId,
-    server_app: &'a Arc<ServerApp>,
+    server_app: &'a Arc<RuntimeApp>,
     session_commands: &'a SessionCommandService,
     client_caps: ClientUpdateCapabilities,
     compaction_tracker: CompactionTracker,
@@ -193,7 +193,7 @@ struct PromptForwarder<'a> {
 impl<'a> PromptForwarder<'a> {
     fn new(
         acp_session_id: &'a SessionId,
-        server_app: &'a Arc<ServerApp>,
+        server_app: &'a Arc<RuntimeApp>,
         session_commands: &'a SessionCommandService,
         client_caps: ClientUpdateCapabilities,
         compaction_prefix: &str,

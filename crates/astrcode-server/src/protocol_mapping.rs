@@ -2,10 +2,9 @@
 
 use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
-    CommandAvailability, CustomEventDeclaration, CustomEventDelivery, CustomEventSourceFilter,
-    CustomEventSubscription, DependencyKind, ExtensionCapability, ExtensionHttpAccess,
-    ExtensionHttpMethod, ExtensionHttpRoute, Keybinding, SlashCommand, TransportFeature,
-    WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
+    CommandAvailability, CustomEventDeclaration, CustomEventDelivery, DependencyKind,
+    ExtensionCapability, ExtensionHttpAccess, ExtensionHttpMethod, ExtensionHttpRoute, Keybinding,
+    SlashCommand, TransportFeature, WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
 };
 use astrcode_extensions::runner::{
     ExtensionDeclarationSnapshot, ExtensionDiagnostics, ExtensionStageDiagnostics,
@@ -14,12 +13,11 @@ use astrcode_extensions::runner::{
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
     http::{
-        CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
-        CustomEventSubscriptionDto, ExtensionDeclarationDto, ExtensionDependencyKindDto,
-        ExtensionDiagnosticsDto, ExtensionHttpRouteDto, ExtensionServiceBlockDto,
-        ExtensionServiceDependencyDto, ExtensionStageDiagnosticsDto, KeybindingDto,
-        SlashCommandInfoDto, TransportFeatureDto, WorkbenchPlacementDto, WorkbenchViewDto,
-        WorkbenchViewSurfaceDto,
+        CustomEventDeclarationDto, CustomEventDeliveryDto, ExtensionDeclarationDto,
+        ExtensionDependencyKindDto, ExtensionDiagnosticsDto, ExtensionHttpRouteDto,
+        ExtensionServiceBlockDto, ExtensionServiceDependencyDto, ExtensionStageDiagnosticsDto,
+        KeybindingDto, SlashCommandInfoDto, TransportFeatureDto, WorkbenchPlacementDto,
+        WorkbenchViewDto, WorkbenchViewSurfaceDto,
     },
     wire::{
         CommandAvailabilityDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
@@ -59,7 +57,6 @@ pub(crate) fn agent_session_link_to_dto(link: &AgentSessionLinkView) -> AgentSes
         agent_name: link.agent_name.clone(),
         task: link.task.clone(),
         status: agent_session_status_to_dto(link.status),
-        final_session_id: link.final_session_id.as_ref().map(ToString::to_string),
         summary: link.summary.clone(),
         error: link.error.clone(),
     }
@@ -71,7 +68,7 @@ map_enum!(fn agent_session_status_to_dto(AgentSessionStatus) -> AgentSessionStat
 
 map_enum!(fn extension_capability_to_dto(ExtensionCapability) -> ExtensionCapabilityDto {
     SessionControl, SessionInspect, PublicHttp, AuthenticatedHttp, PublicHttpDispatch,
-    Model, SessionHistory, EmitCustomEvents, ConsumeCustomEvents, WorkspaceRead,
+    Model, SessionHistory, EmitCustomEvents, WorkspaceRead,
     WorkspaceWrite, WorkspaceSensitivePaths, ToolResultRead, ProcessSpawn, NetworkClient,
     ProviderRequest, InputDelivery, ToolIntercept, TurnContinuationControl, LiveConversation
 });
@@ -101,7 +98,7 @@ map_enum!(fn workbench_placement_to_dto(WorkbenchPlacement) -> WorkbenchPlacemen
 });
 
 map_enum!(fn custom_event_delivery_to_dto(CustomEventDelivery) -> CustomEventDeliveryDto {
-    SessionDurable, SessionLive, GlobalLive
+    SessionLive, GlobalLive
 });
 
 pub(crate) fn keybinding_to_dto(binding: Keybinding) -> KeybindingDto {
@@ -240,11 +237,6 @@ pub(crate) fn extension_declaration_to_dto(
             .into_iter()
             .map(custom_event_declaration_to_dto)
             .collect(),
-        custom_event_subscriptions: declaration
-            .custom_event_subscriptions
-            .into_iter()
-            .map(custom_event_subscription_to_dto)
-            .collect(),
         http_routes: declaration
             .http_routes
             .into_iter()
@@ -321,20 +313,5 @@ fn custom_event_declaration_to_dto(event: CustomEventDeclaration) -> CustomEvent
         schema_version: event.schema_version,
         delivery: custom_event_delivery_to_dto(event.delivery),
         max_payload_bytes: event.max_payload_bytes,
-    }
-}
-
-pub(crate) fn custom_event_subscription_to_dto(
-    subscription: CustomEventSubscription,
-) -> CustomEventSubscriptionDto {
-    CustomEventSubscriptionDto {
-        id: subscription.id,
-        event_type: subscription.event_type,
-        source: match subscription.source {
-            CustomEventSourceFilter::Any => CustomEventSourceFilterDto::Any,
-            CustomEventSourceFilter::Extension { extension_id } => {
-                CustomEventSourceFilterDto::Extension { extension_id }
-            },
-        },
     }
 }

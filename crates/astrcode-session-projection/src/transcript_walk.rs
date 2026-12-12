@@ -174,6 +174,7 @@ mod tests {
     ) -> SequencedLlmMessage {
         SequencedLlmMessage {
             message: Arc::new(message),
+            message_id: None,
             updated_seq: 1,
             origin,
         }
@@ -184,14 +185,17 @@ mod tests {
         let messages = vec![
             TranscriptMessage {
                 message: LlmMessage::user("first"),
+                message_id: None,
                 origin: None,
             },
             TranscriptMessage {
                 message: turn_aborted_context_message(),
+                message_id: None,
                 origin: Some(TranscriptMessageOrigin::TurnAborted),
             },
             TranscriptMessage {
                 message: LlmMessage::user("second"),
+                message_id: None,
                 origin: None,
             },
         ];

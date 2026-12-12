@@ -36,7 +36,6 @@ pub(super) struct ExtensionCallContextInput {
     pub(super) working_dir: Option<PathBuf>,
     pub(super) session_store_dir: Option<PathBuf>,
     pub(super) event_tx: Option<EventSender>,
-    pub(super) event_causation: Option<(astrcode_core::types::EventId, u8)>,
     pub(super) resource_lease: Option<ResourceLease>,
     pub(super) file_observation_store: Option<Arc<dyn astrcode_core::tool::FileObservationStore>>,
     pub(super) tool_result_reader: Option<Arc<dyn astrcode_core::tool::ToolResultArtifactReader>>,
@@ -54,7 +53,6 @@ pub(super) struct ExtensionCallContextInput {
 struct BoundCustomEventSink {
     extension_id: String,
     event_tx: EventSender,
-    causation: Option<(astrcode_core::types::EventId, u8)>,
     resource_lease: Option<ResourceLease>,
     cancellation: CancellationToken,
     generation_gate: ExtensionGenerationGate,
@@ -64,7 +62,6 @@ fn bind_custom_event_sink(
     extension_id: &str,
     declarations: &[CustomEventDeclaration],
     event_tx: EventSender,
-    causation: Option<(astrcode_core::types::EventId, u8)>,
     resource_lease: Option<ResourceLease>,
     cancellation: CancellationToken,
     generation_gate: ExtensionGenerationGate,
@@ -75,7 +72,6 @@ fn bind_custom_event_sink(
     Some(Arc::new(BoundCustomEventSink {
         extension_id: extension_id.to_owned(),
         event_tx,
-        causation,
         resource_lease,
         cancellation,
         generation_gate,
@@ -125,7 +121,6 @@ impl CustomEventSink for BoundCustomEventSink {
                 event_type,
                 schema_version,
                 delivery,
-                self.causation.clone(),
                 payload,
             ))
             .await
@@ -144,7 +139,6 @@ impl CustomEventSink for BoundCustomEventSink {
             event_type,
             schema_version,
             delivery,
-            self.causation.clone(),
             payload,
         ))
     }
@@ -158,7 +152,6 @@ impl ExtensionCallContextInput {
             working_dir: None,
             session_store_dir: None,
             event_tx: None,
-            event_causation: None,
             resource_lease: None,
             file_observation_store: None,
             tool_result_reader: None,
@@ -223,7 +216,6 @@ impl ExtensionCallContextFactory {
             working_dir,
             session_store_dir,
             event_tx,
-            event_causation,
             resource_lease,
             file_observation_store,
             tool_result_reader,
@@ -254,7 +246,6 @@ impl ExtensionCallContextFactory {
                     extension_id,
                     declarations,
                     event_tx.clone(),
-                    event_causation.clone(),
                     resource_lease.clone(),
                     cancellation.clone(),
                     generation_gate.clone(),
@@ -285,7 +276,6 @@ impl ExtensionCallContextFactory {
             llm_provider,
             model_id,
             event_tx,
-            event_causation,
             resource_lease,
             planning: false,
             working_dir: working_dir

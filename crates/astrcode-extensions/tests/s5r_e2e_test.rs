@@ -9,7 +9,7 @@ use std::{
 };
 
 use astrcode_core::{
-    event::{CustomEventData, DurableEventPayload, EventPayload},
+    event::{CustomEventData, EventPayload, LiveEventPayload},
     llm::{LlmEvent, testing::ScriptedLlm},
     tool::{
         ExecutionMode, Tool, ToolCapabilities, ToolExecutionContext,
@@ -56,12 +56,15 @@ async fn sync_extension_sources(
     }
 }
 
-fn guest_binary_path() -> std::path::PathBuf {
-    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn guest_target_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("s5r-guest")
         .join("target")
-        .join("release");
+}
+
+fn guest_binary_path() -> std::path::PathBuf {
+    let base = guest_target_dir().join("release");
     #[cfg(windows)]
     let path = base.join("s5r_guest_demo.exe");
     #[cfg(not(windows))]
@@ -78,15 +81,19 @@ fn ensure_guest_built() -> std::path::PathBuf {
                 .join("tests")
                 .join("s5r-guest")
                 .join("Cargo.toml");
+            let target_dir = guest_target_dir();
             eprintln!(
-                "s5r E2E: cargo build --release --manifest-path {}",
-                manifest.display()
+                "s5r E2E: cargo build --release --manifest-path {} --target-dir {}",
+                manifest.display(),
+                target_dir.display()
             );
             let output = std::process::Command::new("cargo")
                 .arg("build")
                 .arg("--release")
                 .arg("--manifest-path")
                 .arg(&manifest)
+                .arg("--target-dir")
+                .arg(&target_dir)
                 .output()
                 .expect("spawn cargo build s5r-guest");
             assert!(
@@ -95,11 +102,13 @@ fn ensure_guest_built() -> std::path::PathBuf {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            let binary = guest_binary_path();
             assert!(
-                guest_binary_path().exists(),
-                "s5r guest binary missing after build"
+                binary.exists(),
+                "s5r guest binary missing after build at {}",
+                binary.display()
             );
-            guest_binary_path()
+            binary
         })
         .clone()
 }
@@ -588,7 +597,7 @@ async fn s5r_pre_tool_use_blocks_and_emits_event() {
         .expect("timeout")
         .expect("channel closed");
     match payload {
-        EventPayload::Durable(DurableEventPayload::CustomEvent(CustomEventData {
+        EventPayload::Live(LiveEventPayload::CustomEvent(CustomEventData {
             extension_id,
             event_type,
             payload,

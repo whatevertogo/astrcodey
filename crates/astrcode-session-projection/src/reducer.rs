@@ -7,8 +7,8 @@ use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
     event::{
-        AssistantAttemptOutcome, CustomEventAudience, DurableEvent, DurableEventPayload, Phase,
-        SessionStarted, StoredEvent,
+        AssistantAttemptOutcome, DurableEvent, DurableEventPayload, Phase, SessionStarted,
+        StoredEvent,
     },
     time::format_rfc3339,
     types::{SessionId, ToolCallId, TurnId},
@@ -503,13 +503,6 @@ fn validate_next_event_details(
     }
     if matches!(event.payload, DurableEventPayload::SessionStarted(_)) {
         return Err(ProjectionError::DuplicateSessionStarted(seq));
-    }
-    if matches!(
-        &event.payload,
-        DurableEventPayload::CustomEvent(event)
-            if event.audience != CustomEventAudience::Session
-    ) {
-        return Err(ProjectionError::InvalidDurableCustomEventAudience(seq));
     }
     if let DurableEventPayload::ToolCallSettled {
         outcome, result, ..

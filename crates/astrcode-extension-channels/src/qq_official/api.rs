@@ -21,7 +21,11 @@ pub(crate) trait QqOfficialApi: Send + Sync {
 
     async fn get_gateway_url(&self) -> Result<String, QqOfficialError>;
 
-    async fn send_message(&self, path: &str, body: &Value) -> Result<(), QqOfficialError>;
+    async fn send_message(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<Option<String>, QqOfficialError>;
 }
 
 struct CachedToken {
@@ -237,11 +241,26 @@ impl QqOfficialApi for HttpQqOfficialApi {
             .ok_or_else(|| QqOfficialError::Gateway("gateway/bot response missing url".to_owned()))
     }
 
-    async fn send_message(&self, path: &str, body: &Value) -> Result<(), QqOfficialError> {
-        let _ = self
+    async fn send_message(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<Option<String>, QqOfficialError> {
+        let payload = self
             .post_or_get(reqwest::Method::POST, path, Some(body))
             .await?;
-        Ok(())
+        Ok(extract_qq_official_message_id(&payload))
+    }
+}
+
+pub(crate) fn extract_qq_official_message_id(payload: &Value) -> Option<String> {
+    match payload.get("id")? {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        },
+        Value::Number(num) => Some(num.to_string()),
+        _ => None,
     }
 }
 

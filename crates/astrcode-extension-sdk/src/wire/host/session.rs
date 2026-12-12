@@ -32,6 +32,8 @@ pub struct HostSessionSummariesOutput {
 #[serde(deny_unknown_fields)]
 pub struct HostSessionTranscriptMessage {
     pub message: HostLlmMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
     pub origin: Option<SessionMessageOriginDto>,
 }
 

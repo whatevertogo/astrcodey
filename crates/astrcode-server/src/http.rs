@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{HandlerError, SessionManagerError, bootstrap::ServerApp};
+use crate::{HandlerError, SessionManagerError, bootstrap::RuntimeApp};
 
 mod auth;
 mod conversation_timeline;
@@ -35,7 +35,7 @@ pub use server::{
 /// HTTP router shared state.
 #[derive(Clone)]
 pub(crate) struct HttpState {
-    pub(crate) app: Arc<ServerApp>,
+    pub(crate) app: Arc<RuntimeApp>,
     pub(in crate::http) daemon: Arc<DaemonCoordinator>,
     pub(in crate::http) conversation_timeline:
         Arc<dyn conversation_timeline::ConversationTimelineReader>,

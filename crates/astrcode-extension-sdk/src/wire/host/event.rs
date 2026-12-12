@@ -28,7 +28,6 @@ pub struct HostEventEmitRequest {
 pub enum HostEventEmitOutput {
     Accepted,
     LiveAccepted { event_id: String },
-    Persisted { event_id: String, seq: u64 },
 }
 
 /// Shared non-empty string validation core; `deserialize_with` needs a no-argument function

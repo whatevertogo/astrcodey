@@ -14,6 +14,7 @@ class LifecycleEvent:
     SESSION_START = "session_start"
     SESSION_RESUME = "session_resume"
     SESSION_SHUTDOWN = "session_shutdown"
+    SESSION_DELETED = "session_deleted"
     TURN_START = "turn_start"
     TURN_END = "turn_end"
     TURN_ABORTED = "turn_aborted"
@@ -72,7 +73,6 @@ class ExtensionCapability:
     MODEL = "model"
     SESSION_HISTORY = "session_history"
     EMIT_CUSTOM_EVENTS = "emit_custom_events"
-    CONSUME_CUSTOM_EVENTS = "consume_custom_events"
     WORKSPACE_READ = "workspace_read"
     WORKSPACE_WRITE = "workspace_write"
     WORKSPACE_SENSITIVE_PATHS = "workspace_sensitive_paths"
@@ -99,14 +99,12 @@ ALL_TRANSPORT_FEATURES = frozenset({TransportFeature.AUTHENTICATED_HTTP})
 
 
 class CustomEventDelivery:
-    SESSION_DURABLE = "session_durable"
     SESSION_LIVE = "session_live"
     GLOBAL_LIVE = "global_live"
 
 
 ALL_CUSTOM_EVENT_DELIVERIES = frozenset(
     {
-        CustomEventDelivery.SESSION_DURABLE,
         CustomEventDelivery.SESSION_LIVE,
         CustomEventDelivery.GLOBAL_LIVE,
     }
@@ -240,17 +238,6 @@ class CustomEventDeclaration:
     schema_version: int
     delivery: str
     max_payload_bytes: int
-
-    def to_manifest(self) -> dict[str, Any]:
-        return _dataclass_to_manifest(self)
-
-
-@dataclass
-class CustomEventSubscription:
-    id: str
-    consumer_version: int
-    event_type: str
-    source: dict[str, Any] = field(default_factory=lambda: {"kind": "any"})
 
     def to_manifest(self) -> dict[str, Any]:
         return _dataclass_to_manifest(self)

@@ -100,14 +100,13 @@ pub(crate) struct CreateTaskInput {
     pub name: String,
     #[serde(default)]
     pub run_once: bool,
-    #[serde(default, alias = "cronExpression")]
+    #[serde(default)]
     pub cron_expr: Option<String>,
     #[serde(default)]
     pub run_at: Option<String>,
     #[serde(default)]
     pub timezone: Option<String>,
     pub working_dir: String,
-    #[serde(alias = "note")]
     pub prompt: String,
     #[serde(default)]
     pub model_preference: Option<String>,
@@ -122,11 +121,7 @@ pub(crate) struct UpdateTaskInput {
     pub name: Option<String>,
     #[serde(default)]
     pub run_once: Option<bool>,
-    #[serde(
-        default,
-        alias = "cronExpression",
-        deserialize_with = "deserialize_double_option"
-    )]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub cron_expr: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub run_at: Option<Option<String>>,
@@ -134,7 +129,7 @@ pub(crate) struct UpdateTaskInput {
     pub timezone: Option<Option<String>>,
     #[serde(default)]
     pub working_dir: Option<String>,
-    #[serde(default, alias = "note")]
+    #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model_preference: Option<Option<String>>,

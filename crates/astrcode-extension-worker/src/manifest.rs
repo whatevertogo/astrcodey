@@ -5,10 +5,10 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use astrcode_extension_sdk::{
     extension::{
         AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandHandler,
-        ContinueAfterStopHandler, CustomEventDeclaration, CustomEventHandler, Extension,
-        ExtensionCapability, ExtensionHttpHandler, ExtensionHttpRoute, ExtensionRegistrations,
-        HookMode, LifecycleEvent, LifecycleHandler, PostCompactHandler, PostToolUseHandler,
-        PreCompactHandler, PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
+        ContinueAfterStopHandler, CustomEventDeclaration, Extension, ExtensionCapability,
+        ExtensionHttpHandler, ExtensionHttpRoute, ExtensionRegistrations, HookMode, LifecycleEvent,
+        LifecycleHandler, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
+        PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
         ProviderRequestErrorHandler, Registrar, ServiceHandler, ToolHandler, ToolHookTarget,
         ToolInputTransformHandler, UserMessageEnvelopeHandler,
     },
@@ -55,7 +55,6 @@ pub(crate) struct CompiledWorker {
     pub(crate) manifest: InitializeManifest,
     pub(crate) tools: HashMap<String, Arc<dyn ToolHandler>>,
     pub(crate) hooks: HashMap<String, CompiledHook>,
-    pub(crate) custom_events: HashMap<String, Arc<dyn CustomEventHandler>>,
     pub(crate) commands: HashMap<String, Arc<dyn CommandHandler>>,
     pub(crate) http_routes: HashMap<String, CompiledHttpRoute>,
     pub(crate) services: HashMap<String, Arc<dyn ServiceHandler>>,
@@ -92,11 +91,6 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
         required_transport_features: ext_manifest.required_transport_features().to_vec(),
         capabilities: capabilities.clone(),
         custom_events: custom_event_declarations.clone(),
-        custom_event_subscriptions: registrations
-            .custom_event_subscriptions()
-            .iter()
-            .map(|sub| sub.subscription().clone())
-            .collect(),
         workbench_views: registrations.workbench_views().to_vec(),
         // `Extension::config_view` and `apply_config_update` are default-impl async methods that
         // cannot be detected at compile time; leave `has_config_view`/`has_config_update` false
@@ -110,11 +104,6 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
         .services()
         .iter()
         .map(|s| (s.key().to_string(), Arc::clone(s.handler())))
-        .collect();
-    let custom_events = registrations
-        .custom_event_subscriptions()
-        .iter()
-        .map(|sub| (sub.subscription().id.clone(), Arc::clone(sub.handler())))
         .collect();
 
     let tools = compile_tools(&registrations, &mut manifest.tools)?;
@@ -131,7 +120,6 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
         manifest,
         tools,
         hooks,
-        custom_events,
         commands,
         http_routes,
         services,

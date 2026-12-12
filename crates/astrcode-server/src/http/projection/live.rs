@@ -160,13 +160,11 @@ fn durable_event_to_deltas(
                     AgentSessionOutcome::Completed { summary } => {
                         AgentSessionUpdateDto::Completed {
                             child_session_id: child_session_id.to_string(),
-                            final_session_id: child_session_id.to_string(),
                             summary: summary.clone(),
                         }
                     },
                     AgentSessionOutcome::Failed { error } => AgentSessionUpdateDto::Failed {
                         child_session_id: child_session_id.to_string(),
-                        final_session_id: child_session_id.to_string(),
                         error: error.clone(),
                     },
                 };
@@ -184,9 +182,6 @@ fn durable_event_to_deltas(
                 vec![]
             }
         },
-        DurableEventPayload::CustomEvent(extension_event) => {
-            vec![custom_event_delta(extension_event)]
-        },
         DurableEventPayload::SessionStarted(_)
         | DurableEventPayload::ModelIdChanged { .. }
         | DurableEventPayload::SessionModelConfigured { .. }
@@ -198,7 +193,8 @@ fn durable_event_to_deltas(
         | DurableEventPayload::TurnAbortedContext
         | DurableEventPayload::UserInputAccepted { .. }
         | DurableEventPayload::AssistantAttemptSettled { .. }
-        | DurableEventPayload::TokenUsageRecorded { .. } => vec![],
+        | DurableEventPayload::TokenUsageRecorded { .. }
+        | DurableEventPayload::LegacyCustomEvent(_) => vec![],
     }
 }
 
@@ -647,8 +643,6 @@ mod tests {
                 event_type: TEST_EVENT_TYPE.into(),
                 schema_version: 1,
                 audience: astrcode_core::event::CustomEventAudience::Global,
-                causation_id: None,
-                cascade_depth: 0,
                 payload: serde_json::json!({ "callId": "call-1" }),
             })),
             None,
@@ -853,7 +847,6 @@ mod tests {
         Rehydrate,
         ControlState,
         Approval,
-        CustomEvent,
         Empty,
     }
 
@@ -870,7 +863,6 @@ mod tests {
             ToolApprovalRequested { .. } | ToolApprovalResolved { .. } => {
                 ReplayExpectation::Approval
             },
-            CustomEvent(_) => ReplayExpectation::CustomEvent,
             ToolCallSettled { .. } => ReplayExpectation::ToolCallSettled,
             UserMessage { .. }
             | AssistantMessage { .. }
@@ -892,7 +884,8 @@ mod tests {
             | TokenUsageRecorded { .. }
             | AgentSessionSpawned { .. }
             | AgentSessionSettled { .. }
-            | AgentSessionRecycled { .. } => ReplayExpectation::Empty,
+            | AgentSessionRecycled { .. }
+            | LegacyCustomEvent(_) => ReplayExpectation::Empty,
         }
     }
 
@@ -947,7 +940,7 @@ mod tests {
                 decision: astrcode_core::permission::ApprovalDecision::AllowOnce,
                 detail: None,
             },
-            DurableEventPayload::CustomEvent(astrcode_core::event::CustomEventData {
+            DurableEventPayload::LegacyCustomEvent(astrcode_core::event::LegacyCustomEventData {
                 extension_id: "extension".into(),
                 event_type: "event".into(),
                 schema_version: 1,
@@ -1018,13 +1011,6 @@ mod tests {
                             | [ConversationDeltaDto::ToolApprovalResolved { .. }]
                     ),
                     "seq {seq}: expected approval delta, got {deltas:?}"
-                ),
-                ReplayExpectation::CustomEvent => assert!(
-                    matches!(
-                        deltas.as_slice(),
-                        [ConversationDeltaDto::CustomEvent { .. }]
-                    ),
-                    "seq {seq}: expected CustomEvent, got {deltas:?}"
                 ),
                 ReplayExpectation::Empty => assert!(
                     deltas.is_empty(),

@@ -22,9 +22,8 @@ use astrcode_core::{
 use astrcode_protocol::http::ConversationBlockDto;
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use astrcode_storage::{
-    EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventConsumerState, EventReader,
-    SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader, SessionStore,
-    StorageError, ToolResultArtifactStore, in_memory::InMemoryEventStore,
+    EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader,
+    SessionStore, StorageError, ToolResultArtifactStore, in_memory::InMemoryEventStore,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use rusqlite::{Connection, params};
@@ -254,50 +253,6 @@ impl SessionEventJournal for CountingStore {
 
 #[async_trait::async_trait]
 impl SessionStore for CountingStore {
-    async fn event_consumer_state(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Result<EventConsumerState, StorageError> {
-        self.inner
-            .event_consumer_state(session_id, consumer_id)
-            .await
-    }
-
-    async fn checkpoint_event_consumer(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-    ) -> Result<EventConsumerCheckpointOutcome, StorageError> {
-        self.inner
-            .checkpoint_event_consumer(session_id, consumer_id, expected_revision, seq)
-            .await
-    }
-
-    async fn set_event_consumer_paused(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        paused: bool,
-    ) -> Result<EventConsumerState, StorageError> {
-        self.inner
-            .set_event_consumer_paused(session_id, consumer_id, paused)
-            .await
-    }
-
-    async fn reset_event_consumer_checkpoint(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        reset: EventConsumerCheckpointReset,
-    ) -> Result<EventConsumerState, StorageError> {
-        self.inner
-            .reset_event_consumer_checkpoint(session_id, consumer_id, reset)
-            .await
-    }
-
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         self.inner.delete_session(session_id).await
     }

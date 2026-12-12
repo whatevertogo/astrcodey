@@ -345,8 +345,8 @@ mod tests {
             #[cfg(feature = "memory")]
             (
                 "astrcode.memory",
-                serde_json::json!({ "maxContexts": 20 }),
-                serde_json::json!({ "maxContexts": "many" }),
+                serde_json::json!({ "autoRecallMaxItems": 5 }),
+                serde_json::json!({ "autoRecallMaxItems": "many" }),
             ),
             #[cfg(feature = "channels")]
             (

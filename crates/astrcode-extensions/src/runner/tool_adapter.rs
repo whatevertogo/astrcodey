@@ -337,7 +337,6 @@ impl Tool for HandlerTool {
                 working_dir: Some(working_dir.clone()),
                 session_store_dir: ctx.capabilities.paths.store_dir.clone(),
                 event_tx: ctx.scope.event_tx.clone(),
-                event_causation: None,
                 resource_lease: Some(resource_lease),
                 file_observation_store: ctx.capabilities.files.observation_store.clone(),
                 tool_result_reader: ctx.capabilities.host.result_reader.clone(),

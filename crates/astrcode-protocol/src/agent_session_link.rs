@@ -18,8 +18,6 @@ pub struct AgentSessionLinkDto {
     pub task: String,
     pub status: AgentSessionStatusDto,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub final_session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -45,12 +43,10 @@ pub enum AgentSessionUpdateDto {
     },
     Completed {
         child_session_id: String,
-        final_session_id: String,
         summary: String,
     },
     Failed {
         child_session_id: String,
-        final_session_id: String,
         error: String,
     },
     Progress {
@@ -75,7 +71,6 @@ mod tests {
             agent_name: "explorer".into(),
             task: "scan repo".into(),
             status: AgentSessionStatusDto::Running,
-            final_session_id: None,
             summary: None,
             error: None,
         };
@@ -108,7 +103,6 @@ mod tests {
             },
             AgentSessionUpdateDto::Completed {
                 child_session_id: "child-1".into(),
-                final_session_id: "child-final".into(),
                 summary: "done".into(),
             },
         ];

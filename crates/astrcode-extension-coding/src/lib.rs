@@ -19,7 +19,7 @@ use astrcode_extension_sdk::{
         ExtensionManifest, ExtensionStartContext, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 const EXTENSION_ID: &str = "astrcode-coding";
@@ -63,18 +63,10 @@ struct CodingConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateCodingConfigPatch {
-    /// `None` = untouched; `Some(None)` = clear (JSON `null`); `Some(Some(secs))` = set timeout.
-    #[serde(default, deserialize_with = "deserialize_nullable_u64")]
-    shell_timeout_secs: Option<Option<u64>>,
+    #[serde(default)]
+    shell_timeout_secs: Option<u64>,
     #[serde(default)]
     clear_shell_timeout_secs: bool,
-}
-
-fn deserialize_nullable_u64<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<u64>::deserialize(deserializer).map(Some)
 }
 
 fn validate_shell_timeout(timeout: u64) -> Result<(), ExtensionError> {
@@ -134,7 +126,7 @@ fn apply_config_patch(
         )
     })?;
 
-    if let Some(Some(timeout)) = request.shell_timeout_secs
+    if let Some(timeout) = request.shell_timeout_secs
         && !request.clear_shell_timeout_secs
     {
         validate_shell_timeout(timeout)?;
@@ -142,9 +134,9 @@ fn apply_config_patch(
 
     let mut root = take_object_map(current);
 
-    if request.clear_shell_timeout_secs || matches!(request.shell_timeout_secs, Some(None)) {
+    if request.clear_shell_timeout_secs {
         root.remove("shellTimeoutSecs");
-    } else if let Some(Some(timeout)) = request.shell_timeout_secs {
+    } else if let Some(timeout) = request.shell_timeout_secs {
         root.insert("shellTimeoutSecs".to_owned(), serde_json::json!(timeout));
     }
 

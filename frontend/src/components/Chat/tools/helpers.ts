@@ -161,10 +161,12 @@ export function changesLabel(meta: JsonRecord): string {
 
 export function paginationLabel(meta: JsonRecord): string {
   const hasMore = boolValue(meta, 'hasMore', 'truncated')
+  const nextStartLine = numberValue(meta, 'nextStartLine')
   const nextOffset = numberValue(meta, 'nextOffset')
   const nextByteOffset = numberValue(meta, 'nextByteOffset')
   const nextCharOffset = numberValue(meta, 'nextCharOffset')
   if (!hasMore) return ''
+  if (nextStartLine != null) return `more at line ${nextStartLine}`
   if (nextOffset != null) return `more at offset ${nextOffset}`
   if (nextByteOffset != null) return `more at byte ${nextByteOffset}`
   if (nextCharOffset != null) return `more at char ${nextCharOffset}`

@@ -336,9 +336,8 @@ mod tests {
                 schema_version: 1,
                 payload: json!({ "status": "ok" }),
             },
-            HostEventEmitOutput::Persisted {
+            HostEventEmitOutput::LiveAccepted {
                 event_id: "event-1".into(),
-                seq: 7,
             },
             HostEventEmitOutput::Accepted,
             HostSessionStateReadRequest { key: "goal".into() },
@@ -391,6 +390,7 @@ mod tests {
                 session_id: session_id(),
                 messages: vec![HostSessionTranscriptMessage {
                     message: user_message(),
+                    message_id: None,
                     origin: Some(SessionMessageOriginDto::TurnAborted),
                 }],
             },

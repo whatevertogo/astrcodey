@@ -646,6 +646,8 @@ mod tests {
                     self.active_turns.fetch_sub(1, Ordering::SeqCst);
                     serde_json::to_value(HostSubmitTurnOutput::Completed {
                         content: "done".to_owned(),
+                        user_message_id: None,
+                        assistant_message_id: None,
                     })
                     .map_err(|err| {
                         HostError::new(WireErrorCode::SerializationFailed, err.to_string())

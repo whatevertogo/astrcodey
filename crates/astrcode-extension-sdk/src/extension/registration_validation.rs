@@ -10,10 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    CustomEventSourceFilter, CustomEventSubscription, HookMode, LifecycleEvent,
-    MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN,
-};
+use super::{HookMode, LifecycleEvent};
 use crate::wire::extension_http::{ExtensionHttpRoute, MAX_EXTENSION_HTTP_BODY_BYTES};
 
 /// Normalize an extension-author-provided registration name to its trimmed form.
@@ -76,52 +73,6 @@ pub fn hook_mode_is_supported(event: &LifecycleEvent, mode: HookMode) -> bool {
             LifecycleEvent::PostToolUse | LifecycleEvent::BeforeProviderRequest
         )
         || lifecycle_event_allows_blocking(event)
-}
-
-pub fn normalize_custom_event_subscription(subscription: &mut CustomEventSubscription) {
-    canonical_registration_name(&mut subscription.id);
-    canonical_registration_name(&mut subscription.event_type);
-    if let CustomEventSourceFilter::Extension { extension_id } = &mut subscription.source {
-        canonical_registration_name(extension_id);
-    }
-}
-
-pub fn validate_custom_event_subscription(
-    subscription: &CustomEventSubscription,
-) -> Result<(), String> {
-    if subscription.id.is_empty() || subscription.id.len() > MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN {
-        return Err(format!(
-            "invalid custom event subscription id `{}`",
-            subscription.id
-        ));
-    }
-    if subscription.consumer_version == 0 {
-        return Err("custom event consumer version must be greater than zero".to_owned());
-    }
-    if subscription.event_type.is_empty() {
-        return Err("custom event subscription type cannot be empty".to_owned());
-    }
-    if matches!(
-        &subscription.source,
-        CustomEventSourceFilter::Extension { extension_id } if extension_id.is_empty()
-    ) {
-        return Err("custom event subscription source extension cannot be empty".to_owned());
-    }
-    Ok(())
-}
-
-pub fn custom_event_subscription_matches(
-    subscription: &CustomEventSubscription,
-    extension_id: &str,
-    event_type: &str,
-) -> bool {
-    subscription.event_type == event_type
-        && match &subscription.source {
-            CustomEventSourceFilter::Any => true,
-            CustomEventSourceFilter::Extension {
-                extension_id: expected,
-            } => expected == extension_id,
-        }
 }
 
 pub fn validate_extension_http_route(route: &ExtensionHttpRoute) -> Result<(), String> {
@@ -216,20 +167,6 @@ mod tests {
         let mut name = "  review  ".to_owned();
         canonical_registration_name(&mut name);
         assert_eq!(name, "review");
-    }
-
-    #[test]
-    fn custom_event_subscriptions_normalize_validate_and_match_at_registration() {
-        let mut subscription = CustomEventSubscription::from_extension(" producer ", " completed ")
-            .named(" consumer ");
-        normalize_custom_event_subscription(&mut subscription);
-        assert_eq!(subscription.id, "consumer");
-        assert!(validate_custom_event_subscription(&subscription).is_ok());
-        assert!(custom_event_subscription_matches(
-            &subscription,
-            "producer",
-            "completed"
-        ));
     }
 
     #[test]

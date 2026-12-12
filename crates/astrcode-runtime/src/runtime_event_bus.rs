@@ -4,7 +4,6 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arc_swap::ArcSwap;
 use astrcode_core::{
     event::{
         AssistantDelta, CustomEventAudience, DurableEventPayload, Event, EventPayload,
@@ -66,7 +65,6 @@ pub struct RuntimeEventBus {
     /// are intentionally absent so idle root sessions never retain map entries.
     session_routes: Mutex<HashMap<SessionId, SessionId>>,
     streaming: Mutex<HashMap<SessionId, Arc<Mutex<StreamingState>>>>,
-    downstream_observers: ArcSwap<Vec<Arc<dyn SessionEventObserver>>>,
     all_notifications: broadcast::Sender<Arc<RuntimeNotification>>,
     global_notifications: broadcast::Sender<Arc<RuntimeNotification>>,
 }
@@ -81,7 +79,6 @@ impl RuntimeEventBus {
             conversation_events: Mutex::new(HashMap::new()),
             session_routes: Mutex::new(HashMap::new()),
             streaming: Mutex::new(HashMap::new()),
-            downstream_observers: ArcSwap::from_pointee(Vec::new()),
             all_notifications,
             global_notifications,
         }
@@ -96,14 +93,6 @@ impl RuntimeEventBus {
     /// events).
     pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<Arc<RuntimeNotification>> {
         self.global_notifications.subscribe()
-    }
-
-    pub(crate) fn add_observer(&self, observer: Arc<dyn SessionEventObserver>) {
-        self.downstream_observers.rcu(|current| {
-            let mut next = (**current).clone();
-            next.push(Arc::clone(&observer));
-            next
-        });
     }
 
     pub fn subscribe_conversation_events(
@@ -193,11 +182,6 @@ impl RuntimeEventBus {
             let _ = self
                 .all_notifications
                 .send(Arc::new(RuntimeNotification::Event(Arc::clone(&event))));
-        }
-
-        let observers = self.downstream_observers.load();
-        for observer in observers.iter() {
-            observer.publish(Arc::clone(&event));
         }
     }
 
@@ -697,26 +681,6 @@ mod tests {
         let mut conversation_rx = bus.subscribe_conversation_events(&session_id);
         let mut global_rx = bus.subscribe_global_notifications();
 
-        bus.publish_event(durable(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "audit".into(),
-                event_type: "audit.recorded".into(),
-                schema_version: 1,
-                audience: CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({}),
-            }),
-        ));
-        assert!(matches!(
-            conversation_rx.recv().await,
-            Ok(event) if matches!(&event.payload, EventPayload::Durable(
-                DurableEventPayload::CustomEvent(_)
-            ))
-        ));
-        assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
-
         bus.publish_event(live(
             session_id.clone(),
             LiveEventPayload::CustomEvent(CustomEventData {
@@ -724,8 +688,6 @@ mod tests {
                 event_type: "progress.changed".into(),
                 schema_version: 1,
                 audience: CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
                 payload: serde_json::json!({}),
             }),
         ));
@@ -744,8 +706,6 @@ mod tests {
                 event_type: "question.pending".into(),
                 schema_version: 1,
                 audience: CustomEventAudience::Global,
-                causation_id: None,
-                cascade_depth: 0,
                 payload: serde_json::json!({ "callId": "call-1" }),
             }),
         ));
@@ -797,8 +757,6 @@ mod tests {
                 event_type: "question.pending".into(),
                 schema_version: 1,
                 audience: CustomEventAudience::Global,
-                causation_id: None,
-                cascade_depth: 0,
                 payload: serde_json::json!({}),
             }),
         ));

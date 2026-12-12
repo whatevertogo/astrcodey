@@ -23,9 +23,7 @@ pub use astrcode_core::{
 };
 pub use capability::ExtensionCapability;
 pub use command::{CommandAvailability, SlashCommand, normalize_slash_command_name};
-pub use custom_event::{
-    CustomEventDeclaration, CustomEventDelivery, CustomEventSourceFilter, CustomEventSubscription,
-};
+pub use custom_event::{CustomEventDeclaration, CustomEventDelivery};
 pub use error::WireErrorCode;
 pub use operation::{
     HOST_OPERATION_SPECS, HostBackendRequirement, HostContextRequirement, HostOp, HostOperation,

@@ -21,16 +21,12 @@ pub struct Metrics {
     /// 最终完成原因。
     pub finish_reason: String,
     /// 累计输入 token（已按 provider 计费口径归一化为总 prompt 输入量）。
-    #[serde(default)]
     pub input_tokens: u64,
     /// 累计输出 token。
-    #[serde(default)]
     pub output_tokens: u64,
     /// 累计 prompt cache 命中读取 token。
-    #[serde(default)]
     pub cached_input_tokens: u64,
     /// 累计 prompt cache 创建写入 token。
-    #[serde(default)]
     pub cache_creation_input_tokens: u64,
 }
 
@@ -285,18 +281,5 @@ mod tests {
         assert_eq!(metrics.output_tokens, 400);
         assert_eq!(metrics.cached_input_tokens, 2_800);
         assert_eq!(metrics.cache_creation_input_tokens, 500);
-
-        // 旧 checkpoint JSON 不包含 token 字段时应默认归零反序列化。
-        let legacy: Metrics = serde_json::from_value(serde_json::json!({
-            "total_turns": 1,
-            "tool_calls": {},
-            "errors": 0,
-            "compactions": 0,
-            "total_duration_ms": 100,
-            "finish_reason": "stop"
-        }))
-        .unwrap();
-        assert_eq!(legacy.input_tokens, 0);
-        assert_eq!(legacy.output_tokens, 0);
     }
 }

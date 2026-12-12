@@ -7,7 +7,7 @@ export function buildStreamingAgentSpec(
   const entries: { key: string; value: string; tone: 'accent' | 'muted' }[] = []
 
   const description = stringValue(argsJson, 'description')
-  const agent = stringValue(argsJson, 'subagentType', 'subagent_type')
+  const agent = stringValue(argsJson, 'subagentType')
   const model = stringValue(argsJson, 'model')
   const rawMode = boolValue(argsJson, 'waitForResult')
   const mode = rawMode !== undefined ? (rawMode ? 'sync' : 'async') : ''

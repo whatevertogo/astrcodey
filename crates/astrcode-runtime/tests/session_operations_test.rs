@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     path::PathBuf,
     sync::{
         Arc,
@@ -15,27 +16,32 @@ use astrcode_core::{
         EffectiveConfig, ExtensionSettings, LlmSettings, ModelSelection, ProviderAuthScheme,
         ProviderWireFormat, SessionModelOverride, SessionModelTarget,
     },
-    event::{DurableEvent, DurableEventPayload, StoredEvent, SystemPromptSource},
+    event::{
+        AgentSessionOutcome, DurableEvent, DurableEventPayload, StoredEvent, SystemPromptSource,
+    },
     llm::{
         LlmError, LlmEvent, LlmProvider, ModelLimits, ModelProviderResolver, testing::ScriptedLlm,
     },
     tool::{
         CreateRootSessionRequest, CreateSessionRequest, ForkSessionRequest, SessionAccess,
-        SessionAccessPair, SessionApiError, SessionDeliveryOutcome, SessionLifecycleState,
-        SessionOperations, SessionToolSelection, SubmitTurnRequest, SubmitTurnResult,
+        SessionAccessPair, SessionApiError, SessionDeliveryOutcome, SessionHandle,
+        SessionLifecycleState, SessionOperations, SessionToolSelection, SubmitTurnRequest,
+        SubmitTurnResult,
     },
     types::{Cursor, SessionId, new_session_id, new_turn_id},
 };
 use astrcode_extensions::runner::ExtensionRunner;
 use astrcode_runtime::test_support::{
-    ServerSessionOperations, SessionManager, TurnScheduler, child_sessions_for_test,
-    completed_completion_guard_count_for_test, finish_and_watch_next_for_test,
-    pause_next_completion_guard_claim_for_test, pause_next_completion_guard_registration_for_test,
-    pause_next_sync_completion_settled_for_test, registered_completion_guard_count_for_test,
-    session_started_event_for_test, start_with_completion_and_hold_operation_for_test,
-    start_with_completion_for_test,
+    ServerSessionOperations, SessionManager, TurnScheduleError, TurnScheduler,
+    child_sessions_for_test, completed_completion_guard_count_for_test,
+    finish_and_watch_next_for_test, pause_next_completion_guard_claim_for_test,
+    pause_next_completion_guard_registration_for_test, pause_next_sync_completion_settled_for_test,
+    registered_completion_guard_count_for_test, session_started_event_for_test,
+    start_with_completion_and_hold_operation_for_test, start_with_completion_for_test,
 };
-use astrcode_session_projection::{AgentSessionStatus, SessionReadModel, SessionSummary, replay};
+use astrcode_session_projection::{
+    AgentSessionLinkView, AgentSessionStatus, SessionReadModel, SessionSummary, replay,
+};
 use astrcode_storage::{
     EventReader, SessionEventJournal, SessionPathResolver, SessionReader, SessionStore,
     StorageError, ToolResultArtifactInput, ToolResultArtifactRef, ToolResultArtifactStore,
@@ -120,24 +126,53 @@ fn static_text_llm(text: &'static str) -> ScriptedLlm {
     ])
 }
 
+struct OperationBarrier {
+    armed: AtomicBool,
+    started: Semaphore,
+    release: Semaphore,
+}
+
+impl OperationBarrier {
+    fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            started: Semaphore::new(0),
+            release: Semaphore::new(0),
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    async fn wait_started(&self) {
+        self.started.acquire().await.unwrap().forget();
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+
+    async fn pause_if_armed(&self) -> bool {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        self.started.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        true
+    }
+}
+
 struct BlockingChildCreateStore {
     inner: InMemoryEventStore,
-    block_next_child: AtomicBool,
-    block_next_delete: AtomicBool,
-    block_next_recycle: AtomicBool,
-    block_next_restore: AtomicBool,
+    child_create: OperationBarrier,
+    delete: OperationBarrier,
+    recycle: OperationBarrier,
+    restore: OperationBarrier,
+    restore_finished: Semaphore,
     fail_next_delete: AtomicBool,
     fail_next_deleted_event: AtomicBool,
     fail_next_recycled_event: AtomicBool,
-    child_create_started: Semaphore,
-    release_child_create: Semaphore,
-    delete_started: Semaphore,
-    release_delete: Semaphore,
-    recycle_started: Semaphore,
-    release_recycle: Semaphore,
-    restore_started: Semaphore,
-    release_restore: Semaphore,
-    restore_finished: Semaphore,
     recycled: AsyncMutex<HashMap<SessionId, Vec<StoredEvent>>>,
     fail_sync_session: AsyncMutex<Option<SessionId>>,
 }
@@ -146,37 +181,17 @@ impl BlockingChildCreateStore {
     fn new() -> Self {
         Self {
             inner: InMemoryEventStore::new(),
-            block_next_child: AtomicBool::new(false),
-            block_next_delete: AtomicBool::new(false),
-            block_next_recycle: AtomicBool::new(false),
-            block_next_restore: AtomicBool::new(false),
+            child_create: OperationBarrier::new(),
+            delete: OperationBarrier::new(),
+            recycle: OperationBarrier::new(),
+            restore: OperationBarrier::new(),
+            restore_finished: Semaphore::new(0),
             fail_next_delete: AtomicBool::new(false),
             fail_next_deleted_event: AtomicBool::new(false),
             fail_next_recycled_event: AtomicBool::new(false),
-            child_create_started: Semaphore::new(0),
-            release_child_create: Semaphore::new(0),
-            delete_started: Semaphore::new(0),
-            release_delete: Semaphore::new(0),
-            recycle_started: Semaphore::new(0),
-            release_recycle: Semaphore::new(0),
-            restore_started: Semaphore::new(0),
-            release_restore: Semaphore::new(0),
-            restore_finished: Semaphore::new(0),
             recycled: AsyncMutex::new(HashMap::new()),
             fail_sync_session: AsyncMutex::new(None),
         }
-    }
-
-    fn block_next_child_create(&self) {
-        self.block_next_child.store(true, Ordering::Release);
-    }
-
-    async fn wait_for_child_create(&self) {
-        self.child_create_started.acquire().await.unwrap().forget();
-    }
-
-    fn release_child_create(&self) {
-        self.release_child_create.add_permits(1);
     }
 
     fn fail_next_recycled_event(&self) {
@@ -185,42 +200,6 @@ impl BlockingChildCreateStore {
 
     fn fail_next_delete(&self) {
         self.fail_next_delete.store(true, Ordering::Release);
-    }
-
-    fn block_next_delete(&self) {
-        self.block_next_delete.store(true, Ordering::Release);
-    }
-
-    async fn wait_for_delete(&self) {
-        self.delete_started.acquire().await.unwrap().forget();
-    }
-
-    fn release_delete(&self) {
-        self.release_delete.add_permits(1);
-    }
-
-    fn block_next_recycle(&self) {
-        self.block_next_recycle.store(true, Ordering::Release);
-    }
-
-    async fn wait_for_recycle(&self) {
-        self.recycle_started.acquire().await.unwrap().forget();
-    }
-
-    fn release_recycle(&self) {
-        self.release_recycle.add_permits(1);
-    }
-
-    fn block_next_restore(&self) {
-        self.block_next_restore.store(true, Ordering::Release);
-    }
-
-    async fn wait_for_restore(&self) {
-        self.restore_started.acquire().await.unwrap().forget();
-    }
-
-    fn release_restore(&self) {
-        self.release_restore.add_permits(1);
     }
 
     async fn wait_for_restore_finished(&self) {
@@ -233,6 +212,31 @@ impl BlockingChildCreateStore {
 
     async fn fail_next_sync_for(&self, session_id: SessionId) {
         *self.fail_sync_session.lock().await = Some(session_id);
+    }
+
+    fn check_append_fault(&self, event: &DurableEvent) -> Result<(), StorageError> {
+        if matches!(
+            &event.payload,
+            DurableEventPayload::AgentSessionSettled {
+                outcome: AgentSessionOutcome::Failed { error },
+                ..
+            } if error == "deleted"
+        ) && self.fail_next_deleted_event.swap(false, Ordering::AcqRel)
+        {
+            return Err(StorageError::Unsupported(
+                "injected deleted relation failure".into(),
+            ));
+        }
+        if matches!(
+            &event.payload,
+            DurableEventPayload::AgentSessionRecycled { .. }
+        ) && self.fail_next_recycled_event.swap(false, Ordering::AcqRel)
+        {
+            return Err(StorageError::Unsupported(
+                "injected recycled relation failure".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -346,34 +350,14 @@ impl SessionEventJournal for BlockingChildCreateStore {
             &event.payload,
             DurableEventPayload::SessionStarted(started) if started.parent.is_some()
         );
-        if is_child && self.block_next_child.swap(false, Ordering::AcqRel) {
-            self.child_create_started.add_permits(1);
-            self.release_child_create.acquire().await.unwrap().forget();
+        if is_child {
+            self.child_create.pause_if_armed().await;
         }
         self.inner.create_session(event).await
     }
 
     async fn append_event(&self, event: DurableEvent) -> Result<StoredEvent, StorageError> {
-        if matches!(
-                    &event.payload,
-                    DurableEventPayload::AgentSessionSettled {
-        outcome: astrcode_core::event::AgentSessionOutcome::Failed { error }, .. } if error == "deleted"
-                )
-            && self.fail_next_deleted_event.swap(false, Ordering::AcqRel)
-        {
-            return Err(StorageError::Unsupported(
-                "injected deleted relation failure".into(),
-            ));
-        }
-        if matches!(
-            &event.payload,
-            DurableEventPayload::AgentSessionRecycled { .. }
-        ) && self.fail_next_recycled_event.swap(false, Ordering::AcqRel)
-        {
-            return Err(StorageError::Unsupported(
-                "injected recycled relation failure".into(),
-            ));
-        }
+        self.check_append_fault(&event)?;
         self.inner.append_event(event).await
     }
 
@@ -382,26 +366,7 @@ impl SessionEventJournal for BlockingChildCreateStore {
         events: Vec<DurableEvent>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         for event in &events {
-            if matches!(
-                            &event.payload,
-                            DurableEventPayload::AgentSessionSettled {
-            outcome: astrcode_core::event::AgentSessionOutcome::Failed { error }, .. } if error == "deleted"
-                        )
-                && self.fail_next_deleted_event.swap(false, Ordering::AcqRel)
-            {
-                return Err(StorageError::Unsupported(
-                    "injected deleted relation failure".into(),
-                ));
-            }
-            if matches!(
-                &event.payload,
-                DurableEventPayload::AgentSessionRecycled { .. }
-            ) && self.fail_next_recycled_event.swap(false, Ordering::AcqRel)
-            {
-                return Err(StorageError::Unsupported(
-                    "injected recycled relation failure".into(),
-                ));
-            }
+            self.check_append_fault(event)?;
         }
         self.inner.append_events(events).await
     }
@@ -464,55 +429,8 @@ impl astrcode_storage::SessionBlobStore for BlockingChildCreateStore {
 
 #[async_trait::async_trait]
 impl SessionStore for BlockingChildCreateStore {
-    async fn event_consumer_state(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-        self.inner
-            .event_consumer_state(session_id, consumer_id)
-            .await
-    }
-
-    async fn checkpoint_event_consumer(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-    ) -> Result<astrcode_storage::EventConsumerCheckpointOutcome, StorageError> {
-        self.inner
-            .checkpoint_event_consumer(session_id, consumer_id, expected_revision, seq)
-            .await
-    }
-
-    async fn set_event_consumer_paused(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        paused: bool,
-    ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-        self.inner
-            .set_event_consumer_paused(session_id, consumer_id, paused)
-            .await
-    }
-
-    async fn reset_event_consumer_checkpoint(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        reset: astrcode_storage::EventConsumerCheckpointReset,
-    ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-        self.inner
-            .reset_event_consumer_checkpoint(session_id, consumer_id, reset)
-            .await
-    }
-
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        if self.block_next_delete.swap(false, Ordering::AcqRel) {
-            self.delete_started.add_permits(1);
-            self.release_delete.acquire().await.unwrap().forget();
-        }
+        self.delete.pause_if_armed().await;
         if self.fail_next_delete.swap(false, Ordering::AcqRel) {
             return Err(StorageError::Unsupported(
                 "injected session delete failure".into(),
@@ -522,10 +440,7 @@ impl SessionStore for BlockingChildCreateStore {
     }
 
     async fn recycle_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        if self.block_next_recycle.swap(false, Ordering::AcqRel) {
-            self.recycle_started.add_permits(1);
-            self.release_recycle.acquire().await.unwrap().forget();
-        }
+        self.recycle.pause_if_armed().await;
         let events = self.inner.replay_events(session_id).await?;
         self.inner.delete_session(session_id).await?;
         self.recycled
@@ -536,11 +451,7 @@ impl SessionStore for BlockingChildCreateStore {
     }
 
     async fn restore_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        let was_blocked = self.block_next_restore.swap(false, Ordering::AcqRel);
-        if was_blocked {
-            self.restore_started.add_permits(1);
-            self.release_restore.acquire().await.unwrap().forget();
-        }
+        let was_blocked = self.restore.pause_if_armed().await;
         let events = self
             .recycled
             .lock()
@@ -646,6 +557,341 @@ fn build_test_ops(
     build_test_ops_with_llm(store, Arc::new(static_text_llm(llm_text)))
 }
 
+async fn seed_root_session(store: &Arc<dyn SessionStore>) -> SessionId {
+    let root_id = new_session_id();
+    store
+        .create_session(session_started_event_for_test(root_id.clone(), ".", "mock"))
+        .await
+        .unwrap();
+    root_id
+}
+
+fn setup_ops(llm_text: &'static str) -> (Arc<dyn SessionStore>, Arc<ServerSessionOperations>) {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+    let ops = build_test_ops(Arc::clone(&store), llm_text);
+    (store, ops)
+}
+
+async fn setup_root_ops(
+    llm_text: &'static str,
+) -> (
+    Arc<dyn SessionStore>,
+    SessionId,
+    Arc<ServerSessionOperations>,
+) {
+    let (store, ops) = setup_ops(llm_text);
+    let root_id = seed_root_session(&store).await;
+    (store, root_id, ops)
+}
+
+async fn setup_gated_root_ops() -> (
+    Arc<dyn SessionStore>,
+    SessionId,
+    Arc<ServerSessionOperations>,
+    Arc<GateLlmControl>,
+) {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+    let root_id = seed_root_session(&store).await;
+    let (gate_llm, release) = GateLlm::new_pair();
+    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    (store, root_id, ops, release)
+}
+
+async fn setup_blocking_root_ops(
+    llm_text: &'static str,
+) -> (
+    Arc<BlockingChildCreateStore>,
+    Arc<dyn SessionStore>,
+    SessionId,
+    Arc<ServerSessionOperations>,
+) {
+    let blocking_store = Arc::new(BlockingChildCreateStore::new());
+    let store: Arc<dyn SessionStore> = blocking_store.clone();
+    let root_id = seed_root_session(&store).await;
+    let ops = build_test_ops(Arc::clone(&store), llm_text);
+    (blocking_store, store, root_id, ops)
+}
+
+async fn setup_blocking_gated_root_ops() -> (
+    Arc<BlockingChildCreateStore>,
+    Arc<dyn SessionStore>,
+    SessionId,
+    Arc<ServerSessionOperations>,
+    Arc<GateLlmControl>,
+) {
+    let blocking_store = Arc::new(BlockingChildCreateStore::new());
+    let store: Arc<dyn SessionStore> = blocking_store.clone();
+    let root_id = seed_root_session(&store).await;
+    let (gate_llm, release) = GateLlm::new_pair();
+    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    (blocking_store, store, root_id, ops, release)
+}
+
+async fn create_root(
+    ops: &dyn SessionOperations,
+    working_dir: &str,
+    source_extension: Option<&str>,
+) -> SessionId {
+    let handle = ops
+        .create_root_session(CreateRootSessionRequest {
+            working_dir: working_dir.into(),
+            source_extension: source_extension.map(Into::into),
+            system_prompt: None,
+            model_preference: None,
+            tool_selection: None,
+        })
+        .await
+        .expect("create root session");
+    SessionId::new(handle.session_id)
+}
+
+fn fork_req(
+    source_session_id: &str,
+    at_cursor: Option<&str>,
+    source_extension: Option<&str>,
+) -> ForkSessionRequest {
+    ForkSessionRequest {
+        source_session_id: source_session_id.into(),
+        at_cursor: at_cursor.map(Into::into),
+        source_extension: source_extension.map(Into::into),
+    }
+}
+
+fn test_child_request(name: &str) -> CreateSessionRequest {
+    CreateSessionRequest {
+        name: name.into(),
+        source_extension: Some("test".into()),
+        ..Default::default()
+    }
+}
+
+async fn spawn_test_child(
+    ops: &ServerSessionOperations,
+    parent_id: &SessionId,
+    name: &str,
+) -> SessionId {
+    let handle = ops
+        .create_session(parent_id.as_str(), test_child_request(name))
+        .await
+        .unwrap();
+    SessionId::from(handle.session_id)
+}
+
+fn spawn_create_child(
+    ops: &Arc<ServerSessionOperations>,
+    parent_id: &SessionId,
+    name: &'static str,
+) -> tokio::task::JoinHandle<Result<SessionHandle, SessionApiError>> {
+    let ops = Arc::clone(ops);
+    let parent_id = parent_id.clone();
+    tokio::spawn(async move {
+        ops.create_session(parent_id.as_str(), test_child_request(name))
+            .await
+    })
+}
+
+fn spawn_delete(
+    scheduler: &Arc<TurnScheduler>,
+    id: &SessionId,
+) -> tokio::task::JoinHandle<Result<(), TurnScheduleError>> {
+    let scheduler = Arc::clone(scheduler);
+    let id = id.clone();
+    tokio::spawn(async move { scheduler.delete_session(&id).await })
+}
+
+fn spawn_abort(
+    scheduler: &Arc<TurnScheduler>,
+    id: &SessionId,
+) -> tokio::task::JoinHandle<Result<bool, TurnScheduleError>> {
+    let scheduler = Arc::clone(scheduler);
+    let id = id.clone();
+    tokio::spawn(async move { scheduler.abort(&id).await })
+}
+
+fn spawn_submit_child(
+    ops: &Arc<ServerSessionOperations>,
+    parent_id: &SessionId,
+    child_id: &SessionId,
+    prompt: &'static str,
+    wait_for_result: bool,
+) -> tokio::task::JoinHandle<Result<SubmitTurnResult, SessionApiError>> {
+    let ops = Arc::clone(ops);
+    let parent_id = parent_id.clone();
+    let child_id = child_id.clone();
+    tokio::spawn(async move {
+        ops.submit_turn(
+            SubmitTurnRequest::for_child(parent_id.as_str(), child_id.as_str(), prompt)
+                .wait_for_result(wait_for_result),
+        )
+        .await
+    })
+}
+
+async fn submit_child_bg(
+    ops: &ServerSessionOperations,
+    parent_id: &SessionId,
+    child_id: &SessionId,
+    prompt: &str,
+) -> SubmitTurnResult {
+    ops.submit_turn(
+        SubmitTurnRequest::for_child(parent_id.as_str(), child_id.as_str(), prompt)
+            .wait_for_result(false),
+    )
+    .await
+    .unwrap()
+}
+
+async fn read_model(store: &dyn SessionStore, id: &SessionId) -> Arc<SessionReadModel> {
+    store.session_read_model(id).await.unwrap()
+}
+
+async fn replay_all(store: &dyn SessionStore, id: &SessionId) -> Vec<StoredEvent> {
+    store.replay_events(id).await.unwrap()
+}
+
+fn find_child_link<'a>(
+    model: &'a SessionReadModel,
+    child_id: &SessionId,
+) -> Option<&'a AgentSessionLinkView> {
+    model
+        .agent_sessions
+        .iter()
+        .find(|link| link.child_session_id == *child_id)
+}
+
+async fn cancel_task<T>(handle: tokio::task::JoinHandle<T>) {
+    handle.abort();
+    assert!(matches!(handle.await, Err(error) if error.is_cancelled()));
+}
+
+async fn assert_still_pending<T>(handle: &tokio::task::JoinHandle<T>, msg: &str) {
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished(), "{msg}");
+}
+
+async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_until_async<F, Fut>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_active(ops: &ServerSessionOperations, id: &SessionId) -> bool {
+    wait_until(Duration::from_secs(2), || {
+        ops.scheduler.registry().has_active(id)
+    })
+    .await
+}
+
+async fn wait_for_idle(ops: &ServerSessionOperations, id: &SessionId) -> bool {
+    wait_until(Duration::from_secs(2), || {
+        !ops.scheduler.registry().has_active(id)
+    })
+    .await
+}
+
+async fn wait_for_finished(ops: &ServerSessionOperations, id: &SessionId) -> bool {
+    wait_until(Duration::from_secs(2), || {
+        ops.scheduler.registry().active_is_finished(id)
+    })
+    .await
+}
+
+fn count_settled(events: &[StoredEvent], child_id: &SessionId) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.payload,
+                DurableEventPayload::AgentSessionSettled {
+                    child_session_id,
+                    ..
+                } if child_session_id == child_id
+            )
+        })
+        .count()
+}
+
+fn has_settled_completed(events: &[StoredEvent], child_id: &SessionId) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.payload,
+            DurableEventPayload::AgentSessionSettled {
+                child_session_id,
+                outcome: AgentSessionOutcome::Completed { .. },
+                ..
+            } if child_session_id == child_id
+        )
+    })
+}
+
+fn has_settled_failed(events: &[StoredEvent], child_id: &SessionId) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.payload,
+            DurableEventPayload::AgentSessionSettled {
+                child_session_id,
+                outcome: AgentSessionOutcome::Failed { .. },
+                ..
+            } if child_session_id == child_id
+        )
+    })
+}
+
+fn count_recycled(events: &[StoredEvent], child_id: &SessionId) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.payload,
+                DurableEventPayload::AgentSessionRecycled { child_session_id }
+                    if child_session_id == child_id
+            )
+        })
+        .count()
+}
+
+fn find_accepted_input<'a>(events: &'a [StoredEvent], text: &str) -> Option<&'a StoredEvent> {
+    events.iter().find(|event| {
+        matches!(
+            &event.payload,
+            DurableEventPayload::UserInputAccepted { input } if input.text == text
+        )
+    })
+}
+
+fn find_user_message<'a>(events: &'a [StoredEvent], needle: &str) -> Option<&'a StoredEvent> {
+    events.iter().find(|event| {
+        matches!(
+            &event.payload,
+            DurableEventPayload::UserMessage { text, .. } if text.contains(needle)
+        )
+    })
+}
+
 struct StaticCustomModelResolver {
     llm: Arc<dyn LlmProvider>,
 }
@@ -713,10 +959,7 @@ async fn create_root_session_applies_extension_customization() {
         })
         .await
         .expect("create customized root session");
-    let model = store
-        .session_read_model(&SessionId::new(created.session_id.clone()))
-        .await
-        .expect("read customized root session");
+    let model = read_model(store.as_ref(), &SessionId::new(created.session_id.clone())).await;
 
     assert!(model.identity.parent.is_none());
     assert_eq!(
@@ -752,10 +995,7 @@ async fn create_root_session_applies_extension_customization() {
         .expect("revert session model to global default");
     assert!(!is_override);
     assert_eq!(reverted.model, "mock");
-    let updated = store
-        .session_read_model(&SessionId::new(created.session_id))
-        .await
-        .expect("read reverted root session");
+    let updated = read_model(store.as_ref(), &SessionId::new(created.session_id)).await;
     assert_eq!(updated.identity.model_override, None);
 
     // "inherit" 回退 effective 默认模型(与子会话 spawn_child 语义一致)。
@@ -769,10 +1009,7 @@ async fn create_root_session_applies_extension_customization() {
         })
         .await
         .expect("create inherit root session");
-    let inherited_model = store
-        .session_read_model(&SessionId::new(inherited.session_id))
-        .await
-        .expect("read inherit root session");
+    let inherited_model = read_model(store.as_ref(), &SessionId::new(inherited.session_id)).await;
     assert_eq!(inherited_model.identity.model_id, "mock");
     assert_eq!(inherited_model.identity.model_override, None);
     assert_eq!(inherited_model.system_prompt.extra, None);
@@ -780,8 +1017,7 @@ async fn create_root_session_applies_extension_customization() {
 
 #[tokio::test]
 async fn create_root_session_rejects_unknown_model_preference() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "unused");
+    let (_store, ops) = setup_ops("unused");
 
     let error = ops
         .create_root_session(CreateRootSessionRequest {
@@ -804,37 +1040,18 @@ async fn create_root_session_rejects_unknown_model_preference() {
 
 #[tokio::test]
 async fn fork_session_attributes_the_new_root_to_the_requesting_extension() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-    let source = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: ".".into(),
-            source_extension: Some("channel-a".into()),
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
-        .await
-        .expect("create source root");
+    let (store, ops) = setup_ops("unused");
+    let source_id = create_root(ops.as_ref(), ".", Some("channel-a")).await;
 
     let forked = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: source.session_id.clone(),
-            at_cursor: None,
-            source_extension: Some("channel-b".into()),
-        })
+        .fork_session(fork_req(source_id.as_str(), None, Some("channel-b")))
         .await
         .expect("fork owned root");
-    assert_ne!(forked.session_id, source.session_id);
+    let fork_id = SessionId::new(forked.session_id);
+    assert_ne!(fork_id, source_id);
 
-    let source_model = store
-        .session_read_model(&SessionId::new(source.session_id))
-        .await
-        .expect("read source");
-    let fork_model = store
-        .session_read_model(&SessionId::new(forked.session_id))
-        .await
-        .expect("read fork");
+    let source_model = read_model(store.as_ref(), &source_id).await;
+    let fork_model = read_model(store.as_ref(), &fork_id).await;
     assert!(fork_model.identity.parent.is_none());
     assert_eq!(
         fork_model.identity.source_extension.as_deref(),
@@ -859,59 +1076,39 @@ async fn fork_session_attributes_the_new_root_to_the_requesting_extension() {
 
 #[tokio::test]
 async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "truncated reply");
-    let source = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: ".".into(),
-            source_extension: Some("channel-a".into()),
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
+    let (store, ops) = setup_ops("truncated reply");
+    let source_id = create_root(ops.as_ref(), ".", Some("channel-a")).await;
+    ops.submit_turn(SubmitTurnRequest::for_session(source_id.as_str(), "hello"))
         .await
-        .expect("create source root");
-    ops.submit_turn(SubmitTurnRequest::for_session(
-        source.session_id.as_str(),
-        "hello",
-    ))
-    .await
-    .expect("submit source turn");
-    store
-        .append_events(vec![DurableEvent::session(
-            SessionId::new(source.session_id.clone()),
+        .expect("submit source turn");
+    let usage_event = |input_tokens: u64| {
+        DurableEvent::session(
+            source_id.clone(),
             DurableEventPayload::TokenUsageRecorded {
                 usage: astrcode_core::llm::LlmTokenUsage {
-                    input_tokens: Some(180_000),
+                    input_tokens: Some(input_tokens),
                     output_tokens: Some(100),
                     ..Default::default()
                 },
                 model_context_window: 200_000,
             },
-        )])
+        )
+    };
+    store
+        .append_events(vec![usage_event(180_000)])
         .await
         .expect("record source usage");
-    let source_model = store
-        .session_read_model(&SessionId::new(source.session_id.clone()))
-        .await
-        .expect("read source after turn");
+    let source_model = read_model(store.as_ref(), &source_id).await;
     assert!(
         !source_model.model_context.messages.is_empty(),
         "source must carry messages before the truncation assertions"
     );
 
     let head = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: source.session_id.clone(),
-            at_cursor: None,
-            source_extension: Some("channel-a".into()),
-        })
+        .fork_session(fork_req(source_id.as_str(), None, Some("channel-a")))
         .await
         .expect("fork at head");
-    let head_model = store
-        .session_read_model(&SessionId::new(head.session_id))
-        .await
-        .expect("read head fork");
+    let head_model = read_model(store.as_ref(), &SessionId::new(head.session_id)).await;
     assert_eq!(
         head_model.model_context.messages.len(),
         source_model.model_context.messages.len()
@@ -927,10 +1124,7 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
         source_model.model_context.usage
     );
 
-    let fork_events = store
-        .replay_events(&head_model.identity.session_id)
-        .await
-        .unwrap();
+    let fork_events = replay_all(store.as_ref(), &head_model.identity.session_id).await;
     let decoded =
         serde_json::from_slice::<Vec<StoredEvent>>(&serde_json::to_vec(&fork_events).unwrap())
             .unwrap();
@@ -943,23 +1137,10 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
     );
 
     store
-        .append_events(vec![DurableEvent::session(
-            SessionId::new(source.session_id.clone()),
-            DurableEventPayload::TokenUsageRecorded {
-                usage: astrcode_core::llm::LlmTokenUsage {
-                    input_tokens: Some(190_000),
-                    output_tokens: Some(100),
-                    ..Default::default()
-                },
-                model_context_window: 200_000,
-            },
-        )])
+        .append_events(vec![usage_event(190_000)])
         .await
         .unwrap();
-    let current_model = store
-        .session_read_model(&SessionId::new(source.session_id.clone()))
-        .await
-        .unwrap();
+    let current_model = read_model(store.as_ref(), &source_id).await;
     assert_eq!(
         current_model
             .model_context
@@ -973,18 +1154,12 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
         current_model.model_context.usage,
         source_model.model_context.usage
     );
+    let source_cursor = source_model.cursor();
     let historical = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: source.session_id.clone(),
-            at_cursor: Some(source_model.cursor()),
-            source_extension: None,
-        })
+        .fork_session(fork_req(source_id.as_str(), Some(&source_cursor), None))
         .await
         .unwrap();
-    let historical_model = store
-        .session_read_model(&SessionId::new(historical.session_id))
-        .await
-        .unwrap();
+    let historical_model = read_model(store.as_ref(), &SessionId::new(historical.session_id)).await;
     assert_eq!(
         historical_model.model_context.usage,
         source_model.model_context.usage
@@ -996,10 +1171,7 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
     ))
     .await
     .expect("submit fork turn");
-    let continued = store
-        .session_read_model(&head_model.identity.session_id)
-        .await
-        .unwrap();
+    let continued = read_model(store.as_ref(), &head_model.identity.session_id).await;
     assert!(matches!(
         continued.model_context.compactions.as_slice(),
         [compact] if compact.strategy == astrcode_core::compaction::CompactStrategy::Auto
@@ -1007,17 +1179,10 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
 
     // cursor 指到首个事件之前:transcript 为空但会话仍合法创建。
     let truncated = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: source.session_id.clone(),
-            at_cursor: Some("0".into()),
-            source_extension: Some("channel-a".into()),
-        })
+        .fork_session(fork_req(source_id.as_str(), Some("0"), Some("channel-a")))
         .await
         .expect("fork at cursor 0");
-    let truncated_model = store
-        .session_read_model(&SessionId::new(truncated.session_id))
-        .await
-        .expect("read truncated fork");
+    let truncated_model = read_model(store.as_ref(), &SessionId::new(truncated.session_id)).await;
     assert!(truncated_model.model_context.messages.is_empty());
     assert!(truncated_model.model_context.usage.is_none());
     assert_eq!(
@@ -1026,21 +1191,13 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
     );
 
     let bad_cursor = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: source.session_id.clone(),
-            at_cursor: Some("not-a-seq".into()),
-            source_extension: None,
-        })
+        .fork_session(fork_req(source_id.as_str(), Some("not-a-seq"), None))
         .await
         .expect_err("non-decimal cursor must be rejected");
     assert!(matches!(bad_cursor, SessionApiError::InvalidInput(_)));
 
     let missing = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: "does-not-exist".into(),
-            at_cursor: None,
-            source_extension: None,
-        })
+        .fork_session(fork_req("does-not-exist", None, None))
         .await
         .expect_err("missing source must be rejected");
     assert!(matches!(missing, SessionApiError::NotFound(_)));
@@ -1050,25 +1207,14 @@ async fn fork_session_truncates_at_cursor_and_rejects_bad_input() {
 /// `verify_access` 的 recycle 校验,server 侧无需额外放宽。
 #[tokio::test]
 async fn recycle_session_accepts_self_referential_access_on_a_root_session() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-    let created = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: ".".into(),
-            source_extension: Some("channel-a".into()),
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
-        .await
-        .expect("create root session");
+    let (store, ops) = setup_ops("unused");
+    let session_id = create_root(ops.as_ref(), ".", Some("channel-a")).await;
 
-    let access = SessionAccessPair::same(created.session_id.clone());
+    let access = SessionAccessPair::same(session_id.as_str());
     ops.recycle_session(access.as_access())
         .await
         .expect("self-referential recycle must pass access verification");
 
-    let session_id = SessionId::new(created.session_id);
     assert!(
         store.session_read_model(&session_id).await.is_err(),
         "recycled session leaves the active projection"
@@ -1077,51 +1223,11 @@ async fn recycle_session_accepts_self_referential_access_on_a_root_session() {
 
 #[tokio::test]
 async fn restore_authorizes_against_recycled_ancestor_chain_before_mutation() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let root_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(root_id.clone(), ".", "mock"))
-        .await
-        .unwrap();
-    let ops = build_test_ops(Arc::clone(&store), "unused");
+    let (blocking_store, store, root_id, ops) = setup_blocking_root_ops("unused").await;
 
-    let child = ops
-        .create_session(
-            root_id.as_str(),
-            CreateSessionRequest {
-                name: "recycled-parent".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(child.session_id);
-    let grandchild = ops
-        .create_session(
-            child_id.as_str(),
-            CreateSessionRequest {
-                name: "recycled-target".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let grandchild_id = SessionId::from(grandchild.session_id);
-    let sibling = ops
-        .create_session(
-            root_id.as_str(),
-            CreateSessionRequest {
-                name: "unauthorized-sibling".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let sibling_id = SessionId::from(sibling.session_id);
+    let child_id = spawn_test_child(&ops, &root_id, "recycled-parent").await;
+    let grandchild_id = spawn_test_child(&ops, &child_id, "recycled-target").await;
+    let sibling_id = spawn_test_child(&ops, &root_id, "unauthorized-sibling").await;
 
     ops.recycle_session(SessionAccess::new(root_id.as_str(), child_id.as_str()))
         .await
@@ -1137,10 +1243,7 @@ async fn restore_authorizes_against_recycled_ancestor_chain_before_mutation() {
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            denied,
-            astrcode_core::tool::SessionApiError::PermissionDenied(_)
-        ),
+        matches!(denied, SessionApiError::PermissionDenied(_)),
         "a sibling must not restore a recycled target: {denied}"
     );
     assert!(
@@ -1148,7 +1251,7 @@ async fn restore_authorizes_against_recycled_ancestor_chain_before_mutation() {
         "authorization must complete before storage is restored"
     );
 
-    blocking_store.block_next_restore();
+    blocking_store.restore.arm();
     let restore_ops = Arc::clone(&ops);
     let restore_root_id = root_id.clone();
     let restore_grandchild_id = grandchild_id.clone();
@@ -1160,17 +1263,16 @@ async fn restore_authorizes_against_recycled_ancestor_chain_before_mutation() {
             ))
             .await
     });
-    blocking_store.wait_for_restore().await;
-    restore_request.abort();
-    assert!(restore_request.await.unwrap_err().is_cancelled());
-    blocking_store.release_restore();
+    blocking_store.restore.wait_started().await;
+    cancel_task(restore_request).await;
+    blocking_store.restore.release();
     tokio::time::timeout(
         Duration::from_secs(5),
         blocking_store.wait_for_restore_finished(),
     )
     .await
     .unwrap();
-    let restored_grandchild = store.session_read_model(&grandchild_id).await.unwrap();
+    let restored_grandchild = read_model(store.as_ref(), &grandchild_id).await;
     assert_eq!(
         restored_grandchild
             .identity
@@ -1191,26 +1293,8 @@ async fn restore_authorizes_against_recycled_ancestor_chain_before_mutation() {
 
 #[tokio::test]
 async fn reactivate_restores_runtime_parent_relation_and_is_idempotent() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let root_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(root_id.clone(), ".", "mock"))
-        .await
-        .unwrap();
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-    let child = ops
-        .create_session(
-            root_id.as_str(),
-            CreateSessionRequest {
-                name: "reactivated-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(child.session_id);
+    let (blocking_store, store, root_id, ops) = setup_blocking_root_ops("unused").await;
+    let child_id = spawn_test_child(&ops, &root_id, "reactivated-child").await;
     let access = || SessionAccess::new(root_id.as_str(), child_id.as_str());
 
     assert_eq!(
@@ -1223,10 +1307,8 @@ async fn reactivate_restores_runtime_parent_relation_and_is_idempotent() {
         SessionLifecycleState::Recycled
     );
     assert!(
-        store
-            .session_read_model(&root_id)
+        read_model(store.as_ref(), &root_id)
             .await
-            .unwrap()
             .agent_sessions
             .is_empty(),
         "recycling must remove the active child relation"
@@ -1239,23 +1321,19 @@ async fn reactivate_restores_runtime_parent_relation_and_is_idempotent() {
         SessionLifecycleState::Active
     );
     assert!(
-        store
-            .session_read_model(&root_id)
-            .await
-            .unwrap()
-            .agent_sessions
-            .iter()
-            .any(|link| link.child_session_id == child_id),
+        find_child_link(
+            read_model(store.as_ref(), &root_id).await.as_ref(),
+            &child_id
+        )
+        .is_some(),
         "reactivation must restore the parent projection link"
     );
 
     let repeated = ops.reactivate_session(access()).await.unwrap();
     assert!(!repeated.reactivated, "repeat activation should be a no-op");
     assert_eq!(
-        store
-            .session_read_model(&root_id)
+        read_model(store.as_ref(), &root_id)
             .await
-            .unwrap()
             .agent_sessions
             .iter()
             .filter(|link| link.child_session_id == child_id)
@@ -1277,10 +1355,8 @@ async fn reactivate_restores_runtime_parent_relation_and_is_idempotent() {
         "a failed relation sync must return the child to recycled storage"
     );
     assert!(
-        store
-            .session_read_model(&root_id)
+        read_model(store.as_ref(), &root_id)
             .await
-            .unwrap()
             .agent_sessions
             .is_empty(),
         "reactivation rollback must remove the partially restored parent link"
@@ -1289,17 +1365,7 @@ async fn reactivate_restores_runtime_parent_relation_and_is_idempotent() {
 
 #[tokio::test]
 async fn same_session_submit_uses_scheduler_without_child_relations() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let ops = build_test_ops(Arc::clone(&store), "same-session output");
+    let (store, session_id, ops) = setup_root_ops("same-session output").await;
 
     let unsupported = ops
         .submit_turn(
@@ -1311,10 +1377,7 @@ async fn same_session_submit_uses_scheduler_without_child_relations() {
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            unsupported,
-            astrcode_core::tool::SessionApiError::Unsupported(_)
-        ),
+        matches!(unsupported, SessionApiError::Unsupported(_)),
         "same-session child-only completion options should be rejected"
     );
 
@@ -1328,10 +1391,13 @@ async fn same_session_submit_uses_scheduler_without_child_relations() {
     assert!(
         matches!(
             sync_result,
-            SubmitTurnResult::Completed { ref content }
-                if content == "same-session output"
+            SubmitTurnResult::Completed {
+                ref content,
+                user_message_id: Some(_),
+                assistant_message_id: Some(_),
+            } if content == "same-session output"
         ),
-        "same-session sync should return the turn output"
+        "same-session sync should return the turn output with message IDs"
     );
 
     let async_result = ops
@@ -1352,14 +1418,8 @@ async fn same_session_submit_uses_scheduler_without_child_relations() {
         "same-session async should be owned by the scheduler"
     );
 
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        !ops.scheduler.registry().has_active(&session_id),
+        wait_for_idle(&ops, &session_id).await,
         "the scheduler watcher should settle the background root turn"
     );
 
@@ -1372,10 +1432,8 @@ async fn same_session_submit_uses_scheduler_without_child_relations() {
         .unwrap();
     assert!(matches!(follow_up, SubmitTurnResult::Completed { .. }));
     assert!(
-        store
-            .session_read_model(&session_id)
+        read_model(store.as_ref(), &session_id)
             .await
-            .unwrap()
             .agent_sessions
             .is_empty(),
         "same-session turns must not create child relation events"
@@ -1384,18 +1442,7 @@ async fn same_session_submit_uses_scheduler_without_child_relations() {
 
 #[tokio::test]
 async fn cancelled_sync_request_keeps_independent_completion_owner() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (store, parent_id, ops, release) = setup_gated_root_ops().await;
 
     let root_ops = Arc::clone(&ops);
     let root_id = parent_id.clone();
@@ -1411,52 +1458,22 @@ async fn cancelled_sync_request_keeps_independent_completion_owner() {
         .await
         .expect("root provider did not start");
     assert!(ops.scheduler.registry().has_active(&parent_id));
-    root_request.abort();
-    assert!(root_request.await.unwrap_err().is_cancelled());
+    cancel_task(root_request).await;
     release.notify_one();
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&parent_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        !ops.scheduler.registry().has_active(&parent_id),
+        wait_for_idle(&ops, &parent_id).await,
         "cancelling a same-session request must not cancel its completion owner"
     );
     assert!(
-        store
-            .session_read_model(&parent_id)
+        read_model(store.as_ref(), &parent_id)
             .await
-            .unwrap()
             .agent_sessions
             .is_empty()
     );
 
-    let child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "cancelled-request-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(child.session_id);
-    let child_ops = Arc::clone(&ops);
-    let child_parent = parent_id.clone();
-    let child_target = child_id.clone();
-    let mut child_request = tokio::spawn(async move {
-        child_ops
-            .submit_turn(SubmitTurnRequest::for_child(
-                child_parent.as_str(),
-                child_target.as_str(),
-                "cancel child request",
-            ))
-            .await
-    });
+    let child_id = spawn_test_child(&ops, &parent_id, "cancelled-request-child").await;
+    let mut child_request =
+        spawn_submit_child(&ops, &parent_id, &child_id, "cancel child request", true);
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             () = release.wait_until_started() => {},
@@ -1468,125 +1485,56 @@ async fn cancelled_sync_request_keeps_independent_completion_owner() {
     .await
     .expect("child provider did not start");
     assert!(ops.scheduler.registry().has_active(&child_id));
-    child_request.abort();
-    assert!(child_request.await.unwrap_err().is_cancelled());
+    cancel_task(child_request).await;
     release.notify_one();
-    for _ in 0..100 {
-        let settled = !ops.scheduler.registry().has_active(&child_id);
-        let completed = store
-            .session_read_model(&parent_id)
-            .await
-            .unwrap()
-            .agent_sessions
-            .iter()
-            .any(|link| {
-                link.child_session_id == child_id && link.status == AgentSessionStatus::Completed
-            });
-        if settled && completed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let child_completed = || async {
+        let model = read_model(store.as_ref(), &parent_id).await;
+        find_child_link(&model, &child_id)
+            .is_some_and(|link| link.status == AgentSessionStatus::Completed)
+    };
+    wait_until_async(Duration::from_secs(2), || async {
+        !ops.scheduler.registry().has_active(&child_id) && child_completed().await
+    })
+    .await;
     assert!(
         !ops.scheduler.registry().has_active(&child_id),
         "cancelling a child request must not cancel its completion owner"
     );
     assert!(
-        store
-            .session_read_model(&parent_id)
-            .await
-            .unwrap()
-            .agent_sessions
-            .iter()
-            .any(|link| {
-                link.child_session_id == child_id && link.status == AgentSessionStatus::Completed
-            }),
+        child_completed().await,
         "the independent child owner must persist the parent terminal"
     );
 }
 
 #[tokio::test]
 async fn cancelled_child_create_keeps_parent_gate_until_creation_settles() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let ops = build_test_ops(store, "unused");
+    let (blocking_store, store, parent_id, ops) = setup_blocking_root_ops("unused").await;
 
-    blocking_store.block_next_child_create();
-    let caller_ops = Arc::clone(&ops);
-    let caller_parent_id = parent_id.clone();
-    let child_caller = tokio::spawn(async move {
-        caller_ops
-            .create_session(
-                caller_parent_id.as_str(),
-                CreateSessionRequest {
-                    name: "cancelled-caller-child".into(),
-                    source_extension: Some("test".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-    });
-    blocking_store.wait_for_child_create().await;
-    child_caller.abort();
-    assert!(matches!(
-        child_caller.await,
-        Err(error) if error.is_cancelled()
-    ));
+    blocking_store.child_create.arm();
+    let child_caller = spawn_create_child(&ops, &parent_id, "cancelled-caller-child");
+    blocking_store.child_create.wait_started().await;
+    cancel_task(child_caller).await;
 
-    let delete_scheduler = Arc::clone(&ops.scheduler);
-    let delete_parent_id = parent_id.clone();
-    let delete_parent =
-        tokio::spawn(async move { delete_scheduler.delete_session(&delete_parent_id).await });
-    tokio::task::yield_now().await;
-    assert!(
-        !delete_parent.is_finished(),
-        "the detached child owner must retain the parent operation gate"
-    );
+    let delete_parent = spawn_delete(&ops.scheduler, &parent_id);
+    assert_still_pending(
+        &delete_parent,
+        "the detached child owner must retain the parent operation gate",
+    )
+    .await;
 
-    blocking_store.release_child_create();
+    blocking_store.child_create.release();
     delete_parent.await.unwrap().unwrap();
     assert!(
-        blocking_store.session_read_model(&parent_id).await.is_err(),
+        store.session_read_model(&parent_id).await.is_err(),
         "parent deletion must finish after the child creation transaction settles"
     );
 }
 
 #[tokio::test]
 async fn session_tree_close_serializes_child_creation_and_parent_links() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let ops = build_test_ops(store, "unused");
+    let (blocking_store, store, parent_id, ops) = setup_blocking_root_ops("unused").await;
 
-    let recycled_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "recycled-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let recycled_child_id = SessionId::from(recycled_child.session_id);
+    let recycled_child_id = spawn_test_child(&ops, &parent_id, "recycled-child").await;
     blocking_store.fail_next_recycled_event();
     let recycle_error = ops
         .recycle_session(SessionAccess::new(
@@ -1600,20 +1548,15 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
         "relation append failure should be returned: {recycle_error}"
     );
     assert!(
-        blocking_store
-            .session_read_model(&recycled_child_id)
-            .await
-            .is_ok(),
+        store.session_read_model(&recycled_child_id).await.is_ok(),
         "failed relation append should restore the recycled child for retry"
     );
     assert!(
-        blocking_store
-            .session_read_model(&parent_id)
-            .await
-            .unwrap()
-            .agent_sessions
-            .iter()
-            .any(|link| link.child_session_id == recycled_child_id),
+        find_child_link(
+            read_model(store.as_ref(), &parent_id).await.as_ref(),
+            &recycled_child_id
+        )
+        .is_some(),
         "rollback should preserve the parent relation"
     );
 
@@ -1623,70 +1566,31 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
     ))
     .await
     .unwrap();
-    let parent_after_child_recycle = blocking_store.session_read_model(&parent_id).await.unwrap();
+    let parent_after_child_recycle = read_model(store.as_ref(), &parent_id).await;
     assert!(
-        parent_after_child_recycle
-            .agent_sessions
-            .iter()
-            .all(|link| link.child_session_id != recycled_child_id),
+        find_child_link(&parent_after_child_recycle, &recycled_child_id).is_none(),
         "recycle should remove the child link from its real parent"
     );
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
     assert_eq!(
-        blocking_store
-            .replay_events(&parent_id)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|event| {
-                matches!(
-                    &event.payload,
-                    DurableEventPayload::AgentSessionRecycled {
-                        child_session_id,
-                    } if child_session_id == &recycled_child_id
-                )
-            })
-            .count(),
+        count_recycled(&parent_events, &recycled_child_id),
         1,
         "tree close should write the recycled relation exactly once"
     );
 
-    let deleted_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "deleted-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let deleted_child_id = SessionId::from(deleted_child.session_id);
+    let deleted_child_id = spawn_test_child(&ops, &parent_id, "deleted-child").await;
     ops.scheduler
         .delete_session(&deleted_child_id)
         .await
         .unwrap();
-    let parent_after_child_delete = blocking_store.session_read_model(&parent_id).await.unwrap();
-    let deleted_link = parent_after_child_delete
-        .agent_sessions
-        .iter()
-        .find(|link| link.child_session_id == deleted_child_id)
+    let parent_after_child_delete = read_model(store.as_ref(), &parent_id).await;
+    let deleted_link = find_child_link(&parent_after_child_delete, &deleted_child_id)
         .expect("deleted child should retain an auditable terminal link");
     assert_eq!(deleted_link.status, AgentSessionStatus::Failed);
     assert_eq!(deleted_link.error.as_deref(), Some("deleted"));
 
-    let partially_deleted_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "partially-deleted-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let partially_deleted_child_id = SessionId::from(partially_deleted_child.session_id);
+    let partially_deleted_child_id =
+        spawn_test_child(&ops, &parent_id, "partially-deleted-child").await;
     blocking_store.fail_next_deleted_event();
     let delete_error = ops
         .scheduler
@@ -1700,110 +1604,55 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
         "irreversible delete should report the partial relation failure: {delete_error}"
     );
     assert!(
-        blocking_store
+        store
             .session_read_model(&partially_deleted_child_id)
             .await
             .is_err(),
         "the partial failure must not imply that deleted child storage was restored"
     );
-    let parent_after_partial_delete = blocking_store.session_read_model(&parent_id).await.unwrap();
-    let partial_link = parent_after_partial_delete
-        .agent_sessions
-        .iter()
-        .find(|link| link.child_session_id == partially_deleted_child_id)
+    let parent_after_partial_delete = read_model(store.as_ref(), &parent_id).await;
+    let partial_link = find_child_link(&parent_after_partial_delete, &partially_deleted_child_id)
         .expect("failed relation write should leave the existing parent link intact");
     assert_eq!(partial_link.status, AgentSessionStatus::Running);
 
-    let cancelled_delete_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "cancelled-delete-owner".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let cancelled_delete_id = SessionId::from(cancelled_delete_child.session_id);
-    blocking_store.block_next_delete();
-    let delete_scheduler = Arc::clone(&ops.scheduler);
-    let delete_id = cancelled_delete_id.clone();
-    let delete_request =
-        tokio::spawn(async move { delete_scheduler.delete_session(&delete_id).await });
-    blocking_store.wait_for_delete().await;
-    delete_request.abort();
-    assert!(delete_request.await.unwrap_err().is_cancelled());
-    blocking_store.release_delete();
-    for _ in 0..100 {
-        if blocking_store
-            .session_read_model(&cancelled_delete_id)
-            .await
-            .is_err()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let cancelled_delete_id = spawn_test_child(&ops, &parent_id, "cancelled-delete-owner").await;
+    blocking_store.delete.arm();
+    let delete_request = spawn_delete(&ops.scheduler, &cancelled_delete_id);
+    blocking_store.delete.wait_started().await;
+    cancel_task(delete_request).await;
+    blocking_store.delete.release();
     assert!(
-        blocking_store
-            .session_read_model(&cancelled_delete_id)
-            .await
-            .is_err(),
+        wait_until_async(Duration::from_secs(2), || async {
+            store
+                .session_read_model(&cancelled_delete_id)
+                .await
+                .is_err()
+        })
+        .await,
         "the admitted delete owner must survive request cancellation"
     );
 
-    let cancelled_recycle_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "cancelled-recycle-owner".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let cancelled_recycle_id = SessionId::from(cancelled_recycle_child.session_id);
-    blocking_store.block_next_recycle();
+    let cancelled_recycle_id = spawn_test_child(&ops, &parent_id, "cancelled-recycle-owner").await;
+    blocking_store.recycle.arm();
     let recycle_scheduler = Arc::clone(&ops.scheduler);
     let recycle_id = cancelled_recycle_id.clone();
     let recycle_request =
         tokio::spawn(async move { recycle_scheduler.recycle_session(&recycle_id).await });
-    blocking_store.wait_for_recycle().await;
-    recycle_request.abort();
-    assert!(recycle_request.await.unwrap_err().is_cancelled());
-    blocking_store.release_recycle();
-    for _ in 0..100 {
-        if blocking_store
-            .session_read_model(&cancelled_recycle_id)
-            .await
-            .is_err()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    blocking_store.recycle.wait_started().await;
+    cancel_task(recycle_request).await;
+    blocking_store.recycle.release();
     assert!(
-        blocking_store
-            .session_read_model(&cancelled_recycle_id)
-            .await
-            .is_err(),
+        wait_until_async(Duration::from_secs(2), || async {
+            store
+                .session_read_model(&cancelled_recycle_id)
+                .await
+                .is_err()
+        })
+        .await,
         "the admitted recycle owner must survive request cancellation"
     );
 
-    let guarded_start_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "guarded-start-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let guarded_start_child_id = SessionId::from(guarded_start_child.session_id);
+    let guarded_start_child_id = spawn_test_child(&ops, &parent_id, "guarded-start-child").await;
     let held_scheduler = Arc::clone(&ops.scheduler);
     let held_child_id = guarded_start_child_id.clone();
     let (start_held_tx, start_held_rx) = oneshot::channel();
@@ -1820,39 +1669,20 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
     });
     start_held_rx.await.unwrap();
 
-    let close_during_start_scheduler = Arc::clone(&ops.scheduler);
-    let close_during_start_id = guarded_start_child_id.clone();
-    let close_during_start = tokio::spawn(async move {
-        close_during_start_scheduler
-            .delete_session(&close_during_start_id)
-            .await
-    });
-    tokio::task::yield_now().await;
-    assert!(
-        !close_during_start.is_finished(),
-        "tree close must wait until background start registers its completion owner"
-    );
+    let close_during_start = spawn_delete(&ops.scheduler, &guarded_start_child_id);
+    assert_still_pending(
+        &close_during_start,
+        "tree close must wait until background start registers its completion owner",
+    )
+    .await;
     let _ = release_start_tx.send(());
     let held_execution = held_start.await.unwrap().unwrap();
     close_during_start.await.unwrap().unwrap();
     drop(held_execution);
 
-    blocking_store.block_next_child_create();
-    let first_ops = Arc::clone(&ops);
-    let first_parent_id = parent_id.clone();
-    let first_child = tokio::spawn(async move {
-        first_ops
-            .create_session(
-                first_parent_id.as_str(),
-                CreateSessionRequest {
-                    name: "inflight-child".into(),
-                    source_extension: Some("test".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-    });
-    blocking_store.wait_for_child_create().await;
+    blocking_store.child_create.arm();
+    let first_child = spawn_create_child(&ops, &parent_id, "inflight-child");
+    blocking_store.child_create.wait_started().await;
 
     let delete_scheduler = Arc::clone(&ops.scheduler);
     let delete_parent_id = parent_id.clone();
@@ -1864,23 +1694,10 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
     delete_started_rx.await.unwrap();
     tokio::task::yield_now().await;
 
-    let late_ops = Arc::clone(&ops);
-    let late_parent_id = parent_id.clone();
-    let late_child = tokio::spawn(async move {
-        late_ops
-            .create_session(
-                late_parent_id.as_str(),
-                CreateSessionRequest {
-                    name: "late-child".into(),
-                    source_extension: Some("test".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-    });
+    let late_child = spawn_create_child(&ops, &parent_id, "late-child");
 
     blocking_store.fail_next_delete();
-    blocking_store.release_child_create();
+    blocking_store.child_create.release();
     let first_child = first_child.await.unwrap().unwrap();
     let delete_error = delete_parent.await.unwrap().unwrap_err();
     let late_error = late_child.await.unwrap().unwrap_err();
@@ -1897,44 +1714,28 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
     );
     let first_child_id = SessionId::from(first_child.session_id);
     assert!(
-        blocking_store.session_read_model(&parent_id).await.is_ok(),
+        store.session_read_model(&parent_id).await.is_ok(),
         "a descendant delete failure must leave its ancestors retryable"
     );
     assert!(
-        blocking_store
-            .session_read_model(&first_child_id)
-            .await
-            .is_ok(),
+        store.session_read_model(&first_child_id).await.is_ok(),
         "the failed descendant must remain available for retry"
     );
 
     ops.scheduler.delete_session(&parent_id).await.unwrap();
     assert!(
-        blocking_store.session_read_model(&parent_id).await.is_err(),
+        store.session_read_model(&parent_id).await.is_err(),
         "retry should remove the parent"
     );
     assert!(
-        blocking_store
-            .session_read_model(&first_child_id)
-            .await
-            .is_err(),
+        store.session_read_model(&first_child_id).await.is_err(),
         "retry should remove the child persisted before the gate closed"
     );
 }
 
 #[tokio::test]
 async fn recycle_repairs_stale_durable_turn_without_registry_ownership() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
+    let (blocking_store, store, session_id, ops) = setup_blocking_root_ops("unused").await;
     let stale_turn_id = new_turn_id();
     store
         .append_event(DurableEvent::new(
@@ -1944,18 +1745,15 @@ async fn recycle_repairs_stale_durable_turn_without_registry_ownership() {
         ))
         .await
         .unwrap();
-    let ops = build_test_ops(Arc::clone(&store), "unused");
 
     ops.scheduler.recycle_session(&session_id).await.unwrap();
     blocking_store.restore_session(&session_id).await.unwrap();
 
-    let restored = store.session_read_model(&session_id).await.unwrap();
+    let restored = read_model(store.as_ref(), &session_id).await;
     assert_eq!(restored.execution.phase, astrcode_core::event::Phase::Idle);
     assert!(
-        store
-            .replay_events(&session_id)
+        replay_all(store.as_ref(), &session_id)
             .await
-            .unwrap()
             .iter()
             .any(|event| {
                 matches!(
@@ -1971,194 +1769,91 @@ async fn recycle_repairs_stale_durable_turn_without_registry_ownership() {
 
 #[tokio::test]
 async fn completion_guard_registration_and_claim_serialize_tree_close() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let ops = build_test_ops(Arc::clone(&store), "completed before close");
+    let (blocking_store, store, parent_id, ops) =
+        setup_blocking_root_ops("completed before close").await;
 
-    let registration_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "registration-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let registration_child_id = SessionId::from(registration_child.session_id);
+    let registration_child_id = spawn_test_child(&ops, &parent_id, "registration-child").await;
     let (registration_reached, release_registration) =
         pause_next_completion_guard_registration_for_test(&ops.child_sessions);
-    let registration_ops = Arc::clone(&ops);
-    let registration_parent = parent_id.clone();
-    let registration_target = registration_child_id.clone();
-    let registration_submit = tokio::spawn(async move {
-        registration_ops
-            .submit_turn(
-                SubmitTurnRequest::for_child(
-                    registration_parent.as_str(),
-                    registration_target.as_str(),
-                    "finish immediately",
-                )
-                .wait_for_result(false),
-            )
-            .await
-    });
+    let registration_submit = spawn_submit_child(
+        &ops,
+        &parent_id,
+        &registration_child_id,
+        "finish immediately",
+        false,
+    );
     registration_reached.await.unwrap();
 
-    let registration_delete_scheduler = Arc::clone(&ops.scheduler);
-    let registration_delete_target = registration_child_id.clone();
-    let registration_delete = tokio::spawn(async move {
-        registration_delete_scheduler
-            .delete_session(&registration_delete_target)
-            .await
-    });
-    tokio::task::yield_now().await;
-    assert!(
-        !registration_delete.is_finished(),
-        "tree close must wait while a registered guard is starting its watcher"
-    );
+    let registration_delete = spawn_delete(&ops.scheduler, &registration_child_id);
+    assert_still_pending(
+        &registration_delete,
+        "tree close must wait while a registered guard is starting its watcher",
+    )
+    .await;
     let _ = release_registration.send(());
     registration_submit.await.unwrap().unwrap();
     registration_delete.await.unwrap().unwrap();
 
-    let claim_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "claim-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let claim_child_id = SessionId::from(claim_child.session_id);
+    let claim_child_id = spawn_test_child(&ops, &parent_id, "claim-child").await;
     let (claim_reached, release_claim) =
         pause_next_completion_guard_claim_for_test(&ops.child_sessions);
-    let claim_ops = Arc::clone(&ops);
-    let claim_parent = parent_id.clone();
-    let claim_target = claim_child_id.clone();
-    let claim_submit = tokio::spawn(async move {
-        claim_ops
-            .submit_turn(
-                SubmitTurnRequest::for_child(
-                    claim_parent.as_str(),
-                    claim_target.as_str(),
-                    "finish immediately",
-                )
-                .wait_for_result(false),
-            )
-            .await
-    });
+    let claim_submit = spawn_submit_child(
+        &ops,
+        &parent_id,
+        &claim_child_id,
+        "finish immediately",
+        false,
+    );
     claim_reached.await.unwrap();
 
-    let claim_delete_scheduler = Arc::clone(&ops.scheduler);
-    let claim_delete_target = claim_child_id.clone();
-    let claim_delete = tokio::spawn(async move {
-        claim_delete_scheduler
-            .delete_session(&claim_delete_target)
-            .await
-    });
-    tokio::task::yield_now().await;
-    assert!(
-        !claim_delete.is_finished(),
-        "tree close must wait while completion drain owns the child operation"
-    );
+    let claim_delete = spawn_delete(&ops.scheduler, &claim_child_id);
+    assert_still_pending(
+        &claim_delete,
+        "tree close must wait while completion drain owns the child operation",
+    )
+    .await;
     let _ = release_claim.send(());
     claim_submit.await.unwrap().unwrap();
     claim_delete.await.unwrap().unwrap();
 
-    let abort_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "abort-race-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let abort_child_id = SessionId::from(abort_child.session_id);
+    let abort_child_id = spawn_test_child(&ops, &parent_id, "abort-race-child").await;
     let (abort_claim_reached, release_abort_claim) =
         pause_next_completion_guard_claim_for_test(&ops.child_sessions);
-    let abort_submit_ops = Arc::clone(&ops);
-    let abort_submit_parent = parent_id.clone();
-    let abort_submit_target = abort_child_id.clone();
-    let abort_submit = tokio::spawn(async move {
-        abort_submit_ops
-            .submit_turn(
-                SubmitTurnRequest::for_child(
-                    abort_submit_parent.as_str(),
-                    abort_submit_target.as_str(),
-                    "finish before parent abort",
-                )
-                .wait_for_result(false),
-            )
-            .await
-    });
-    abort_claim_reached.await.unwrap();
-    let abort_scheduler = Arc::clone(&ops.scheduler);
-    let abort_parent = parent_id.clone();
-    let parent_abort = tokio::spawn(async move { abort_scheduler.abort(&abort_parent).await });
-    tokio::task::yield_now().await;
-    assert!(
-        !parent_abort.is_finished(),
-        "parent abort must wait for the drain that owns the child operation"
+    let abort_submit = spawn_submit_child(
+        &ops,
+        &parent_id,
+        &abort_child_id,
+        "finish before parent abort",
+        false,
     );
+    abort_claim_reached.await.unwrap();
+    let parent_abort = spawn_abort(&ops.scheduler, &parent_id);
+    assert_still_pending(
+        &parent_abort,
+        "parent abort must wait for the drain that owns the child operation",
+    )
+    .await;
     let _ = release_abort_claim.send(());
     abort_submit.await.unwrap().unwrap();
     parent_abort.await.unwrap().unwrap();
 
-    let sync_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "sync-race-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let sync_child_id = SessionId::from(sync_child.session_id);
+    let sync_child_id = spawn_test_child(&ops, &parent_id, "sync-race-child").await;
     let (sync_settled, release_sync) =
         pause_next_sync_completion_settled_for_test(&ops.child_sessions);
-    let sync_ops = Arc::clone(&ops);
-    let sync_parent = parent_id.clone();
-    let sync_target = sync_child_id.clone();
-    let sync_submit = tokio::spawn(async move {
-        sync_ops
-            .submit_turn(SubmitTurnRequest::for_child(
-                sync_parent.as_str(),
-                sync_target.as_str(),
-                "finish synchronously",
-            ))
-            .await
-    });
-    sync_settled.await.unwrap();
-    let sync_delete_scheduler = Arc::clone(&ops.scheduler);
-    let sync_delete_target = sync_child_id.clone();
-    let sync_delete = tokio::spawn(async move {
-        sync_delete_scheduler
-            .delete_session(&sync_delete_target)
-            .await
-    });
-    tokio::task::yield_now().await;
-    assert!(
-        !sync_delete.is_finished(),
-        "sync completion must hold the child operation through its parent terminal"
+    let sync_submit = spawn_submit_child(
+        &ops,
+        &parent_id,
+        &sync_child_id,
+        "finish synchronously",
+        true,
     );
+    sync_settled.await.unwrap();
+    let sync_delete = spawn_delete(&ops.scheduler, &sync_child_id);
+    assert_still_pending(
+        &sync_delete,
+        "sync completion must hold the child operation through its parent terminal",
+    )
+    .await;
     blocking_store.fail_next_sync_for(parent_id.clone()).await;
     let _ = release_sync.send(());
     let sync_error = sync_submit.await.unwrap().unwrap_err();
@@ -2170,42 +1865,22 @@ async fn completion_guard_registration_and_claim_serialize_tree_close() {
     );
     sync_delete.await.unwrap().unwrap();
 
-    let parent_events = store.replay_events(&parent_id).await.unwrap();
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
     for child_id in [
         &registration_child_id,
         &claim_child_id,
         &abort_child_id,
         &sync_child_id,
     ] {
-        let terminal_count = parent_events
-            .iter()
-            .filter(|event| {
-                matches!(
-                                    &event.payload,
-                                    DurableEventPayload::AgentSessionSettled {
-                child_session_id,
-                ..
-                } if child_session_id == child_id
-                                )
-            })
-            .count();
         assert_eq!(
-            terminal_count, 1,
+            count_settled(&parent_events, child_id),
+            1,
             "guard ownership must write exactly one parent terminal for {child_id}"
         );
     }
     for child_id in [&abort_child_id, &sync_child_id] {
         assert!(
-            parent_events.iter().any(|event| {
-                matches!(
-                                                    &event.payload,
-                                                    DurableEventPayload::AgentSessionSettled {
-                child_session_id,
-                outcome: astrcode_core::event::AgentSessionOutcome::Completed { .. },
-                ..
-                } if child_session_id == child_id
-                                                )
-            }),
+            has_settled_completed(&parent_events, child_id),
             "the winning completion owner should keep {child_id} completed"
         );
     }
@@ -2213,46 +1888,13 @@ async fn completion_guard_registration_and_claim_serialize_tree_close() {
 
 #[tokio::test]
 async fn cancelled_completion_drain_restores_claim_for_retry() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (store, parent_id, ops, release) = setup_gated_root_ops().await;
     ops.child_sessions.shutdown_completion_watcher().await;
 
-    let child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "cancelled-drain".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(child.session_id);
-    ops.submit_turn(
-        SubmitTurnRequest::for_child(parent_id.as_str(), child_id.as_str(), "complete later")
-            .wait_for_result(false),
-    )
-    .await
-    .unwrap();
+    let child_id = spawn_test_child(&ops, &parent_id, "cancelled-drain").await;
+    submit_child_bg(&ops, &parent_id, &child_id, "complete later").await;
     release.notify_one();
-    for _ in 0..100 {
-        if ops.scheduler.registry().active_is_finished(&child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ops.scheduler.registry().active_is_finished(&child_id));
+    assert!(wait_for_finished(&ops, &child_id).await);
 
     let (claim_reached, release_claim) =
         pause_next_completion_guard_claim_for_test(&ops.child_sessions);
@@ -2265,8 +1907,7 @@ async fn cancelled_completion_drain_restores_claim_for_retry() {
             .await;
     });
     claim_reached.await.unwrap();
-    drain.abort();
-    assert!(drain.await.unwrap_err().is_cancelled());
+    cancel_task(drain).await;
     let _ = release_claim.send(());
     assert_eq!(
         registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
@@ -2281,71 +1922,23 @@ async fn cancelled_completion_drain_restores_claim_for_retry() {
         registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
         0
     );
-    let terminal_count = store
-        .replay_events(&parent_id)
-        .await
-        .unwrap()
-        .iter()
-        .filter(|event| {
-            matches!(
-                                        &event.payload,
-                                        DurableEventPayload::AgentSessionSettled {
-            child_session_id,
-            outcome: astrcode_core::event::AgentSessionOutcome::Completed { .. },
-            ..
-            } if child_session_id == &child_id
-                                    )
-        })
-        .count();
-    assert_eq!(terminal_count, 1);
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
+    assert_eq!(count_settled(&parent_events, &child_id), 1);
+    assert!(has_settled_completed(&parent_events, &child_id));
 }
 
 #[tokio::test]
 async fn cascade_terminal_failure_restores_every_claimed_guard() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let (gate_llm, _release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (blocking_store, store, parent_id, ops, _release) = setup_blocking_gated_root_ops().await;
 
     let mut child_ids = Vec::new();
     for name in ["first-guarded-child", "second-guarded-child"] {
-        let child = ops
-            .create_session(
-                parent_id.as_str(),
-                CreateSessionRequest {
-                    name: name.into(),
-                    source_extension: Some("test".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let child_id = SessionId::from(child.session_id);
-        ops.submit_turn(
-            SubmitTurnRequest::for_child(parent_id.as_str(), child_id.as_str(), "wait for abort")
-                .wait_for_result(false),
-        )
-        .await
-        .unwrap();
+        let child_id = spawn_test_child(&ops, &parent_id, name).await;
+        submit_child_bg(&ops, &parent_id, &child_id, "wait for abort").await;
         child_ids.push(child_id);
     }
     for child_id in &child_ids {
-        for _ in 0..50 {
-            if ops.scheduler.registry().has_active(child_id) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(ops.scheduler.registry().has_active(child_id));
+        assert!(wait_for_active(&ops, child_id).await);
     }
 
     blocking_store.fail_next_sync_for(parent_id.clone()).await;
@@ -2357,10 +1950,8 @@ async fn cascade_terminal_failure_restores_every_claimed_guard() {
         "cascade should surface the required terminal sync failure: {abort_error}"
     );
     assert_eq!(
-        blocking_store
-            .session_read_model(&parent_id)
+        read_model(store.as_ref(), &parent_id)
             .await
-            .unwrap()
             .agent_sessions
             .len(),
         2,
@@ -2369,10 +1960,8 @@ async fn cascade_terminal_failure_restores_every_claimed_guard() {
 
     ops.scheduler.abort(&parent_id).await.unwrap();
     assert!(
-        blocking_store
-            .session_read_model(&parent_id)
+        read_model(store.as_ref(), &parent_id)
             .await
-            .unwrap()
             .agent_sessions
             .is_empty(),
         "retry should reconcile the uncertain terminal and recycle every child"
@@ -2381,49 +1970,12 @@ async fn cascade_terminal_failure_restores_every_claimed_guard() {
 
 #[tokio::test]
 async fn inject_message_during_active_turn_binds_turn_id() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
+    let (store, parent_id, ops, release) = setup_gated_root_ops().await;
+    let child_id = spawn_test_child(&ops, &parent_id, "inject-child").await;
+    submit_child_bg(&ops, &parent_id, &child_id, "start turn").await;
 
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
-
-    let handle = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "inject-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(handle.session_id.as_str());
-
-    let _bg = ops
-        .submit_turn(
-            SubmitTurnRequest::for_child(parent_id.as_str(), &handle.session_id, "start turn")
-                .wait_for_result(false),
-        )
-        .await
-        .unwrap();
-
-    for _ in 0..50 {
-        if ops.scheduler.registry().has_active(&child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        ops.scheduler.registry().has_active(&child_id),
+        wait_for_active(&ops, &child_id).await,
         "child turn should be active before inject"
     );
     // 等 turn 进入首个 provider 调用：step 0 的吸收点已过，inject 必然落在 step 内部。
@@ -2438,15 +1990,8 @@ async fn inject_message_during_active_turn_binds_turn_id() {
         .unwrap();
 
     // 接受 ≠ 进入 transcript：只落归属活跃 turn 的 UserInputAccepted。
-    let events = store.replay_events(&child_id).await.unwrap();
-    let accepted = events
-        .iter()
-        .find(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserInputAccepted { input } if input.text == "mid-turn inject"
-            )
-        })
+    let events = replay_all(store.as_ref(), &child_id).await;
+    let accepted = find_accepted_input(&events, "mid-turn inject")
         .expect("inject must durably accept the input");
     let injected_turn_id = accepted
         .turn_id
@@ -2460,30 +2005,20 @@ async fn inject_message_during_active_turn_binds_turn_id() {
         }
     );
     assert!(
-        !events.iter().any(|event| matches!(
-            &event.payload,
-            DurableEventPayload::UserMessage { text, .. } if text == "mid-turn inject"
-        )),
+        find_user_message(&events, "mid-turn inject").is_none(),
         "accepted input must not enter the transcript before the next step boundary"
     );
 
     // step 边界吸收：放行首个 provider 响应后,turn 为吸收再跑一个 step。
     release.notify_one();
-    let mut absorbed = None;
-    for _ in 0..100 {
-        let events = store.replay_events(&child_id).await.unwrap();
-        absorbed = events.into_iter().find(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserMessage { text, .. } if text == "mid-turn inject"
-            )
-        });
-        if absorbed.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let absorbed = absorbed.expect("absorbed UserMessage must be durable");
+    wait_until_async(Duration::from_secs(2), || async {
+        let events = replay_all(store.as_ref(), &child_id).await;
+        find_user_message(&events, "mid-turn inject").is_some()
+    })
+    .await;
+    let events = replay_all(store.as_ref(), &child_id).await;
+    let absorbed = find_user_message(&events, "mid-turn inject")
+        .expect("absorbed UserMessage must be durable");
     assert_eq!(absorbed.turn_id.as_ref(), Some(&injected_turn_id));
     let DurableEventPayload::UserMessage { accepted_seq, .. } = &absorbed.payload else {
         unreachable!()
@@ -2491,29 +2026,12 @@ async fn inject_message_during_active_turn_binds_turn_id() {
     assert_eq!(*accepted_seq, Some(accepted.seq));
 
     release.notify_one();
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_idle(&ops, &child_id).await;
 }
 
 #[tokio::test]
 async fn inject_message_when_idle_starts_turn() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (_store, session_id, ops, release) = setup_gated_root_ops().await;
 
     assert!(
         !ops.scheduler.registry().has_active(&session_id),
@@ -2529,40 +2047,18 @@ async fn inject_message_when_idle_starts_turn() {
         .unwrap();
     assert!(matches!(outcome, SessionDeliveryOutcome::Started { .. }));
 
-    for _ in 0..50 {
-        if ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        ops.scheduler.registry().has_active(&session_id),
+        wait_for_active(&ops, &session_id).await,
         "idle inject must start a turn"
     );
 
     release.notify_one();
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_idle(&ops, &session_id).await;
 }
 
 #[tokio::test]
 async fn inject_message_after_turn_task_finished_starts_new_turn() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let ops = build_test_ops(Arc::clone(&store), "handled notification");
+    let (store, session_id, ops) = setup_root_ops("handled notification").await;
 
     let started = start_with_completion_for_test(
         ops.scheduler.as_ref(),
@@ -2579,14 +2075,8 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
         "start_with_completion caller has not finalized registry cleanup yet"
     );
 
-    for _ in 0..50 {
-        if ops.scheduler.registry().active_is_finished(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        ops.scheduler.registry().active_is_finished(&session_id),
+        wait_for_finished(&ops, &session_id).await,
         "test requires a finished task that is still registered active"
     );
 
@@ -2617,31 +2107,15 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
          it"
     );
 
-    for _ in 0..100 {
-        let events = store.replay_events(&session_id).await.unwrap();
-        let injected = events.iter().find(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserMessage { text, .. }
-                    if text.contains("late injected user message")
-            )
-        });
-        if injected.is_some_and(|event| event.turn_id.as_ref() != Some(&first_turn_id)) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until_async(Duration::from_secs(2), || async {
+        let events = replay_all(store.as_ref(), &session_id).await;
+        find_user_message(&events, "late injected user message")
+            .is_some_and(|event| event.turn_id.as_ref() != Some(&first_turn_id))
+    })
+    .await;
 
-    let events = store.replay_events(&session_id).await.unwrap();
-    let injected = events
-        .iter()
-        .find(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserMessage { text, .. }
-                    if text.contains("late injected user message")
-            )
-        })
+    let events = replay_all(store.as_ref(), &session_id).await;
+    let injected = find_user_message(&events, "late injected user message")
         .expect("late injected user message should be written");
     assert_ne!(
         injected.turn_id.as_ref(),
@@ -2652,19 +2126,7 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
 
 #[tokio::test]
 async fn queue_or_start_during_active_turn_queues_fifo() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (store, session_id, ops, release) = setup_gated_root_ops().await;
 
     let outcome = ops
         .queue_or_start(
@@ -2686,15 +2148,8 @@ async fn queue_or_start_during_active_turn_queues_fifo() {
     assert_eq!(outcome, SessionDeliveryOutcome::Queued { queue_len: 1 });
 
     // 排队 ≠ 注入：pending 输入不归属当前活跃 turn。
-    let events = store.replay_events(&session_id).await.unwrap();
-    let accepted = events
-        .iter()
-        .find(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserInputAccepted { input } if input.text == "queued follow-up"
-            )
-        })
+    let events = replay_all(store.as_ref(), &session_id).await;
+    let accepted = find_accepted_input(&events, "queued follow-up")
         .expect("queued input must be durably accepted");
     assert!(
         accepted.turn_id.is_none(),
@@ -2703,46 +2158,22 @@ async fn queue_or_start_during_active_turn_queues_fifo() {
 
     // 当前 turn 结束后,队列自动开新 turn 并吸收该输入。
     release.notify_one();
-    let mut drained = false;
-    for _ in 0..100 {
-        let events = store.replay_events(&session_id).await.unwrap();
-        if events.iter().any(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserMessage { text, .. } if text == "queued follow-up"
-            )
-        }) {
-            drained = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(drained, "queued input must start a follow-up turn");
+    assert!(
+        wait_until_async(Duration::from_secs(2), || async {
+            let events = replay_all(store.as_ref(), &session_id).await;
+            find_user_message(&events, "queued follow-up").is_some()
+        })
+        .await,
+        "queued input must start a follow-up turn"
+    );
 
     release.notify_waiters();
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_idle(&ops, &session_id).await;
 }
 
 #[tokio::test]
 async fn defer_context_during_active_turn_binds_turn_id() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (store, session_id, ops, release) = setup_gated_root_ops().await;
 
     let idle_error = ops
         .defer_context(
@@ -2786,50 +2217,25 @@ async fn defer_context_during_active_turn_binds_turn_id() {
         }
     );
 
-    let events = store.replay_events(&session_id).await.unwrap();
-    let accepted = events
-        .iter()
-        .find(|event| {
-            matches!(
-                &event.payload,
-                DurableEventPayload::UserInputAccepted { input } if input.text == "deferred context"
-            )
-        })
+    let events = replay_all(store.as_ref(), &session_id).await;
+    let accepted = find_accepted_input(&events, "deferred context")
         .expect("defer_context must durably accept the input");
     assert_eq!(accepted.turn_id.as_ref(), Some(&active_turn_id));
 
     release.notify_waiters();
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_idle(&ops, &session_id).await;
 }
 
 #[tokio::test]
 async fn submit_turn_sync_returns_llm_output() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let ops = build_test_ops(Arc::clone(&store), "hello from child");
+    let (store, parent_id, ops) = setup_root_ops("hello from child").await;
 
     let handle = ops
         .create_session(
             parent_id.as_str(),
             CreateSessionRequest {
-                name: "test-child".into(),
                 system_prompt: Some("be helpful".into()),
-                source_extension: Some("test".into()),
-                ..Default::default()
+                ..test_child_request("test-child")
             },
         )
         .await
@@ -2845,8 +2251,14 @@ async fn submit_turn_sync_returns_llm_output() {
         .unwrap();
 
     match result {
-        SubmitTurnResult::Completed { content } => {
+        SubmitTurnResult::Completed {
+            content,
+            user_message_id,
+            assistant_message_id,
+        } => {
             assert_eq!(content, "hello from child");
+            assert!(user_message_id.is_some());
+            assert!(assistant_message_id.is_some());
         },
         SubmitTurnResult::Backgrounded { .. } => {
             panic!("expected Completed, got Backgrounded");
@@ -2854,7 +2266,7 @@ async fn submit_turn_sync_returns_llm_output() {
     }
 
     // 父 session 应有 AgentSessionCompleted 事件
-    let parent_model = store.session_read_model(&parent_id).await.unwrap();
+    let parent_model = read_model(store.as_ref(), &parent_id).await;
     assert_eq!(parent_model.agent_sessions.len(), 1);
     assert_eq!(
         parent_model.agent_sessions[0].status,
@@ -2864,34 +2276,12 @@ async fn submit_turn_sync_returns_llm_output() {
 
 #[tokio::test]
 async fn submit_turn_async_returns_backgrounded_and_completes() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let ops = build_test_ops(Arc::clone(&store), "async result");
-
-    let handle = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "async-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let (store, parent_id, ops) = setup_root_ops("async result").await;
+    let child_id = spawn_test_child(&ops, &parent_id, "async-child").await;
 
     let result = ops
         .submit_turn(
-            SubmitTurnRequest::for_child(parent_id.as_str(), &handle.session_id, "do async work")
+            SubmitTurnRequest::for_child(parent_id.as_str(), child_id.as_str(), "do async work")
                 .wait_for_result(false)
                 .notify_parent_on_complete(Some("[done]".into())),
         )
@@ -2904,7 +2294,7 @@ async fn submit_turn_async_returns_backgrounded_and_completes() {
             session_id,
         } => {
             assert!(!task_id.is_empty());
-            assert_eq!(session_id, &handle.session_id);
+            assert_eq!(session_id, child_id.as_str());
         },
         SubmitTurnResult::Completed { .. } => {
             panic!("expected Backgrounded, got Completed");
@@ -2912,18 +2302,15 @@ async fn submit_turn_async_returns_backgrounded_and_completes() {
     }
 
     // 给后台任务完成；completion watcher 会自动 drain，无需手动调用
-    for _ in 0..100 {
-        let parent_model = store.session_read_model(&parent_id).await.unwrap();
-        if parent_model.agent_sessions.len() == 1
+    wait_until_async(Duration::from_secs(5), || async {
+        let parent_model = read_model(store.as_ref(), &parent_id).await;
+        parent_model.agent_sessions.len() == 1
             && parent_model.agent_sessions[0].status == AgentSessionStatus::Completed
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
 
     // 父 session 应有 AgentSessionCompleted
-    let parent_model = store.session_read_model(&parent_id).await.unwrap();
+    let parent_model = read_model(store.as_ref(), &parent_id).await;
     assert_eq!(parent_model.agent_sessions.len(), 1);
     assert_eq!(
         parent_model.agent_sessions[0].status,
@@ -2949,37 +2336,14 @@ async fn submit_turn_async_returns_backgrounded_and_completes() {
 
 #[tokio::test]
 async fn submit_turn_async_recycle_on_complete_drains_without_manual_call() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let ops = build_test_ops(Arc::clone(&store), "recycled child output");
-
-    let handle = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "recycle-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(handle.session_id.as_str());
+    let (store, parent_id, ops) = setup_root_ops("recycled child output").await;
+    let child_id = spawn_test_child(&ops, &parent_id, "recycle-child").await;
 
     let result = ops
         .submit_turn(
             SubmitTurnRequest::for_child(
                 parent_id.as_str(),
-                &handle.session_id,
+                child_id.as_str(),
                 "work then recycle",
             )
             .wait_for_result(false)
@@ -2993,71 +2357,22 @@ async fn submit_turn_async_recycle_on_complete_drains_without_manual_call() {
         "expected Backgrounded"
     );
 
-    for _ in 0..100 {
-        let parent_events = store.replay_events(&parent_id).await.unwrap();
-        let completed = parent_events.iter().any(|e| {
-            matches!(
-                                        &e.payload,
-                                        DurableEventPayload::AgentSessionSettled {
-            child_session_id: sid,
-            outcome: astrcode_core::event::AgentSessionOutcome::Completed { .. },
-            ..
-            } if sid == &child_id
-                                    )
-        });
-        let recycled = parent_events.iter().any(|e| {
-            matches!(
-                &e.payload,
-                DurableEventPayload::AgentSessionRecycled {
-                    child_session_id: sid,
-                } if sid == &child_id
-            )
-        });
-        if completed && recycled {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until_async(Duration::from_secs(5), || async {
+        let parent_events = replay_all(store.as_ref(), &parent_id).await;
+        has_settled_completed(&parent_events, &child_id)
+            && count_recycled(&parent_events, &child_id) > 0
+    })
+    .await;
 
-    let parent_events = store.replay_events(&parent_id).await.unwrap();
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
     assert!(
-        parent_events.iter().any(|e| {
-            matches!(
-                                        &e.payload,
-                                        DurableEventPayload::AgentSessionSettled {
-            child_session_id: sid,
-            outcome: astrcode_core::event::AgentSessionOutcome::Completed { .. },
-            ..
-            } if sid == &child_id
-                                    )
-        }),
+        has_settled_completed(&parent_events, &child_id),
         "completion watcher should write AgentSessionCompleted"
     );
-    assert!(
-        parent_events.iter().any(|e| {
-            matches!(
-                &e.payload,
-                DurableEventPayload::AgentSessionRecycled {
-                    child_session_id: sid,
-                } if sid == &child_id
-            )
-        }),
-        "completion watcher should recycle child session"
-    );
     assert_eq!(
-        parent_events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    &event.payload,
-                    DurableEventPayload::AgentSessionRecycled {
-                        child_session_id: sid,
-                    } if sid == &child_id
-                )
-            })
-            .count(),
+        count_recycled(&parent_events, &child_id),
         1,
-        "tree close should own the recycled event"
+        "completion watcher should recycle child session exactly once"
     );
     assert!(
         !ops.scheduler.registry().has_active(&child_id),
@@ -3067,37 +2382,14 @@ async fn submit_turn_async_recycle_on_complete_drains_without_manual_call() {
 
 #[tokio::test]
 async fn parent_abort_classifies_child_by_state_before_claim() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (store, parent_id, ops, release) = setup_gated_root_ops().await;
     ops.child_sessions.shutdown_completion_watcher().await;
-    let child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "completed-undrained".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(child.session_id.as_str());
+    let child_id = spawn_test_child(&ops, &parent_id, "completed-undrained").await;
 
     ops.submit_turn(
         SubmitTurnRequest::for_child(
             parent_id.as_str(),
-            child.session_id,
+            child_id.as_str(),
             "complete before parent abort",
         )
         .wait_for_result(false)
@@ -3107,15 +2399,11 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
     .unwrap();
     release.notify_one();
 
-    for _ in 0..100 {
-        if completed_completion_guard_count_for_test(&ops.child_sessions, &parent_id) == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        completed_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
-        1,
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            completed_completion_guard_count_for_test(&ops.child_sessions, &parent_id) == 1
+        })
+        .await,
         "the paused watcher must leave one completed guard for the abort race"
     );
     assert!(
@@ -3131,46 +2419,29 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
         registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
         0
     );
-    let parent_model = store.session_read_model(&parent_id).await.unwrap();
+    let parent_model = read_model(store.as_ref(), &parent_id).await;
     assert_eq!(parent_model.agent_sessions.len(), 1);
     assert_eq!(
         parent_model.agent_sessions[0].status,
         AgentSessionStatus::Completed
     );
-    let parent_events = store.replay_events(&parent_id).await.unwrap();
-    assert!(parent_events.iter().any(|event| matches!(
-                &event.payload,
-                DurableEventPayload::AgentSessionSettled {
-    child_session_id,
-    outcome: astrcode_core::event::AgentSessionOutcome::Completed { .. },
-    ..
-    } if child_session_id == &child_id
-            )));
-    assert!(!parent_events.iter().any(|event| matches!(
-                &event.payload,
-                DurableEventPayload::AgentSessionSettled {
-    child_session_id,
-    outcome: astrcode_core::event::AgentSessionOutcome::Failed { .. },
-    ..
-    } if child_session_id == &child_id
-            )));
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
+    assert!(has_settled_completed(&parent_events, &child_id));
+    assert!(!has_settled_failed(&parent_events, &child_id));
 
-    let mut notification = None;
-    let mut observed_parent_events = Vec::new();
-    for _ in 0..100 {
-        observed_parent_events = store.replay_events(&parent_id).await.unwrap();
-        notification = observed_parent_events.iter().find_map(|event| {
-            let DurableEventPayload::UserMessage { text, .. } = &event.payload else {
-                return None;
-            };
-            text.contains("<background-agent-notification>")
-                .then(|| text.clone())
-        });
-        if notification.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until_async(Duration::from_secs(2), || async {
+        let events = replay_all(store.as_ref(), &parent_id).await;
+        find_user_message(&events, "<background-agent-notification>").is_some()
+    })
+    .await;
+    let observed_parent_events = replay_all(store.as_ref(), &parent_id).await;
+    let notification =
+        find_user_message(&observed_parent_events, "<background-agent-notification>").map(
+            |event| match &event.payload {
+                DurableEventPayload::UserMessage { text, .. } => text.clone(),
+                _ => unreachable!(),
+            },
+        );
     release.notify_one();
     let notification = notification.unwrap_or_else(|| {
         panic!(
@@ -3181,77 +2452,38 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
     assert!(notification.contains("<status>completed</status>"));
     assert!(notification.contains("<summary>cascade completion</summary>"));
 
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&parent_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        !ops.scheduler.registry().has_active(&parent_id),
+        wait_for_idle(&ops, &parent_id).await,
         "the deferred parent notification turn should settle after release"
     );
 
-    let cancelled_parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            cancelled_parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let cancelled_child = ops
-        .create_session(
-            cancelled_parent_id.as_str(),
-            CreateSessionRequest {
-                name: "shutdown-before-claim".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let cancelled_child_id = SessionId::from(cancelled_child.session_id.as_str());
-    ops.submit_turn(
-        SubmitTurnRequest::for_child(
-            cancelled_parent_id.as_str(),
-            cancelled_child.session_id,
-            "complete after cascade shutdown",
-        )
-        .wait_for_result(false),
+    let cancelled_parent_id = seed_root_session(&store).await;
+    let cancelled_child_id =
+        spawn_test_child(&ops, &cancelled_parent_id, "shutdown-before-claim").await;
+    submit_child_bg(
+        &ops,
+        &cancelled_parent_id,
+        &cancelled_child_id,
+        "complete after cascade shutdown",
     )
-    .await
-    .unwrap();
-    for _ in 0..100 {
-        if ops.scheduler.registry().has_active(&cancelled_child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ops.scheduler.registry().has_active(&cancelled_child_id));
+    .await;
+    assert!(wait_for_active(&ops, &cancelled_child_id).await);
 
     let (claim_reached, release_claim) =
         pause_next_completion_guard_claim_for_test(&ops.child_sessions);
-    let abort_scheduler = Arc::clone(&ops.scheduler);
-    let abort_parent_id = cancelled_parent_id.clone();
-    let abort = tokio::spawn(async move { abort_scheduler.abort(&abort_parent_id).await });
+    let abort = spawn_abort(&ops.scheduler, &cancelled_parent_id);
     tokio::time::timeout(Duration::from_secs(2), claim_reached)
         .await
         .expect("cascade should pause after requesting child shutdown")
         .unwrap();
 
     release.notify_one();
-    for _ in 0..100 {
-        if completed_completion_guard_count_for_test(&ops.child_sessions, &cancelled_parent_id) == 1
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        completed_completion_guard_count_for_test(&ops.child_sessions, &cancelled_parent_id),
-        1,
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            completed_completion_guard_count_for_test(&ops.child_sessions, &cancelled_parent_id)
+                == 1
+        })
+        .await,
         "child should complete after cascade shutdown but before its guard is claimed"
     );
     let _ = release_claim.send(());
@@ -3260,76 +2492,33 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
         "a child first observed running must count as cancelled"
     );
 
-    let cancelled_parent_events = store.replay_events(&cancelled_parent_id).await.unwrap();
-    assert!(cancelled_parent_events.iter().any(|event| matches!(
-                &event.payload,
-                DurableEventPayload::AgentSessionSettled {
-    child_session_id,
-    outcome: astrcode_core::event::AgentSessionOutcome::Failed { .. },
-    ..
-    } if child_session_id == &cancelled_child_id
-            )));
+    let cancelled_parent_events = replay_all(store.as_ref(), &cancelled_parent_id).await;
+    assert!(has_settled_failed(
+        &cancelled_parent_events,
+        &cancelled_child_id
+    ));
 }
 
 #[tokio::test]
 async fn parent_abort_reports_cancel_when_watcher_claims_shutdown_child() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
-    let child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "watcher-claim".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(child.session_id.as_str());
-    ops.submit_turn(
-        SubmitTurnRequest::for_child(parent_id.as_str(), child.session_id, "finish while paused")
-            .wait_for_result(false),
-    )
-    .await
-    .unwrap();
-    for _ in 0..100 {
-        if ops.scheduler.registry().has_active(&child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ops.scheduler.registry().has_active(&child_id));
+    let (_store, parent_id, ops, release) = setup_gated_root_ops().await;
+    let child_id = spawn_test_child(&ops, &parent_id, "watcher-claim").await;
+    submit_child_bg(&ops, &parent_id, &child_id, "finish while paused").await;
+    assert!(wait_for_active(&ops, &child_id).await);
 
     let (claim_reached, release_claim) =
         pause_next_completion_guard_claim_for_test(&ops.child_sessions);
-    let abort_scheduler = Arc::clone(&ops.scheduler);
-    let abort_parent_id = parent_id.clone();
-    let abort = tokio::spawn(async move { abort_scheduler.abort(&abort_parent_id).await });
+    let abort = spawn_abort(&ops.scheduler, &parent_id);
     tokio::time::timeout(Duration::from_secs(2), claim_reached)
         .await
         .expect("cascade should pause after requesting child shutdown")
         .unwrap();
     release.notify_one();
-    for _ in 0..100 {
-        if registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
-        0,
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id) == 0
+        })
+        .await,
         "the normal completion watcher should claim the guard before cascade resumes"
     );
 
@@ -3342,54 +2531,12 @@ async fn parent_abort_reports_cancel_when_watcher_claims_shutdown_child() {
 
 #[tokio::test]
 async fn parent_abort_stops_sync_child_and_recycles() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
+    let (store, parent_id, ops, release) = setup_gated_root_ops().await;
+    let child_id = spawn_test_child(&ops, &parent_id, "sync-child").await;
+    let sync_turn = spawn_submit_child(&ops, &parent_id, &child_id, "sync work", true);
 
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
-
-    let handle = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "sync-child".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let child_id = SessionId::from(handle.session_id.as_str());
-
-    let ops_for_turn = Arc::clone(&ops);
-    let parent_for_turn = parent_id.clone();
-    let child_target = handle.session_id.clone();
-    let sync_turn = tokio::spawn(async move {
-        ops_for_turn
-            .submit_turn(SubmitTurnRequest::for_child(
-                parent_for_turn.as_str(),
-                child_target,
-                "sync work",
-            ))
-            .await
-    });
-
-    for _ in 0..100 {
-        if ops.scheduler.registry().has_active(&child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        ops.scheduler.registry().has_active(&child_id),
+        wait_for_active(&ops, &child_id).await,
         "sync child turn should be active in registry"
     );
 
@@ -3405,47 +2552,23 @@ async fn parent_abort_stops_sync_child_and_recycles() {
         "sync child turn should fail after parent cascade abort"
     );
 
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&child_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert!(
-        !ops.scheduler.registry().has_active(&child_id),
+        wait_for_idle(&ops, &child_id).await,
         "child registry entry must be cleared after cascade abort"
     );
 
-    let parent_events = store.replay_events(&parent_id).await.unwrap();
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
     assert!(
-        parent_events.iter().any(|e| {
-            matches!(
-                                        &e.payload,
-                                        DurableEventPayload::AgentSessionSettled {
-            child_session_id: sid,
-            outcome: astrcode_core::event::AgentSessionOutcome::Failed { .. },
-            ..
-            } if sid == &child_id
-                                    )
-        }),
+        has_settled_failed(&parent_events, &child_id),
         "cascade abort should mark sync child as failed on parent"
     );
     assert!(
-        parent_events.iter().any(|e| {
-            matches!(
-                &e.payload,
-                DurableEventPayload::AgentSessionRecycled {
-                    child_session_id: sid,
-                } if sid == &child_id
-            )
-        }),
+        count_recycled(&parent_events, &child_id) > 0,
         "cascade abort should recycle unguarded sync child session"
     );
     assert!(
-        store
-            .session_read_model(&parent_id)
+        read_model(store.as_ref(), &parent_id)
             .await
-            .unwrap()
             .agent_sessions
             .is_empty(),
         "recycled child should be removed from parent agent_sessions projection"
@@ -3454,80 +2577,17 @@ async fn parent_abort_stops_sync_child_and_recycles() {
 
 #[tokio::test]
 async fn shutdown_drains_active_background_and_sync_child_terminals() {
-    let blocking_store = Arc::new(BlockingChildCreateStore::new());
-    let store: Arc<dyn SessionStore> = blocking_store.clone();
-    let parent_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            parent_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
+    let (blocking_store, store, parent_id, ops, release) = setup_blocking_gated_root_ops().await;
 
-    let background_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "shutdown-background".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let sync_child = ops
-        .create_session(
-            parent_id.as_str(),
-            CreateSessionRequest {
-                name: "shutdown-sync".into(),
-                source_extension: Some("test".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let background_id = SessionId::from(background_child.session_id.as_str());
-    let sync_id = SessionId::from(sync_child.session_id.as_str());
+    let background_id = spawn_test_child(&ops, &parent_id, "shutdown-background").await;
+    let sync_id = spawn_test_child(&ops, &parent_id, "shutdown-sync").await;
 
-    let background = ops
-        .submit_turn(
-            SubmitTurnRequest::for_child(
-                parent_id.as_str(),
-                &background_child.session_id,
-                "background work",
-            )
-            .wait_for_result(false),
-        )
-        .await
-        .unwrap();
+    let background = submit_child_bg(&ops, &parent_id, &background_id, "background work").await;
     assert!(matches!(background, SubmitTurnResult::Backgrounded { .. }));
 
-    let sync_ops = Arc::clone(&ops);
-    let sync_parent = parent_id.clone();
-    let sync_target = sync_child.session_id.clone();
-    let sync_request = tokio::spawn(async move {
-        sync_ops
-            .submit_turn(SubmitTurnRequest::for_child(
-                sync_parent.as_str(),
-                sync_target,
-                "sync work",
-            ))
-            .await
-    });
-    for _ in 0..100 {
-        if ops.scheduler.registry().has_active(&background_id)
-            && ops.scheduler.registry().has_active(&sync_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ops.scheduler.registry().has_active(&background_id));
-    assert!(ops.scheduler.registry().has_active(&sync_id));
+    let sync_request = spawn_submit_child(&ops, &parent_id, &sync_id, "sync work", true);
+    assert!(wait_for_active(&ops, &background_id).await);
+    assert!(wait_for_active(&ops, &sync_id).await);
 
     let (claim_reached, release_claim) =
         pause_next_completion_guard_claim_for_test(&ops.child_sessions);
@@ -3557,7 +2617,7 @@ async fn shutdown_drains_active_background_and_sync_child_terminals() {
         registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
         0
     );
-    let parent = store.session_read_model(&parent_id).await.unwrap();
+    let parent = read_model(store.as_ref(), &parent_id).await;
     assert_eq!(parent.agent_sessions.len(), 2);
     assert!(
         parent
@@ -3576,20 +2636,8 @@ async fn fork_session_copies_referenced_blobs_independently_of_source() {
         types::{ToolCallId, new_message_id},
     };
 
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-
-    let source = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: ".".into(),
-            source_extension: None,
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
-        .await
-        .expect("create source root");
-    let source_id = SessionId::new(&source.session_id);
+    let (store, ops) = setup_ops("unused");
+    let source_id = create_root(ops.as_ref(), ".", None).await;
 
     let user_blob_bytes = b"\x89PNG\r\n\x1a\nfork-user-blob".to_vec();
     let user_blob_ref = store
@@ -3646,11 +2694,7 @@ async fn fork_session_copies_referenced_blobs_independently_of_source() {
         .unwrap();
 
     let forked = ops
-        .fork_session(ForkSessionRequest {
-            source_session_id: source.session_id.clone(),
-            at_cursor: None,
-            source_extension: None,
-        })
+        .fork_session(fork_req(source_id.as_str(), None, None))
         .await
         .expect("fork session with externalized blobs");
     let fork_id = SessionId::new(&forked.session_id);
@@ -3687,21 +2731,9 @@ async fn create_session_with_fork_context_inherits_parent_prompt_and_completed_p
         types::{ToolCallId, new_message_id},
     };
 
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-
-    let parent = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: ".".into(),
-            source_extension: None,
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
-        .await
-        .expect("create parent root");
-    let parent_id = SessionId::new(&parent.session_id);
-    let parent_before = store.session_read_model(&parent_id).await.unwrap();
+    let (store, ops) = setup_ops("unused");
+    let parent_id = create_root(ops.as_ref(), ".", None).await;
+    let parent_before = read_model(store.as_ref(), &parent_id).await;
 
     // Seed one completed exchange + one in-flight agent tool call (must be stripped in fork).
     let turn_1 = new_turn_id();
@@ -3765,7 +2797,7 @@ async fn create_session_with_fork_context_inherits_parent_prompt_and_completed_p
         .await
         .expect("spawn fork_context child");
     let child_id = SessionId::new(&child.session_id);
-    let child_model = store.session_read_model(&child_id).await.unwrap();
+    let child_model = read_model(store.as_ref(), &child_id).await;
 
     assert_eq!(
         child_model.identity.parent.as_ref().map(|p| &p.session_id),
@@ -3853,17 +2885,7 @@ async fn agent_tool_e2e_worktree_isolation_fork_context_and_output_schema() {
     runner.bind_session_ops(Arc::clone(&ops));
 
     let working_dir = repo_dir.path().to_string_lossy().into_owned();
-    let parent = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: working_dir.clone(),
-            source_extension: None,
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
-        .await
-        .unwrap();
-    let parent_id = SessionId::new(&parent.session_id);
+    let parent_id = create_root(ops.as_ref(), &working_dir, None).await;
 
     store
         .append_events_and_sync(vec![DurableEvent::session(

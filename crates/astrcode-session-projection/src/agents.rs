@@ -20,7 +20,6 @@ pub struct AgentSessionLinkView {
     pub agent_name: String,
     pub task: String,
     pub status: AgentSessionStatus,
-    pub final_session_id: Option<SessionId>,
     pub summary: Option<String>,
     pub error: Option<String>,
 }
@@ -39,7 +38,6 @@ pub(crate) fn apply_event(event: &StoredEvent, links: &mut Vec<AgentSessionLinkV
             agent_name: agent_name.clone(),
             task: task.clone(),
             status: AgentSessionStatus::Running,
-            final_session_id: None,
             summary: None,
             error: None,
         }),
@@ -49,7 +47,6 @@ pub(crate) fn apply_event(event: &StoredEvent, links: &mut Vec<AgentSessionLinkV
         } => {
             if let Some(link) = find_link(links, child_session_id) {
                 link.status = AgentSessionStatus::Completed;
-                link.final_session_id = Some(child_session_id.clone());
                 link.summary = Some(summary.clone());
                 link.error = None;
             }
@@ -60,7 +57,6 @@ pub(crate) fn apply_event(event: &StoredEvent, links: &mut Vec<AgentSessionLinkV
         } => {
             if let Some(link) = find_link(links, child_session_id) {
                 link.status = AgentSessionStatus::Failed;
-                link.final_session_id = Some(child_session_id.clone());
                 link.error = Some(error.clone());
                 link.summary = None;
             }

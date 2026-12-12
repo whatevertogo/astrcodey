@@ -913,7 +913,11 @@ impl SubmitTurnRequest {
 #[derive(Debug, Clone)]
 pub enum SubmitTurnResult {
     /// 同步完成。
-    Completed { content: String },
+    Completed {
+        content: String,
+        user_message_id: Option<String>,
+        assistant_message_id: Option<String>,
+    },
     /// 异步后台执行。
     Backgrounded { task_id: String, session_id: String },
 }

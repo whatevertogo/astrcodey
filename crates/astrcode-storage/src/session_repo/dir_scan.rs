@@ -49,7 +49,6 @@ fn is_session_metadata_dir(name: &str) -> bool {
         name,
         ".recycled"
             | "subagents"
-            | "snapshots"
             | "compact-snapshots"
             | "tool-results"
             | "blobs"

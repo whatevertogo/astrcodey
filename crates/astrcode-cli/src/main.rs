@@ -20,7 +20,7 @@ use astrcode_core::{
 };
 use astrcode_runtime::{BootstrapOptions, bootstrap_with};
 use astrcode_server::{
-    bootstrap::ServerApp,
+    bootstrap::RuntimeApp,
     http::{
         DEFAULT_DAEMON_IDLE_GRACE, DEFAULT_DAEMON_STARTUP_GRACE, DaemonLifecycleMode,
         DaemonServerOptions, run_http_server, spawn_shutdown_signal_listener,
@@ -116,13 +116,13 @@ enum Commands {
 
 async fn bootstrap_server_app(
     transport_profile: TransportProfile,
-) -> Result<Arc<ServerApp>, astrcode_runtime::BootstrapError> {
+) -> Result<Arc<RuntimeApp>, astrcode_runtime::BootstrapError> {
     bootstrap_with(BootstrapOptions {
         transport_profile,
         ..BootstrapOptions::default()
     })
     .await
-    .map(|runtime| ServerApp::new(Arc::new(runtime)))
+    .map(|runtime| RuntimeApp::new(Arc::new(runtime)))
 }
 
 #[tokio::main]

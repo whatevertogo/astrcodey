@@ -125,7 +125,6 @@ impl ServiceDispatcher {
             working_dir: caller.working_dir.as_ref().map(Into::into),
             session_store_dir: caller.session_store_dir.clone(),
             event_tx: caller.event_tx.clone(),
-            event_causation: caller.event_causation.clone(),
             resource_lease: caller.resource_lease.clone(),
             file_observation_store: caller.file_observation_store.clone(),
             tool_result_reader: caller.tool_result_reader.clone(),

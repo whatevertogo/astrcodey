@@ -6,6 +6,6 @@ import type { ThinkingConfigDto } from "./ThinkingConfigDto";
  */
 export type UpdateModelOptionsRequest = { profileName: string, modelId: string, maxTokens?: number | null, contextLimit?: number | null, clearMaxTokens?: boolean, clearContextLimit?: boolean, clearThinking?: boolean,
 /**
- * 可为 null 或缺失以恢复默认。
+ * 省略或为 null 时保持当前配置；恢复默认请显式传 `clearThinking: true`。
  */
 thinking?: ThinkingConfigDto | null, };

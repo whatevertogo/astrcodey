@@ -57,7 +57,7 @@ pub enum CustomEventAudience {
     Global,
 }
 
-/// 自定义事件的公共事实；是否持久化由外层事件类型表达。
+/// 实时自定义事件事实（仅走内存 live 通知通道，不写入会话日志）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomEventData {
@@ -65,8 +65,22 @@ pub struct CustomEventData {
     pub event_type: String,
     pub schema_version: u32,
     pub audience: CustomEventAudience,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: serde_json::Value,
+}
+
+/// 历史 v3 会话日志中残留的旧 durable `custom_event` 只读兼容载荷。
+///
+/// 运行时不再产生该变体；保留结构仅用于严格反序列化既有 v3 磁盘日志而不破坏重放。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyCustomEventData {
+    pub extension_id: String,
+    pub event_type: String,
+    pub schema_version: u32,
+    pub audience: CustomEventAudience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causation_id: Option<EventId>,
+    #[serde(default)]
     pub cascade_depth: u8,
     pub payload: serde_json::Value,
 }
@@ -224,7 +238,7 @@ pub enum DurableEventPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         first_user_message: Option<String>,
         messages: Vec<TranscriptMessage>,
-        #[serde(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         input_token_anchor: Option<ContextTokenAnchor>,
     },
     ErrorOccurred {
@@ -232,7 +246,9 @@ pub enum DurableEventPayload {
         message: String,
         recoverable: bool,
     },
-    CustomEvent(CustomEventData),
+    /// 只读兼容历史 v3 日志中的旧 durable `custom_event`；运行时永不新写入，投影层静默跳过。
+    #[serde(rename = "custom_event")]
+    LegacyCustomEvent(LegacyCustomEventData),
 }
 
 
@@ -307,38 +323,39 @@ mod tests {
 
     #[test]
     fn durable_payload_uses_canonical_tags_and_requires_complete_facts() {
-        let payload = DurableEventPayload::CustomEvent(CustomEventData {
-            extension_id: "ext".into(),
-            event_type: "thing".into(),
-            schema_version: 1,
-            audience: CustomEventAudience::Session,
-            causation_id: None,
-            cascade_depth: 0,
-            payload: serde_json::json!({}),
+        let legacy_json = serde_json::json!({
+            "type": "custom_event",
+            "extension_id": "ext",
+            "event_type": "thing",
+            "schema_version": 1,
+            "audience": "session",
+            "cascade_depth": 0,
+            "payload": {}
         });
-        let canonical = serde_json::to_value(&payload).unwrap();
-        assert_eq!(canonical["type"], "custom_event");
-        assert_eq!(canonical["audience"], "session");
-        assert!(canonical.get("causation_id").is_none());
-        assert_eq!(canonical["cascade_depth"], 0);
-        assert_eq!(
-            serde_json::from_value::<DurableEventPayload>(canonical.clone()).unwrap(),
-            payload
-        );
+        let legacy = serde_json::from_value::<DurableEventPayload>(legacy_json.clone()).unwrap();
+        assert!(matches!(legacy, DurableEventPayload::LegacyCustomEvent(_)));
 
-        let mut incomplete_custom_event = canonical.clone();
-        incomplete_custom_event
-            .as_object_mut()
-            .unwrap()
-            .remove("cascade_depth");
-        assert!(serde_json::from_value::<DurableEventPayload>(incomplete_custom_event).is_err());
-
-        let mut incomplete_custom_event = canonical;
-        incomplete_custom_event
+        let mut incomplete_legacy = legacy_json;
+        incomplete_legacy
             .as_object_mut()
             .unwrap()
             .remove("audience");
-        assert!(serde_json::from_value::<DurableEventPayload>(incomplete_custom_event).is_err());
+        assert!(serde_json::from_value::<DurableEventPayload>(incomplete_legacy).is_err());
+
+        let live = LiveEventPayload::CustomEvent(CustomEventData {
+            extension_id: "ext".into(),
+            event_type: "thing".into(),
+            schema_version: 1,
+            audience: CustomEventAudience::Global,
+            payload: serde_json::json!({}),
+        });
+        let live_json = serde_json::to_value(&live).unwrap();
+        assert_eq!(live_json["type"], "custom_event");
+        assert_eq!(live_json["audience"], "global");
+        assert_eq!(
+            serde_json::from_value::<LiveEventPayload>(live_json).unwrap(),
+            live
+        );
 
         let mut configured = serde_json::json!({
             "type": "system_prompt_configured",

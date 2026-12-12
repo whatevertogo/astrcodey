@@ -258,17 +258,20 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(resp) => return Ok(resp),
         };
+        let domain = match req.domain.as_deref() {
+            Some(raw) => match MemoryDomain::parse_stored(raw) {
+                Some(domain) => domain,
+                None => return bad_request(format!("unknown memory domain '{raw}'")),
+            },
+            None => MemoryDomain::General,
+        };
         let outcome = self
             .engine
             .run_blocking(move |eng| {
                 eng.upsert_memory(UpsertMemoryInput {
                     namespace: req.namespace,
                     kind: req.kind.unwrap_or(MemoryKind::Semantic),
-                    domain: req
-                        .domain
-                        .as_deref()
-                        .map(MemoryDomain::parse_or_legacy)
-                        .unwrap_or(MemoryDomain::General),
+                    domain,
                     subject_id: OWNER_NAMESPACE.to_owned(),
                     actor_id: None,
                     memory_key: req.memory_key,
@@ -308,10 +311,16 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(resp) => return Ok(resp),
         };
+        let domain = match req.domain.as_deref() {
+            Some(raw) => match MemoryDomain::parse_stored(raw) {
+                Some(domain) => Some(domain),
+                None => return bad_request(format!("unknown memory domain '{raw}'")),
+            },
+            None => None,
+        };
         let updated = self
             .engine
             .run_blocking(move |eng| {
-                let domain = req.domain.as_deref().map(MemoryDomain::parse_or_legacy);
                 eng.update_memory_content(
                     &req.namespace,
                     &req.id,

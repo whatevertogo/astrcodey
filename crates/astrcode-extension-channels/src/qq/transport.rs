@@ -150,7 +150,7 @@ impl OneBotConnectionHub {
         payload: String,
         timeout: Duration,
         shutdown: &CancellationToken,
-    ) -> Result<(), OneBotError> {
+    ) -> Result<Option<serde_json::Value>, OneBotError> {
         let (conn_id, tx, rx) = {
             let connections = self.connections.lock();
             let chosen =

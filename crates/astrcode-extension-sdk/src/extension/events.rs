@@ -1,149 +1,18 @@
 use std::{collections::HashMap, sync::Arc};
 
+use astrcode_core::event::{EventDeliveryReceipt, EventSendError};
 pub use astrcode_core::hooks::LifecycleEvent;
-use astrcode_core::{
-    event::{EventDeliveryReceipt, EventSendError},
-    types::{EventId, SessionId},
-};
-use async_trait::async_trait;
 use serde::Serialize;
 
-use super::{
-    ExtensionCall, ExtensionCallContext, ExtensionError, SessionCallContext,
-    internal::CustomEventSink,
-};
+use super::internal::CustomEventSink;
 pub use crate::wire::custom_event::{
-    CustomEventDeclaration, CustomEventDelivery, CustomEventSourceFilter, CustomEventSubscription,
-    DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES, DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION,
-    MAX_CUSTOM_EVENT_PAYLOAD_BYTES, MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN,
+    CustomEventDeclaration, CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
+    DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
 };
 
 // ─── Custom Event System ───────────────────────────────────────────────────
 
-/// Host-attributed input for a custom-event consumer.
-#[derive(Clone)]
-pub struct CustomEventContext {
-    call: SessionCallContext,
-    event_id: EventId,
-    seq: Option<u64>,
-    source_extension_id: String,
-    event_type: String,
-    schema_version: u32,
-    causation_id: Option<EventId>,
-    cascade_depth: u8,
-    payload: serde_json::Value,
-}
-
-impl CustomEventContext {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_runtime(
-        call: ExtensionCallContext,
-        session_id: SessionId,
-        turn_id: Option<String>,
-        event_id: EventId,
-        seq: Option<u64>,
-        source_extension_id: String,
-        event_type: String,
-        schema_version: u32,
-        causation_id: Option<EventId>,
-        cascade_depth: u8,
-        payload: serde_json::Value,
-    ) -> Self {
-        Self {
-            call: SessionCallContext::from_runtime(call, session_id, turn_id),
-            event_id,
-            seq,
-            source_extension_id,
-            event_type,
-            schema_version,
-            causation_id,
-            cascade_depth,
-            payload,
-        }
-    }
-
-    pub fn event_id(&self) -> &EventId {
-        &self.event_id
-    }
-
-    pub fn session_id(&self) -> &SessionId {
-        self.call.session_id()
-    }
-
-    pub fn turn_id(&self) -> Option<&str> {
-        self.call.turn_id()
-    }
-
-    pub fn seq(&self) -> Option<u64> {
-        self.seq
-    }
-
-    pub fn source_extension_id(&self) -> &str {
-        &self.source_extension_id
-    }
-
-    pub fn event_type(&self) -> &str {
-        &self.event_type
-    }
-
-    pub fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-
-    pub fn causation_id(&self) -> Option<&EventId> {
-        self.causation_id.as_ref()
-    }
-
-    pub fn cascade_depth(&self) -> u8 {
-        self.cascade_depth
-    }
-
-    pub fn is_durable(&self) -> bool {
-        self.seq.is_some()
-    }
-
-    pub fn payload(&self) -> &serde_json::Value {
-        &self.payload
-    }
-}
-
-impl ExtensionCall for CustomEventContext {
-    fn call(&self) -> &ExtensionCallContext {
-        self.call.call()
-    }
-}
-
-/// Durable-consumer decision for one custom-event delivery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CustomEventDisposition {
-    Ack,
-    Retry { reason: String },
-    DeadLetter { reason: String },
-}
-
-impl CustomEventDisposition {
-    pub fn retry(reason: impl Into<String>) -> Self {
-        Self::Retry {
-            reason: reason.into(),
-        }
-    }
-
-    pub fn dead_letter(reason: impl Into<String>) -> Self {
-        Self::DeadLetter {
-            reason: reason.into(),
-        }
-    }
-}
-
-#[async_trait]
-pub trait CustomEventHandler: Send + Sync {
-    async fn handle(
-        &self,
-        ctx: CustomEventContext,
-    ) -> Result<CustomEventDisposition, ExtensionError>;
-}
-
-/// Extension-scoped event emitter with immutable declaration attribution.
+/// Extension-scoped live event emitter with immutable declaration attribution.
 ///
 /// The runtime constructs this value from the same registration aggregate used by dispatch.
 /// Authors choose only the event name and payload; schema version and delivery come from the
@@ -170,10 +39,10 @@ impl CustomEventEmitter {
         }
     }
 
-    /// Emit an event and wait until the host reports its publication state.
+    /// Emit a live event and wait until the host reports its publication state.
     ///
-    /// Session-scoped durable events return [`EventDeliveryReceipt::Persisted`] only after they
-    /// have a storage sequence. Unscoped hosts that cannot expose completion return
+    /// Session-scoped live events return [`EventDeliveryReceipt::LiveAccepted`] once queued on
+    /// the session's ordered lane. Unscoped hosts that cannot expose completion return
     /// [`EventDeliveryReceipt::Accepted`].
     pub async fn emit<T: Serialize + ?Sized>(
         &self,
@@ -352,7 +221,7 @@ mod emitter_tests {
             [CustomEventDeclaration {
                 event_type: "review.completed".into(),
                 schema_version: 3,
-                delivery: CustomEventDelivery::SessionDurable,
+                delivery: CustomEventDelivery::SessionLive,
                 max_payload_bytes: 1024,
             }],
             Some(sink.clone()),

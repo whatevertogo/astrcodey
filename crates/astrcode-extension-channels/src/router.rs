@@ -23,6 +23,7 @@ use crate::{
     EXTENSION_ID,
     chunking::split_reply,
     config::{QqChannelConfig, QqOfficialChannelConfig, TelegramChannelConfig},
+    message_store::{ChannelMessageStore, MessageDirection, NewChannelMessageBinding},
     origin::{ChatKind, InboundEnvelope, ReplyTarget},
     session_store::{ChannelSessionBinding, SessionStore},
     status::{ChannelStatusTracker, sleep_or_cancel},
@@ -45,7 +46,7 @@ pub(crate) trait ChannelSink: Send + Sync {
         target: &ReplyTarget,
         text: &str,
         chunk_index: usize,
-    ) -> Result<(), ExtensionError>;
+    ) -> Result<Option<String>, ExtensionError>;
 
     async fn send_typing(&self, _target: &ReplyTarget) -> Result<(), ExtensionError> {
         Ok(())
@@ -238,8 +239,15 @@ impl OriginConcurrency {
     }
 }
 
+struct TurnReply {
+    text: String,
+    user_message_id: Option<String>,
+    assistant_message_id: Option<String>,
+}
+
 pub(crate) struct ChannelRouter {
     sessions: SessionStore,
+    message_store: Arc<ChannelMessageStore>,
     session_control: SessionControlClient,
     services: Option<ServiceClient>,
     concurrency: OriginConcurrency,
@@ -249,11 +257,13 @@ pub(crate) struct ChannelRouter {
 impl ChannelRouter {
     pub(crate) fn with_status(
         sessions: SessionStore,
+        message_store: Arc<ChannelMessageStore>,
         session_control: SessionControlClient,
         status: Arc<ChannelStatusTracker>,
     ) -> Self {
         Self {
             sessions,
+            message_store,
             session_control,
             services: None,
             concurrency: OriginConcurrency::default(),
@@ -264,6 +274,33 @@ impl ChannelRouter {
     pub(crate) fn with_services(mut self, services: Option<ServiceClient>) -> Self {
         self.services = services;
         self
+    }
+
+    pub(crate) fn message_store(&self) -> &Arc<ChannelMessageStore> {
+        &self.message_store
+    }
+
+    pub(crate) async fn on_session_deleted(&self, session_id: &str) -> Result<(), ExtensionError> {
+        let mut first_error = None;
+        for account_scope in self.sessions.remove_by_session_id(session_id) {
+            if let Err(error) = self.sessions.persist_account(account_scope).await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        if let Err(error) = self
+            .message_store
+            .delete_session_async(session_id.to_owned())
+            .await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn list_sessions(&self) -> Vec<ChannelSessionBinding> {
@@ -282,7 +319,7 @@ impl ChannelRouter {
     ) -> Result<Option<String>, ExtensionError> {
         let lane = self.concurrency.get_or_create_lane(umo);
         let _turn_guard = lane.turn_lock.lock().await;
-        let Some(session_id) = self.sessions.remove(account_scope, umo, None) else {
+        let Some(session_id) = self.sessions.remove(account_scope, umo) else {
             return Ok(None);
         };
         if dispose_session
@@ -398,20 +435,67 @@ impl ChannelRouter {
         let target = envelope.reply_target();
         if let Some(command) = parse_channel_command(&awake_text) {
             let reply = self.execute_command(command, envelope).await?;
-            return self.deliver_reply(sink, &target, &reply, shutdown).await;
+            self.deliver_reply(sink, &target, &reply, shutdown).await?;
+            return Ok(());
         }
 
         let session_id = self.session_for_origin(envelope).await?;
         let Some(reply) = self
-            .run_turn_with_typing(sink, &target, session_id, awake_text, shutdown)
+            .run_turn_with_typing(sink, &target, session_id.clone(), awake_text, shutdown)
             .await
         else {
             return Ok(());
         };
+        if let Some(user_message_id) = reply.user_message_id {
+            self.record_bindings_best_effort(vec![NewChannelMessageBinding {
+                session_id: session_id.clone(),
+                message_id: user_message_id,
+                direction: MessageDirection::Inbound,
+                origin: envelope.origin.clone(),
+                platform_message_id: envelope.message_id.clone(),
+                sender_id: (!envelope.sender_id.is_empty()).then(|| envelope.sender_id.clone()),
+                reply_to_platform_message_id: None,
+                chunk_index: 0,
+            }])
+            .await;
+        }
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        self.deliver_reply(sink, &target, &reply, shutdown).await
+        let sent_chunks = self
+            .deliver_reply(sink, &target, &reply.text, shutdown)
+            .await?;
+        if let Some(assistant_message_id) = reply.assistant_message_id
+            && !sent_chunks.is_empty()
+        {
+            let bindings = sent_chunks
+                .into_iter()
+                .map(
+                    |(chunk_index, platform_message_id)| NewChannelMessageBinding {
+                        session_id: session_id.clone(),
+                        message_id: assistant_message_id.clone(),
+                        direction: MessageDirection::Outbound,
+                        origin: target.origin.clone(),
+                        platform_message_id,
+                        sender_id: target.self_id.clone(),
+                        reply_to_platform_message_id: target.reply_to_message_id.clone(),
+                        chunk_index: u32::try_from(chunk_index).unwrap_or(u32::MAX),
+                    },
+                )
+                .collect();
+            self.record_bindings_best_effort(bindings).await;
+        }
+        Ok(())
+    }
+
+    async fn record_bindings_best_effort(&self, bindings: Vec<NewChannelMessageBinding>) {
+        if let Err(error) = self.message_store.record_many_async(bindings).await {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                error = %error,
+                "failed to persist channel message binding"
+            );
+        }
     }
 
     async fn deliver_reply(
@@ -420,12 +504,12 @@ impl ChannelRouter {
         target: &ReplyTarget,
         reply: &str,
         shutdown: &CancellationToken,
-    ) -> Result<(), ExtensionError> {
-        send_chunked_reply(sink, target, reply, shutdown).await?;
+    ) -> Result<Vec<(usize, Option<String>)>, ExtensionError> {
+        let sent_chunks = send_chunked_reply(sink, target, reply, shutdown).await?;
         if !shutdown.is_cancelled() {
             self.status.record_outbound(target.origin.platform);
         }
-        Ok(())
+        Ok(sent_chunks)
     }
 
     async fn execute_command(
@@ -434,13 +518,12 @@ impl ChannelRouter {
         envelope: &InboundEnvelope,
     ) -> Result<String, ExtensionError> {
         let umo = envelope.origin.umo();
-        let legacy_key = envelope.legacy_chat_key.as_deref();
         match command {
             ChannelCommand::Help => Ok(help_message()),
             ChannelCommand::Sid => {
                 let bound = self
                     .sessions
-                    .get(&envelope.account_scope, &umo, legacy_key)
+                    .get(&envelope.account_scope, &umo)
                     .unwrap_or_else(|| "none".to_owned());
                 Ok(format!(
                     "UMO: {umo}\nchatId: {}\nsenderId: {}\nsessionId: {bound}",
@@ -458,11 +541,7 @@ impl ChannelRouter {
         envelope: &InboundEnvelope,
         umo: &str,
     ) -> Result<String, ExtensionError> {
-        let previous = self.sessions.remove(
-            &envelope.account_scope,
-            umo,
-            envelope.legacy_chat_key.as_deref(),
-        );
+        let previous = self.sessions.remove(&envelope.account_scope, umo);
         if let Some(session_id) = previous.as_ref() {
             if let Err(error) = self
                 .session_control
@@ -496,11 +575,7 @@ impl ChannelRouter {
         envelope: &InboundEnvelope,
         umo: &str,
     ) -> Result<String, ExtensionError> {
-        let Some(session_id) = self.sessions.get(
-            &envelope.account_scope,
-            umo,
-            envelope.legacy_chat_key.as_deref(),
-        ) else {
+        let Some(session_id) = self.sessions.get(&envelope.account_scope, umo) else {
             return Ok(format!(
                 "UMO: {umo}\nNo active AstrCode session yet. Send any message to start one."
             ));
@@ -526,11 +601,7 @@ impl ChannelRouter {
         envelope: &InboundEnvelope,
         umo: &str,
     ) -> Result<String, ExtensionError> {
-        let Some(source_session_id) = self.sessions.get(
-            &envelope.account_scope,
-            umo,
-            envelope.legacy_chat_key.as_deref(),
-        ) else {
+        let Some(source_session_id) = self.sessions.get(&envelope.account_scope, umo) else {
             return Ok(
                 "No active AstrCode session to fork. Send a message first to start one.".to_owned(),
             );
@@ -550,12 +621,8 @@ impl ChannelRouter {
             })
             .await
             .map_err(|error| ExtensionError::Internal(format!("fork channel session: {error}")))?;
-        self.sessions.set(
-            &envelope.account_scope,
-            umo,
-            envelope.legacy_chat_key.as_deref(),
-            forked.session_id.clone(),
-        );
+        self.sessions
+            .set(&envelope.account_scope, umo, forked.session_id.clone());
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
@@ -575,7 +642,7 @@ impl ChannelRouter {
         session_id: String,
         awake_text: String,
         shutdown: &CancellationToken,
-    ) -> Option<String> {
+    ) -> Option<TurnReply> {
         let submit = self
             .session_control
             .submit_root_turn(HostRootSubmitTurnRequest::new(session_id, awake_text));
@@ -612,9 +679,19 @@ impl ChannelRouter {
         };
 
         Some(match result {
-            Ok(HostSubmitTurnOutput::Completed { content }) => content,
-            Ok(HostSubmitTurnOutput::Backgrounded { task_id, .. }) => {
-                format!("AstrCode task started in background: {task_id}")
+            Ok(HostSubmitTurnOutput::Completed {
+                content,
+                user_message_id,
+                assistant_message_id,
+            }) => TurnReply {
+                text: content,
+                user_message_id,
+                assistant_message_id,
+            },
+            Ok(HostSubmitTurnOutput::Backgrounded { task_id, .. }) => TurnReply {
+                text: format!("AstrCode task started in background: {task_id}"),
+                user_message_id: None,
+                assistant_message_id: None,
             },
             Err(error) => {
                 tracing::warn!(
@@ -623,7 +700,12 @@ impl ChannelRouter {
                     error = %error,
                     "channel turn execution failed"
                 );
-                "AstrCode failed to handle the message. Please try again later.".to_owned()
+                TurnReply {
+                    text: "AstrCode failed to handle the message. Please try again later."
+                        .to_owned(),
+                    user_message_id: None,
+                    assistant_message_id: None,
+                }
             },
         })
     }
@@ -633,23 +715,11 @@ impl ChannelRouter {
         envelope: &InboundEnvelope,
     ) -> Result<String, ExtensionError> {
         let umo = envelope.origin.umo();
-        let legacy_key = envelope.legacy_chat_key.as_deref();
-        if let Some(session_id) = self.sessions.get(&envelope.account_scope, &umo, legacy_key) {
+        if let Some(session_id) = self.sessions.get(&envelope.account_scope, &umo) {
             if self.cached_session_alive(&session_id).await {
-                if let Some(legacy_key) = legacy_key
-                    && self
-                        .sessions
-                        .migrate_legacy_key(&envelope.account_scope, &umo, legacy_key)
-                {
-                    // Persist the one-time upgrade from legacy chat-id key to canonical UMO key.
-                    self.sessions
-                        .persist_account(envelope.account_scope.clone())
-                        .await?;
-                }
                 return Ok(session_id);
             }
-            self.sessions
-                .remove(&envelope.account_scope, &umo, legacy_key);
+            self.sessions.remove(&envelope.account_scope, &umo);
         }
 
         let handle = self
@@ -659,12 +729,8 @@ impl ChannelRouter {
             .map_err(|error| {
                 ExtensionError::Internal(format!("create channel session: {error}"))
             })?;
-        self.sessions.set(
-            &envelope.account_scope,
-            &umo,
-            legacy_key,
-            handle.session_id.clone(),
-        );
+        self.sessions
+            .set(&envelope.account_scope, &umo, handle.session_id.clone());
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
@@ -741,21 +807,23 @@ async fn send_chunked_reply(
     target: &ReplyTarget,
     text: &str,
     shutdown: &CancellationToken,
-) -> Result<(), ExtensionError> {
+) -> Result<Vec<(usize, Option<String>)>, ExtensionError> {
     let chunks = split_reply(text, sink.max_reply_chars());
     let total = chunks.len();
     let chunk_delay = sink.chunk_delay();
+    let mut sent = Vec::with_capacity(total);
 
     for (index, chunk) in chunks.into_iter().enumerate() {
-        sink.send_reply(target, &chunk, index).await?;
+        let platform_message_id = sink.send_reply(target, &chunk, index).await?;
+        sent.push((index, platform_message_id));
         if index + 1 < total
             && !chunk_delay.is_zero()
             && !sleep_or_cancel(shutdown, chunk_delay).await
         {
-            return Ok(());
+            return Ok(sent);
         }
     }
-    Ok(())
+    Ok(sent)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

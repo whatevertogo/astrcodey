@@ -14,7 +14,8 @@ use astrcode_core::{
 use astrcode_protocol::http::{ConversationBlockDto, ToolCallStatusDto};
 pub(super) use astrcode_storage::sqlite_wal::remove_db_files;
 use astrcode_storage::sqlite_wal::{
-    WalInitOptions, is_recoverable_sqlite_error, open_or_recreate_wal, open_read_only_wal,
+    WalInitOptions, incremental_vacuum, is_recoverable_sqlite_error, open_or_recreate_wal,
+    open_read_only_wal,
 };
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
@@ -36,6 +37,7 @@ const TIMELINE_SCHEMA_VERSION: i32 = 3;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const EVENT_ITEM_INDEX: i64 = -1;
 const MAX_IDLE_READERS: usize = 8;
+const INCREMENTAL_VACUUM_PAGES: usize = 64;
 
 macro_rules! timeline_items_sql {
     ($rest:literal) => {
@@ -354,8 +356,12 @@ impl SqliteTimelineDb {
     pub(super) fn delete_session(&self, session_id: &SessionId) {
         let _ = self.with_writer("delete timeline session", |conn| {
             let tx = conn.transaction().map_err(SqlOpError::Sqlite)?;
-            delete_session_tx(&tx, session_id.as_str()).map_err(SqlOpError::Sqlite)?;
+            let deleted =
+                delete_session_tx(&tx, session_id.as_str()).map_err(SqlOpError::Sqlite)?;
             tx.commit().map_err(SqlOpError::Sqlite)?;
+            if deleted > 0 {
+                incremental_vacuum(conn, INCREMENTAL_VACUUM_PAGES, "conversation_timeline");
+            }
             Ok(())
         });
     }
@@ -607,20 +613,20 @@ fn read_session_state(
     }))
 }
 
-fn delete_session_tx(tx: &rusqlite::Transaction<'_>, session_id: &str) -> rusqlite::Result<()> {
-    tx.execute(
+fn delete_session_tx(tx: &rusqlite::Transaction<'_>, session_id: &str) -> rusqlite::Result<usize> {
+    let items = tx.execute(
         "DELETE FROM timeline_items WHERE session_id = ?1",
         params![session_id],
     )?;
-    tx.execute(
+    let forks = tx.execute(
         "DELETE FROM timeline_forks WHERE session_id = ?1",
         params![session_id],
     )?;
-    tx.execute(
+    let sessions = tx.execute(
         "DELETE FROM timeline_sessions WHERE session_id = ?1",
         params![session_id],
     )?;
-    Ok(())
+    Ok(items.saturating_add(forks).saturating_add(sessions))
 }
 
 fn project_stored_event(
@@ -958,7 +964,7 @@ fn open_or_recreate(target: &DbTarget) -> rusqlite::Result<Connection> {
         DbTarget::InMemory => {
             let conn = Connection::open_in_memory()?;
             conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
-            conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA temp_store = MEMORY;")?;
             conn.execute_batch(SCHEMA_SQL)?;
             conn.execute_batch(&format!("PRAGMA user_version = {TIMELINE_SCHEMA_VERSION};"))?;
             Ok(conn)

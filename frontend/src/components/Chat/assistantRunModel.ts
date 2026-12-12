@@ -7,11 +7,6 @@ import {
   type WorkbenchViewInfo,
 } from '../../services/types'
 import {
-  cachedThinkingExtraction,
-  extractThinkingBlocks,
-  type ThinkingExtraction,
-} from './thinkingExtraction'
-import {
   boolValue,
   compactPreviewLine,
   numberValue,
@@ -248,25 +243,12 @@ export function buildMessageListItems(
   return items
 }
 
-function assistantExtractionFor(block: AssistantBlock): ThinkingExtraction {
-  if (block.reasoningContent) {
-    return {
-      visibleText: block.text,
-      thinkingBlocks: [block.reasoningContent],
-    }
-  }
-  if (block.status === 'streaming') {
-    return cachedThinkingExtraction(block.id, block.text)
-  }
-  return extractThinkingBlocks(block.text)
-}
-
 export function assistantThinkingBlocks(block: AssistantBlock): string[] {
-  return assistantExtractionFor(block).thinkingBlocks
+  return block.reasoningContent ? [block.reasoningContent] : []
 }
 
 export function assistantVisibleText(block: AssistantBlock): string {
-  return assistantExtractionFor(block).visibleText
+  return block.text
 }
 
 export function assistantRunCopyText(blocks: AssistantLikeBlock[]): string {
@@ -298,12 +280,9 @@ function filenameFor(path: string): string {
 }
 
 function durationLabel(meta: Record<string, unknown>): string {
-  const durationMs = numberValue(meta, 'durationMs', 'duration_ms')
+  const durationMs = numberValue(meta, 'durationMs')
   if (durationMs != null)
     return `${Math.max(1, Math.round(durationMs / 1000))}s`
-  const durationSeconds = numberValue(meta, 'duration', 'durationSeconds')
-  if (durationSeconds != null)
-    return `${Math.max(1, Math.round(durationSeconds))}s`
   return ''
 }
 
@@ -316,11 +295,9 @@ function commandLabel(block: ToolBlock): string {
   if (command) return compactPreviewLine(command, 144)
   const shellId = stringValue(meta, 'shellId') || stringValue(args, 'shellId')
   if (shellId) {
-    const action = boolValue(args, 'kill')
-      ? 'kill'
-      : stringValue(args, 'stdin')
-        ? 'stdin'
-        : 'poll'
+    const action =
+      stringValue(args, 'action') ||
+      (stringValue(args, 'stdin') ? 'stdin' : 'poll')
     return `${action} ${compactPreviewLine(shellId, 120)}`
   }
   return compactPreviewLine(block.name, 144)
@@ -330,15 +307,8 @@ function readLineRange(
   args: Record<string, unknown>,
   meta: Record<string, unknown>
 ): { lineStart?: number; lineEnd?: number; lineRange?: string } {
-  const metaStart = numberValue(meta, 'startLine')
-  const metaOffset = numberValue(meta, 'offset')
-  const argStart = numberValue(args, 'startLine')
-  const argOffset = numberValue(args, 'offset')
   const startLine =
-    metaStart ??
-    (metaOffset != null ? metaOffset + 1 : undefined) ??
-    argStart ??
-    (argOffset != null ? argOffset + 1 : undefined)
+    numberValue(meta, 'startLine') ?? numberValue(args, 'startLine')
   if (startLine == null || startLine < 1) return {}
   const shownLines = numberValue(meta, 'shownLines')
   if (shownLines != null && shownLines > 0) {
@@ -463,7 +433,7 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
   }
 
   if (block.name === 'edit' || block.name === 'patch') {
-    const applied = numberValue(meta, 'filesApplied', 'filesChanged')
+    const applied = numberValue(meta, 'filesApplied')
     return {
       kind: 'edited',
       toolName,
@@ -504,7 +474,7 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
     }
   }
 
-  if (block.name === 'grep' || block.name === 'glob' || block.name === 'find') {
+  if (block.name === 'grep' || block.name === 'glob') {
     const pattern = stringValue(meta, 'pattern') || stringValue(args, 'pattern')
     const count = numberValue(meta, 'returned', 'count')
     return {
@@ -623,9 +593,8 @@ export function groupProcessEntries(
 
 export function durationSecondsFor(activity: ToolActivity): number {
   const meta = toolMeta(activity.block)
-  const durationMs = numberValue(meta, 'durationMs', 'duration_ms')
-  if (durationMs != null) return durationMs / 1000
-  return numberValue(meta, 'duration', 'durationSeconds') ?? 0
+  const durationMs = numberValue(meta, 'durationMs')
+  return durationMs != null ? durationMs / 1000 : 0
 }
 
 export function formatRunDuration(seconds: number): string {
@@ -752,10 +721,9 @@ function buildRunSegments(blocks: AssistantLikeBlock[]): AssistantRunSegment[] {
       continue
     }
 
-    const extracted = assistantExtractionFor(block)
     const streaming = block.status === 'streaming'
     pendingProcessEntries.push(
-      ...extracted.thinkingBlocks.map((text, index) => {
+      ...assistantThinkingBlocks(block).map((text, index) => {
         const key = `${block.id}:thinking:${index}`
         return {
           type: 'thinking' as const,
@@ -770,7 +738,7 @@ function buildRunSegments(blocks: AssistantLikeBlock[]): AssistantRunSegment[] {
       })
     )
 
-    if (!extracted.visibleText.trim()) continue
+    if (!block.text.trim()) continue
     flushProcess()
     segments.push({
       type: 'content',

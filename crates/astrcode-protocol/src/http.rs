@@ -728,12 +728,11 @@ pub struct ExtensionStateDto {
     pub diagnostics: Option<ExtensionDiagnosticsDto>,
 }
 
-/// 扩展可发射事件的声明。
+/// 扩展可发射事件的声明（仅实时内存事件）。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomEventDeliveryDto {
-    SessionDurable,
     SessionLive,
     GlobalLive,
 }
@@ -746,73 +745,6 @@ pub struct CustomEventDeclarationDto {
     pub schema_version: u32,
     pub delivery: CustomEventDeliveryDto,
     pub max_payload_bytes: usize,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum CustomEventSourceFilterDto {
-    Any,
-    Extension { extension_id: String },
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomEventSubscriptionDto {
-    pub id: String,
-    pub event_type: String,
-    pub source: CustomEventSourceFilterDto,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomEventConsumerActionDto {
-    Pause,
-    Resume,
-    ReplayFromBeginning,
-    SkipToStreamHead,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CustomEventConsumerControlRequest {
-    pub extension_id: String,
-    pub subscription_id: String,
-    pub action: CustomEventConsumerActionDto,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[cfg_attr(feature = "typescript", ts(optional_fields))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomEventConsumerStatusDto {
-    pub extension_id: String,
-    pub subscription: CustomEventSubscriptionDto,
-    pub paused: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkpoint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream_head: Option<String>,
-    pub pending_events: u64,
-    pub in_flight: bool,
-    pub failed_attempts: u64,
-    pub consecutive_failures: u64,
-    pub quarantined_events: u64,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomEventConsumerListResponseDto {
-    pub consumers: Vec<CustomEventConsumerStatusDto>,
 }
 
 /// 扩展声明的完整描述。
@@ -840,7 +772,6 @@ pub struct ExtensionDeclarationDto {
     pub dynamic_commands: bool,
     pub keybindings: Vec<KeybindingDto>,
     pub custom_events: Vec<CustomEventDeclarationDto>,
-    pub custom_event_subscriptions: Vec<CustomEventSubscriptionDto>,
     pub http_routes: Vec<ExtensionHttpRouteDto>,
     #[serde(default)]
     pub workbench_views: Vec<WorkbenchViewDto>,
@@ -1070,7 +1001,6 @@ pub struct ProviderEndpointPresetDto {
 pub struct ProviderSpecCapabilitiesDto {
     pub prompt_cache_key: bool,
     pub stream_usage: bool,
-    pub reasoning_effort: bool,
     pub strict_tool_use: bool,
 }
 
@@ -1285,7 +1215,7 @@ pub struct UpdateModelOptionsRequest {
     pub clear_context_limit: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_thinking: bool,
-    /// 可为 null 或缺失以恢复默认。
+    /// 省略或为 null 时保持当前配置；恢复默认请显式传 `clearThinking: true`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfigDto>,
 }

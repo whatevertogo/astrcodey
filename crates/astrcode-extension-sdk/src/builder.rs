@@ -201,7 +201,7 @@ pub fn custom_event(event_type: impl Into<String>) -> CustomEventDeclarationBuil
         event: CustomEventDeclaration {
             event_type: event_type.into(),
             schema_version: DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION,
-            delivery: CustomEventDelivery::SessionDurable,
+            delivery: CustomEventDelivery::SessionLive,
             max_payload_bytes: DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
         },
     }

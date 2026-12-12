@@ -1,7 +1,7 @@
 //! 原始配置类型——从磁盘读取的配置结构（所有字段可选/带默认值）。
 //!
 //! 这些类型直接对应配置文件结构，使用 `serde` 进行序列化/反序列化。
-//! 字段使用 `camelCase` 命名约定以保持旧 JSON 配置兼容。
+//! 字段使用 `camelCase` 命名约定。
 
 use std::collections::BTreeMap;
 
@@ -44,8 +44,10 @@ pub struct Config {
     /// 扩展在 `start(ctx)` 时通过 `ctx.config().deserialize::<T>()` 获取。
     ///
     /// 例：
-    /// ```json
-    /// { "astrcode.memory": { "maxContexts": 10, "autoExtract": true } }
+    /// ```toml
+    /// [extensions.astrcode-memory]
+    /// maxContexts = 10
+    /// autoExtract = true
     /// ```
     #[serde(default)]
     pub extensions: Option<BTreeMap<String, ExtensionRawConfig>>,

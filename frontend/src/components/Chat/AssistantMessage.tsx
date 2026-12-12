@@ -1,32 +1,13 @@
-import React from 'react'
 import type { ConversationBlock } from '../../services/types'
 import { MarkdownContent, StreamingMarkdown } from './MarkdownContent'
-import {
-  cachedThinkingExtraction,
-  extractThinkingBlocks,
-} from './thinkingExtraction'
 
 interface AssistantMessageProps {
   block: Extract<ConversationBlock, { kind: 'assistant' }>
-  reasoningText?: string | null
 }
 
-export function AssistantMessageContent({
-  block,
-  reasoningText,
-}: AssistantMessageProps) {
+export function AssistantMessageContent({ block }: AssistantMessageProps) {
   const streaming = block.status === 'streaming'
-  const streamingParts =
-    streaming && !reasoningText
-      ? cachedThinkingExtraction(block.id, block.text)
-      : null
-  const staticParts = React.useMemo(() => {
-    if (reasoningText || streaming) return null
-    return extractThinkingBlocks(block.text)
-  }, [block.text, reasoningText, streaming])
-  const visibleText = reasoningText
-    ? block.text
-    : (streamingParts?.visibleText ?? staticParts?.visibleText ?? '')
+  const visibleText = block.text
 
   return (
     <div className="relative min-w-0 max-w-full wrap-anywhere bg-transparent py-2 text-text-primary prose-chat">

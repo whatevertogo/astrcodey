@@ -144,7 +144,6 @@ function sameAgentSession(
     left.agentName === right.agentName &&
     left.task === right.task &&
     left.status === right.status &&
-    left.finalSessionId === right.finalSessionId &&
     left.summary === right.summary &&
     left.error === right.error &&
     left.phase === right.phase &&

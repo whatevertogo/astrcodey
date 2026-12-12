@@ -33,8 +33,6 @@ struct ReadArgs {
     #[serde(default)]
     start_line: Option<usize>,
     #[serde(default)]
-    offset: Option<usize>,
-    #[serde(default)]
     limit: Option<usize>,
 }
 
@@ -42,7 +40,6 @@ impl ReadArgs {
     fn effective_line_offset(&self) -> usize {
         self.start_line
             .map(|line| line.saturating_sub(1))
-            .or(self.offset)
             .unwrap_or(0)
     }
 }
@@ -210,8 +207,6 @@ fn render_text(args: &ReadArgs, text: TextReadOutput) -> ToolResult {
             "startLine".into(),
             serde_json::json!(line_offset.saturating_add(1)),
         ),
-        ("offset".into(), serde_json::json!(line_offset)),
-        ("nextOffset".into(), serde_json::json!(next_line_offset)),
         (
             "nextStartLine".into(),
             serde_json::json!(next_line_offset.map(|value| value.saturating_add(1))),
@@ -400,12 +395,6 @@ fn validate(args: &ReadArgs) -> Result<(), ExtensionError> {
             "startLine is 1-based to match displayed line numbers (use 1 for the first line)",
         ));
     }
-    if args.start_line.is_some() && args.offset.is_some() {
-        return Err(invalid_input(
-            "use either startLine or offset, not both",
-            "prefer startLine (1-based) to match displayed line numbers",
-        ));
-    }
     if args.limit == Some(0) {
         return Err(invalid_input(
             "limit must be greater than zero",
@@ -470,13 +459,12 @@ mod tests {
     }
 
     #[test]
-    fn start_line_is_one_based_and_mutually_exclusive_with_offset() {
+    fn start_line_is_one_based() {
         let one_based = ReadArgs {
             path: "src/lib.rs".into(),
             max_chars: None,
             char_offset: None,
             start_line: Some(10),
-            offset: None,
             limit: Some(5),
         };
         assert!(validate(&one_based).is_ok());
@@ -488,15 +476,11 @@ mod tests {
         };
         assert!(validate(&zero_start).is_err());
 
-        let both = ReadArgs {
-            path: "src/lib.rs".into(),
-            max_chars: None,
-            char_offset: None,
-            start_line: Some(1),
-            offset: Some(0),
-            limit: None,
-        };
-        assert!(validate(&both).is_err());
+        let legacy_offset = serde_json::from_value::<ReadArgs>(serde_json::json!({
+            "path": "src/lib.rs",
+            "offset": 0
+        }));
+        assert!(legacy_offset.is_err());
 
         let schema_props = &definition().parameters["properties"];
         assert_eq!(schema_props["startLine"]["minimum"], 1);

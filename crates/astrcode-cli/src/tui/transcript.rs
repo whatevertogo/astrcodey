@@ -465,8 +465,8 @@ pub(crate) fn tool_display_name(tool_name: &str) -> &str {
         "agent" => "Subagent",
         "switchMode" => "Mode",
         "upsertSessionPlan" => "Plan",
-        "web_fetch" | "fetch" => "Fetch",
-        "web_search" => "Search",
+        "fetch-url" => "Fetch",
+        "web-search" => "Search",
         other => other,
     }
 }
@@ -480,7 +480,6 @@ pub(crate) fn summarize_tool_call(tool_name: &str, args: Option<&Value>) -> Stri
 
     match tool_name {
         "read" | "write" | "edit" | "patch" => str_field("path")
-            .or_else(|| str_field("file_path"))
             .map(|p| inline_preview(p, 72))
             .unwrap_or_else(|| tool_display_name(tool_name).to_string()),
         "shell" => str_field("command")

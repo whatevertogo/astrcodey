@@ -37,7 +37,7 @@ function desktopBridge(): HostBridge {
       await invoke<void>('close_window')
     },
     getServerOrigin() {
-      return window.__ASTRCODE_BOOTSTRAP__?.serverOrigin ?? null
+      return null
     },
   }
 }
@@ -60,8 +60,7 @@ function browserBridge(): HostBridge {
       return Promise.resolve()
     },
     getServerOrigin() {
-      if (typeof window === 'undefined') return ''
-      return window.__ASTRCODE_BOOTSTRAP__?.serverOrigin ?? ''
+      return ''
     },
   }
 }
@@ -69,8 +68,6 @@ function browserBridge(): HostBridge {
 function hasTauriHostHint(): boolean {
   if (typeof window === 'undefined') return false
   return (
-    Boolean(window.__ASTRCODE_BOOTSTRAP__?.isDesktopHost) ||
-    '__TAURI__' in window ||
     '__TAURI_INTERNALS__' in window ||
     window.location.protocol === 'tauri:' ||
     window.location.hostname === 'tauri.localhost' ||
@@ -85,20 +82,13 @@ export function shouldExpectTauriHost(): boolean {
 let _bridge: HostBridge | null = null
 
 export function getHostBridge(): HostBridge {
-  const shouldUseDesktop =
-    isTauriEnvironment() ||
-    (typeof window !== 'undefined' &&
-      Boolean(window.__ASTRCODE_BOOTSTRAP__?.isDesktopHost))
+  const shouldUseDesktop = isTauriEnvironment()
 
   if (_bridge?.isDesktopHost) {
     return _bridge
   }
 
   if (_bridge && _bridge.isDesktopHost === shouldUseDesktop) {
-    return _bridge
-  }
-
-  if (_bridge && !_bridge.isDesktopHost && !shouldUseDesktop) {
     return _bridge
   }
 

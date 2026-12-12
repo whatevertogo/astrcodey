@@ -11,175 +11,13 @@ use astrcode_core::{
 };
 use tempfile::tempdir;
 
-use super::{FileSystemSessionRepository, consumer_state::event_consumer_state_path};
+use super::FileSystemSessionRepository;
 use crate::{
-    CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
-    EventConsumerFailureOutcome, EventReader, SessionEventJournal, SessionQuery, SessionReader,
+    CompactSnapshotInput, EventReader, SessionEventJournal, SessionQuery, SessionReader,
     SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactStore,
     event_log::EventLog,
     test_support::{started_event, user_event},
 };
-
-#[test]
-fn event_consumer_state_path_is_bounded_and_stable_for_long_ids() {
-    let dir = std::path::Path::new("session");
-    let consumer_id = "extension.".repeat(100);
-
-    let first = event_consumer_state_path(dir, &consumer_id).unwrap();
-    let second = event_consumer_state_path(dir, &consumer_id).unwrap();
-    let expected_parent = dir.join("event-consumers");
-
-    assert_eq!(first, second);
-    assert_eq!(first.parent(), Some(expected_parent.as_path()));
-    assert_eq!(first.file_name().unwrap().to_string_lossy().len(), 75);
-}
-
-#[tokio::test]
-async fn event_consumer_state_persists_pause_and_rejects_stale_checkpoints() {
-    let dir = tempdir().unwrap();
-    let session_id = SessionId::new("event-consumer-session");
-    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    repo.create_session(started_event(&session_id))
-        .await
-        .unwrap();
-    repo.append_event(user_event(&session_id, "event"))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        repo.checkpoint_event_consumer(&session_id, "extension:subscription", 0, 1)
-            .await
-            .unwrap(),
-        EventConsumerCheckpointOutcome::Accepted
-    );
-    repo.set_event_consumer_paused(&session_id, "extension:subscription", true)
-        .await
-        .unwrap();
-    let reset = repo
-        .reset_event_consumer_checkpoint(
-            &session_id,
-            "extension:subscription",
-            EventConsumerCheckpointReset::Beginning,
-        )
-        .await
-        .unwrap();
-    assert!(reset.paused);
-    assert_eq!(reset.checkpoint, None);
-    assert_eq!(reset.revision, 1);
-    drop(repo);
-
-    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    assert_eq!(
-        reopened
-            .event_consumer_state(&session_id, "extension:subscription")
-            .await
-            .unwrap(),
-        reset
-    );
-    assert_eq!(
-        reopened
-            .checkpoint_event_consumer(&session_id, "extension:subscription", 0, 1)
-            .await
-            .unwrap(),
-        EventConsumerCheckpointOutcome::StaleRevision
-    );
-    let latest = reopened
-        .reset_event_consumer_checkpoint(
-            &session_id,
-            "extension:subscription",
-            EventConsumerCheckpointReset::StreamHead,
-        )
-        .await
-        .unwrap();
-    assert_eq!(latest.checkpoint, Some(1));
-    assert_eq!(latest.revision, 2);
-    assert_eq!(latest.skipped_count, 1);
-    assert_eq!(latest.skips.len(), 1);
-
-    let session_dir = reopened.find_session_dir(&session_id).await.unwrap();
-    let state_path = event_consumer_state_path(&session_dir, "extension:subscription").unwrap();
-    assert_eq!(
-        std::fs::read_dir(state_path.parent().unwrap())
-            .unwrap()
-            .count(),
-        1
-    );
-
-    let mut persisted: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(persisted["version"], 3);
-    assert_eq!(persisted["skippedCount"], 1);
-
-    persisted["version"] = 2.into();
-    std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
-    assert!(matches!(
-        reopened
-            .event_consumer_state(&session_id, "extension:subscription")
-            .await,
-        Err(StorageError::CorruptLog(message))
-            if message.contains("unsupported event consumer state version 2")
-    ));
-}
-
-#[tokio::test]
-async fn event_consumer_quarantines_once_at_the_failure_limit_and_persists_the_audit() {
-    let dir = tempdir().unwrap();
-    let session_id = SessionId::new("event-consumer-quarantine");
-    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    repo.create_session(started_event(&session_id))
-        .await
-        .unwrap();
-    repo.append_event(user_event(&session_id, "event"))
-        .await
-        .unwrap();
-
-    for attempt in 1..=20 {
-        let outcome = repo
-            .record_event_consumer_failure(
-                &session_id,
-                "extension:subscription:v1",
-                0,
-                1,
-                "injected failure",
-                20,
-            )
-            .await
-            .unwrap();
-        let expected = if attempt == 20 {
-            EventConsumerFailureOutcome::Quarantined { attempts: 20 }
-        } else {
-            EventConsumerFailureOutcome::Recorded { attempts: attempt }
-        };
-        assert_eq!(outcome, expected);
-    }
-    assert_eq!(
-        repo.record_event_consumer_failure(
-            &session_id,
-            "extension:subscription:v1",
-            0,
-            1,
-            "injected failure",
-            20,
-        )
-        .await
-        .unwrap(),
-        EventConsumerFailureOutcome::AlreadyConsumed
-    );
-    drop(repo);
-
-    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    let state = reopened
-        .event_consumer_state(&session_id, "extension:subscription:v1")
-        .await
-        .unwrap();
-    assert_eq!(state.checkpoint, Some(1));
-    assert_eq!(state.consecutive_failures, 0);
-    assert_eq!(state.quarantined_count, 1);
-    assert_eq!(state.quarantined.len(), 1);
-    assert_eq!(state.quarantined[0].revision, 0);
-    assert_eq!(state.quarantined[0].attempts, 20);
-    assert_eq!(state.quarantined[0].last_error, "injected failure");
-}
 
 #[tokio::test]
 async fn synced_append_stays_hidden_and_sticky_until_exact_retry_or_reopen() {
@@ -250,11 +88,6 @@ async fn synced_append_stays_hidden_and_sticky_until_exact_retry_or_reopen() {
     ));
     assert!(matches!(
         repo.append_event(user_event(&session_id, "must be blocked"))
-            .await,
-        Err(StorageError::DurabilityUncertain { through_seq: 2, .. })
-    ));
-    assert!(matches!(
-        repo.checkpoint_event_consumer(&session_id, "test-consumer", 0, 2)
             .await,
         Err(StorageError::DurabilityUncertain { through_seq: 2, .. })
     ));
@@ -2033,10 +1866,9 @@ async fn projects_base_under_subagents_ancestor_does_not_misclassify_root_sessio
     ))
     .await
     .unwrap();
-    // Create event-consumers metadata dir to ensure dir_scan skips it cleanly.
-    repo.checkpoint_event_consumer(&root_id, "ext:consumer", 0, 0)
-        .await
-        .unwrap();
+    // Create a legacy event-consumers metadata dir to ensure dir_scan still skips it cleanly.
+    let root_dir = repo.find_session_dir(&root_id).await.unwrap();
+    std::fs::create_dir_all(root_dir.join("event-consumers")).unwrap();
 
     assert_eq!(repo.list_sessions().await.unwrap(), vec![root_id.clone()]);
     let root_catalog = repo

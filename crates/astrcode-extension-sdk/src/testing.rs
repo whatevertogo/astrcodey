@@ -739,6 +739,8 @@ mod tests {
             Some(ExchangeSummary {
                 user_message: "question".into(),
                 assistant_message: "answer".into(),
+                user_message_id: None,
+                assistant_message_id: None,
             }),
             3,
         );

@@ -83,6 +83,8 @@ pub struct SessionInspectSnapshotOutput {
 #[serde(deny_unknown_fields)]
 pub struct SessionInspectSequencedMessage {
     pub message: SessionInspectMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
     pub updated_seq: u64,
     pub origin: Option<SessionMessageOriginDto>,
 }
@@ -111,7 +113,6 @@ pub struct SessionInspectAgentSession {
     pub agent_name: String,
     pub task: String,
     pub status: SessionInspectAgentStatusDto,
-    pub final_session_id: Option<String>,
     pub summary: Option<String>,
     pub error: Option<String>,
 }
@@ -259,7 +260,6 @@ mod tests {
                 "agent_name": "reviewer",
                 "task": "review",
                 "status": "completed",
-                "final_session_id": null,
                 "summary": null,
                 "error": null
             }],
@@ -345,7 +345,7 @@ mod tests {
         assert!(
             serde_json::from_value::<SessionInspectReadModelOutput>(unknown_agent_status).is_err()
         );
-        for removed_field in ["phase", "currentTool"] {
+        for removed_field in ["phase", "currentTool", "final_session_id"] {
             let mut stale_agent_shape = read_model.clone();
             stale_agent_shape["read_model"]["agent_sessions"][0][removed_field] = Value::Null;
             assert!(

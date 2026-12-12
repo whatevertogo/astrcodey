@@ -48,7 +48,7 @@ impl ChannelSink for QqOfficialSink {
         target: &ReplyTarget,
         text: &str,
         chunk_index: usize,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<Option<String>, ExtensionError> {
         let (path, body) = build_send_request(target, text, chunk_index)
             .map_err(|error| ExtensionError::Internal(error.to_string()))?;
         self.api

@@ -8,7 +8,6 @@ use astrcode_core::{
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
 
-pub use crate::event_consumer::*;
 use crate::{
     CompactSnapshotInput, SessionCatalog, SessionQuery, StorageError, ToolResultArtifactInput,
     ToolResultArtifactRef,
@@ -376,50 +375,6 @@ pub trait SessionStore:
     + ToolResultArtifactStore
     + SessionBlobStore
 {
-    async fn event_consumer_state(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Result<EventConsumerState, StorageError>;
-
-    /// Monotonically advances an at-least-once event consumer checkpoint.
-    async fn checkpoint_event_consumer(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        expected_revision: u64,
-        seq: u64,
-    ) -> Result<EventConsumerCheckpointOutcome, StorageError>;
-
-    /// Records a failed delivery and atomically quarantines plus checkpoints it at the limit.
-    async fn record_event_consumer_failure(
-        &self,
-        _session_id: &SessionId,
-        _consumer_id: &str,
-        _expected_revision: u64,
-        _seq: u64,
-        _error: &str,
-        _quarantine_after: u32,
-    ) -> Result<EventConsumerFailureOutcome, StorageError> {
-        Err(StorageError::Unsupported(
-            "event consumer quarantine is not supported by this store".into(),
-        ))
-    }
-
-    async fn set_event_consumer_paused(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        paused: bool,
-    ) -> Result<EventConsumerState, StorageError>;
-
-    async fn reset_event_consumer_checkpoint(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-        reset: EventConsumerCheckpointReset,
-    ) -> Result<EventConsumerState, StorageError>;
-
     async fn open_session(&self, _session_id: &SessionId) -> Result<(), StorageError> {
         Ok(())
     }

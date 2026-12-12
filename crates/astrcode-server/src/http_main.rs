@@ -123,7 +123,7 @@ async fn main() -> ExitCode {
     )
     .await
     {
-        Ok(runtime) => astrcode_server::bootstrap::ServerApp::new(Arc::new(runtime)),
+        Ok(runtime) => astrcode_server::bootstrap::RuntimeApp::new(Arc::new(runtime)),
         Err(error) => {
             tracing::error!("Bootstrap failed: {error}");
             return ExitCode::FAILURE;

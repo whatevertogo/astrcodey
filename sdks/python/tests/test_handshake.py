@@ -9,7 +9,6 @@ from s5r.errors import ProtocolError, S5rError, WireErrorCode
 from s5r.manifest import (
     CustomEventDeclaration,
     CustomEventDelivery,
-    CustomEventSubscription,
 )
 from s5r.protocol import (
     FEATURE_CUSTOM_EVENT_V1,
@@ -122,38 +121,27 @@ class HandshakeTest(unittest.IsolatedAsyncioTestCase):
             await host.worker_task
 
     async def test_custom_events_require_custom_event_feature(self) -> None:
-        for mode in ("declaration", "subscription"):
-            with self.subTest(mode=mode):
-                worker = Worker(EXT_ID, "0.1.0")
-                if mode == "declaration":
-                    worker.custom_event(
-                        CustomEventDeclaration(
-                            event_type="demo.done",
-                            schema_version=1,
-                            delivery=CustomEventDelivery.SESSION_LIVE,
-                            max_payload_bytes=1024,
-                        )
-                    )
-                else:
-                    @worker.on_custom_event(
-                        CustomEventSubscription(
-                            id="sub-1", consumer_version=1, event_type="demo.done"
-                        )
-                    )
-                    async def on_event(event, ctx):
-                        return HandlerResult.ok()
+        worker = Worker(EXT_ID, "0.1.0")
+        worker.custom_event(
+            CustomEventDeclaration(
+                event_type="demo.done",
+                schema_version=1,
+                delivery=CustomEventDelivery.SESSION_LIVE,
+                max_payload_bytes=1024,
+            )
+        )
 
-                # Without custom_event_v1, initialize must fail with UNSUPPORTED_FEATURE.
-                reject_host = Handshake(worker)
-                rejected = await reject_host.initialize(
-                    supported=[FEATURE_NESTED_INVOKE_V1],
-                    required=[FEATURE_NESTED_INVOKE_V1],
-                )
-                self.assertFalse(rejected.is_success)
-                self.assertEqual(rejected.error.code, WireErrorCode.UNSUPPORTED_FEATURE)
-                self.assertIn(FEATURE_CUSTOM_EVENT_V1, rejected.error.message)
-                with self.assertRaises(S5rError):
-                    await reject_host.worker_task
+        # Without custom_event_v1, initialize must fail with UNSUPPORTED_FEATURE.
+        reject_host = Handshake(worker)
+        rejected = await reject_host.initialize(
+            supported=[FEATURE_NESTED_INVOKE_V1],
+            required=[FEATURE_NESTED_INVOKE_V1],
+        )
+        self.assertFalse(rejected.is_success)
+        self.assertEqual(rejected.error.code, WireErrorCode.UNSUPPORTED_FEATURE)
+        self.assertIn(FEATURE_CUSTOM_EVENT_V1, rejected.error.message)
+        with self.assertRaises(S5rError):
+            await reject_host.worker_task
 
         # With custom_event_v1 supported, worker advertises it as required.
         ok_worker = Worker(EXT_ID, "0.1.0")

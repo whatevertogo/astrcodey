@@ -38,8 +38,8 @@ Default session context/API, no manifest capability required:
 | `astrcode.llm.list_models` (`host.models()?.list_models()`) | Lists host-configured models without requiring `model` capability. |
 | `astrcode.service.invoke` (`host.services()?.invoke(...)`) | Authorized via manifest `service_dependencies` / `allow_service`, not `ExtensionCapability`. |
 
-Sensitive capabilities (`ExtensionCapability`, 20 variants) include `input_delivery`, `session_control`,
-`session_history`, `session_inspect`, `model`, `emit_custom_events`, `consume_custom_events`,
+Sensitive capabilities (`ExtensionCapability`, 19 variants) include `input_delivery`, `session_control`,
+`session_history`, `session_inspect`, `model`, `emit_custom_events`,
 `workspace_read`, `workspace_write`, `workspace_sensitive_paths` (bundled-only), `tool_result_read`,
 `process_spawn`, `network_client`, `public_http`, `authenticated_http`, `public_http_dispatch`,
 `provider_request`, `tool_intercept`, `turn_continuation_control`, and `live_conversation`.
@@ -48,8 +48,7 @@ The runner rejects privileged registrations that omit their capability:
 
 | Registration | Required capability |
 | --- | --- |
-| Custom event declaration | `emit_custom_events` |
-| Custom event subscription | `consume_custom_events` |
+| Custom event declaration (live-only UI push) | `emit_custom_events` |
 | Compact hook | `session_history` |
 | Before/after/error provider hook, provider contribution, or user-message envelope | `provider_request` |
 | Tool input transform, pre-tool admission, or blocking post-tool hook | `tool_intercept` |
@@ -59,13 +58,13 @@ The runner rejects privileged registrations that omit their capability:
 
 | Hook | Registration API | Author context | Runtime entry | Result semantics |
 | --- | --- | --- | --- | --- |
-| Lifecycle | `on_lifecycle(event, mode, priority, handler)` | `LifecycleContext` | `emit_lifecycle` | Only `TurnStart` and `UserPromptSubmit` may be Blocking. Other lifecycle events are observe-only and reject Blocking registration. `AfterProviderResponse` is rejected here (use `on_after_provider_response`). `LifecyclePayload` carries `step_index`, `attempt`, `step_end_reason`, `turn_end_reason`, and `turn_step_count` on step/turn boundaries, plus enriched metadata on subagent events. |
+| Lifecycle | `on_lifecycle(event, mode, priority, handler)` | `LifecycleContext` | `emit_lifecycle` | Only `TurnStart` and `UserPromptSubmit` may be Blocking. Other lifecycle events (including `SessionDeleted`, fired best-effort after permanent deletion for plugin-owned cleanup) are observe-only and reject Blocking registration. `AfterProviderResponse` is rejected here (use `on_after_provider_response`). `LifecyclePayload` carries `last_exchange` (including `user_message_id` and `assistant_message_id` on `TurnEnd`), `step_index`, `attempt`, `step_end_reason`, `turn_end_reason`, and `turn_step_count` on step/turn boundaries, plus enriched metadata on subagent events. |
 | Prompt build | `on_prompt_build(priority, handler)` | `PromptBuildContext` | `collect_prompt_contributions` | Contributions merge in stable priority order. Initial construction may precede durable `SessionStarted`. |
 | Tool input transform | `on_tool_input_transform*` | `PreToolUseContext` | `transform_tool_input` | Blocking-only transforms fold in stable priority order. Each handler sees the preceding transform's output. |
 | Pre tool use | `on_pre_tool_use*` | `PreToolUseContext` | `emit_pre_tool_use` | Blocking-only admission. Every handler sees the same normalized final input; Ask requirements accumulate and any Block wins. |
 | Post tool use | `on_post_tool_use*` | `PostToolUseContext` | `emit_post_tool_use` | Runs after a completed tool result, including semantic errors. Blocking handlers may replace visible content or block; observer results are ignored. |
 | Before provider request | `on_before_provider_request(mode, priority, handler)` | `ProviderContext` | `prepare_provider_request` | Context exposes `tools`, `candidate_models`, and `max_output_tokens`. Blocking handlers fold `ProviderRequestEffect` into `ProviderRequestChain`: replace/append messages, override model, monotonically narrow visible tools (`ReplaceTools`), clamp/override `max_output_tokens`, combine via `Composite`, or block only the current provider call. |
-| Provider contribution | `on_provider_contribution(priority, handler)` | `ProviderContext` (`prepare`) + `ProviderSettlementContext` (`acknowledge`) | `prepare_provider_request` + `acknowledge_provider_request` | Blocking two-phase transient message contribution: `prepare` returns `PreparedProviderContribution` (`PreparedProviderEffect` + opaque token) folded alongside `before_provider_request`, and `acknowledge` settles once the assistant response commits (or fails/cancels) so extensions only advance cursor/state on real delivery. |
+| Provider contribution | `on_provider_contribution(priority, handler)` | `ProviderContext` (`prepare`) + `ProviderSettlementContext` (`acknowledge`) | `prepare_provider_request` + `acknowledge_provider_request` | Blocking two-phase transient message contribution: `prepare` returns `PreparedProviderContribution` (`PreparedProviderEffect` + opaque token) folded alongside `before_provider_request`, and `acknowledge` settles once the assistant response commits (carrying `assistant_message_id` when committed) or fails/cancels so extensions only advance cursor/state on real delivery. |
 | After provider response | `on_after_provider_response(priority, handler)` | `ProviderContext` | `notify_after_provider_response` | Registrar fixes the mode to Advisory (the sole registration entry for `AfterProviderResponse`). `AfterProviderResponseHandler` returns `Result<(), ExtensionError>` and observes the completed response with single-step `response_usage` and `response_finish_reason`; it cannot block or rewrite turn output. |
 | Provider request error | `on_provider_request_error(priority, options, handler)` | `ProviderRequestErrorContext` | `emit_provider_request_error` | Fixed Blocking decision hook for pre-output provider failures after HTTP retries exhaust and before durable error persistence (`ContextWindowExceeded`, `Interrupted`, and mid-stream failures after output/tool previews are excluded). Handlers return `Fail`, `Retry`, or `RetryWithEffect` within per-extension `options.max_retries`. |
 | Pre compact | `on_pre_compact(priority, handler)` | `PreCompactContext` | `collect_pre_compact` | Blocking hook before compaction snapshot; returns `PreCompactResult` (`Allow`, `Contributions` for instructions/retained context, or `Block` — in-process only; S5R returns `Unsupported`). |
@@ -76,13 +75,15 @@ The runner rejects privileged registrations that omit their capability:
 | Command discovery | `command_discovery(handler)` | `CommandDiscoveryContext` | `resolve_commands_for_typed` | Contributes complete command/handler aggregates for one workspace/generation pass. |
 
 Lifecycle registration has one name: `on_lifecycle`. Custom-event declaration and emission are a
-separate family (`declare_custom_event` and `ctx.events()`), so lifecycle callbacks cannot be
-confused with extension-authored events.
+separate live-only family (`declare_custom_event` and `ctx.events()`), strictly for pushing
+transient UI/SSE signals without writing to the durable session EventLog.
 
 `Advisory` remains inside the current lifecycle boundary: the host awaits it in priority order but
 records rather than propagates its failure. `NonBlocking` runs in a host-managed extension task.
-Custom-event subscriptions are not substitutes for either mode; they are decoupled data delivery
-with their own durability, checkpoint, retry, and payload contract.
+Inter-extension data exchange and per-message extension metadata do not use custom-event
+subscriptions; extensions own their domain stores keyed by `(session_id, message_id)`, expose
+versioned Plugin Services (`Registrar::service` / `host.services()`), and clean up session-scoped
+records on `LifecycleEvent::SessionDeleted`.
 
 Session lifecycle events emitted outside an active turn, including `SessionShutdown` compensation,
 first wait for one stable extension generation. The wait uses the same bounded 30-second stability

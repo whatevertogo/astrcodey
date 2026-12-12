@@ -1,15 +1,7 @@
 mod creation;
 mod fork;
 
-use std::{
-    collections::HashMap,
-    future::Future,
-    panic::AssertUnwindSafe,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
     event::{DurableEventPayload, Event, StoredEvent},
@@ -17,7 +9,6 @@ use astrcode_core::{
     types::{Cursor, SessionId, TurnId},
 };
 use astrcode_extension_sdk::extension::LifecycleEvent;
-use astrcode_extensions::runner::{CustomEventSession, ExtensionRunner};
 use astrcode_session::{
     Session, SessionCreateParams, SessionCreationFailed, SessionError, SessionEventObserver,
     SessionEventSink, SessionRuntimeServices, SessionRuntimeState, emit_lifecycle_for_read_model,
@@ -86,30 +77,6 @@ pub struct SessionManager {
     event_bus: Arc<RuntimeEventBus>,
     event_sink: Arc<SessionEventSink>,
     resource_cleanups: Vec<Arc<dyn SessionResourceCleanup>>,
-    custom_event_runner: Arc<parking_lot::RwLock<Weak<ExtensionRunner>>>,
-    custom_event_observer_registered: Arc<AtomicBool>,
-}
-
-struct CustomEventObserver {
-    session_manager: Weak<SessionManager>,
-}
-
-impl SessionEventObserver for CustomEventObserver {
-    fn publish(&self, event: Arc<Event>) {
-        // Only custom events enter the consumer delivery subsystem.
-        if event.payload.custom_event().is_none() {
-            return;
-        }
-        let Some(session_manager) = self.session_manager.upgrade() else {
-            return;
-        };
-        let Some(extension_runner) = session_manager.custom_event_runner.read().upgrade() else {
-            return;
-        };
-        let session = session_manager.custom_event_session(&event.session_id);
-        // observe_custom_event 的返回值只表示是否完全 admit,派发本身是尽力的,有意忽略。
-        let _ = extension_runner.observe_custom_event(event, session);
-    }
 }
 
 impl SessionManager {
@@ -130,51 +97,11 @@ impl SessionManager {
             event_bus,
             event_sink: Arc::new(SessionEventSink::new(observer)),
             resource_cleanups,
-            custom_event_runner: Arc::new(parking_lot::RwLock::new(Weak::new())),
-            custom_event_observer_registered: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn event_bus(&self) -> &Arc<RuntimeEventBus> {
         &self.event_bus
-    }
-
-    pub(crate) fn bind_custom_event_runner(self: &Arc<Self>, runner: Arc<ExtensionRunner>) {
-        *self.custom_event_runner.write() = Arc::downgrade(&runner);
-        if self
-            .custom_event_observer_registered
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.event_bus.add_observer(Arc::new(CustomEventObserver {
-                session_manager: Arc::downgrade(self),
-            }));
-        }
-    }
-
-    /// Replays durable custom events so uncheckpointed subscriptions resume after restart/reload.
-    pub(crate) async fn replay_custom_events(
-        &self,
-        runner: &ExtensionRunner,
-    ) -> Result<(), SessionManagerError> {
-        for session_id in self.event_store.list_all_sessions().await? {
-            runner.reconcile_custom_events(&session_id, self.custom_event_session(&session_id));
-        }
-        Ok(())
-    }
-
-    pub fn custom_event_session(&self, session_id: &SessionId) -> CustomEventSession {
-        let event_store = Arc::clone(&self.event_store);
-        let event_sink = Arc::clone(&self.event_sink);
-        let session_id = session_id.clone();
-        CustomEventSession::new(Arc::clone(&event_store), move |turn_id| {
-            SessionRuntimeState::event_sender_from_parts(
-                session_id.clone(),
-                Arc::clone(&event_store),
-                Arc::clone(&event_sink),
-                turn_id,
-            )
-        })
     }
 
     fn runtime_for(&self, session_id: &SessionId) -> Arc<SessionRuntimeState> {
@@ -423,7 +350,7 @@ impl SessionManager {
     async fn emit_session_shutdown(
         &self,
         session_id: &SessionId,
-    ) -> Result<(), SessionManagerError> {
+    ) -> Result<Arc<SessionReadModel>, SessionManagerError> {
         let model = self.event_store.session_read_model(session_id).await?;
         let session_store_dir = self.session_store_dir(session_id).await?;
         emit_lifecycle_for_read_model(
@@ -434,7 +361,8 @@ impl SessionManager {
             LifecycleEvent::SessionShutdown,
         )
         .await
-        .map_err(SessionManagerError::from)
+        .map_err(SessionManagerError::from)?;
+        Ok(model)
     }
 
     // ─── 只读查询 ─────────────────────────────────────────────────────
@@ -717,25 +645,13 @@ impl SessionManager {
         result
     }
 
-    fn reactivate_after_close_failure(
-        &self,
-        session_id: &SessionId,
-        custom_event_runner: Option<&Arc<ExtensionRunner>>,
-        custom_event_session: Option<CustomEventSession>,
-    ) {
-        match self.event_sink.activate(session_id) {
-            Ok(()) => {
-                if let (Some(runner), Some(session)) = (custom_event_runner, custom_event_session) {
-                    runner.resume_custom_event_session(session_id, session);
-                }
-            },
-            Err(activate_error) => {
-                tracing::error!(
-                    %session_id,
-                    %activate_error,
-                    "failed to reactivate event lane after session close failure"
-                );
-            },
+    fn reactivate_after_close_failure(&self, session_id: &SessionId) {
+        if let Err(activate_error) = self.event_sink.activate(session_id) {
+            tracing::error!(
+                %session_id,
+                %activate_error,
+                "failed to reactivate event lane after session close failure"
+            );
         }
     }
 
@@ -749,37 +665,26 @@ impl SessionManager {
             .release(self.event_store.as_ref(), session_id)
             .await
             .map_err(SessionError::from)?;
-        let custom_event_runner = self.custom_event_runner.read().upgrade();
-        let custom_event_session = custom_event_runner
-            .as_ref()
-            .map(|_| self.custom_event_session(session_id));
-        if let Some(runner) = &custom_event_runner {
-            runner.quiesce_custom_event_session(session_id).await;
-        }
-        // Emit `SessionShutdown` after flushing durable events and quiescing custom event
-        // consumers, while storage and host handles are still live for shutdown observers.
-        if emit_shutdown && let Err(error) = self.emit_session_shutdown(session_id).await {
-            self.reactivate_after_close_failure(
-                session_id,
-                custom_event_runner.as_ref(),
-                custom_event_session,
-            );
-            return Err(error);
-        }
+        // Emit `SessionShutdown` after flushing durable events, while storage and host handles
+        // are still live for shutdown observers.
+        let shutdown_model = if emit_shutdown {
+            match self.emit_session_shutdown(session_id).await {
+                Ok(model) => Some(model),
+                Err(error) => {
+                    self.reactivate_after_close_failure(session_id);
+                    return Err(error);
+                },
+            }
+        } else {
+            None
+        };
         let storage_result = match action {
             CloseSessionAction::Delete => self.event_store.delete_session(session_id).await,
             CloseSessionAction::Recycle => self.event_store.recycle_session(session_id).await,
         };
         if let Err(error) = storage_result {
-            self.reactivate_after_close_failure(
-                session_id,
-                custom_event_runner.as_ref(),
-                custom_event_session,
-            );
+            self.reactivate_after_close_failure(session_id);
             return Err(error.into());
-        }
-        if let Some(runner) = custom_event_runner {
-            runner.forget_custom_event_session(session_id);
         }
         self.event_bus.detach(session_id);
         self.runtime_services
@@ -787,6 +692,26 @@ impl SessionManager {
             .cleanup(session_id);
         for cleanup in &self.resource_cleanups {
             cleanup.cleanup(session_id);
+        }
+        // Only permanent deletion (not recycle or failed-creation discard) notifies observers to
+        // reclaim external session-scoped state. Storage is already deleted so this is best-effort
+        // with `session_store_dir = None`.
+        if matches!(action, CloseSessionAction::Delete)
+            && let Some(model) = shutdown_model
+            && let Err(error) = emit_lifecycle_for_read_model(
+                &self.runtime_services,
+                session_id,
+                &model,
+                None,
+                LifecycleEvent::SessionDeleted,
+            )
+            .await
+        {
+            tracing::warn!(
+                %session_id,
+                %error,
+                "failed to emit SessionDeleted lifecycle hook after permanent delete"
+            );
         }
         Ok(())
     }
@@ -892,26 +817,17 @@ mod tests {
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        time::Duration,
     };
 
     use astrcode_core::{
         config::{EffectiveConfig, LlmSettings},
-        event::{CustomEventData, DurableEvent, DurableEventPayload, Event, StoredEvent},
+        event::{DurableEvent, DurableEventPayload, StoredEvent},
         llm::LlmProvider,
         runtime_ports::{NoopRuntimePorts, RuntimePortError, TurnHooks},
         tool::ToolResultArtifactSlice,
         types::ToolCallId,
     };
-    use astrcode_extension_sdk::{
-        builder::manifest,
-        extension::{
-            CustomEventContext, CustomEventDisposition, CustomEventHandler,
-            CustomEventSubscription, Extension, ExtensionCapability, ExtensionError,
-            ExtensionManifest, LifecycleEvent, Registrar, internal::RuntimeLifecycleContext,
-        },
-    };
-    use astrcode_extensions::testing::extension_runner_with_extensions;
+    use astrcode_extension_sdk::extension::{LifecycleEvent, internal::RuntimeLifecycleContext};
     use astrcode_session::{
         SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices, SpawnChildParams,
     };
@@ -1012,78 +928,6 @@ mod tests {
         release: Semaphore,
         outcome: AtomicU8,
         events: Mutex<Vec<(LifecycleEvent, String)>>,
-    }
-
-    struct BlockingCustomEventExtension(Arc<BlockingCustomEventHandler>);
-
-    struct BlockingCustomEventHandler {
-        entered: AtomicBool,
-        entered_sessions: Mutex<Vec<SessionId>>,
-        entered_notify: Notify,
-        release: Semaphore,
-    }
-
-    impl BlockingCustomEventHandler {
-        fn new() -> Self {
-            Self {
-                entered: AtomicBool::new(false),
-                entered_sessions: Mutex::new(Vec::new()),
-                entered_notify: Notify::new(),
-                release: Semaphore::new(0),
-            }
-        }
-
-        async fn wait_until_entered(&self) {
-            loop {
-                let notified = self.entered_notify.notified();
-                if self.entered.load(Ordering::Acquire) {
-                    return;
-                }
-                notified.await;
-            }
-        }
-
-        async fn wait_until_entered_count(&self, count: usize) {
-            loop {
-                let notified = self.entered_notify.notified();
-                if self.entered_sessions.lock().len() >= count {
-                    return;
-                }
-                notified.await;
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Extension for BlockingCustomEventExtension {
-        fn manifest(&self) -> ExtensionManifest {
-            manifest("blocking-custom-event")
-                .version("test")
-                .capability(ExtensionCapability::ConsumeCustomEvents)
-                .build()
-        }
-
-        fn register(&self, registrar: &mut Registrar) {
-            registrar.on_custom_event(
-                CustomEventSubscription::from_extension("producer", "job.completed"),
-                0,
-                Arc::clone(&self.0) as Arc<dyn CustomEventHandler>,
-            );
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl CustomEventHandler for BlockingCustomEventHandler {
-        async fn handle(
-            &self,
-            ctx: CustomEventContext,
-        ) -> Result<CustomEventDisposition, ExtensionError> {
-            self.entered_sessions.lock().push(ctx.session_id().clone());
-            self.entered.store(true, Ordering::Release);
-            self.entered_notify.notify_waiters();
-            self.release.acquire().await.unwrap().forget();
-            Ok(CustomEventDisposition::Ack)
-        }
     }
 
     impl BlockingStartHooks {
@@ -1436,50 +1280,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SessionStore for FailingAppendStore {
-        async fn event_consumer_state(
-            &self,
-            session_id: &SessionId,
-            consumer_id: &str,
-        ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-            self.inner
-                .event_consumer_state(session_id, consumer_id)
-                .await
-        }
-
-        async fn checkpoint_event_consumer(
-            &self,
-            session_id: &SessionId,
-            consumer_id: &str,
-            expected_revision: u64,
-            seq: u64,
-        ) -> Result<astrcode_storage::EventConsumerCheckpointOutcome, StorageError> {
-            self.inner
-                .checkpoint_event_consumer(session_id, consumer_id, expected_revision, seq)
-                .await
-        }
-
-        async fn set_event_consumer_paused(
-            &self,
-            session_id: &SessionId,
-            consumer_id: &str,
-            paused: bool,
-        ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-            self.inner
-                .set_event_consumer_paused(session_id, consumer_id, paused)
-                .await
-        }
-
-        async fn reset_event_consumer_checkpoint(
-            &self,
-            session_id: &SessionId,
-            consumer_id: &str,
-            reset: astrcode_storage::EventConsumerCheckpointReset,
-        ) -> Result<astrcode_storage::EventConsumerState, StorageError> {
-            self.inner
-                .reset_event_consumer_checkpoint(session_id, consumer_id, reset)
-                .await
-        }
-
         async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
             if self.fail_next_delete.swap(false, Ordering::SeqCst) {
                 return Err(StorageError::InvalidEvent(
@@ -1949,142 +1749,14 @@ mod tests {
         close_session
             .emit_durable(
                 None,
-                DurableEventPayload::CustomEvent(CustomEventData {
-                    extension_id: "producer".into(),
-                    event_type: "close.recovered".into(),
-                    schema_version: 1,
-                    audience: astrcode_core::event::CustomEventAudience::Session,
-                    causation_id: None,
-                    cascade_depth: 0,
-                    payload: serde_json::json!({}),
-                }),
+                DurableEventPayload::ErrorOccurred {
+                    code: 200,
+                    message: "close.recovered".into(),
+                    recoverable: true,
+                },
             )
             .await
             .expect("a failed close must reactivate event publication");
-    }
-
-    #[tokio::test]
-    async fn delete_waits_for_custom_event_delivery_before_removing_storage() {
-        let store = Arc::new(InMemoryEventStore::new());
-        let store_port: Arc<dyn SessionStore> = store.clone();
-        let manager = Arc::new(SessionManager::new(
-            Arc::clone(&store_port),
-            test_runtime_services(),
-            vec![],
-        ));
-        let handler = Arc::new(BlockingCustomEventHandler::new());
-        let runner = extension_runner_with_extensions(
-            Duration::from_secs(1),
-            None,
-            vec![Arc::new(BlockingCustomEventExtension(Arc::clone(&handler)))],
-        )
-        .await
-        .unwrap();
-        manager.bind_custom_event_runner(Arc::clone(&runner));
-
-        let session_id = manager.create(".").await.unwrap().id().clone();
-        let event = store
-            .append_event(DurableEvent::session(
-                session_id.clone(),
-                DurableEventPayload::CustomEvent(CustomEventData {
-                    extension_id: "producer".into(),
-                    event_type: "job.completed".into(),
-                    schema_version: 1,
-                    audience: astrcode_core::event::CustomEventAudience::Session,
-                    causation_id: None,
-                    cascade_depth: 0,
-                    payload: serde_json::json!({"jobId": "blocked"}),
-                }),
-            ))
-            .await
-            .unwrap();
-        assert!(runner.observe_custom_event(
-            Arc::new(Event::from(event)),
-            manager.custom_event_session(&session_id),
-        ));
-        handler.wait_until_entered().await;
-
-        let deleting_manager = Arc::clone(&manager);
-        let deleting_session_id = session_id.clone();
-        let delete =
-            tokio::spawn(async move { deleting_manager.delete(&deleting_session_id).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!delete.is_finished());
-        assert!(store.latest_cursor(&session_id).await.is_ok());
-
-        handler.release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(1), delete)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            store.latest_cursor(&session_id).await,
-            Err(StorageError::NotFound(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn replay_custom_events_includes_nested_sessions() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(filesystem_session_repository(temp.path().join("projects")));
-        let store_port: Arc<dyn SessionStore> = store.clone();
-        let services = test_runtime_services();
-        let root = create_root_session(Arc::clone(&store_port), Arc::clone(&services)).await;
-        let child = root
-            .spawn_child(SpawnChildParams {
-                working_dir: ".".into(),
-                model_id: "mock-model".into(),
-                model_override: None,
-                agent_name: "worker".into(),
-                task: "replay nested custom events".into(),
-                extra_system_prompt: None,
-                tool_selection: None,
-                source_extension: Some("test-extension".into()),
-                tool_call_id: Some(ToolCallId::new("nested-replay")),
-                initial_system_prompt: None,
-                fork_seed: None,
-            })
-            .await
-            .unwrap();
-        for session in [&root, &child] {
-            session
-                .emit_durable(
-                    None,
-                    DurableEventPayload::CustomEvent(CustomEventData {
-                        extension_id: "producer".into(),
-                        event_type: "job.completed".into(),
-                        schema_version: 1,
-                        audience: astrcode_core::event::CustomEventAudience::Session,
-                        causation_id: None,
-                        cascade_depth: 0,
-                        payload: serde_json::json!({}),
-                    }),
-                )
-                .await
-                .unwrap();
-        }
-
-        let manager = SessionManager::new(Arc::clone(&store_port), services, vec![]);
-        let handler = Arc::new(BlockingCustomEventHandler::new());
-        handler.release.add_permits(2);
-        let runner = extension_runner_with_extensions(
-            Duration::from_secs(1),
-            None,
-            vec![Arc::new(BlockingCustomEventExtension(Arc::clone(&handler)))],
-        )
-        .await
-        .unwrap();
-
-        manager.replay_custom_events(&runner).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), handler.wait_until_entered_count(2))
-            .await
-            .unwrap();
-        let mut entered = handler.entered_sessions.lock().clone();
-        entered.sort();
-        let mut expected = vec![root.id().clone(), child.id().clone()];
-        expected.sort();
-        assert_eq!(entered, expected);
     }
 
     #[tokio::test]
@@ -2475,71 +2147,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_custom_event_runner_keeps_weak_runner_reference_in_event_bus() {
-        let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-        let manager = Arc::new(SessionManager::new(store, test_runtime_services(), vec![]));
-        let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
-
-        manager.bind_custom_event_runner(Arc::clone(&runner));
-        assert_eq!(
-            Arc::strong_count(&runner),
-            1,
-            "event bus observer must not retain a strong Arc<ExtensionRunner>"
-        );
-    }
-
-    #[tokio::test]
-    async fn bind_custom_event_runner_does_not_register_duplicate_observers() {
-        let store = Arc::new(InMemoryEventStore::new());
-        let store_port: Arc<dyn SessionStore> = store.clone();
-        let manager = Arc::new(SessionManager::new(
-            Arc::clone(&store_port),
-            test_runtime_services(),
-            vec![],
-        ));
-        let handler = Arc::new(BlockingCustomEventHandler::new());
-        handler.release.add_permits(4);
-        let runner = extension_runner_with_extensions(
-            Duration::from_secs(1),
-            None,
-            vec![Arc::new(BlockingCustomEventExtension(Arc::clone(&handler)))],
-        )
-        .await
-        .unwrap();
-
-        manager.bind_custom_event_runner(Arc::clone(&runner));
-        manager.bind_custom_event_runner(Arc::clone(&runner));
-
-        let session = manager.create(".").await.unwrap();
-        session
-            .emit_durable(
-                None,
-                DurableEventPayload::CustomEvent(CustomEventData {
-                    extension_id: "producer".into(),
-                    event_type: "job.completed".into(),
-                    schema_version: 1,
-                    audience: astrcode_core::event::CustomEventAudience::Session,
-                    causation_id: None,
-                    cascade_depth: 0,
-                    payload: serde_json::json!({}),
-                }),
-            )
-            .await
-            .unwrap();
-        manager.sync_durable_events(session.id()).await;
-
-        tokio::time::timeout(Duration::from_secs(1), handler.wait_until_entered_count(1))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            handler.entered_sessions.lock().len(),
-            1,
-            "re-binding custom event runner must not deliver duplicate custom events"
-        );
-    }
-
-    #[tokio::test]
     async fn fork_sanitizes_trailing_incomplete_tool_batch() {
         let store = Arc::new(InMemoryEventStore::new());
         let store_port: Arc<dyn SessionStore> = store.clone();
@@ -2633,6 +2240,44 @@ mod tests {
         assert!(
             !hooks.observed(LifecycleEvent::SessionShutdown, &session_id),
             "SessionShutdown must not fire once owned_tasks is closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_deleted_fires_only_after_permanent_delete() {
+        let store = Arc::new(FailingAppendStore::default());
+        let store_port: Arc<dyn SessionStore> = store.clone();
+        let hooks = Arc::new(FailingStartHooks::new(usize::MAX));
+        let services = test_runtime_services_with_hooks(hooks.clone());
+        let manager = Arc::new(SessionManager::new(
+            Arc::clone(&store_port),
+            services,
+            vec![],
+        ));
+
+        let recycled = manager.create(".").await.unwrap();
+        let recycled_id = recycled.id().clone();
+        manager.recycle_session(&recycled_id).await.unwrap();
+        assert!(hooks.observed(LifecycleEvent::SessionShutdown, &recycled_id));
+        assert!(
+            !hooks.observed(LifecycleEvent::SessionDeleted, &recycled_id),
+            "SessionDeleted must not fire on recycle"
+        );
+
+        let deleted = manager.create(".").await.unwrap();
+        let deleted_id = deleted.id().clone();
+        store.fail_next_sync();
+        assert!(manager.delete(&deleted_id).await.is_err());
+        assert!(
+            !hooks.observed(LifecycleEvent::SessionDeleted, &deleted_id),
+            "SessionDeleted must not fire when delete fails"
+        );
+
+        manager.delete(&deleted_id).await.unwrap();
+        assert!(hooks.observed(LifecycleEvent::SessionShutdown, &deleted_id));
+        assert!(
+            hooks.observed(LifecycleEvent::SessionDeleted, &deleted_id),
+            "SessionDeleted must fire after permanent delete succeeds"
         );
     }
 }

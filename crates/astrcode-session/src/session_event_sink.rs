@@ -1199,8 +1199,6 @@ mod tests {
                             event_type: "pending".into(),
                             schema_version: 1,
                             audience: astrcode_core::event::CustomEventAudience::Session,
-                            causation_id: None,
-                            cascade_depth: 0,
                             payload: serde_json::json!({}),
                         }),
                     ),

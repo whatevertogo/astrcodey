@@ -136,11 +136,15 @@ impl ServerSessionOperations {
             .start_tracked_with_output(session_id, input)
             .await
             .map_err(map_turn_schedule_error)?;
-        let content = output
+        let output = output
             .await
             .map_err(SessionApiError::internal)?
             .map_err(map_turn_schedule_error)?;
-        Ok(SubmitTurnResult::Completed { content })
+        Ok(SubmitTurnResult::Completed {
+            content: output.text,
+            user_message_id: output.user_message_id.map(|id| id.as_str().to_owned()),
+            assistant_message_id: output.assistant_message_id.map(|id| id.as_str().to_owned()),
+        })
     }
 
     async fn rollback_reactivation(
@@ -364,16 +368,14 @@ impl SessionOperations for ServerSessionOperations {
         }
 
         if request.wait_for_result {
-            let content = self
-                .child_sessions
+            self.child_sessions
                 .submit_turn_sync(
                     Arc::clone(&self.scheduler),
                     &caller_sid,
                     &target_sid,
                     request.user_prompt,
                 )
-                .await?;
-            Ok(SubmitTurnResult::Completed { content })
+                .await
         } else {
             let cleanup = if request.recycle_on_complete {
                 ChildCleanup::Recycle

@@ -26,7 +26,6 @@ pub struct ExtensionDeclarationSnapshot {
     pub dynamic_commands: bool,
     pub keybindings: Vec<astrcode_extension_sdk::extension::Keybinding>,
     pub custom_events: Vec<CustomEventDeclaration>,
-    pub custom_event_subscriptions: Vec<CustomEventSubscription>,
     pub http_routes: Vec<ExtensionHttpRoute>,
     pub workbench_views: Vec<WorkbenchView>,
 }
@@ -124,11 +123,6 @@ pub(super) fn declaration_snapshot(
         dynamic_commands: !registrations.command_discoveries().is_empty(),
         keybindings: registrations.keybindings().to_vec(),
         custom_events: registrations.custom_event_declarations().to_vec(),
-        custom_event_subscriptions: registrations
-            .custom_event_subscriptions()
-            .iter()
-            .map(|registration| registration.subscription().clone())
-            .collect(),
         http_routes: registrations
             .http_routes()
             .iter()

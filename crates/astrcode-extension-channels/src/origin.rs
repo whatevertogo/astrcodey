@@ -78,7 +78,6 @@ impl ChannelOrigin {
 pub(crate) struct InboundEnvelope {
     pub(crate) origin: ChannelOrigin,
     pub(crate) account_scope: String,
-    pub(crate) legacy_chat_key: Option<String>,
     pub(crate) sender_id: String,
     pub(crate) message_id: Option<String>,
     pub(crate) self_id: Option<String>,

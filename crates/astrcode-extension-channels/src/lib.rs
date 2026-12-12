@@ -6,10 +6,12 @@
 mod chunking;
 mod config;
 mod http_api;
+mod message_store;
 mod origin;
 mod qq;
 mod qq_official;
 mod router;
+mod service;
 mod session_store;
 mod status;
 mod telegram;
@@ -21,11 +23,13 @@ use astrcode_extension_sdk::{
     extension::{
         DependencyKind, Extension, ExtensionCall, ExtensionCapability, ExtensionConfig,
         ExtensionConfigUpdate, ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute,
-        ExtensionManifest, ExtensionStartContext, ExtensionStopContext, Registrar, ServiceKey,
-        WorkbenchAsset, WorkbenchView,
+        ExtensionManifest, ExtensionStartContext, ExtensionStopContext, HookMode, HookResult,
+        LifecycleContext, LifecycleEvent, LifecycleHandler, Registrar, ServiceKey, WorkbenchAsset,
+        WorkbenchView,
     },
 };
 use http_api::{ChannelsHttpHandler, ChannelsRuntime};
+use message_store::ChannelMessageStore;
 use parking_lot::Mutex as ParkingMutex;
 use qq::transport::OneBotConnectionHub;
 use router::ChannelRouter;
@@ -56,6 +60,23 @@ impl ChannelsExtension {
     }
 }
 
+struct ChannelsSessionDeletedHandler {
+    runtime: Arc<ParkingMutex<Option<Arc<ChannelsRuntime>>>>,
+}
+
+#[async_trait::async_trait]
+impl LifecycleHandler for ChannelsSessionDeletedHandler {
+    async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
+        let runtime = self.runtime.lock().as_ref().map(Arc::clone);
+        if let Some(rt) = runtime {
+            rt.router
+                .on_session_deleted(ctx.session_id().as_str())
+                .await?;
+        }
+        Ok(HookResult::Allow)
+    }
+}
+
 #[async_trait::async_trait]
 impl Extension for ChannelsExtension {
     fn manifest(&self) -> ExtensionManifest {
@@ -72,6 +93,24 @@ impl Extension for ChannelsExtension {
     }
 
     fn register(&self, registrar: &mut Registrar) {
+        for key in [service::SVC_MESSAGE_BATCH_GET, service::SVC_MESSAGE_RESOLVE] {
+            registrar.service(
+                key,
+                Arc::new(service::ChannelsMessageService {
+                    key,
+                    runtime: Arc::clone(&self.runtime),
+                }),
+            );
+        }
+        registrar.on_lifecycle(
+            LifecycleEvent::SessionDeleted,
+            HookMode::NonBlocking,
+            0,
+            Arc::new(ChannelsSessionDeletedHandler {
+                runtime: Arc::clone(&self.runtime),
+            }),
+        );
+
         let handler = Arc::new(ChannelsHttpHandler::new(Arc::clone(&self.runtime)));
         registrar.http_route(
             ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/status")
@@ -149,11 +188,17 @@ impl Extension for ChannelsExtension {
         })?;
 
         let sessions = SessionStore::load(ctx.paths().global_data_dir())?;
+        let message_store = Arc::new(ChannelMessageStore::open(ctx.paths().global_data_dir())?);
         let status = Arc::new(ChannelStatusTracker::new(&config));
         let qq_hub = Arc::new(OneBotConnectionHub::default());
         let router = Arc::new(
-            ChannelRouter::with_status(sessions, session_control, Arc::clone(&status))
-                .with_services(ctx.host().services().ok()),
+            ChannelRouter::with_status(
+                sessions,
+                message_store,
+                session_control,
+                Arc::clone(&status),
+            )
+            .with_services(ctx.host().services().ok()),
         );
 
         if config.telegram.enabled {
@@ -319,12 +364,10 @@ mod tests {
             chat_id: &str,
             text: &str,
             _: u64,
-        ) -> Result<(), TelegramError> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push((chat_id.to_string(), text.to_string()));
-            Ok(())
+        ) -> Result<Option<String>, TelegramError> {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((chat_id.to_string(), text.to_string()));
+            Ok(Some(format!("tg-out-{}", sent.len())))
         }
 
         async fn set_commands(
@@ -359,6 +402,8 @@ mod tests {
         turn_delay_ms: Mutex<u64>,
         active_turns: AtomicUsize,
         max_concurrent_turns: AtomicUsize,
+        turn_counter: AtomicUsize,
+        emit_message_ids: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -385,8 +430,20 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push((request.target_session_id, request.user_prompt.clone()));
+                    let turn_seq = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (user_message_id, assistant_message_id) =
+                        if *self.emit_message_ids.lock().unwrap() {
+                            (
+                                Some(format!("user-msg-{turn_seq}")),
+                                Some(format!("asst-msg-{turn_seq}")),
+                            )
+                        } else {
+                            (None, None)
+                        };
                     serde_json::to_value(HostSubmitTurnOutput::Completed {
                         content: format!("reply: {}", request.user_prompt),
+                        user_message_id,
+                        assistant_message_id,
                     })
                     .map_err(|error| {
                         HostError::new(WireErrorCode::SerializationFailed, error.to_string())
@@ -483,8 +540,10 @@ mod tests {
             let session_control = host.session_control().unwrap();
             let telegram = Arc::new(FakeTelegram::default());
             let sessions = SessionStore::load(data_dir.as_deref()).unwrap();
+            let message_store = Arc::new(ChannelMessageStore::open(data_dir.as_deref()).unwrap());
             let router = Arc::new(ChannelRouter::with_status(
                 sessions,
+                message_store,
                 session_control,
                 Arc::new(crate::status::ChannelStatusTracker::default()),
             ));
@@ -522,7 +581,6 @@ mod tests {
                             chat_id,
                         ),
                         account_scope: telegram_bot_fingerprint("token"),
-                        legacy_chat_key: Some(chat_id.to_owned()),
                         sender_id: chat_id.to_owned(),
                         message_id: None,
                         self_id: None,
@@ -628,36 +686,6 @@ mod tests {
 
         assert_eq!(replacement.root_create_count(), 0);
         assert_eq!(replacement.submitted_prompts(), ["second"]);
-    }
-
-    #[tokio::test]
-    async fn legacy_telegram_sessions_file_is_migrated_to_umo() {
-        let directory = tempfile::tempdir().unwrap();
-        let data_dir = directory.path().to_path_buf();
-        let legacy_path = data_dir.join("telegram-sessions.json");
-        let bot_scope = telegram_bot_fingerprint("token");
-        std::fs::write(
-            &legacy_path,
-            serde_json::to_string(&json!({
-                "byBot": {
-                    bot_scope: {
-                        "42": "legacy-session-42"
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let harness = TestHarness::with_data_dir(&["42"], false, Some(data_dir.clone()));
-        harness.handle("42", "resume").await;
-
-        assert_eq!(harness.root_create_count(), 0);
-        assert!(data_dir.join("channel-sessions.json").exists());
-        assert_eq!(
-            *harness.session_host.submitted_prompts.lock().unwrap(),
-            vec![("legacy-session-42".to_owned(), "resume".to_owned())]
-        );
     }
 
     #[test]
@@ -902,7 +930,6 @@ mod tests {
         let allowed_dm = InboundEnvelope {
             origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Direct, "1001"),
             account_scope: "qq:default:2000".into(),
-            legacy_chat_key: None,
             sender_id: "1001".into(),
             message_id: Some("1".into()),
             self_id: Some("2000".into()),
@@ -968,12 +995,10 @@ mod tests {
             target: &ReplyTarget,
             text: &str,
             _chunk_index: usize,
-        ) -> Result<(), ExtensionError> {
-            self.replies
-                .lock()
-                .unwrap()
-                .push((target.origin.umo(), text.to_owned()));
-            Ok(())
+        ) -> Result<Option<String>, ExtensionError> {
+            let mut replies = self.replies.lock().unwrap();
+            replies.push((target.origin.umo(), text.to_owned()));
+            Ok(Some(format!("delay-out-{}", replies.len())))
         }
     }
 
@@ -995,7 +1020,6 @@ mod tests {
         let mk_env = |chat_id: &str, text: &str| InboundEnvelope {
             origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Direct, chat_id),
             account_scope: "qq:default:2000".into(),
-            legacy_chat_key: None,
             sender_id: chat_id.to_owned(),
             message_id: None,
             self_id: Some("2000".into()),
@@ -1396,12 +1420,14 @@ mod tests {
             Ok("wss://example.test/gateway".to_owned())
         }
 
-        async fn send_message(&self, path: &str, body: &Value) -> Result<(), QqOfficialError> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push((path.to_owned(), body.clone()));
-            Ok(())
+        async fn send_message(
+            &self,
+            path: &str,
+            body: &Value,
+        ) -> Result<Option<String>, QqOfficialError> {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((path.to_owned(), body.clone()));
+            Ok(Some(format!("qq-official-out-{}", sent.len())))
         }
     }
 
@@ -2170,8 +2196,10 @@ mod tests {
         let (conn_id, _rx) = qq_hub.allocate_connection(Some("20000".into()));
 
         let sessions = SessionStore::load(Some(temp_dir.path())).unwrap();
+        let message_store = Arc::new(ChannelMessageStore::open(Some(temp_dir.path())).unwrap());
         let router = Arc::new(ChannelRouter::with_status(
             sessions,
+            message_store,
             session_control,
             Arc::clone(&status),
         ));
@@ -2194,7 +2222,6 @@ mod tests {
                         "chat-1",
                     ),
                     account_scope: "acct-tg-1".into(),
-                    legacy_chat_key: None,
                     sender_id: "user-1".into(),
                     message_id: None,
                     self_id: None,
@@ -2220,7 +2247,6 @@ mod tests {
                             "stranger-1",
                         ),
                         account_scope: "acct-tg-1".into(),
-                        legacy_chat_key: None,
                         sender_id: "stranger-1".into(),
                         message_id: None,
                         self_id: None,
@@ -2246,7 +2272,6 @@ mod tests {
                         "open-user-9",
                     ),
                     account_scope: "acct-qq-official".into(),
-                    legacy_chat_key: None,
                     sender_id: "open-user-9".into(),
                     message_id: None,
                     self_id: None,
@@ -2841,5 +2866,331 @@ mod tests {
             std::env::remove_var("ASTRCODE_TEST_DRAFT_SECRET_ENV");
             std::env::remove_var("ASTRCODE_TEST_SAVED_SECRET_ENV");
         }
+    }
+
+    #[test]
+    fn outbound_message_id_extraction_covers_telegram_onebot_and_qq_official() {
+        use crate::{
+            qq::protocol::{OneBotActionResponse, extract_action_message_id},
+            qq_official::api::extract_qq_official_message_id,
+            telegram::api::extract_telegram_message_id,
+        };
+
+        assert_eq!(
+            extract_telegram_message_id(&json!({ "message_id": 12345 })),
+            Some("12345".into())
+        );
+        assert_eq!(
+            extract_telegram_message_id(&json!({ "message_id": " 99 " })),
+            Some("99".into())
+        );
+        assert_eq!(
+            extract_telegram_message_id(&json!({ "message_id": " " })),
+            None
+        );
+        assert_eq!(extract_telegram_message_id(&json!({})), None);
+
+        let onebot: OneBotActionResponse = serde_json::from_value(json!({
+            "status": "ok",
+            "retcode": 0,
+            "echo": "echo-1",
+            "data": { "message_id": 67890 }
+        }))
+        .unwrap();
+        let data = onebot.into_result().unwrap();
+        assert_eq!(
+            extract_action_message_id(data.as_ref()),
+            Some("67890".into())
+        );
+
+        assert_eq!(
+            extract_qq_official_message_id(&json!({ "id": "c2c-msg-1", "timestamp": 1 })),
+            Some("c2c-msg-1".into())
+        );
+        assert_eq!(
+            extract_qq_official_message_id(&json!({ "id": 42 })),
+            Some("42".into())
+        );
+        assert_eq!(
+            extract_qq_official_message_id(&json!({ "id": "   " })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn router_records_message_bindings_serves_queries_and_cleans_up_on_session_deleted() {
+        use astrcode_extension_sdk::{
+            extension::{ServiceHandler, internal::service_context},
+            testing::{HookContextBuilder, ToolContextBuilder},
+        };
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut harness = TestHarness::with_data_dir(&[], true, Some(temp_dir.path().to_owned()));
+        *harness.session_host.emit_message_ids.lock().unwrap() = true;
+        harness.cfg.max_reply_chars = 16;
+
+        let sink = TelegramSink::new(
+            harness.telegram.clone(),
+            "token".into(),
+            harness.cfg.clone(),
+        );
+        let policy = AccessPolicy::from_telegram(&harness.cfg);
+        let shutdown = CancellationToken::new();
+
+        // Chat 42 triggers a multi-chunk reply -> session-1, user-msg-1, asst-msg-1.
+        harness
+            .router
+            .handle_inbound(
+                &policy,
+                &sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Direct,
+                        "42",
+                    ),
+                    account_scope: "tg-bot-a".into(),
+                    sender_id: "user-42".into(),
+                    message_id: Some("tg-in-100".into()),
+                    self_id: None,
+                    mentioned_bot: false,
+                    text: "hello multi chunk world".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        // Second independent chat 99 -> session-2, user-msg-2, asst-msg-2.
+        harness
+            .router
+            .handle_inbound(
+                &policy,
+                &sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Direct,
+                        "99",
+                    ),
+                    account_scope: "tg-bot-a".into(),
+                    sender_id: "user-99".into(),
+                    message_id: Some("tg-in-200".into()),
+                    self_id: None,
+                    mentioned_bot: false,
+                    text: "stay".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            harness.telegram.sent.lock().unwrap().len() >= 3,
+            "expected multi-chunk reply for chat 42 plus reply for chat 99"
+        );
+
+        let runtime_slot = Arc::new(ParkingMutex::new(Some(Arc::new(ChannelsRuntime {
+            config: config::ChannelsConfig::default(),
+            router: Arc::clone(&harness.router),
+            status: Arc::new(ChannelStatusTracker::default()),
+            qq_hub: Arc::new(OneBotConnectionHub::default()),
+        }))));
+        let batch_svc = service::ChannelsMessageService {
+            key: service::SVC_MESSAGE_BATCH_GET,
+            runtime: Arc::clone(&runtime_slot),
+        };
+        let resolve_svc = service::ChannelsMessageService {
+            key: service::SVC_MESSAGE_RESOLVE,
+            runtime: Arc::clone(&runtime_slot),
+        };
+        let tool_ctx = ToolContextBuilder::new(EXTENSION_ID, "dummy").build();
+        let make_svc_ctx = || {
+            service_context(
+                tool_ctx.call().clone(),
+                "downstream-plugin".into(),
+                None,
+                None,
+            )
+        };
+
+        // 1. Batch-get returns inbound + multi-chunk outbound bindings for session-1.
+        let batch_out = batch_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "sessionId": "session-1",
+                    "messageIds": ["user-msg-1", "asst-msg-1", "user-msg-1", "unknown-id"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_out["sessionId"], "session-1");
+        let inbound_rows = batch_out["messages"]["user-msg-1"].as_array().unwrap();
+        assert_eq!(inbound_rows.len(), 1);
+        assert_eq!(inbound_rows[0]["direction"], "inbound");
+        assert_eq!(inbound_rows[0]["platformMessageId"], "tg-in-100");
+        assert_eq!(inbound_rows[0]["senderId"], "user-42");
+        assert_eq!(inbound_rows[0]["umo"], "telegram:default:direct:42");
+        assert_eq!(inbound_rows[0]["chunkIndex"], 0);
+
+        let outbound_rows = batch_out["messages"]["asst-msg-1"].as_array().unwrap();
+        assert!(
+            outbound_rows.len() >= 2,
+            "expected at least 2 outbound chunks, got {}",
+            outbound_rows.len()
+        );
+        assert_eq!(outbound_rows[0]["direction"], "outbound");
+        assert_eq!(outbound_rows[0]["chunkIndex"], 0);
+        assert_eq!(outbound_rows[0]["platformMessageId"], "tg-out-1");
+        assert_eq!(outbound_rows[0]["replyToPlatformMessageId"], "tg-in-100");
+        assert_eq!(outbound_rows[1]["chunkIndex"], 1);
+        assert_eq!(outbound_rows[1]["platformMessageId"], "tg-out-2");
+        assert!(batch_out["messages"].get("unknown-id").is_none());
+
+        // 2. Resolve by UMO finds chunk 1 outbound binding.
+        let resolved_umo = resolve_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "umo": "telegram:default:direct:42",
+                    "platformMessageId": "tg-out-2"
+                }),
+            )
+            .await
+            .unwrap();
+        let matches = resolved_umo["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["sessionId"], "session-1");
+        assert_eq!(matches[0]["messageId"], "asst-msg-1");
+        assert_eq!(matches[0]["chunkIndex"], 1);
+
+        // 3. Resolve by 4-tuple scope finds inbound binding.
+        let resolved_parts = resolve_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "platform": "telegram",
+                    "instanceId": "default",
+                    "chatKind": "direct",
+                    "chatId": "42",
+                    "platformMessageId": "tg-in-100"
+                }),
+            )
+            .await
+            .unwrap();
+        let part_matches = resolved_parts["matches"].as_array().unwrap();
+        assert_eq!(part_matches.len(), 1);
+        assert_eq!(part_matches[0]["messageId"], "user-msg-1");
+
+        // 4. Reject invalid inputs cleanly with InvalidInput.
+        let dual_err = resolve_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "umo": "telegram:default:direct:42",
+                    "platform": "telegram",
+                    "platformMessageId": "tg-in-100"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dual_err.code_enum(), Some(WireErrorCode::InvalidInput));
+
+        let partial_err = resolve_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "platform": "telegram",
+                    "platformMessageId": "tg-in-100"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(partial_err.code_enum(), Some(WireErrorCode::InvalidInput));
+
+        // 5. LifecycleEvent::SessionDeleted cleans up BOTH session-1's UMO mapping and SQLite rows
+        //    while leaving session-2 completely untouched.
+        let deleted_handler = ChannelsSessionDeletedHandler {
+            runtime: Arc::clone(&runtime_slot),
+        };
+        let lifecycle_ctx = HookContextBuilder::new(EXTENSION_ID)
+            .session("session-1", temp_dir.path(), None)
+            .build_lifecycle(None, 0);
+        assert!(matches!(
+            deleted_handler.handle(lifecycle_ctx).await.unwrap(),
+            HookResult::Allow
+        ));
+
+        let reloaded_sessions = SessionStore::load(Some(temp_dir.path())).unwrap();
+        assert!(
+            reloaded_sessions
+                .get("tg-bot-a", "telegram:default:direct:42")
+                .is_none()
+        );
+        assert_eq!(
+            reloaded_sessions
+                .get("tg-bot-a", "telegram:default:direct:99")
+                .as_deref(),
+            Some("session-2")
+        );
+
+        let after_delete_s1 = batch_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "sessionId": "session-1",
+                    "messageIds": ["user-msg-1", "asst-msg-1"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(after_delete_s1["messages"].as_object().unwrap().is_empty());
+
+        let after_delete_s2 = batch_svc
+            .invoke(
+                make_svc_ctx(),
+                json!({
+                    "sessionId": "session-2",
+                    "messageIds": ["user-msg-2"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_delete_s2["messages"]["user-msg-2"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn extension_registers_message_services_and_session_deleted_hook() {
+        let ext = ChannelsExtension::new();
+        let manifest = ext.manifest();
+        let mut registrar = Registrar::new();
+        ext.register(&mut registrar);
+        let (_, registrations) = registrar.finish(manifest).unwrap();
+
+        let service_keys: Vec<String> = registrations
+            .services()
+            .iter()
+            .map(|svc| svc.key().to_string())
+            .collect();
+        assert!(service_keys.contains(&service::SVC_MESSAGE_BATCH_GET.to_owned()));
+        assert!(service_keys.contains(&service::SVC_MESSAGE_RESOLVE.to_owned()));
+        assert!(
+            registrations
+                .lifecycle()
+                .iter()
+                .any(
+                    |(event, mode, _, _)| *event == LifecycleEvent::SessionDeleted
+                        && *mode == HookMode::NonBlocking
+                )
+        );
     }
 }

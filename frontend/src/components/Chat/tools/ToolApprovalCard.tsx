@@ -18,7 +18,6 @@ function commandFromPrompt(prompt?: string): string | undefined {
 
 function approvalHeadline(toolName: string, prompt?: string): string {
   const firstLine = prompt?.split('\n')[0]?.trim()
-  if (firstLine === 'Run shell command?') return '执行 Shell 命令需要你的确认'
   if (firstLine?.endsWith('?')) return firstLine
   return `${toolName} 需要你的确认`
 }

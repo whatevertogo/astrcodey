@@ -7,7 +7,7 @@ pub use astrcode_runtime::test_support::*;
 use axum::Router;
 
 pub fn router_with_event_bus(
-    server_app: Arc<crate::bootstrap::ServerApp>,
+    server_app: Arc<crate::bootstrap::RuntimeApp>,
 ) -> (Router, Arc<RuntimeEventBus>) {
     let event_bus = Arc::clone(server_app.event_bus());
     let router = crate::http::router(server_app);

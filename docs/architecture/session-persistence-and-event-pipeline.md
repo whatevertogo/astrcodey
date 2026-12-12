@@ -34,8 +34,8 @@
 | 大结果/诊断输入 | tool artifact、compact snapshot | 独立文件 | storage |
 
 fork 的用量锚点（真实 token 用量及其覆盖的消息范围）保存在
-`StoredEvent.input_token_anchor` 记录头，只允许分叉记录携带。读模型在回放时校验覆盖范围
-和模型窗口。发送给客户端的 `Event` 不携带这个记录头。
+`DurableEventPayload::SessionForked.input_token_anchor` 载荷字段中（JSONL 线缆格式仍只允许
+分叉记录写入顶层 `input_token_anchor`）。读模型在回放时校验覆盖范围和模型窗口。
 
 `Event` 联合类型只用于进程内 fan-out 和协议映射：
 
@@ -305,7 +305,7 @@ cargo test --workspace --all-features
 | 上下文 | `TurnAbortedContext`、`TranscriptRewritten`、`SessionForked` | `CompactionStarted`、`CompactionEnded` | 上下文的实际改变持久化；压缩进度只通知当前订阅者。前缀指纹和 source cursor 保护仍在提交边界校验。 |
 | 展示补充 | `RecapGenerated` | 无 | 供展示的回顾保留来源，不隐式改写模型上下文。 |
 | 诊断 | `ErrorOccurred` | `ErrorOccurred` | durable 保存诊断，live 通知可恢复错误；执行是否失败以对应终态为准。 |
-| 扩展 | `CustomEvent` | `CustomEvent` | 宿主根据声明选择生命周期；audience、schema、因果链与载荷仍保留在既有契约中。 |
+| 扩展 | `LegacyCustomEvent`（仅兼容读） | `CustomEvent` | `CustomEvent` 仅保留实时 UI/SSE 推送（`SessionLive`），不写入持久 EventLog；旧日志中的 `custom_event` 仅按 `LegacyCustomEvent` 读入并回放为 no-op。跨插件数据由插件自有存储 + 版本化服务提供，通过 `MessageId` 锚点与 `SessionDeleted` 生命周期钩子协同。 |
 
 `LlmEvent` 属于 provider（模型接口）的输出边界。`ToolCallArgumentsCompleted` 只表示参数生成完毕，不表示工具执行完成；其余 provider 增量、用量、重试和结束通知继续由流消费者转换成 session 事件。
 
@@ -319,7 +319,7 @@ cargo test --workspace --all-features
 - 每个工具调用分配独立的运行时 `call_id`，另存 `provider_call_id`。hook、审批、结果和 UI 都引用运行时身份；发给模型的边界恢复 provider 的原始 ID，避免跨步骤、跨回合复用 ID 覆盖旧卡片。
 - 工具终态只记录 `call_id`、`outcome` 和 `result`，通过已声明意图取得名称与原始参数。分页 timeline 跨日志块寻找声明再合并结果；未知或重复结算在持久化投影边界被拒绝，崩溃恢复仍可补齐已关闭回合的未回答调用。
 - `preparing` 表示生成参数，`pending` 表示已有持久请求，`running` 必须来自实际执行入口或工具输出。审批展示 `effectiveArguments`（hook 调整后的执行参数），原始参数仍属于模型意图。终态不接受迟到的预览或输出增量。
-- `AgentSessionSettled` 不重复记录当前必定等于 child 的 final session ID。旧 HTTP 链接 DTO 的 finalSessionId 在边界从 child 身份派生。
+- `AgentSessionSettled` 不重复记录当前必定等于 child 的 final session ID；HTTP 链接与更新 DTO 仅携带 `childSessionId`。
 - `CompactionEnded` 用一个 outcome 表达完成、跳过或失败；实际上下文修改由 `TranscriptRewritten` 表达。
 
 SSE 重放只过滤已被持久事实覆盖的消息、调用或已结束回合；缓冲区中尚未结算的预览和正文继续投递，避免重连时丢失正在生成的输出。游标从请求位置和已回放记录初始化，随后随连接处理的父会话持久事件推进，实时通知和子会话帧沿用当前值。一个事件产生多帧时，最后一帧才携带新游标。
@@ -328,6 +328,6 @@ HTTP 的 assistant block 使用 `complete`、`error`、`cancelled` 区分持久�
 
 ### 版本边界
 
-新 `StoredEvent` 记录显式写入 `format_version: 3`，并将图片、非纯文本及超大附件和图片工具结果外置到 `<session>/blobs/sha256-<hex>` 内容寻址存储，仅在事件日志与读模型中保留轻量引用（送模与 HTTP/SSE 展示边界按需水合）。会话列表会分别提示因格式不兼容或日志损坏而跳过的会话数量。直接打开格式不兼容的会话时，服务返回 `unsupported_session_log_format`。原始日志保留，旧日志可用写入它的运行时读取或另行迁移。stdio 的 `PROTOCOL_VERSION` 同步为 2；外部客户端和使用变更后的宿主事件 receipt 的插件需要同步对应契约。HTTP 使用明确的 DTO 映射，不直接把新的 outcome enum 当作客户端类型。
+新 `StoredEvent` 记录显式写入 `format_version: 3`，并将图片、非纯文本及超大附件和图片工具结果外置到 `<session>/blobs/sha256-<hex>` 内容寻址存储，仅在事件日志与读模型中保留轻量引用（送模与 HTTP/SSE 展示边界按需水合）。`UserMessage` 与 `AssistantMessage` 的稳定 `MessageId` 贯穿读模型、回合提交输出、`TurnEnd` 与 provider settlement 边界，作为插件按消息维度自建外键索引的锚点。派生的 SQLite WAL 读模型数据库（`session_index`、`conversation_timeline`）在新建/重建时启用 `PRAGMA auto_vacuum = INCREMENTAL`，并在删除会话后执行有界 `PRAGMA incremental_vacuum(64)` 回收空闲页。会话列表会分别提示因格式不兼容或日志损坏而跳过的会话数量。直接打开格式不兼容的会话时，服务返回 `unsupported_session_log_format`。原始日志保留，旧日志可用写入它的运行时读取或另行迁移。使用变更后的宿主事件 receipt 的插件需要同步对应契约。HTTP 使用明确的 DTO 映射，不直接把新的 outcome enum 当作客户端类型。
 
 事件载荷、信封、提交入口和终态类型分别位于 `event/payload.rs`、`event/envelope.rs`、`event/ingress.rs` 和 `event/outcome.rs`。这些划分围绕实际责任，不新增另一套事件发布或状态管理机制。

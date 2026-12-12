@@ -106,7 +106,6 @@ pub enum HandlerKind {
     Hook,
     Command,
     Http,
-    Event,
     Service,
 }
 
@@ -117,7 +116,6 @@ impl HandlerKind {
             Self::Hook => "hook",
             Self::Command => "command",
             Self::Http => "http",
-            Self::Event => "event",
             Self::Service => "service",
         }
     }
@@ -128,7 +126,6 @@ impl HandlerKind {
             "hook" => Self::Hook,
             "command" => Self::Command,
             "http" => Self::Http,
-            "event" => Self::Event,
             "service" => Self::Service,
             _ => return None,
         })

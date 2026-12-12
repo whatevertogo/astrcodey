@@ -7,14 +7,12 @@
 //! - `projection`:事件日志同步维护的读模型缓存与原子提交点
 //! - `owner_lease`:跨进程会话目录所有权租约
 //! - `durability`:fsync 结果不确定时的 sticky 状态机
-//! - `consumer_state`:durable event consumer 状态的读写
 //! - `dir_scan`:项目/会话目录扫描与路径布局
 //! - `log_stamp`:跨平台日志文件印记
 //! - `session_index`:可重建的 SQLite WAL 摘要/路径/FTS5 索引层
 //! - `reader` / `journal` / `store` / `artifacts`:各 trait 端口实现
 
 mod artifacts;
-mod consumer_state;
 mod dir_scan;
 mod durability;
 mod journal;
@@ -45,7 +43,6 @@ use astrcode_core::{
 };
 use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSummary};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::Semaphore;
 
 pub use self::reader::replay_session_events_read_only;
 use self::{
@@ -254,8 +251,6 @@ struct SessionMeta {
     visibility: Arc<SessionVisibility>,
     /// 最近已同步至 SQLite 索引的 `(seq, settled)` 状态，避免重复写入同一版本。
     last_indexed_state: Arc<Mutex<Option<(u64, bool)>>>,
-    /// 串行化 durable consumer 状态，避免慢订阅者阻塞事件日志提交。
-    consumer_state_lane: Semaphore,
     /// LRU 访问序号（单调递增）与相对仓库启动时间的最后访问毫秒数。
     last_accessed_tick: AtomicU64,
     last_accessed_ms: AtomicU64,
@@ -282,7 +277,6 @@ impl SessionMeta {
             dir,
             visibility: Arc::new(SessionVisibility::new(projection, published)),
             last_indexed_state: Arc::new(Mutex::new(last_indexed_state)),
-            consumer_state_lane: Semaphore::new(1),
             last_accessed_tick: AtomicU64::new(access_tick),
             last_accessed_ms: AtomicU64::new(elapsed_ms),
         }

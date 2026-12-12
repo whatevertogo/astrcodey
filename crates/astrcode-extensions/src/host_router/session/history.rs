@@ -209,6 +209,7 @@ impl SessionGroup {
             .iter()
             .filter(|message| extension_visible_message(&message.message))
             .map(|message| HostSessionTranscriptMessage {
+                message_id: message.message_id.as_ref().map(|id| id.as_str().to_owned()),
                 message: llm_message_to_wire((*message.message).clone()),
                 origin: message.origin.map(message_origin_dto),
             })

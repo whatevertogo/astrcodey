@@ -32,9 +32,6 @@ class HandlerEffect:
     PROMPT_CONTRIBUTIONS = "prompt_contributions"
     COMPACT_CONTRIBUTIONS = "compact_contributions"
     HTTP_RESPONSE = "http_response"
-    CUSTOM_EVENT_ACK = "custom_event_ack"
-    CUSTOM_EVENT_RETRY = "custom_event_retry"
-    CUSTOM_EVENT_DEAD_LETTER = "custom_event_dead_letter"
 
 
 class FileOperation:

@@ -23,7 +23,6 @@ pub struct ProviderEndpointPreset {
 pub struct ProviderSpecCapabilities {
     pub prompt_cache_key: bool,
     pub stream_usage: bool,
-    pub reasoning_effort: bool,
     pub strict_tool_use: bool,
 }
 
@@ -100,14 +99,12 @@ const OPENAI_COMPATIBLE_ENDPOINTS: &[ProviderEndpointPreset] = &[ProviderEndpoin
 const OPENAI_RESPONSES_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
     prompt_cache_key: true,
     stream_usage: true,
-    reasoning_effort: true,
     strict_tool_use: true,
 };
 
 const BASIC_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
     prompt_cache_key: false,
     stream_usage: false,
-    reasoning_effort: false,
     strict_tool_use: false,
 };
 

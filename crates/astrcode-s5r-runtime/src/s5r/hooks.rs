@@ -20,6 +20,7 @@ use astrcode_extension_sdk::{
     message_attachment::{MessageAttachment, SessionBlobRef},
     permission::ApprovalMode,
     tool::{ToolDefinition, ToolResult},
+    types::MessageId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -153,6 +154,8 @@ pub enum ProviderContributionHookInput {
         session_id: String,
         working_dir: String,
         model: ModelSelection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistant_message_id: Option<String>,
     },
 }
 
@@ -210,6 +213,10 @@ pub struct PostCompactHookInput {
 pub struct ExchangeSummaryDto {
     pub user_message: String,
     pub assistant_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_id: Option<String>,
 }
 
 impl From<&ExchangeSummary> for ExchangeSummaryDto {
@@ -217,6 +224,14 @@ impl From<&ExchangeSummary> for ExchangeSummaryDto {
         Self {
             user_message: summary.user_message.clone(),
             assistant_message: summary.assistant_message.clone(),
+            user_message_id: summary
+                .user_message_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            assistant_message_id: summary
+                .assistant_message_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
         }
     }
 }
@@ -226,6 +241,8 @@ impl From<ExchangeSummaryDto> for ExchangeSummary {
         Self {
             user_message: dto.user_message,
             assistant_message: dto.assistant_message,
+            user_message_id: dto.user_message_id.map(MessageId::new),
+            assistant_message_id: dto.assistant_message_id.map(MessageId::new),
         }
     }
 }
@@ -513,15 +530,9 @@ impl TryFrom<&HandlerResult> for PostToolUseResult {
 }
 
 /// Validates the wire result from an advisory `after_provider_response` worker hook.
-///
-/// Accepts `Ok` as well as legacy `ProviderResult` effects (`Block`, `ReplaceMessages`,
-/// `AppendMessages`) so older workers remain wire-compatible.
 pub fn decode_after_provider_response_result(result: &HandlerResult) -> Result<(), ExtensionError> {
     match result.effect {
-        HandlerEffect::Ok
-        | HandlerEffect::Block
-        | HandlerEffect::ReplaceMessages
-        | HandlerEffect::AppendMessages => Ok(()),
+        HandlerEffect::Ok => Ok(()),
         effect => Err(unexpected_effect("after_provider_response", effect)),
     }
 }
@@ -1214,5 +1225,21 @@ mod tests {
             json!({ "prompt": "confirm?", "rule_key": "k", "extra": true }),
         );
         assert!(PreToolUseResult::try_from(&ask_with_extra).is_err());
+    }
+
+    #[test]
+    fn after_provider_response_accepts_only_ok_effect() {
+        assert!(decode_after_provider_response_result(&HandlerResult::ok()).is_ok());
+        for rejected in [
+            HandlerResult::effect(HandlerEffect::Block, json!({ "reason": "no" })),
+            HandlerResult::effect(HandlerEffect::ReplaceMessages, json!({ "messages": [] })),
+            HandlerResult::effect(HandlerEffect::AppendMessages, json!({ "messages": [] })),
+        ] {
+            assert!(
+                decode_after_provider_response_result(&rejected).is_err(),
+                "after_provider_response must reject {:?}",
+                rejected.effect
+            );
+        }
     }
 }

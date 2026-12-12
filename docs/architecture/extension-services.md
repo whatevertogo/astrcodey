@@ -63,22 +63,29 @@ and `service_permissions`; empty fields are omitted for compatibility with stric
 JSON data. Service responses cannot carry continuations. Runtime context is carried separately
 from business input. Rust and Python provide the same contract and background invocation entry.
 
-## Management and first provider
+## Management and built-in providers
 
 Plugin management includes provided keys, dependencies, effective permissions and structured
 blocked reasons. `enabled` remains user intent; `loaded` identifies actual runtime presence.
 Blocked disk plugins retain their source and declaration. Public DTOs are mapped at the HTTP
 boundary and TypeScript bindings are generated from Rust.
 
-`astrcode.memory` is the first major service provider, exposing 18 versioned services: the legacy
-`memory.entries.list@1` compatibility entry plus 17 `memory.*@1` infrastructure services
-(`memory.namespace.ensure@1`, `memory.session.bind@1`, `memory.record.*@1`, `memory.recall@1`,
-`memory.raw.trace@1`, `memory.profile.*@1`, `memory.soul.*@1`, `memory.memo.*@1`, and
-`memory.consolidate.run@1`). All services are backed by `astrcode.memory`'s single-file SQLite
+`astrcode.memory` is the first major service provider, exposing 17 versioned `memory.*@1`
+infrastructure services (`memory.namespace.ensure@1`, `memory.session.bind@1`,
+`memory.record.*@1`, `memory.recall@1`, `memory.raw.trace@1`, `memory.profile.*@1`,
+`memory.soul.*@1`, `memory.memo.*@1`, and `memory.consolidate.run@1`). All services are backed by
+`astrcode.memory`'s single-file SQLite
 `memory.db` with namespace-level isolation (`owner`, `project:*`, `group:*`, `person:*`,
 `custom:<caller>:*`) and `serviceAccessPolicy` authorization based on host-attributed
 `caller_extension_id`. See [personal-agent-memory-infrastructure.md](personal-agent-memory-infrastructure.md)
 for the exact service contracts.
+
+`astrcode-channels` exposes two versioned message-binding services (`channels.message.batch_get@1`
+and `channels.message.resolve@1`) backed by its own SQLite WAL store (`channel-messages.db`,
+configured with `auto_vacuum = INCREMENTAL`). The store records only `(session_id, message_id)`
+foreign keys and external platform message identities (Telegram, QQ OneBot v11, QQ Official —
+including multi-chunk outbound replies) without duplicating session transcript text, and removes
+session records automatically on `LifecycleEvent::SessionDeleted`.
 
 ## Extension boundary
 

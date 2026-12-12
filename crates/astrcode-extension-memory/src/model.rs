@@ -223,19 +223,6 @@ impl MemoryDomain {
         }
     }
 
-    pub(crate) fn parse_or_legacy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "health" | "allergy" | "medical" => Self::Health,
-            "constraint" | "rule" | "taboo" | "boundary" => Self::Constraint,
-            "identity" | "bio" => Self::Identity,
-            "preference" | "user_pref" | "pref" => Self::Preference,
-            "relationship" | "person" | "social" => Self::Relationship,
-            "project_ctx" | "project" => Self::ProjectCtx,
-            "decision" | "arch" => Self::Decision,
-            _ => Self::General,
-        }
-    }
-
     pub(crate) fn parse_stored(s: &str) -> Option<Self> {
         match s {
             "health" => Some(Self::Health),

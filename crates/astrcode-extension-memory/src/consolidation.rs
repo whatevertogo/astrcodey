@@ -42,8 +42,6 @@ struct ExtractedMemoryDto {
     #[serde(default)]
     domain: Option<String>,
     #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
     memory_key: Option<String>,
     #[serde(default)]
     content: String,
@@ -404,8 +402,7 @@ pub(crate) async fn consolidate_chunk(
                 let domain = entry
                     .domain
                     .as_deref()
-                    .or(entry.category.as_deref())
-                    .map(MemoryDomain::parse_or_legacy)
+                    .and_then(MemoryDomain::parse_stored)
                     .unwrap_or(MemoryDomain::General);
                 let kind = entry
                     .kind

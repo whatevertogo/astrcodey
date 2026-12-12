@@ -16,7 +16,6 @@ pub(super) type ToolUseExtensionHandler<H> = (String, ToolHookTarget, Arc<H>);
 type ContinueAfterStopExtensionHandler<H> = (String, ContinueAfterStopOptions, Arc<H>);
 type ProviderRequestErrorExtensionHandler<H> = (String, ProviderRequestErrorOptions, Arc<H>);
 pub(super) type SimpleExtensionHandler<H> = (String, Arc<H>);
-type CustomEventExtensionHandler = (String, CustomEventSubscription, Arc<dyn CustomEventHandler>);
 type StaticCommandEntry = (String, SlashCommand, Arc<dyn CommandHandler>);
 type Prioritized<T> = (i32, T);
 type PrioritizedEvent<K, T> = (K, i32, T);
@@ -78,7 +77,6 @@ pub(super) struct HandlerIndex {
         Vec<ContinueAfterStopExtensionHandler<dyn ContinueAfterStopHandler>>,
     pub(super) user_message_envelope: Vec<SimpleExtensionHandler<dyn UserMessageEnvelopeHandler>>,
     pub(super) lifecycle: HashMap<LifecycleEvent, Vec<ExtensionHandler<dyn LifecycleHandler>>>,
-    pub(super) custom_event: Vec<CustomEventExtensionHandler>,
     pub(super) static_tools: Vec<StaticToolEntry>,
     pub(super) tool_discoveries: Vec<ToolDiscoveryEntry>,
     pub(super) static_commands: Vec<StaticCommandEntry>,
@@ -109,7 +107,6 @@ pub(super) fn build_handler_index<'a>(
     let mut continue_after_stop = Vec::new();
     let mut user_message_envelope = Vec::new();
     let mut lifecycle = Vec::new();
-    let mut custom_event = Vec::new();
     let mut static_tools = Vec::new();
     let mut tool_discoveries = Vec::new();
     let mut static_commands = Vec::new();
@@ -194,7 +191,6 @@ pub(super) fn build_handler_index<'a>(
                 )
             },
         ));
-        push_hooks!(custom_event, registrations.custom_event_subscriptions(), |r| r.priority() => r.subscription().clone(), Arc::clone(r.handler()));
         for registration in registrations.tools() {
             let definition = registration.definition();
             let prompt_metadata = (registration.prompt() != &ToolPromptMetadata::default())
@@ -252,7 +248,6 @@ pub(super) fn build_handler_index<'a>(
         continue_after_stop: handlers_by_priority(continue_after_stop),
         user_message_envelope: handlers_by_priority(user_message_envelope),
         lifecycle: handlers_by_event(lifecycle),
-        custom_event: handlers_by_priority(custom_event),
         static_tools,
         tool_discoveries,
         static_commands,

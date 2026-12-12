@@ -80,7 +80,7 @@ impl ChannelSink for TelegramSink {
         target: &ReplyTarget,
         text: &str,
         _chunk_index: usize,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<Option<String>, ExtensionError> {
         self.api
             .send_message(
                 &self.bot_token,

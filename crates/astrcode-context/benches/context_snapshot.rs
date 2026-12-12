@@ -49,6 +49,7 @@ fn bench_context_snapshot(c: &mut Criterion) {
             .into_iter()
             .map(|entry| SharedTranscriptMessage {
                 message: Arc::new(entry.message),
+                message_id: entry.message_id,
                 origin: entry.origin,
             })
             .collect();

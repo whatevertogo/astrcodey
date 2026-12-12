@@ -73,7 +73,6 @@ export function applyAgentSessionUpdate(
         ? {
             ...current,
             status: 'completed',
-            finalSessionId: update.finalSessionId,
             summary: update.summary,
             error: undefined,
             phase: undefined,
@@ -85,7 +84,6 @@ export function applyAgentSessionUpdate(
         ? {
             ...current,
             status: 'failed',
-            finalSessionId: update.finalSessionId,
             summary: undefined,
             error: update.error,
             phase: undefined,

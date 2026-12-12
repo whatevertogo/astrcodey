@@ -141,14 +141,6 @@ class WorkerCommandContext(_HostContextMixin):
 
 
 @dataclass(frozen=True)
-class WorkerCustomEventContext(_HostContextMixin):
-    extension_id: str
-    session_id: str
-    turn_id: str | None
-    cancel_token: CancelToken
-
-
-@dataclass(frozen=True)
 class _CallFacts:
     session_id: str | None
     turn_id: str | None

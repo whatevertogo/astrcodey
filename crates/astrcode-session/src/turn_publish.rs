@@ -553,20 +553,30 @@ mod tests {
             event_type: "receipt.published".into(),
             schema_version: 1,
             audience: astrcode_core::event::CustomEventAudience::Session,
-            causation_id: None,
-            cascade_depth: 0,
             payload: serde_json::json!({ "status": "ok" }),
         };
 
+        let live_receipt = sender
+            .event_tx()
+            .send_confirmed(EventPayload::Live(LiveEventPayload::CustomEvent(event)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            live_receipt,
+            EventDeliveryReceipt::LiveAccepted { .. }
+        ));
+
         let receipt = sender
             .event_tx()
-            .send_confirmed(EventPayload::Durable(DurableEventPayload::CustomEvent(
-                event,
-            )))
+            .send_confirmed(EventPayload::Durable(DurableEventPayload::ErrorOccurred {
+                code: 500,
+                message: "durable receipt probe".into(),
+                recoverable: true,
+            }))
             .await
             .unwrap();
         let EventDeliveryReceipt::Persisted { event_id, seq } = receipt else {
-            panic!("durable extension event must return a persisted receipt");
+            panic!("durable event must return a persisted receipt");
         };
         assert_eq!(seq, 1);
 
@@ -714,17 +724,11 @@ mod tests {
                 .event_tx()
                 .cloned()
                 .ok_or_else(|| RuntimePortError::Internal("no turn event sender".into()))?;
-            tx.send(EventPayload::Durable(DurableEventPayload::CustomEvent(
-                CustomEventData {
-                    extension_id: "emit-probe".into(),
-                    event_type: "emit.probe".into(),
-                    schema_version: 1,
-                    audience: astrcode_core::event::CustomEventAudience::Session,
-                    causation_id: None,
-                    cascade_depth: 0,
-                    payload: serde_json::json!({ "probe": true }),
-                },
-            )))
+            tx.send(EventPayload::Durable(DurableEventPayload::ErrorOccurred {
+                code: 200,
+                message: "emit.probe".into(),
+                recoverable: true,
+            }))
             .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
             tx.send(EventPayload::Live(LiveEventPayload::CustomEvent(
                 CustomEventData {
@@ -732,8 +736,6 @@ mod tests {
                     event_type: "emit.live".into(),
                     schema_version: 1,
                     audience: astrcode_core::event::CustomEventAudience::Session,
-                    causation_id: None,
-                    cascade_depth: 0,
                     payload: serde_json::json!({ "probe": true }),
                 },
             )))
@@ -760,17 +762,11 @@ mod tests {
                         ctx.call().event_tx().cloned().ok_or_else(|| {
                             RuntimePortError::Internal("no turn event sender".into())
                         })?;
-                    tx.send(EventPayload::Durable(DurableEventPayload::CustomEvent(
-                        CustomEventData {
-                            extension_id: "turn-end-probe".into(),
-                            event_type: "turn.end.error".into(),
-                            schema_version: 1,
-                            audience: astrcode_core::event::CustomEventAudience::Session,
-                            causation_id: None,
-                            cascade_depth: 0,
-                            payload: serde_json::json!({}),
-                        },
-                    )))
+                    tx.send(EventPayload::Durable(DurableEventPayload::ErrorOccurred {
+                        code: 500,
+                        message: "turn.end.error".into(),
+                        recoverable: true,
+                    }))
                     .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))
                 },
                 _ => Ok(()),
@@ -836,17 +832,13 @@ mod tests {
             .unwrap();
         assert!(events.iter().any(|e| matches!(
             &e.payload,
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id,
-                event_type,
-                ..
-            }) if extension_id == "emit-probe" && event_type == "emit.probe"
+            DurableEventPayload::ErrorOccurred { message, .. } if message == "emit.probe"
         )));
-        assert!(!events.iter().any(|e| matches!(
-            &e.payload,
-            DurableEventPayload::CustomEvent(CustomEventData { event_type, .. })
-                if event_type == "emit.live"
-        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.payload, DurableEventPayload::LegacyCustomEvent(_)))
+        );
     }
 
     #[tokio::test]
@@ -872,11 +864,7 @@ mod tests {
             .unwrap();
         assert!(events.iter().any(|event| matches!(
             &event.payload,
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id,
-                event_type,
-                ..
-            }) if extension_id == "turn-end-probe" && event_type == "turn.end.error"
+            DurableEventPayload::ErrorOccurred { message, .. } if message == "turn.end.error"
         )));
     }
 

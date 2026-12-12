@@ -47,6 +47,14 @@ pub fn is_recoverable_sqlite_error(error: &rusqlite::Error) -> bool {
     }
 }
 
+/// Best-effort bounded page reclamation for WAL databases configured with
+/// `auto_vacuum = INCREMENTAL`. Safe no-op on pre-existing databases with `auto_vacuum = NONE`.
+pub fn incremental_vacuum(conn: &Connection, pages: usize, label: &str) {
+    if let Err(error) = conn.execute_batch(&format!("PRAGMA incremental_vacuum({pages});")) {
+        tracing::debug!(db = label, pages, %error, "sqlite incremental_vacuum failed");
+    }
+}
+
 /// Opens a read-only WAL connection configured for concurrent readers.
 pub fn open_read_only_wal(db_path: &Path, busy_timeout_ms: u64) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
@@ -121,7 +129,9 @@ fn open_and_initialize_wal(
     } else {
         conn
     };
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    // `auto_vacuum = INCREMENTAL` must execute before `journal_mode = WAL` and DDL on a fresh
+    // database so SQLite persists incremental vacuum mode in page 1.
+    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")?;
     conn.execute_batch(options.schema_sql)?;
     conn.execute_batch(&format!(
         "PRAGMA user_version = {};",
@@ -145,7 +155,7 @@ fn open_configured_writer(
 mod tests {
     use rusqlite::{Connection, OptionalExtension};
 
-    use super::{WalInitOptions, open_or_recreate_wal};
+    use super::{WalInitOptions, incremental_vacuum, open_or_recreate_wal};
 
     const TEST_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY) STRICT;";
 
@@ -221,5 +231,73 @@ mod tests {
             ),
             "expected CannotOpen error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn fresh_wal_db_enables_incremental_auto_vacuum_and_reclaims_freelist_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("incremental.sqlite3");
+        let options = WalInitOptions {
+            schema_version: 1,
+            schema_sql: "CREATE TABLE IF NOT EXISTS blobs (id INTEGER PRIMARY KEY, body TEXT NOT \
+                         NULL) STRICT;",
+            busy_timeout_ms: 5_000,
+            configure_pragmas: "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+            ensure_wal_on_existing: true,
+            label: "test_incremental",
+        };
+
+        let (conn, fresh) = open_or_recreate_wal(&db_path, options, |_| Ok(())).unwrap();
+        assert!(fresh);
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "expected SQLite auto_vacuum = INCREMENTAL (2)");
+
+        // Allocate enough pages that deleting rows creates free pages for incremental_vacuum.
+        let payload = "x".repeat(4096);
+        conn.execute_batch("BEGIN;").unwrap();
+        for idx in 0..64 {
+            conn.execute(
+                "INSERT INTO blobs (id, body) VALUES (?1, ?2)",
+                rusqlite::params![idx, &payload],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        conn.execute("DELETE FROM blobs", []).unwrap();
+
+        let freelist_before: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            freelist_before > 0,
+            "deleting bulk rows should leave freelist pages before vacuum"
+        );
+
+        incremental_vacuum(&conn, 128, "test_incremental");
+
+        let freelist_after: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            freelist_after < freelist_before,
+            "expected incremental_vacuum to shrink freelist ({freelist_before} -> \
+             {freelist_after})"
+        );
+    }
+
+    #[test]
+    fn incremental_vacuum_is_noop_on_legacy_auto_vacuum_none_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 0);
+        incremental_vacuum(&conn, 64, "legacy");
     }
 }
