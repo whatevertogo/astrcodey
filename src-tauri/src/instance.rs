@@ -520,6 +520,7 @@ mod tests {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let activations = Arc::new(AtomicUsize::new(0));
+        let (activated_tx, activated_rx) = std::sync::mpsc::channel();
         let handle = {
             let shutdown = Arc::clone(&shutdown);
             let activations = Arc::clone(&activations);
@@ -532,6 +533,7 @@ mod tests {
                     Duration::from_millis(80),
                     move || {
                         activations.fetch_add(1, Ordering::SeqCst);
+                        let _ = activated_tx.send(());
                     },
                 );
             })
@@ -544,6 +546,7 @@ mod tests {
             pid: std::process::id(),
         };
         send_focus_request(&valid_info).unwrap();
+        activated_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(activations.load(Ordering::SeqCst), 1);
 
         // 2. Wrong token is rejected.
@@ -577,6 +580,7 @@ mod tests {
         let _stalled = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
         std::thread::sleep(Duration::from_millis(120));
         send_focus_request(&valid_info).unwrap();
+        activated_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(activations.load(Ordering::SeqCst), 2);
         drop(_stalled);
 

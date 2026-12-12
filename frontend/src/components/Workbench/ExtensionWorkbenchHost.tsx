@@ -227,14 +227,15 @@ function WebviewWorkbenchView({
   embedded?: boolean
 }) {
   const refreshExtensionData = useAppStore((s) => s.refreshExtensionData)
+  const serverPort = useAppStore((s) => s.serverPort)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
   const [loading, setLoading] = useState(true)
 
-  const iframeSrc = useMemo(
-    () => buildWorkbenchEntryUrl(extensionId, entry),
-    [extensionId, entry]
-  )
+  const iframeSrc = useMemo(() => {
+    void serverPort
+    return buildWorkbenchEntryUrl(extensionId, entry)
+  }, [extensionId, entry, serverPort])
   const expectedOrigin = useMemo(() => {
     if (!iframeSrc || typeof window === 'undefined') return null
     try {

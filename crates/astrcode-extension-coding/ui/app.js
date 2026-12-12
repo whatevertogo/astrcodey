@@ -112,30 +112,6 @@
     }
   }
 
-  async function handleReload() {
-    if (state.busyAction) return;
-    state.busyAction = 'reload';
-    state.feedback = null;
-    render();
-    try {
-      var cfg = await astrcode.config.reload();
-      state.config = cfg;
-      syncFormFromConfig(cfg);
-      state.feedback =
-        cfg && cfg.configError
-          ? { kind: 'error', message: '已重载配置，但存在错误：' + cfg.configError }
-          : { kind: 'success', message: '已从磁盘重载配置' };
-    } catch (err) {
-      state.feedback = {
-        kind: 'error',
-        message: ui.formatError(err),
-      };
-    } finally {
-      state.busyAction = null;
-      render();
-    }
-  }
-
   function renderHeader() {
     var enabled = state.config ? state.config.enabled !== false : true;
     var savedTimeout = state.config && state.config.shellTimeoutSecs;
@@ -182,7 +158,6 @@
   function renderPanel(busy) {
     var max = maxTimeoutSecs();
     var saving = state.busyAction === 'save';
-    var reloading = state.busyAction === 'reload';
     var currentTrimmed = String(state.shellTimeoutSecs || '').trim();
 
     return el(
@@ -242,15 +217,6 @@
       el(
         'div',
         { className: 'astr-panel-footer' },
-        el('button', {
-          type: 'button',
-          className: 'astr-btn',
-          disabled: busy,
-          text: reloading ? '重载中...' : '从磁盘重载',
-          onClick: function () {
-            void handleReload();
-          },
-        }),
         el('button', {
           type: 'button',
           className: 'astr-btn astr-btn-primary',

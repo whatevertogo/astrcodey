@@ -151,30 +151,45 @@ fn run() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    fn csp_directive_sources<'a>(csp: &'a str, directive: &str) -> Vec<&'a str> {
+        let prefix = format!("{directive} ");
+        csp.split(';')
+            .map(str::trim)
+            .find_map(|entry| entry.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("tauri.conf.json CSP missing `{directive}`: {csp}"))
+            .split_whitespace()
+            .collect()
+    }
+
     #[test]
-    fn tauri_csp_allows_framing_local_extension_workbenches() {
+    fn tauri_csp_allows_extension_frames_images_and_fonts() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let csp = config["app"]["security"]["csp"].as_str().unwrap();
 
-        let frame_src_sources: Vec<&str> = csp
-            .split(';')
-            .map(str::trim)
-            .find_map(|directive| directive.strip_prefix("frame-src "))
-            .expect(
-                "tauri.conf.json CSP must define frame-src so extension webviews are not blocked \
-                 by default-src 'self'",
-            )
-            .split_whitespace()
-            .collect();
-
+        let frame_src = csp_directive_sources(csp, "frame-src");
         assert!(
-            frame_src_sources.contains(&"'self'"),
+            frame_src.contains(&"'self'"),
             "frame-src missing 'self': {csp}"
         );
         assert!(
-            frame_src_sources.contains(&"http://127.0.0.1:*/api/extensions/"),
-            "frame-src missing local extension workbench source: {csp}"
+            frame_src.contains(&"http://127.0.0.1:*"),
+            "frame-src missing local daemon origin: {csp}"
         );
+
+        let img_src = csp_directive_sources(csp, "img-src");
+        for required in ["'self'", "data:", "blob:", "http:", "https:"] {
+            assert!(
+                img_src.contains(&required),
+                "img-src missing `{required}`: {csp}"
+            );
+        }
+
+        let font_src = csp_directive_sources(csp, "font-src");
+        assert!(
+            font_src.contains(&"'self'"),
+            "font-src missing 'self': {csp}"
+        );
+        assert!(font_src.contains(&"data:"), "font-src missing data:: {csp}");
     }
 }
