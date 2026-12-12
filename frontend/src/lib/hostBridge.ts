@@ -61,10 +61,8 @@ function browserBridge(): HostBridge {
         window.location.assign(url)
         return Promise.resolve()
       }
-      const opened = window.open(url, '_blank', 'noopener,noreferrer')
-      if (!opened) {
-        return Promise.reject(new Error('浏览器拦截了新标签页弹窗'))
-      }
+      // `window.open` with `noopener`/`noreferrer` returns `null` even on success per HTML spec.
+      window.open(url, '_blank', 'noopener,noreferrer')
       return Promise.resolve()
     },
     minimizeWindow() {

@@ -2,11 +2,19 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
 import { clampMenuPosition } from '../../lib/externalLinks'
 import { useExternalLinkOverlayStore } from '../../store/externalLinkOverlay'
-import { Icon } from '../ui/Icon'
+import { Icon, type IconName } from '../ui/Icon'
 
 const ESTIMATED_MENU_WIDTH = 264
 const ESTIMATED_MENU_HEIGHT = 176
 const VIEWPORT_MARGIN = 10
+
+interface LinkMenuItem {
+  id: string
+  icon: IconName
+  label: string
+  primary?: boolean
+  onSelect: () => void
+}
 
 export default function ExternalLinkOverlay() {
   const hoveredLink = useExternalLinkOverlayStore((s) => s.hoveredLink)
@@ -47,55 +55,43 @@ export default function ExternalLinkOverlay() {
     el.focus({ preventScroll: true })
   }, [contextMenu])
 
-  // Dismiss context menu on scroll/resize/blur so it never floats detached from its link.
+  // Dismiss detached context menu or stale hover preview on scroll/resize/blur.
   useEffect(() => {
-    if (!contextMenu) return
-    const handleDismiss = () => closeContextMenu()
+    if (!contextMenu && !hoveredLink) return
+    const handleDismiss = () => {
+      if (contextMenu) closeContextMenu()
+      if (hoveredLink) setHoveredLink(null)
+    }
     const handleScroll = (event: Event) => {
       if (
+        contextMenu &&
         menuRef.current &&
         event.target instanceof Node &&
         menuRef.current.contains(event.target)
       ) {
         return
       }
-      closeContextMenu()
+      handleDismiss()
     }
     window.addEventListener('blur', handleDismiss)
-    window.addEventListener('resize', handleDismiss)
+    if (contextMenu) {
+      window.addEventListener('resize', handleDismiss)
+    }
     document.addEventListener('scroll', handleScroll, {
       capture: true,
       passive: true,
     })
     return () => {
       window.removeEventListener('blur', handleDismiss)
-      window.removeEventListener('resize', handleDismiss)
+      if (contextMenu) {
+        window.removeEventListener('resize', handleDismiss)
+      }
       document.removeEventListener('scroll', handleScroll, true)
     }
-  }, [closeContextMenu, contextMenu])
-
-  // Clear stale hover preview when the viewport scrolls under the pointer or window loses focus.
-  useEffect(() => {
-    if (!hoveredLink) return
-    const clearHover = () => setHoveredLink(null)
-    window.addEventListener('blur', clearHover)
-    document.addEventListener('scroll', clearHover, {
-      capture: true,
-      passive: true,
-    })
-    return () => {
-      window.removeEventListener('blur', clearHover)
-      document.removeEventListener('scroll', clearHover, true)
-    }
-  }, [hoveredLink, setHoveredLink])
+  }, [closeContextMenu, contextMenu, hoveredLink, setHoveredLink])
 
   const handleMenuKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        closeContextMenu()
-        return
-      }
       const items = menuRef.current?.querySelectorAll<HTMLButtonElement>(
         'button[role="menuitem"]'
       )
@@ -106,10 +102,14 @@ export default function ExternalLinkOverlay() {
       )
       if (event.key === 'ArrowDown') {
         event.preventDefault()
-        items[(currentIndex + 1 + items.length) % items.length]?.focus()
+        const nextIndex =
+          currentIndex < 0 ? 0 : (currentIndex + 1) % items.length
+        items[nextIndex]?.focus()
       } else if (event.key === 'ArrowUp') {
         event.preventDefault()
-        items[(currentIndex - 1 + items.length) % items.length]?.focus()
+        const nextIndex =
+          currentIndex <= 0 ? items.length - 1 : currentIndex - 1
+        items[nextIndex]?.focus()
       } else if (event.key === 'Home') {
         event.preventDefault()
         items[0]?.focus()
@@ -118,7 +118,7 @@ export default function ExternalLinkOverlay() {
         items[items.length - 1]?.focus()
       }
     },
-    [closeContextMenu]
+    []
   )
 
   const initialPos = contextMenu
@@ -138,6 +138,34 @@ export default function ExternalLinkOverlay() {
   if (!contextMenu && !feedback && !showHoverPill) {
     return null
   }
+
+  const menuItems: LinkMenuItem[] = contextMenu
+    ? [
+        {
+          id: 'open',
+          icon: contextMenu.link.kind === 'mailto' ? 'mail' : 'external-link',
+          label:
+            contextMenu.link.kind === 'mailto'
+              ? '打开邮件客户端'
+              : '在默认浏览器中打开',
+          primary: true,
+          onSelect: () => void openExternalLink(contextMenu.link),
+        },
+        {
+          id: 'copy-url',
+          icon: 'copy',
+          label: '复制链接地址',
+          onSelect: () => void copyLinkAddress(contextMenu.link),
+        },
+        {
+          id: 'copy-md',
+          icon: 'link',
+          label: '复制 Markdown 链接',
+          onSelect: () =>
+            void copyMarkdownLink(contextMenu.link, contextMenu.label),
+        },
+      ]
+    : []
 
   return (
     <>
@@ -175,65 +203,33 @@ export default function ExternalLinkOverlay() {
           </div>
 
           <div className="py-1">
-            <button
-              type="button"
-              role="menuitem"
-              className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[12.5px] font-medium text-text-primary transition-colors duration-100 hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none"
-              onClick={() => {
-                const { link } = contextMenu
-                closeContextMenu()
-                void openExternalLink(link)
-              }}
-            >
-              <Icon
-                name={
-                  contextMenu.link.kind === 'mailto' ? 'mail' : 'external-link'
-                }
-                size={13.5}
-                className="shrink-0 text-accent"
-              />
-              <span>
-                {contextMenu.link.kind === 'mailto'
-                  ? '打开邮件客户端'
-                  : '在默认浏览器中打开'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              role="menuitem"
-              className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[12.5px] text-text-secondary transition-colors duration-100 hover:bg-surface-muted hover:text-text-primary focus-visible:bg-surface-muted focus-visible:text-text-primary focus-visible:outline-none"
-              onClick={() => {
-                const { link } = contextMenu
-                closeContextMenu()
-                void copyLinkAddress(link)
-              }}
-            >
-              <Icon
-                name="copy"
-                size={13.5}
-                className="shrink-0 text-text-muted"
-              />
-              <span>复制链接地址</span>
-            </button>
-
-            <button
-              type="button"
-              role="menuitem"
-              className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[12.5px] text-text-secondary transition-colors duration-100 hover:bg-surface-muted hover:text-text-primary focus-visible:bg-surface-muted focus-visible:text-text-primary focus-visible:outline-none"
-              onClick={() => {
-                const { link, label } = contextMenu
-                closeContextMenu()
-                void copyMarkdownLink(link, label)
-              }}
-            >
-              <Icon
-                name="link"
-                size={13.5}
-                className="shrink-0 text-text-muted"
-              />
-              <span>复制 Markdown 链接</span>
-            </button>
+            {menuItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="menuitem"
+                className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[12.5px] transition-colors duration-100 hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none ${
+                  item.primary
+                    ? 'font-medium text-text-primary'
+                    : 'text-text-secondary hover:text-text-primary focus-visible:text-text-primary'
+                }`}
+                onClick={() => {
+                  closeContextMenu()
+                  item.onSelect()
+                }}
+              >
+                <Icon
+                  name={item.icon}
+                  size={13.5}
+                  className={
+                    item.primary
+                      ? 'shrink-0 text-accent'
+                      : 'shrink-0 text-text-muted'
+                  }
+                />
+                <span>{item.label}</span>
+              </button>
+            ))}
           </div>
         </div>
       )}

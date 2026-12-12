@@ -53,7 +53,10 @@ fn wait_for_dev_server() {
     }
 }
 
-fn build_main_window(app: &tauri::App) -> tauri::Result<tauri::WebviewWindow> {
+fn build_main_window(
+    app: &tauri::App,
+    daemon: Arc<commands::DaemonConnectionState>,
+) -> tauri::Result<tauri::WebviewWindow> {
     let main_config = app
         .config()
         .app
@@ -82,19 +85,21 @@ fn build_main_window(app: &tauri::App) -> tauri::Result<tauri::WebviewWindow> {
             }
             tauri::webview::NewWindowResponse::Deny
         })
-        .on_navigation(|url| match external_url::classify_navigation(url) {
-            external_url::NavigationDecision::AllowInWebview => true,
-            external_url::NavigationDecision::OpenExternal(validated) => {
-                external_url::open_url_in_background(validated, "navigation");
-                false
-            },
-            external_url::NavigationDecision::Block => {
-                tracing::warn!(
-                    scheme = url.scheme(),
-                    "blocked disallowed WebView navigation"
-                );
-                false
-            },
+        .on_navigation(move |url| {
+            match external_url::classify_navigation(url, daemon.current_port()) {
+                external_url::NavigationDecision::AllowInWebview => true,
+                external_url::NavigationDecision::OpenExternal(validated) => {
+                    external_url::open_url_in_background(validated, "navigation");
+                    false
+                },
+                external_url::NavigationDecision::Block => {
+                    tracing::warn!(
+                        scheme = url.scheme(),
+                        "blocked disallowed WebView navigation"
+                    );
+                    false
+                },
+            }
         })
         .build()
 }
@@ -117,9 +122,12 @@ fn run() -> anyhow::Result<()> {
     let tray_window = Arc::clone(&tray_controller);
     let tray_run = Arc::clone(&tray_controller);
 
+    let daemon_state = Arc::new(commands::DaemonConnectionState::new());
+    let daemon_setup = Arc::clone(&daemon_state);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Arc::new(commands::DaemonConnectionState::new()))
+        .manage(daemon_state)
         .manage(tray_controller)
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
@@ -132,7 +140,7 @@ fn run() -> anyhow::Result<()> {
             }
         })
         .setup(move |app| {
-            let main_window = build_main_window(app)?;
+            let main_window = build_main_window(app, daemon_setup)?;
             coord_setup.attach_app_handle(app.handle().clone());
             tray_setup.setup(app.handle());
 

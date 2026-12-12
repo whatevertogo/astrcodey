@@ -209,6 +209,20 @@ impl DaemonConnectionState {
         }
     }
 
+    /// Returns the currently attached daemon port when the lease is alive.
+    pub fn current_port(&self) -> Option<u16> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = inner
+            .lease
+            .as_ref()
+            .is_some_and(DaemonLeaseHandle::is_alive);
+        if alive && inner.port > 0 {
+            u16::try_from(inner.port).ok()
+        } else {
+            None
+        }
+    }
+
     fn current_live_target(&self) -> Option<(i32, String)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let alive = inner

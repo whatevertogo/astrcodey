@@ -5,12 +5,19 @@
 //! (`on_navigation`) — funnel through [`ValidatedExternalUrl`] so only vetted `http`,
 //! `https`, and `mailto` targets ever reach the OS shell launcher.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use url::{Host, Url};
 
-/// Caps URL length before handing off to OS shell launchers (e.g. Win32 `ShellExecuteExW`).
+/// Caps serialized UTF-8 URL length before handing off to OS shell launchers (e.g. Win32
+/// `ShellExecuteExW`).
 const MAX_EXTERNAL_URL_LEN: usize = 8192;
+
+/// Bounds how long IPC waits for an OS URL launcher before reporting failure to the UI.
+const OPEN_URL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(debug_assertions)]
+const DEV_SERVER_PORT: u16 = 5173;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalUrlError {
@@ -57,32 +64,16 @@ impl ValidatedExternalUrl {
         if trimmed.is_empty() {
             return Err(ExternalUrlError::Empty);
         }
-        if trimmed.len() > MAX_EXTERNAL_URL_LEN {
-            return Err(ExternalUrlError::TooLong {
-                max: MAX_EXTERNAL_URL_LEN,
-            });
-        }
         // Check raw bytes before WHATWG parsing because `Url::parse` silently strips ASCII
         // tabs/newlines.
-        if has_ascii_control_chars(trimmed) {
-            return Err(ExternalUrlError::ControlCharacters);
-        }
-
+        validate_url_str_bounds(trimmed)?;
         let parsed = Url::parse(trimmed).map_err(ExternalUrlError::InvalidUrl)?;
         Self::from_url(&parsed)
     }
 
     /// Validates an already-parsed [`Url`] (e.g. from Tauri WebView navigation callbacks).
     pub fn from_url(url: &Url) -> Result<Self, ExternalUrlError> {
-        let serialized = url.as_str();
-        if serialized.len() > MAX_EXTERNAL_URL_LEN {
-            return Err(ExternalUrlError::TooLong {
-                max: MAX_EXTERNAL_URL_LEN,
-            });
-        }
-        if has_ascii_control_chars(serialized) {
-            return Err(ExternalUrlError::ControlCharacters);
-        }
+        validate_url_str_bounds(url.as_str())?;
 
         match url.scheme() {
             "http" | "https" => {
@@ -133,13 +124,14 @@ pub enum NewWindowDecision {
     Deny,
 }
 
-/// Decides how a top-level WebView navigation should be handled.
+/// Decides how a WebView navigation should be handled.
 ///
-/// App-owned origins (`tauri:`, `tauri.localhost`, loopback dev/daemon servers, and
-/// browser-internal `about:`/`blob:`) remain inside the WebView; external `http(s)`
-/// and `mailto` URLs are redirected to the system handler instead of hijacking the app window.
-pub fn classify_navigation(url: &Url) -> NavigationDecision {
-    if is_webview_app_url(url) {
+/// Only AstrCode's own origins (`tauri:`, `tauri.localhost`, browser-internal `about:`/`blob:`,
+/// the attached local daemon port for extension iframes, and the Vite dev server in debug builds)
+/// stay in the WebView. All other HTTP(S) destinations — including unrelated loopback services —
+/// and `mailto:` links are sent to the system handler instead of replacing the app UI.
+pub fn classify_navigation(url: &Url, allowed_daemon_port: Option<u16>) -> NavigationDecision {
+    if is_webview_app_url(url, allowed_daemon_port) {
         return NavigationDecision::AllowInWebview;
     }
     match ValidatedExternalUrl::from_url(url) {
@@ -151,8 +143,8 @@ pub fn classify_navigation(url: &Url) -> NavigationDecision {
 /// Decides how a WebView new-window request (`target="_blank"`, `window.open`, or native
 /// "Open in new window") should be handled.
 ///
-/// Unlike same-window navigation, explicit new-window requests to loopback ports such as
-/// `http://127.0.0.1:3000` open in the external browser so users can preview local apps there.
+/// Explicit new-window requests to loopback ports such as `http://127.0.0.1:3000` open in the
+/// external browser so users can preview local apps there.
 pub fn classify_new_window(url: &Url) -> NewWindowDecision {
     match ValidatedExternalUrl::from_url(url) {
         Ok(validated) => NewWindowDecision::OpenExternal(validated),
@@ -160,25 +152,44 @@ pub fn classify_new_window(url: &Url) -> NewWindowDecision {
     }
 }
 
-/// Opens a validated external URL in the OS default handler on a blocking worker thread.
+/// Opens a validated external URL in the OS default handler on a bounded blocking task.
 pub async fn open_url_async(url: ValidatedExternalUrl) -> Result<(), String> {
     let scheme = url.scheme().to_owned();
     let host = url.host_str().map(str::to_owned);
     let target = url.as_str().to_owned();
 
-    tokio::task::spawn_blocking(move || open::that_detached(&target))
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, %scheme, ?host, "external URL launcher task panicked or was cancelled");
-            format!("打开外部链接任务异常: {error}")
-        })?
-        .map_err(|error| {
+    let launch_task = tokio::task::spawn_blocking(move || open::that_detached(&target));
+    match tokio::time::timeout(OPEN_URL_TIMEOUT, launch_task).await {
+        Ok(Ok(Ok(()))) => {
+            tracing::debug!(%scheme, ?host, "opened external URL via IPC");
+            Ok(())
+        },
+        Ok(Ok(Err(error))) => {
             tracing::warn!(%error, %scheme, ?host, "failed to launch external URL");
-            format!("无法调用系统默认应用打开链接: {error}")
-        })?;
-
-    tracing::debug!(%scheme, ?host, "opened external URL via IPC");
-    Ok(())
+            Err(format!("无法调用系统默认应用打开链接: {error}"))
+        },
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %error,
+                %scheme,
+                ?host,
+                "external URL launcher task panicked or was cancelled"
+            );
+            Err(format!("打开外部链接任务异常: {error}"))
+        },
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = OPEN_URL_TIMEOUT.as_secs(),
+                %scheme,
+                ?host,
+                "external URL launcher timed out"
+            );
+            Err(format!(
+                "调用系统默认应用超时 ({}s)，请复制链接后在浏览器打开",
+                OPEN_URL_TIMEOUT.as_secs()
+            ))
+        },
+    }
 }
 
 /// Launches a validated external URL without blocking WebView event callbacks.
@@ -203,8 +214,16 @@ pub fn open_url_in_background(url: ValidatedExternalUrl, source: &'static str) {
     });
 }
 
-fn has_ascii_control_chars(value: &str) -> bool {
-    value.bytes().any(|b| b <= 0x1f || b == 0x7f)
+fn validate_url_str_bounds(value: &str) -> Result<(), ExternalUrlError> {
+    if value.len() > MAX_EXTERNAL_URL_LEN {
+        return Err(ExternalUrlError::TooLong {
+            max: MAX_EXTERNAL_URL_LEN,
+        });
+    }
+    if value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(ExternalUrlError::ControlCharacters);
+    }
+    Ok(())
 }
 
 fn has_ascii_suffix_ignore_case(value: &str, suffix: &str) -> bool {
@@ -218,24 +237,34 @@ fn is_tauri_internal_host(host: &str) -> bool {
         || has_ascii_suffix_ignore_case(normalized, ".tauri.localhost")
 }
 
-fn is_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(domain)) => {
-            let normalized = domain.trim_end_matches('.');
-            normalized.eq_ignore_ascii_case("localhost")
-                || has_ascii_suffix_ignore_case(normalized, ".localhost")
-        },
-        None => false,
+fn is_allowed_local_service(url: &Url, allowed_daemon_port: Option<u16>) -> bool {
+    if url.scheme() != "http" {
+        return false;
     }
+    let is_localhost_ipv4 =
+        matches!(url.host(), Some(Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST);
+    if !is_localhost_ipv4 {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    if allowed_daemon_port == Some(port) {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if port == DEV_SERVER_PORT {
+        return true;
+    }
+    false
 }
 
-fn is_webview_app_url(url: &Url) -> bool {
+fn is_webview_app_url(url: &Url, allowed_daemon_port: Option<u16>) -> bool {
     match url.scheme() {
         "tauri" | "about" | "blob" => true,
         "http" | "https" => {
-            url.host_str().is_some_and(is_tauri_internal_host) || is_loopback_host(url)
+            url.host_str().is_some_and(is_tauri_internal_host)
+                || is_allowed_local_service(url, allowed_daemon_port)
         },
         _ => false,
     }
@@ -246,158 +275,128 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_http_https_and_mailto_urls() {
-        let https = ValidatedExternalUrl::parse(
-            "  https://matklad.github.io/2021/09/04/fast-rust-builds.html?a=1&b=2#top  ",
-        )
-        .unwrap();
-        assert_eq!(https.scheme(), "https");
-        assert_eq!(https.host_str(), Some("matklad.github.io"));
-
-        let local = ValidatedExternalUrl::parse("http://127.0.0.1:3000/preview").unwrap();
-        assert_eq!(local.scheme(), "http");
-        assert_eq!(local.host_str(), Some("127.0.0.1"));
-
-        let mailto = ValidatedExternalUrl::parse("mailto:dev@astrcode.dev?subject=Hi").unwrap();
-        assert_eq!(mailto.scheme(), "mailto");
-
-        let mailto_query_only = ValidatedExternalUrl::parse("mailto:?subject=Feedback").unwrap();
-        assert_eq!(mailto_query_only.scheme(), "mailto");
-    }
-
-    #[test]
-    fn rejects_unsafe_or_malformed_urls() {
-        assert_eq!(
-            ValidatedExternalUrl::parse("   "),
-            Err(ExternalUrlError::Empty)
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("https://example.com/a\r\nb"),
-            Err(ExternalUrlError::ControlCharacters)
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("https://example.com/\tfoo"),
-            Err(ExternalUrlError::ControlCharacters)
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("https://example.com/\0"),
-            Err(ExternalUrlError::ControlCharacters)
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("file:///C:/Windows/System32/calc.exe"),
-            Err(ExternalUrlError::UnsupportedScheme("file".to_owned()))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("javascript:alert(1)"),
-            Err(ExternalUrlError::UnsupportedScheme("javascript".to_owned()))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("ms-msdt:/id%20PCWDiagnostic"),
-            Err(ExternalUrlError::UnsupportedScheme("ms-msdt".to_owned()))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("tauri://localhost/index.html"),
-            Err(ExternalUrlError::UnsupportedScheme("tauri".to_owned()))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("http://tauri.localhost/index.html"),
-            Err(ExternalUrlError::InternalHost("tauri.localhost".to_owned()))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("https://app.TAURI.LOCALHOST/view"),
-            Err(ExternalUrlError::InternalHost(
-                "app.tauri.localhost".to_owned()
-            ))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("http://tauri.localhost./index.html"),
-            Err(ExternalUrlError::InternalHost(
-                "tauri.localhost.".to_owned()
-            ))
-        );
-        assert_eq!(
-            ValidatedExternalUrl::parse("mailto:"),
-            Err(ExternalUrlError::EmptyMailtoTarget)
-        );
+    fn validates_allowed_urls_and_rejects_boundary_violations() {
+        for (raw, expected_scheme, expected_host) in [
+            (
+                "  https://matklad.github.io/2021/09/04/fast-rust-builds.html?a=1&b=2#top  ",
+                "https",
+                Some("matklad.github.io"),
+            ),
+            ("http://127.0.0.1:3000/preview", "http", Some("127.0.0.1")),
+            ("mailto:dev@astrcode.dev?subject=Hi", "mailto", None),
+            ("mailto:?subject=Feedback", "mailto", None),
+        ] {
+            let validated = ValidatedExternalUrl::parse(raw).unwrap();
+            assert_eq!(validated.scheme(), expected_scheme);
+            assert_eq!(validated.host_str(), expected_host);
+        }
 
         let oversized = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_LEN));
-        assert_eq!(
-            ValidatedExternalUrl::parse(&oversized),
-            Err(ExternalUrlError::TooLong {
-                max: MAX_EXTERNAL_URL_LEN,
-            })
-        );
+        for (raw, expected) in [
+            ("   ", ExternalUrlError::Empty),
+            (
+                "https://example.com/a\r\nb",
+                ExternalUrlError::ControlCharacters,
+            ),
+            (
+                "https://example.com/\tfoo",
+                ExternalUrlError::ControlCharacters,
+            ),
+            (
+                "file:///C:/Windows/System32/calc.exe",
+                ExternalUrlError::UnsupportedScheme("file".to_owned()),
+            ),
+            (
+                "javascript:alert(1)",
+                ExternalUrlError::UnsupportedScheme("javascript".to_owned()),
+            ),
+            (
+                "ms-msdt:/id%20PCWDiagnostic",
+                ExternalUrlError::UnsupportedScheme("ms-msdt".to_owned()),
+            ),
+            (
+                "tauri://localhost/index.html",
+                ExternalUrlError::UnsupportedScheme("tauri".to_owned()),
+            ),
+            (
+                "http://tauri.localhost/index.html",
+                ExternalUrlError::InternalHost("tauri.localhost".to_owned()),
+            ),
+            (
+                "https://app.TAURI.LOCALHOST./view",
+                ExternalUrlError::InternalHost("app.tauri.localhost.".to_owned()),
+            ),
+            ("mailto:", ExternalUrlError::EmptyMailtoTarget),
+            (
+                oversized.as_str(),
+                ExternalUrlError::TooLong {
+                    max: MAX_EXTERNAL_URL_LEN,
+                },
+            ),
+        ] {
+            assert_eq!(
+                ValidatedExternalUrl::parse(raw),
+                Err(expected),
+                "unexpected result for {raw:?}"
+            );
+        }
     }
 
     #[test]
-    fn navigation_policy_keeps_app_origins_inside_webview_and_redirects_external() {
-        for internal in [
+    fn navigation_and_new_window_policies_enforce_app_and_loopback_boundaries() {
+        let daemon_port = Some(3847);
+
+        for allowed in [
             "tauri://localhost/index.html",
             "http://tauri.localhost/",
-            "https://tauri.localhost/assets/app.js",
-            "http://127.0.0.1:5173/",
-            "http://localhost:3847/extensions/demo",
-            "http://[::1]:5173/",
+            "http://127.0.0.1:3847/extensions/demo",
             "about:blank",
             "blob:http://tauri.localhost/1234",
         ] {
-            let url = Url::parse(internal).unwrap();
+            let url = Url::parse(allowed).unwrap();
             assert_eq!(
-                classify_navigation(&url),
+                classify_navigation(&url, daemon_port),
                 NavigationDecision::AllowInWebview,
-                "expected {internal} to remain inside WebView"
+                "expected {allowed} to stay in WebView"
             );
         }
 
-        let external = Url::parse("https://doc.rust-lang.org/book/").unwrap();
-        assert!(matches!(
-            classify_navigation(&external),
-            NavigationDecision::OpenExternal(validated) if validated.host_str() == Some("doc.rust-lang.org")
-        ));
-
-        let mailto = Url::parse("mailto:hello@example.com").unwrap();
-        assert!(matches!(
-            classify_navigation(&mailto),
-            NavigationDecision::OpenExternal(validated) if validated.scheme() == "mailto"
-        ));
+        // Unrelated loopback services must not replace the main WebView UI.
+        for redirected in [
+            "https://doc.rust-lang.org/book/",
+            "http://127.0.0.1:8080/other-app",
+            "http://localhost:3847/spoof",
+            "mailto:hello@example.com",
+        ] {
+            let url = Url::parse(redirected).unwrap();
+            assert!(
+                matches!(
+                    classify_navigation(&url, daemon_port),
+                    NavigationDecision::OpenExternal(_)
+                ),
+                "expected {redirected} to redirect externally"
+            );
+        }
 
         for blocked in ["file:///etc/passwd", "data:text/html,<h1>x</h1>"] {
             let url = Url::parse(blocked).unwrap();
             assert_eq!(
-                classify_navigation(&url),
+                classify_navigation(&url, daemon_port),
                 NavigationDecision::Block,
                 "expected {blocked} to be blocked"
             );
         }
-    }
 
-    #[test]
-    fn new_window_policy_opens_external_and_loopback_apps_but_denies_internal_and_unsafe() {
-        let external = Url::parse("https://github.com/whatevertogo/astrcodey").unwrap();
-        assert!(matches!(
-            classify_new_window(&external),
-            NewWindowDecision::OpenExternal(validated) if validated.host_str() == Some("github.com")
-        ));
-
+        // Explicit new-window requests open both remote URLs and local dev previews externally.
         let local_dev = Url::parse("http://127.0.0.1:3000/dashboard").unwrap();
         assert!(matches!(
             classify_new_window(&local_dev),
             NewWindowDecision::OpenExternal(validated) if validated.host_str() == Some("127.0.0.1")
         ));
 
-        for denied in [
-            "http://tauri.localhost/index.html",
-            "tauri://localhost/index.html",
-            "file:///C:/Windows/notepad.exe",
-            "javascript:void(0)",
-            "about:blank",
-        ] {
+        for denied in ["http://tauri.localhost/index.html", "about:blank"] {
             let url = Url::parse(denied).unwrap();
-            assert_eq!(
-                classify_new_window(&url),
-                NewWindowDecision::Deny,
-                "expected {denied} to be denied as a new-window external launch"
-            );
+            assert_eq!(classify_new_window(&url), NewWindowDecision::Deny);
         }
     }
 }

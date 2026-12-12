@@ -8,7 +8,7 @@ import {
   ghostIconButton,
 } from '../../lib/styles'
 import { cn } from '../../lib/utils'
-import { classifyExternalLink } from '../../lib/externalLinks'
+import { classifyExternalLink, hasControlChars } from '../../lib/externalLinks'
 import { getHostBridge } from '../../lib/hostBridge'
 import { parseWorkspaceFileRef } from '../../lib/workspacePaths'
 import { useAppStore } from '../../store/conversation'
@@ -21,14 +21,6 @@ const SAFE_LINK_PROTOCOL_PATTERN = /^(?:https?|mailto):/i
 const SAFE_SRC_PROTOCOL_PATTERN = /^https?:/i
 const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[/\\]/
 const WORKSPACE_FILE_LINE_REF_PATTERN = /^[^:?#]+:\d+(?:-\d+)?$/
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
-}
 
 function transformMarkdownUrl(url: string, key: string): string {
   const trimmed = url.trim()
@@ -163,14 +155,6 @@ function ExternalLink({
   href,
   children,
   className,
-  onClick,
-  onMouseDown,
-  onAuxClick,
-  onContextMenu,
-  onMouseEnter,
-  onMouseLeave,
-  onFocus,
-  onBlur,
   ...rest
 }: React.ComponentPropsWithoutRef<'a'> & ExtraProps) {
   void node
@@ -191,100 +175,58 @@ function ExternalLink({
       void overlay.openExternalLink(externalInfo)
     }
 
-    const handleClick: React.MouseEventHandler<HTMLAnchorElement> = (event) => {
-      onClick?.(event)
-      if (event.defaultPrevented || !getHostBridge().isDesktopHost) return
-      const selection = window.getSelection()
-      if (selection && !selection.isCollapsed) return
-      event.preventDefault()
-      openInDesktopHost()
-    }
-
-    const handleMouseDown: React.MouseEventHandler<HTMLAnchorElement> = (
-      event
-    ) => {
-      onMouseDown?.(event)
-      // Suppress WebView2 middle-click autoscroll so auxclick cleanly opens the link.
-      if (
-        !event.defaultPrevented &&
-        getHostBridge().isDesktopHost &&
-        event.button === 1
-      ) {
-        event.preventDefault()
+    const setHover = () => {
+      if (getHostBridge().isDesktopHost) {
+        useExternalLinkOverlayStore.getState().setHoveredLink(externalInfo)
       }
     }
 
-    const handleAuxClick: React.MouseEventHandler<HTMLAnchorElement> = (
-      event
-    ) => {
-      onAuxClick?.(event)
-      if (
-        event.defaultPrevented ||
-        !getHostBridge().isDesktopHost ||
-        event.button !== 1
-      ) {
-        return
+    const clearHover = () => {
+      if (getHostBridge().isDesktopHost) {
+        useExternalLinkOverlayStore
+          .getState()
+          .clearHoveredLink(externalInfo.href)
       }
-      event.preventDefault()
-      openInDesktopHost()
-    }
-
-    const handleContextMenu: React.MouseEventHandler<HTMLAnchorElement> = (
-      event
-    ) => {
-      onContextMenu?.(event)
-      if (event.defaultPrevented || !getHostBridge().isDesktopHost) return
-      event.preventDefault()
-      event.stopPropagation()
-      const label = event.currentTarget.textContent?.trim() || undefined
-      useExternalLinkOverlayStore.getState().openContextMenu({
-        link: externalInfo,
-        label,
-        x: event.clientX,
-        y: event.clientY,
-      })
-    }
-
-    const handleMouseEnter: React.MouseEventHandler<HTMLAnchorElement> = (
-      event
-    ) => {
-      onMouseEnter?.(event)
-      if (!getHostBridge().isDesktopHost) return
-      useExternalLinkOverlayStore.getState().setHoveredLink(externalInfo)
-    }
-
-    const handleMouseLeave: React.MouseEventHandler<HTMLAnchorElement> = (
-      event
-    ) => {
-      onMouseLeave?.(event)
-      if (!getHostBridge().isDesktopHost) return
-      useExternalLinkOverlayStore.getState().clearHoveredLink(externalInfo.href)
-    }
-
-    const handleFocus: React.FocusEventHandler<HTMLAnchorElement> = (event) => {
-      onFocus?.(event)
-      if (!getHostBridge().isDesktopHost) return
-      useExternalLinkOverlayStore.getState().setHoveredLink(externalInfo)
-    }
-
-    const handleBlur: React.FocusEventHandler<HTMLAnchorElement> = (event) => {
-      onBlur?.(event)
-      if (!getHostBridge().isDesktopHost) return
-      useExternalLinkOverlayStore.getState().clearHoveredLink(externalInfo.href)
     }
 
     return (
       <a
         href={externalInfo.href}
         className={cn('group/ext-link', className)}
-        onClick={handleClick}
-        onMouseDown={handleMouseDown}
-        onAuxClick={handleAuxClick}
-        onContextMenu={handleContextMenu}
-        onMouseEnter={handleMouseEnter}
-        onMouseLeave={handleMouseLeave}
-        onFocus={handleFocus}
-        onBlur={handleBlur}
+        onClick={(event) => {
+          if (!getHostBridge().isDesktopHost) return
+          // Prevent default even when text is selected so `target="_blank"` never triggers `on_new_window`.
+          event.preventDefault()
+          const selection = window.getSelection()
+          if (selection && !selection.isCollapsed) return
+          openInDesktopHost()
+        }}
+        onMouseDown={(event) => {
+          // Suppress WebView2 middle-click autoscroll so auxclick cleanly opens the link.
+          if (getHostBridge().isDesktopHost && event.button === 1) {
+            event.preventDefault()
+          }
+        }}
+        onAuxClick={(event) => {
+          if (!getHostBridge().isDesktopHost || event.button !== 1) return
+          event.preventDefault()
+          openInDesktopHost()
+        }}
+        onContextMenu={(event) => {
+          if (!getHostBridge().isDesktopHost) return
+          event.preventDefault()
+          event.stopPropagation()
+          useExternalLinkOverlayStore.getState().openContextMenu({
+            link: externalInfo,
+            label: event.currentTarget.textContent?.trim() || undefined,
+            x: event.clientX,
+            y: event.clientY,
+          })
+        }}
+        onMouseEnter={setHover}
+        onMouseLeave={clearHover}
+        onFocus={setHover}
+        onBlur={clearHover}
         {...rest}
         {...(externalInfo.kind === 'web'
           ? { target: '_blank', rel: 'noopener noreferrer' }
@@ -324,26 +266,12 @@ function ExternalLink({
   if (
     /^file:/i.test(href) ||
     WINDOWS_DRIVE_PATH_PATTERN.test(href) ||
-    (href.includes(':') &&
-      !SAFE_LINK_PROTOCOL_PATTERN.test(href) &&
-      !/^[^:]*[/\\?#]/.test(href))
+    (href.includes(':') && !/^[^:]*[/\\?#]/.test(href))
   ) {
     return <span>{children}</span>
   }
   return (
-    <a
-      href={href}
-      className={className}
-      onClick={onClick}
-      onMouseDown={onMouseDown}
-      onAuxClick={onAuxClick}
-      onContextMenu={onContextMenu}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-      onFocus={onFocus}
-      onBlur={onBlur}
-      {...rest}
-    >
+    <a href={href} className={className} {...rest}>
       {children}
     </a>
   )
