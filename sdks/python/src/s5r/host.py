@@ -62,6 +62,7 @@ class HostOperation:
     SESSION_INSPECT_LIST = "astrcode.session.inspect.list"
     SESSION_INSPECT_PROVIDER_MESSAGES = "astrcode.session.inspect.provider_messages"
     SESSION_INSPECT_READ_MODEL = "astrcode.session.inspect.read_model"
+    SESSION_INSPECT_SEARCH_MESSAGES = "astrcode.session.inspect.search_messages"
     SESSION_INSPECT_SNAPSHOT = "astrcode.session.inspect.snapshot"
     SESSION_READ_EVENTS = "astrcode.session.read_events"
     SESSION_ROOT_CONFIGURE_MODEL = "astrcode.session.root.configure_model"
@@ -440,6 +441,12 @@ class SessionInspectClient:
 
     async def provider_messages(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_INSPECT_PROVIDER_MESSAGES, request)
+
+    async def events_page(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SESSION_INSPECT_EVENTS_PAGE, request)
+
+    async def search_messages(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SESSION_INSPECT_SEARCH_MESSAGES, request)
 
 
 class WorkspaceClient:

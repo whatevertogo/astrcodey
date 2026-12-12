@@ -36,6 +36,10 @@ pub(crate) struct LocomoSample {
 pub(crate) struct LocomoQa {
     pub question: String,
     #[serde(default)]
+    pub answer: Option<Value>,
+    #[serde(default)]
+    pub adversarial_answer: Option<Value>,
+    #[serde(default)]
     pub evidence: Vec<String>,
     #[serde(default)]
     pub category: u8,
@@ -185,13 +189,59 @@ pub async fn run_locomo(
     )])
 }
 
-fn resolve_locomo_file(root: &Path) -> Result<PathBuf, EvalError> {
+pub(crate) fn resolve_locomo_file(root: &Path) -> Result<PathBuf, EvalError> {
     if root.is_file() {
         return Ok(root.to_path_buf());
     }
     resolve_suite_path(root, &["locomo/locomo10.json", "locomo10.json"]).ok_or_else(|| {
         EvalError::CaseLoad(format!("locomo10.json not found under {}", root.display()))
     })
+}
+
+/// Converts LoCoMo session timestamps like `"1:56 pm on 8 May, 2023"` into RFC3339 UTC
+/// (`"2023-05-08T13:56:00Z"`).
+pub(crate) fn normalize_locomo_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (time_part, date_part) = trimmed.split_once(" on ")?;
+    let date_clean = date_part.replace(',', "");
+    let d_tokens: Vec<&str> = date_clean.split_whitespace().collect();
+    if d_tokens.len() < 3 {
+        return None;
+    }
+    let day: u32 = d_tokens[0].parse().ok()?;
+    let month: u32 = match d_tokens[1].to_ascii_lowercase().as_str() {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+    let year: u32 = d_tokens[2].parse().ok()?;
+
+    let t_tokens: Vec<&str> = time_part.split_whitespace().collect();
+    let (mut hour, minute) = if let Some((h_str, m_str)) = t_tokens.first()?.split_once(':') {
+        (h_str.parse::<u32>().ok()?, m_str.parse::<u32>().ok()?)
+    } else {
+        (12, 0)
+    };
+    if let Some(ampm) = t_tokens.get(1) {
+        if ampm.eq_ignore_ascii_case("pm") && hour < 12 {
+            hour += 12;
+        } else if ampm.eq_ignore_ascii_case("am") && hour == 12 {
+            hour = 0;
+        }
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00Z"
+    ))
 }
 
 fn locomo_category_name(cat: u8) -> &'static str {

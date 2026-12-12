@@ -41,7 +41,7 @@ pub(crate) struct RecallEvalTraceRow {
 pub(crate) struct RecallEvalMessage {
     #[serde(default)]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, alias = "content")]
     pub text: String,
 }
 
@@ -879,6 +879,7 @@ async fn eval_timl_split(
 
     let mut revoked_forgotten = 0usize;
     let mut superseded_applied = 0usize;
+    let mut episode_leaks = 0usize;
 
     for sample_id in sample_ids {
         let Some(states) = ledger_by_sample.remove(&sample_id) else {
@@ -982,10 +983,31 @@ async fn eval_timl_split(
             }
         }
 
+        let episode_seed_items: Vec<(String, String, String, String)> = initial_batch
+            .iter()
+            .filter(|s| s.status == "active")
+            .filter_map(|s| {
+                let id = s.id.clone()?;
+                let topic = s
+                    .topic
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "state".to_owned());
+                Some((id, sample_id.clone(), topic, s.content.clone()))
+            })
+            .collect();
+
         engine
             .ingest_records(initial_batch)
             .await
             .map_err(EvalError::Other)?;
+
+        if config.enable_episodes && !episode_seed_items.is_empty() {
+            engine
+                .seed_episodes_for_records("owner", &episode_seed_items)
+                .await
+                .map_err(EvalError::Other)?;
+        }
 
         for (old_spec, repl) in supersede_pairs {
             if let (Some(old_id), Some(replacement)) = (old_spec.id, repl) {
@@ -997,12 +1019,25 @@ async fn eval_timl_split(
             }
         }
 
+        let mut sample_forgotten_ids = HashSet::new();
         for rid in revoked_ids {
             engine
                 .forget_record("owner", &rid)
                 .await
                 .map_err(EvalError::Other)?;
+            sample_forgotten_ids.insert(rid);
             revoked_forgotten += 1;
+        }
+
+        if config.enable_episodes {
+            let ep_leaks = engine
+                .count_leaked_episode_refs("owner", &sample_forgotten_ids)
+                .await
+                .map_err(EvalError::Other)?;
+            episode_leaks += ep_leaks;
+            if ep_leaks > 0 {
+                acc.record_governance("v2_1_episode_zero_residual", true, true, true);
+            }
         }
 
         let scopes = vec!["owner".to_owned()];
@@ -1095,9 +1130,14 @@ async fn eval_timl_split(
         engine.shutdown().await;
     }
 
-    let notes = vec![format!(
+    let mut notes = vec![format!(
         "Applied {revoked_forgotten} physical `forget_record` wipes and {superseded_applied} `supersede` transitions. `Leak (All / Struct)` separates contextual active-state false activations from structural revoked/superseded leaks."
     )];
+    if config.enable_episodes {
+        notes.push(format!(
+            "v2.1 Episodes zero-residual audit: forgotten-episode leaks = {episode_leaks}."
+        ));
+    }
     Ok(acc.finish(
         "timlmembench",
         split_name,

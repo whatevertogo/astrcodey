@@ -1712,6 +1712,7 @@ fn session_index_rejects_invalid_latest_cursor_instead_of_coercing_to_zero() {
         settled: true,
         stamp: stamp.clone(),
         search_text: String::new(),
+        messages: None,
     };
     assert!(!index.upsert_session(&bad_entry));
 
@@ -1722,6 +1723,7 @@ fn session_index_rejects_invalid_latest_cursor_instead_of_coercing_to_zero() {
         settled: true,
         stamp,
         search_text: String::new(),
+        messages: None,
     };
     index.upsert_batch(&[bad_entry, good_entry]);
     let loaded = index.load_active_entries(false);
@@ -2040,4 +2042,352 @@ async fn recycle_session_invalidates_catalog_sync_when_index_move_affects_zero_r
         2,
         "zero-row recycle must invalidate catalog_sync and trigger reconcile"
     );
+}
+
+#[tokio::test]
+async fn search_messages_fts5_chinese_code_incremental_cleanup_isolation_and_recovery() {
+    use astrcode_core::{
+        event::AssistantAttemptOutcome,
+        types::{MessageId, ToolCallId},
+    };
+
+    use crate::{
+        SessionMessageQuery, SessionMessageRole, SessionSourceFilter, in_memory::InMemoryEventStore,
+    };
+
+    let dir = tempdir().unwrap();
+    // Use a Windows-style nested working directory path with drive prefix & spaces.
+    let deep_wd = "C:\\Users\\Dev User\\Projects\\astrcode-service\\sub_module".to_owned();
+    let other_wd = "/workspace/other-project".to_owned();
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().join("projects"));
+
+    let s_user = SessionId::new("search-user-1");
+    let s_other_proj = SessionId::new("search-user-other");
+    let s_chan = SessionId::new("search-chan-1");
+    let s_child = SessionId::new("search-child-recyclable");
+
+    repo.create_session(started_event_with(&s_user, &deep_wd, "m", None, None))
+        .await
+        .unwrap();
+    repo.create_session(started_event_with(
+        &s_other_proj,
+        &other_wd,
+        "m",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.create_session(started_event_with(
+        &s_chan,
+        &deep_wd,
+        "m",
+        None,
+        Some("astrcode-channels"),
+    ))
+    .await
+    .unwrap();
+    repo.create_session(started_event_with(
+        &s_child,
+        &deep_wd,
+        "m",
+        Some(&s_user),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+
+    let mk_user = |sid: &SessionId, mid: &str, text: &str| {
+        DurableEvent::turn(
+            sid.clone(),
+            TurnId::new("t1"),
+            DurableEventPayload::UserMessage {
+                message_id: MessageId::new(mid),
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        )
+    };
+    let mk_asst = |sid: &SessionId, mid: &str, text: &str| {
+        DurableEvent::turn(
+            sid.clone(),
+            TurnId::new("t1"),
+            DurableEventPayload::AssistantMessage {
+                message_id: MessageId::new(mid),
+                text: text.to_owned(),
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+                outcome: AssistantAttemptOutcome::Completed,
+            },
+        )
+    };
+
+    // Append batch 1 (including a tool_call_requested event that must NOT be indexed as a message).
+    repo.append_events_and_sync(vec![
+        mk_user(&s_user, "u1", "准备启动上海数据中心迁移"),
+        DurableEvent::turn(
+            s_user.clone(),
+            TurnId::new("t1"),
+            DurableEventPayload::ToolCallRequested {
+                call_id: ToolCallId::new("call-1"),
+                provider_call_id: "pcall-1".into(),
+                tool_name: "shell".into(),
+                arguments: r#"{"cmd":"echo secret_tool_only_marker"}"#.into(),
+            },
+        ),
+        mk_asst(
+            &s_user,
+            "a1",
+            "已定位 astrcode::config::load_config 与 SessionPrefsCache 的重构方案",
+        ),
+    ])
+    .await
+    .unwrap();
+
+    // Incremental append batch 2 (`seq > indexed_msg_seq`).
+    repo.append_events_and_sync(vec![mk_user(&s_user, "u2", "后续确认把猫带回上海总部")])
+        .await
+        .unwrap();
+
+    // Another project & channels session & recyclable child session containing the same Chinese word.
+    repo.append_events_and_sync(vec![mk_user(
+        &s_other_proj,
+        "op1",
+        "另一个项目也在讨论上海方案",
+    )])
+    .await
+    .unwrap();
+    repo.append_events_and_sync(vec![mk_user(&s_chan, "ch1", "群聊里提到上海团建安排")])
+        .await
+        .unwrap();
+    repo.append_events_and_sync(vec![mk_user(&s_child, "sc1", "子任务调研上海节点延迟")])
+        .await
+        .unwrap();
+
+    // 1. 2-char Chinese word "上海" with `UserOnly` + `working_dir` + `context_window = 1`
+    //    must hit ONLY `s_user` (excluding `s_chan`, `s_child`, and `s_other_proj`), returning ±1 context.
+    let zh_hits = repo
+        .search_messages(&SessionMessageQuery {
+            query: "上海".into(),
+            working_dir: Some(deep_wd.clone()),
+            source_extension: SessionSourceFilter::UserOnly,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(zh_hits.len(), 2, "expected 2 hits in s_user: {zh_hits:?}");
+    assert!(zh_hits.iter().all(|h| h.session_id == s_user));
+    assert!(
+        zh_hits.iter().all(|h| !h.context.is_empty()),
+        "expected ±1 context entries: {zh_hits:?}"
+    );
+
+    // 2. Code identifiers (`camelCase`, `snake_case`, `::`) hit via BM25; tool payload excluded.
+    let code_hits = repo
+        .search_messages(&SessionMessageQuery {
+            query: "load_config SessionPrefsCache".into(),
+            working_dir: None,
+            source_extension: SessionSourceFilter::UserOnly,
+            session_ids: None,
+            roles: Some(vec![SessionMessageRole::Assistant]),
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(code_hits.len(), 1);
+    assert_eq!(code_hits[0].message_id.as_deref(), Some("a1"));
+
+    let tool_hits = repo
+        .search_messages(&SessionMessageQuery {
+            query: "secret_tool_only_marker".into(),
+            working_dir: None,
+            source_extension: SessionSourceFilter::Any,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 0,
+        })
+        .await
+        .unwrap();
+    assert!(tool_hits.is_empty(), "tool payloads must not be indexed");
+
+    // 3. Single-char Chinese query ("猫") routes to `uni` column.
+    let uni_hits = repo
+        .search_messages(&SessionMessageQuery {
+            query: "猫".into(),
+            working_dir: None,
+            source_extension: SessionSourceFilter::UserOnly,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(uni_hits.len(), 1);
+    assert_eq!(uni_hits[0].message_id.as_deref(), Some("u2"));
+
+    // 4. `Extension("astrcode-channels")` sees channels session while `UserOnly` NEVER leaks it.
+    let chan_hits = repo
+        .search_messages(&SessionMessageQuery {
+            query: "团建".into(),
+            working_dir: None,
+            source_extension: SessionSourceFilter::UserOnly,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 0,
+        })
+        .await
+        .unwrap();
+    assert!(chan_hits.is_empty());
+
+    let chan_allowed = repo
+        .search_messages(&SessionMessageQuery {
+            query: "团建".into(),
+            working_dir: None,
+            source_extension: SessionSourceFilter::Extension("astrcode-channels".into()),
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(chan_allowed.len(), 1);
+    assert_eq!(chan_allowed[0].session_id, s_chan);
+
+    // 5. Recycle child session -> disappears immediately from `search_messages`; delete `s_other_proj`
+    //    -> 0 residual rows in `session_messages` and `session_messages_fts_map`.
+    repo.recycle_session(&s_child).await.unwrap();
+    let child_after_recycle = repo
+        .search_messages(&SessionMessageQuery {
+            query: "节点延迟".into(),
+            working_dir: None,
+            source_extension: SessionSourceFilter::Any,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        child_after_recycle.is_empty(),
+        "recycled session must not appear in search_messages"
+    );
+
+    repo.delete_session(&s_other_proj).await.unwrap();
+    let index_path = repo.index.db_path().to_path_buf();
+    repo.index.close_connection();
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        let msg_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_messages WHERE session_id = ?1",
+                rusqlite::params![s_other_proj.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            msg_cnt, 0,
+            "deleted session must leave 0 session_messages rows"
+        );
+        let orphan_map: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_messages_fts_map
+                 WHERE message_pk NOT IN (SELECT id FROM session_messages)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            orphan_map, 0,
+            "deleted session must leave 0 orphan FTS map rows"
+        );
+    }
+
+    // 6. Corrupt `.astrcode-session-index.sqlite3` on disk -> auto-rebuild from JSONL SSOT!
+    std::fs::write(&index_path, b"corrupted sqlite header bytes").unwrap();
+    let recovered = repo
+        .search_messages(&SessionMessageQuery {
+            query: "重构".into(),
+            working_dir: Some(deep_wd.clone()),
+            source_extension: SessionSourceFilter::UserOnly,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.len(),
+        1,
+        "corrupt index must auto-rebuild and find hit"
+    );
+    assert_eq!(recovered[0].message_id.as_deref(), Some("a1"));
+    assert_eq!(recovered[0].context.len(), 2);
+
+    // 7. InMemoryEventStore parity check (Chinese 2-char + UserOnly + ±1 context).
+    let mem = InMemoryEventStore::new();
+    mem.create_session(started_event_with(&s_user, &deep_wd, "m", None, None))
+        .await
+        .unwrap();
+    mem.create_session(started_event_with(
+        &s_chan,
+        &deep_wd,
+        "m",
+        None,
+        Some("astrcode-channels"),
+    ))
+    .await
+    .unwrap();
+    mem.append_events_and_sync(vec![
+        mk_user(&s_user, "mu1", "重构数据库连接池"),
+        mk_asst(&s_user, "ma1", "已完成重构方案"),
+    ])
+    .await
+    .unwrap();
+    mem.append_events_and_sync(vec![mk_user(&s_chan, "mc1", "群聊里也在聊重构")])
+        .await
+        .unwrap();
+    let mem_hits = mem
+        .search_messages(&SessionMessageQuery {
+            query: "重构".into(),
+            working_dir: Some(deep_wd),
+            source_extension: SessionSourceFilter::UserOnly,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: 10,
+            context_window: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mem_hits.len(), 2);
+    assert!(mem_hits.iter().all(|h| h.session_id == s_user));
+    assert!(mem_hits.iter().all(|h| h.context.len() == 1));
 }

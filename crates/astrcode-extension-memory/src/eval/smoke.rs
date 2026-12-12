@@ -235,11 +235,15 @@ pub(crate) fn locomo_fixture() -> Vec<LocomoSample> {
         qa: vec![
             LocomoQa {
                 question: "Where did Caroline start taking pottery classes?".to_owned(),
+                answer: Some(json!("the community center")),
+                adversarial_answer: None,
                 evidence: vec!["D1:1".to_owned()],
                 category: 1,
             },
             LocomoQa {
                 question: "What planet did Melanie colonize in 2099?".to_owned(),
+                answer: None,
+                adversarial_answer: Some(json!("Mars")),
                 evidence: Vec::new(),
                 category: 5,
             },

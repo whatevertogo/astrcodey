@@ -103,7 +103,8 @@ impl SessionEventJournal for FileSystemSessionRepository {
 
             let (tick, elapsed_ms) = self.next_access_stamp();
             let meta = SessionMeta::new(dir, owner_lease, log, projection, false, tick, elapsed_ms);
-            meta.record_index_if_clean(&self.index, stamp).await;
+            meta.record_index_if_clean(&self.index, stamp, Some(vec![stored_event.clone()]))
+                .await;
             self.sessions
                 .write()
                 .insert(session_id.clone(), Arc::new(meta));
@@ -174,6 +175,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
                         &model,
                         watermark.next_seq,
                         stamp,
+                        Some(&stored),
                     );
                     Ok(stored)
                 },
@@ -226,6 +228,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
                 &model,
                 log_next_seq,
                 stamp,
+                None,
             );
             Ok(())
         })
@@ -296,6 +299,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
                 &model,
                 log_next_seq,
                 stamp,
+                Some(&stored),
             );
             Ok(stored)
         })

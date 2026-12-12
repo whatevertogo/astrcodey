@@ -173,6 +173,9 @@ impl SessionGroup {
             SessionInspectEventsPage => operations::SessionInspectEventsPage => |request| {
                 self.inspect_events_page(operation, request)
             },
+            SessionInspectSearchMessages => operations::SessionInspectSearchMessages => |request| {
+                self.inspect_search_messages(operation, request)
+            },
         )
     }
 

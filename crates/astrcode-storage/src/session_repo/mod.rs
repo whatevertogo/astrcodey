@@ -38,7 +38,7 @@ use std::{
 
 use astrcode_core::{
     config::defaults::astrcode_dir,
-    event::{DurableEvent, Phase},
+    event::{DurableEvent, Phase, StoredEvent},
     types::SessionId,
 };
 use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSummary};
@@ -50,7 +50,10 @@ use self::{
     owner_lease::SessionOwnerLease,
     projection::SessionVisibility,
     session_id::validate_session_id,
-    session_index::{IndexedSessionUpsert, SessionIndex, extract_search_text_from_model},
+    session_index::{
+        IndexedMessageRow, IndexedSessionUpsert, SessionIndex, extract_indexed_message,
+        extract_search_text_from_model,
+    },
 };
 use crate::{
     StorageError,
@@ -74,6 +77,52 @@ fn append_session_id(events: &[DurableEvent]) -> Result<SessionId, StorageError>
         .first()
         .map(|event| event.session_id.clone())
         .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))
+}
+
+/// 增量收集 `seq > existing_msg_seq` 的可索引用户/助手消息。
+///
+/// 优先直接消费内存中的新事件批次（零额外文件读取）；仅当索引落后超过当前批次起点（例如
+/// 多次缓冲写入后首次 `sync_durable_events` 或索引损坏重建）时，从稳定 JSONL 增量补读。
+fn collect_incremental_messages_for_index(
+    log_path: &Path,
+    existing_msg_seq: Option<u64>,
+    last_seq: u64,
+    new_events: Option<&[StoredEvent]>,
+) -> Option<(u64, Vec<IndexedMessageRow>)> {
+    if let Some(cur) = existing_msg_seq
+        && cur >= last_seq
+    {
+        return None;
+    }
+    let after_seq = existing_msg_seq.unwrap_or(0);
+    if let Some(events) = new_events
+        && !events.is_empty()
+    {
+        let first_seq = events[0].seq;
+        let contiguous = match existing_msg_seq {
+            None => first_seq == 0,
+            Some(cur) => first_seq <= cur.saturating_add(1),
+        };
+        if contiguous {
+            let rows: Vec<IndexedMessageRow> = events
+                .iter()
+                .filter(|ev| existing_msg_seq.is_none_or(|cur| ev.seq > cur))
+                .filter_map(extract_indexed_message)
+                .collect();
+            return Some((last_seq, rows));
+        }
+    }
+    match EventLog::read_messages_after_blocking(log_path, after_seq) {
+        Ok((through_seq, rows)) => Some((through_seq.max(last_seq), rows)),
+        Err(error) => {
+            tracing::warn!(
+                path = %log_path.display(),
+                %error,
+                "failed to read incremental session messages for FTS5 index"
+            );
+            None
+        },
+    }
 }
 
 /// 热会话元数据缓存的默认容量上限；超出后按 LRU 驱逐空闲且已落盘的 `SessionMeta`。
@@ -342,6 +391,7 @@ impl SessionMeta {
         model: &SessionReadModel,
         log_next_seq: u64,
         known_stamp: Option<LogStamp>,
+        new_events: Option<&[StoredEvent]>,
     ) {
         let last_seq = model.stats.last_seq;
         if last_seq.checked_add(1) != Some(log_next_seq) {
@@ -351,19 +401,24 @@ impl SessionMeta {
         if *last_indexed_state.lock() == Some((last_seq, settled)) {
             return;
         }
-        let Some(stamp) = known_stamp.or_else(|| {
-            let log_path =
-                FileSystemSessionRepository::event_log_path(dir, &model.identity.session_id);
-            LogStamp::read(&log_path)
-        }) else {
+        let log_path = FileSystemSessionRepository::event_log_path(dir, &model.identity.session_id);
+        let Some(stamp) = known_stamp.or_else(|| LogStamp::read(&log_path)) else {
             return;
         };
+        let existing_msg_seq = index.indexed_msg_seq(&model.identity.session_id);
+        let messages = collect_incremental_messages_for_index(
+            &log_path,
+            existing_msg_seq,
+            last_seq,
+            new_events,
+        );
         let entry = IndexedSessionUpsert {
             session_dir: dir.to_path_buf(),
             settled,
             stamp,
             summary: model.to_summary(),
             search_text: extract_search_text_from_model(model),
+            messages,
         };
         if index.upsert_session(&entry) {
             *last_indexed_state.lock() = Some((last_seq, settled));
@@ -374,6 +429,7 @@ impl SessionMeta {
         &self,
         index: &Arc<SessionIndex>,
         known_stamp: Option<LogStamp>,
+        new_events: Option<Vec<StoredEvent>>,
     ) {
         let model = self.visibility.snapshot();
         let log_next_seq = self.log.published().next_seq;
@@ -388,6 +444,7 @@ impl SessionMeta {
                 &model,
                 log_next_seq,
                 known_stamp,
+                new_events.as_deref(),
             );
             Ok(())
         })
@@ -626,24 +683,47 @@ impl FileSystemSessionRepository {
             let log_path = Self::event_log_path(&dir, session_id);
             let index = Arc::clone(&self.index);
             let dir_for_index = dir.clone();
+            let log_path_for_index = log_path.clone();
             let (log, projection, indexed_on_open) = EventLog::open_with_projection_and_hook(
                 log_path,
                 session_id.clone(),
                 move |model, stamp| {
                     let settled = !model.needs_startup_repair();
-                    index.upsert_if_stale_with(
+                    let ok = index.upsert_if_stale_with(
                         &model.identity.session_id,
                         &dir_for_index,
                         settled,
                         &stamp,
-                        || IndexedSessionUpsert {
-                            session_dir: dir_for_index.clone(),
-                            settled,
-                            stamp: stamp.clone(),
-                            summary: model.to_summary(),
-                            search_text: extract_search_text_from_model(model),
+                        |existing_msg_seq| {
+                            let messages = collect_incremental_messages_for_index(
+                                &log_path_for_index,
+                                existing_msg_seq,
+                                model.stats.last_seq,
+                                None,
+                            );
+                            IndexedSessionUpsert {
+                                session_dir: dir_for_index.clone(),
+                                settled,
+                                stamp: stamp.clone(),
+                                summary: model.to_summary(),
+                                search_text: extract_search_text_from_model(model),
+                                messages,
+                            }
                         },
-                    )
+                    );
+                    if ok
+                        && let Some(cur) = index.indexed_msg_seq(&model.identity.session_id)
+                        && cur < model.stats.last_seq
+                        && let Ok((through_seq, rows)) =
+                            EventLog::read_messages_after_blocking(&log_path_for_index, cur)
+                    {
+                        let _ = index.append_session_messages(
+                            &model.identity.session_id,
+                            through_seq,
+                            &rows,
+                        );
+                    }
+                    ok
                 },
             )
             .await?;

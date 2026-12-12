@@ -12,14 +12,20 @@ use std::{
 use crate::{
     config::MemoryConfig,
     embedding::{EmbeddingBackend, default_vec_threshold},
-    model::{MemoryRecord, RecordStatus, Scope, TimeRange, is_expired, now_rfc3339},
-    policy::estimate_tokens,
+    model::{
+        Episode, MemoryRecord, RecordKind, RecordStatus, Scope, TimeRange, is_expired, now_rfc3339,
+    },
+    policy::{
+        PREMISE_RESISTANCE_WINDOW_DAYS, age_days_since, estimate_tokens, record_timeline_anchor,
+    },
     retrieval::tokenizer::{QueryColumn, QueryTokens, candidate_token_set, tokenize_query},
     store::{
         DbHandle, StoreManager,
         reader::{
-            StoreResult, fts_doc_count, fts_term_doc_freqs, get_records_by_ids, list_records,
-            load_all_vectors_for_model, load_supersede_history, search_fts_top_k,
+            StoreResult, adjacent_episodes, find_episodes_for_records,
+            find_records_with_superseded_predecessor, fts_doc_count, fts_term_doc_freqs,
+            get_records_by_ids, list_records, load_all_vectors_for_model, load_supersede_history,
+            search_fts_top_k,
         },
     },
 };
@@ -34,6 +40,8 @@ pub(crate) struct RecallRequest {
     pub scopes: Vec<Scope>,
     pub query: String,
     pub time_range: TimeRange,
+    pub topic_filter: Option<String>,
+    pub kind_filter: Option<RecordKind>,
     pub include_history: bool,
     pub token_budget: Option<usize>,
     pub max_items: usize,
@@ -66,12 +74,16 @@ pub(crate) struct RecallCandidateDebug {
 pub(crate) struct RecallHit {
     pub record: MemoryRecord,
     pub score: f32,
+    pub vec_cosine: Option<f32>,
+    pub lexical_coverage: f32,
+    pub recently_superseded_predecessor: bool,
     pub history: Vec<MemoryRecord>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RecallOutcome {
     pub hits: Vec<RecallHit>,
+    pub expanded_episodes: Vec<Episode>,
     pub skipped_stopword_only: bool,
     pub fts_degraded: bool,
     pub vec_degraded: bool,
@@ -145,7 +157,17 @@ pub(crate) async fn recall(
     }
 
     let query_tokens = tokenize_query(&req.query);
-    if query_tokens.is_empty() && req.skip_if_empty_tokens && req.time_range.is_empty() {
+    let normalized_topic_filter = req
+        .topic_filter
+        .as_deref()
+        .map(normalize_topic_key)
+        .filter(|s| !s.is_empty());
+    let has_structured_filter = !req.time_range.is_empty()
+        || normalized_topic_filter.is_some()
+        || req.kind_filter.is_some();
+    let is_timeline_browse = req.query.trim().is_empty() && has_structured_filter;
+
+    if query_tokens.is_empty() && req.skip_if_empty_tokens && !has_structured_filter {
         return Ok(RecallOutcome {
             skipped_stopword_only: true,
             ..RecallOutcome::default()
@@ -237,7 +259,7 @@ pub(crate) async fn recall(
         let scopes_for_db = db_scopes.clone();
         let vec_ids: Vec<String> = vec_map.keys().cloned().collect();
         let include_history = req.include_history;
-        let has_time_range = !req.time_range.is_empty();
+        let browse_all_active = is_timeline_browse || (qt.is_empty() && has_structured_filter);
 
         let (bm25_hits, corpus_n, term_dfs, mut records_by_id, superseded_extras) = store
             .read(&handle, move |conn| {
@@ -262,10 +284,10 @@ pub(crate) async fn recall(
                     union_ids.insert(id.clone());
                 }
 
-                // Time-range-only search (empty lexical query) lists records directly from DB.
-                if qt.is_empty() && has_time_range {
+                // Pure timeline / metadata filter search (empty lexical query) scans active records directly.
+                if browse_all_active {
                     for s in &scopes_for_db {
-                        for r in list_records(conn, Some(s), Some(RecordStatus::Active), 200)? {
+                        for r in list_records(conn, Some(s), Some(RecordStatus::Active), 500)? {
                             union_ids.insert(r.id);
                         }
                     }
@@ -314,7 +336,7 @@ pub(crate) async fn recall(
                 );
                 cov > 0.0
             } else {
-                has_time_range
+                has_structured_filter
             };
             if lex_hit {
                 records_by_id.insert(rec.id.clone(), rec);
@@ -336,6 +358,21 @@ pub(crate) async fn recall(
             if !req.time_range.matches_record(&rec) {
                 continue;
             }
+            if let Some(kind) = req.kind_filter
+                && rec.kind != kind
+            {
+                continue;
+            }
+            if let Some(ref topic_needle) = normalized_topic_filter {
+                let matched = rec
+                    .topic
+                    .as_deref()
+                    .map(normalize_topic_key)
+                    .is_some_and(|t| t.contains(topic_needle));
+                if !matched {
+                    continue;
+                }
+            }
 
             let (bm25_rank, bm25_score) = bm25_rank_map
                 .get(&rec_id)
@@ -356,8 +393,8 @@ pub(crate) async fn recall(
                 _ => false,
             };
             let passed_lex_gate = if query_tokens.is_empty() {
-                // Pure time-range search without query terms passes when time_range matched above.
-                !req.time_range.is_empty()
+                // Pure timeline / metadata filter search without query terms passes when filters matched above.
+                has_structured_filter
             } else {
                 lexical_coverage >= config.cov_threshold
                     && (corpus_n < SMALL_CORPUS_N_THRESHOLD || max_matched_idf >= config.idf_floor)
@@ -389,7 +426,7 @@ pub(crate) async fn recall(
         vec_ranks.insert(cand_idx, rank_zero + 1);
     }
 
-    // Gate + RRF score.
+    // Gate + 2-way RRF score (BM25 + Vector).
     let mut gated_indices: Vec<(usize, f32)> = Vec::new();
     let mut debug_entries: Vec<RecallCandidateDebug> = Vec::with_capacity(all_candidates.len());
 
@@ -435,33 +472,44 @@ pub(crate) async fn recall(
         });
     }
 
-    // On exact RRF ties (typically BM25-only #k vs vector-only #k), prefer exact lexical gate
-    // matches before vector-only candidates so exact code/entity queries stay ranked #1.
-    gated_indices.sort_by(|&(ia, sa), &(ib, sb)| {
-        sb.total_cmp(&sa)
-            .then_with(|| {
-                all_candidates[ib]
-                    .passed_lex_gate
-                    .cmp(&all_candidates[ia].passed_lex_gate)
-            })
-            .then_with(|| {
-                all_candidates[ib]
-                    .lexical_coverage
-                    .total_cmp(&all_candidates[ia].lexical_coverage)
-            })
-            .then_with(|| {
-                all_candidates[ib]
-                    .vec_cosine
-                    .unwrap_or(-1.0)
-                    .total_cmp(&all_candidates[ia].vec_cosine.unwrap_or(-1.0))
-            })
-            .then_with(|| {
-                all_candidates[ib]
-                    .record
-                    .updated_at
-                    .cmp(&all_candidates[ia].record.updated_at)
-            })
-    });
+    // Pure timeline browse sorts chronologically ascending so causal progression is preserved;
+    // otherwise sort by RRF DESC (preferring exact lexical gate matches on ties).
+    if is_timeline_browse {
+        gated_indices.sort_by(|&(ia, _), &(ib, _)| {
+            let ra = &all_candidates[ia].record;
+            let rb = &all_candidates[ib].record;
+            record_timeline_anchor(ra)
+                .cmp(record_timeline_anchor(rb))
+                .then_with(|| ra.created_at.cmp(&rb.created_at))
+                .then_with(|| ra.id.cmp(&rb.id))
+        });
+    } else {
+        gated_indices.sort_by(|&(ia, sa), &(ib, sb)| {
+            sb.total_cmp(&sa)
+                .then_with(|| {
+                    all_candidates[ib]
+                        .passed_lex_gate
+                        .cmp(&all_candidates[ia].passed_lex_gate)
+                })
+                .then_with(|| {
+                    all_candidates[ib]
+                        .lexical_coverage
+                        .total_cmp(&all_candidates[ia].lexical_coverage)
+                })
+                .then_with(|| {
+                    all_candidates[ib]
+                        .vec_cosine
+                        .unwrap_or(-1.0)
+                        .total_cmp(&all_candidates[ia].vec_cosine.unwrap_or(-1.0))
+                })
+                .then_with(|| {
+                    all_candidates[ib]
+                        .record
+                        .updated_at
+                        .cmp(&all_candidates[ia].record.updated_at)
+                })
+        });
+    }
 
     let mut used_tokens = 0usize;
     let mut selected_indices: Vec<(usize, f32)> = Vec::new();
@@ -482,6 +530,37 @@ pub(crate) async fn recall(
         selected_indices.push((idx, score));
     }
 
+    // Check which selected active records recently superseded an existing (non-forgotten)
+    // predecessor so L2 can emit a concise STALE-style premise-resistance anchor.
+    let now_ts = jiff::Timestamp::now();
+    let mut superseded_pred_ids: HashSet<String> = HashSet::new();
+    let mut by_handle_for_meta: HashMap<String, (Arc<DbHandle>, Vec<String>)> = HashMap::new();
+    let mut by_scope_for_episodes: HashMap<Scope, (Arc<DbHandle>, Vec<String>)> = HashMap::new();
+    for &(idx, _) in &selected_indices {
+        let cand = &all_candidates[idx];
+        let path_key = cand.handle.db_path().to_string_lossy().into_owned();
+        by_handle_for_meta
+            .entry(path_key)
+            .or_insert_with(|| (Arc::clone(&cand.handle), Vec::new()))
+            .1
+            .push(cand.record.id.clone());
+        by_scope_for_episodes
+            .entry(cand.record.scope.clone())
+            .or_insert_with(|| (Arc::clone(&cand.handle), Vec::new()))
+            .1
+            .push(cand.record.id.clone());
+    }
+    for (_, (handle, ids)) in by_handle_for_meta {
+        if let Ok(found) = store
+            .read(&handle, move |conn| {
+                find_records_with_superseded_predecessor(conn, &ids)
+            })
+            .await
+        {
+            superseded_pred_ids.extend(found);
+        }
+    }
+
     let mut hits = Vec::with_capacity(selected_indices.len());
     for (idx, score) in selected_indices {
         let cand = &all_candidates[idx];
@@ -495,11 +574,59 @@ pub(crate) async fn recall(
         } else {
             Vec::new()
         };
+        let recently_superseded_predecessor = cand.record.status == RecordStatus::Active
+            && superseded_pred_ids.contains(&cand.record.id)
+            && age_days_since(&cand.record.valid_from, now_ts) <= PREMISE_RESISTANCE_WINDOW_DAYS;
         hits.push(RecallHit {
             record: cand.record.clone(),
             score,
+            vec_cosine: cand.vec_cosine,
+            lexical_coverage: cand.lexical_coverage,
+            recently_superseded_predecessor,
             history,
         });
+    }
+
+    // ±1 adjacent episode expansion strictly within each hit's scope and remaining token budget.
+    let mut expanded_episodes: Vec<Episode> = Vec::new();
+    if config.enable_episodes && !by_scope_for_episodes.is_empty() {
+        let mut seen_ep_ids: HashSet<String> = HashSet::new();
+        for (scope, (handle, ids)) in by_scope_for_episodes {
+            let sc = scope.clone();
+            if let Ok(eps) = store
+                .read(&handle, move |conn| {
+                    let seeds = find_episodes_for_records(conn, &sc, &ids)?;
+                    let adj = adjacent_episodes(conn, &sc, &seeds, 1)?;
+                    let mut combined = seeds;
+                    combined.extend(adj);
+                    Ok(combined)
+                })
+                .await
+            {
+                for ep in eps {
+                    if seen_ep_ids.insert(ep.id.clone()) {
+                        expanded_episodes.push(ep);
+                    }
+                }
+            }
+        }
+        expanded_episodes.sort_by(|a, b| a.ended_at.cmp(&b.ended_at).then_with(|| a.id.cmp(&b.id)));
+        if let Some(budget) = req.token_budget {
+            let remaining = budget.saturating_sub(used_tokens);
+            let mut ep_used = 0usize;
+            let mut bounded = Vec::new();
+            for ep in expanded_episodes {
+                let cost = estimate_tokens(&ep.title) + estimate_tokens(&ep.summary) + 10;
+                if ep_used + cost > remaining || bounded.len() >= 3 {
+                    break;
+                }
+                ep_used += cost;
+                bounded.push(ep);
+            }
+            expanded_episodes = bounded;
+        } else {
+            expanded_episodes.truncate(4);
+        }
     }
 
     debug_entries.sort_by(|a, b| {
@@ -510,6 +637,7 @@ pub(crate) async fn recall(
 
     Ok(RecallOutcome {
         hits,
+        expanded_episodes,
         skipped_stopword_only: false,
         fts_degraded,
         vec_degraded,
@@ -534,6 +662,14 @@ pub(crate) async fn ensure_vector_cache_loaded(
         .vector_cache()
         .replace_all(model_id.to_owned(), entries);
     Ok(())
+}
+
+fn normalize_topic_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 fn preview_text(text: &str, max_chars: usize) -> String {
@@ -624,6 +760,7 @@ mod tests {
                 valid_until: None,
                 evidence: Vec::new(),
                 code_refs: Vec::new(),
+                audit_reason: None,
             }),
             BatchWriteOp::Add(NewRecordInput {
                 id: None,
@@ -638,6 +775,7 @@ mod tests {
                 valid_until: None,
                 evidence: Vec::new(),
                 code_refs: Vec::new(),
+                audit_reason: None,
             }),
         ];
         // Add 10 records all containing "项目" so "项目" becomes a common low-IDF bigram.
@@ -655,6 +793,7 @@ mod tests {
                 valid_until: None,
                 evidence: Vec::new(),
                 code_refs: Vec::new(),
+                audit_reason: None,
             }));
         }
         let batch = store
@@ -703,6 +842,8 @@ mod tests {
                 scopes: vec![Scope::owner()],
                 query: "好的，继续".into(),
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: false,
                 token_budget: Some(400),
                 max_items: 8,
@@ -725,6 +866,8 @@ mod tests {
                 scopes: vec![Scope::owner()],
                 query: "项目".into(),
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: false,
                 token_budget: Some(400),
                 max_items: 8,
@@ -749,6 +892,8 @@ mod tests {
                 scopes: vec![Scope::owner()],
                 query: "推荐什么饮品".into(),
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: false,
                 token_budget: Some(400),
                 max_items: 8,
@@ -772,7 +917,7 @@ mod tests {
                     expected_write_seq: None,
                     expected_revisions: Vec::new(),
                     ops: vec![BatchWriteOp::Supersede {
-                        old_id: yarn_id.clone(),
+                        old_ids: vec![yarn_id.clone()],
                         replacement: NewRecordInput {
                             id: None,
                             kind: RecordKind::Preference,
@@ -786,6 +931,7 @@ mod tests {
                             valid_until: None,
                             evidence: Vec::new(),
                             code_refs: Vec::new(),
+                            audit_reason: None,
                         },
                     }],
                     actor: "user".into(),
@@ -807,6 +953,8 @@ mod tests {
                 scopes: vec![Scope::owner()],
                 query: "yarn".into(),
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: false,
                 token_budget: None,
                 max_items: 8,
@@ -827,6 +975,8 @@ mod tests {
                 scopes: vec![Scope::owner()],
                 query: "yarn".into(),
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: true,
                 token_budget: None,
                 max_items: 8,
@@ -839,6 +989,195 @@ mod tests {
         .unwrap();
         assert_eq!(with_hist.hits.len(), 1);
         assert_eq!(with_hist.hits[0].record.id, yarn_id);
+
+        // 5. Empty-query timeline browse with topic + include_history returns chronological order.
+        let timeline = recall(
+            &store,
+            None,
+            &cfg,
+            &RecallRequest {
+                scopes: vec![Scope::owner()],
+                query: String::new(),
+                time_range: TimeRange::default(),
+                topic_filter: Some("pkg-manager".into()),
+                kind_filter: Some(RecordKind::Preference),
+                include_history: true,
+                token_budget: None,
+                max_items: 10,
+                exclude_record_ids: HashSet::new(),
+                apply_gate: true,
+                skip_if_empty_tokens: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(timeline.hits.len(), 2);
+        assert_eq!(
+            timeline.hits[0].record.id, yarn_id,
+            "older superseded record should precede newer replacement in timeline browse"
+        );
+        assert!(timeline.hits[1].record.content.contains("pnpm"));
+
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recall_expands_adjacent_episodes_and_enforces_scope_isolation() {
+        let dir = TempDir::new().unwrap();
+        let store = StoreManager::open(dir.path().to_path_buf()).unwrap();
+        let cfg = MemoryConfig::default();
+
+        let batch = store
+            .global()
+            .writer()
+            .send_and_wait(|reply| WriteCommand::ApplyBatch {
+                req: ApplyBatchRequest {
+                    scope: Scope::owner(),
+                    expected_write_seq: None,
+                    expected_revisions: Vec::new(),
+                    ops: vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind: RecordKind::Fact,
+                        topic: Some("colleague".into()),
+                        content: "小张入职了星辰实验室".into(),
+                        origin: RecordOrigin::Explicit,
+                        status: RecordStatus::Active,
+                        sensitive: false,
+                        occurred_at: None,
+                        valid_from: "2026-12-01T00:00:00Z".into(),
+                        valid_until: None,
+                        evidence: Vec::new(),
+                        code_refs: Vec::new(),
+                        audit_reason: None,
+                    })],
+                    actor: "extraction".into(),
+                    extractor_version: Some("v2.5".into()),
+                    reason: None,
+                    cursor_advance: None,
+                    profile_budget: 1500,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        let r1 = batch.added_ids[0].clone();
+
+        // Add a group-scope record + episode mentioning "小张" to prove strict scope isolation.
+        let grp_scope = Scope::group("feishu", "chat-secret").unwrap();
+        let grp_batch = store
+            .global()
+            .writer()
+            .send_and_wait(|reply| WriteCommand::ApplyBatch {
+                req: ApplyBatchRequest {
+                    scope: grp_scope.clone(),
+                    expected_write_seq: None,
+                    expected_revisions: Vec::new(),
+                    ops: vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind: RecordKind::Fact,
+                        topic: None,
+                        content: "群里提到小张买了机票去东京".into(),
+                        origin: RecordOrigin::Inferred,
+                        status: RecordStatus::Active,
+                        sensitive: false,
+                        occurred_at: None,
+                        valid_from: "2026-12-03T00:00:00Z".into(),
+                        valid_until: None,
+                        evidence: Vec::new(),
+                        code_refs: Vec::new(),
+                        audit_reason: None,
+                    })],
+                    actor: "extraction".into(),
+                    extractor_version: Some("v2.5".into()),
+                    reason: None,
+                    cursor_advance: None,
+                    profile_budget: 300,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        let grp_rec = grp_batch.added_ids[0].clone();
+
+        // Append 3 chronological episodes for Owner: Ep1 (before) -> Ep2 (linked to r1) -> Ep3 (after).
+        for (idx, (title, summary, ended_at, rids)) in [
+            (
+                "准备跳槽",
+                "小张开始面试多家科研机构",
+                "2026-11-28T10:00:00Z",
+                Vec::new(),
+            ),
+            (
+                "正式入职",
+                "小张入职星辰实验室",
+                "2026-12-01T10:00:00Z",
+                vec![r1.clone()],
+            ),
+            (
+                "项目立项",
+                "实验室启动新一代芯片项目",
+                "2026-12-05T10:00:00Z",
+                Vec::new(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .global()
+                .writer()
+                .send_and_wait(|reply| WriteCommand::AppendEpisode {
+                    episode: crate::store::writer::NewEpisodeInput {
+                        scope: Scope::owner(),
+                        session_id: format!("s-{idx}"),
+                        trigger: "ingest".into(),
+                        seq_from: 1,
+                        seq_to: 10,
+                        started_at: ended_at.into(),
+                        ended_at: ended_at.into(),
+                        title: title.into(),
+                        summary: summary.into(),
+                        record_ids: rids,
+                    },
+                    reply,
+                })
+                .await
+                .unwrap();
+        }
+
+        let out = recall(
+            &store,
+            None,
+            &cfg,
+            &RecallRequest {
+                scopes: vec![Scope::owner()],
+                query: "小张入职了哪家实验室".into(),
+                time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
+                include_history: false,
+                token_budget: Some(600),
+                max_items: 8,
+                exclude_record_ids: HashSet::new(),
+                apply_gate: true,
+                skip_if_empty_tokens: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let hit_ids: Vec<&str> = out.hits.iter().map(|h| h.record.id.as_str()).collect();
+        assert!(hit_ids.contains(&r1.as_str()), "R1 missing: {hit_ids:?}");
+        assert!(
+            !hit_ids.contains(&grp_rec.as_str()),
+            "group scope record must NEVER leak into owner recall"
+        );
+        let ep_titles: Vec<&str> = out
+            .expanded_episodes
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(ep_titles, vec!["准备跳槽", "正式入职", "项目立项"]);
 
         store.shutdown().await;
     }

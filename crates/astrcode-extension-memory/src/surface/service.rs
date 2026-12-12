@@ -182,6 +182,8 @@ async fn handle_recall(
             scopes,
             query: req.query,
             time_range,
+            topic_filter: None,
+            kind_filter: None,
             include_history: req.include_history,
             token_budget: req.token_budget,
             max_items: req.limit.clamp(1, 30),

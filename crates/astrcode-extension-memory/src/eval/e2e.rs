@@ -36,7 +36,10 @@ use super::{
         LongMemEvalInstance, TimlGovernanceCase, TimlLedgerState, discover_timl_canonical_dirs,
         normalize_longmemeval_date, read_jsonl, resolve_longmemeval_file, timl_sample_id_of,
     },
-    p1::{GroupAssistItem, resolve_groupassist_files},
+    p1::{
+        GroupAssistItem, LocomoQa, LocomoSample, normalize_locomo_date, resolve_groupassist_files,
+        resolve_locomo_file,
+    },
     truncate_chars,
 };
 
@@ -51,12 +54,18 @@ pub enum MemoryE2eSuite {
     GroupAssist,
     LongMemEval,
     TimlMemBench,
+    Locomo,
 }
 
 impl MemoryE2eSuite {
     pub fn expand(self) -> Vec<Self> {
         match self {
-            Self::All => vec![Self::GroupAssist, Self::LongMemEval, Self::TimlMemBench],
+            Self::All => vec![
+                Self::GroupAssist,
+                Self::LongMemEval,
+                Self::TimlMemBench,
+                Self::Locomo,
+            ],
             single => vec![single],
         }
     }
@@ -81,6 +90,8 @@ pub struct MemoryE2eConfig {
     pub cov_threshold: f32,
     pub idf_floor: f32,
     pub vec_threshold_override: Option<f32>,
+    pub enable_timeline_ordering: bool,
+    pub enable_episodes: bool,
     /// Optional report output path; when set, updated incrementally after EACH suite finishes
     /// (alongside a `.checkpoint.json` sibling) so earlier suites are never lost on failure.
     pub output_path: Option<PathBuf>,
@@ -96,6 +107,8 @@ impl MemoryE2eConfig {
             idf_floor: self.idf_floor,
             vec_threshold_override: self.vec_threshold_override,
             token_budget: None,
+            enable_timeline_ordering: self.enable_timeline_ordering,
+            enable_episodes: self.enable_episodes,
         }
     }
 }
@@ -115,6 +128,7 @@ struct EvalLlmClient {
     api_key: String,
     model: String,
     wire: EvalWireFormat,
+    supports_prompt_cache_key: bool,
     semaphore: Arc<Semaphore>,
     stats: Arc<LlmUsageCounters>,
 }
@@ -187,6 +201,8 @@ struct RawProfile {
     base_url: Option<String>,
     api_key: Option<String>,
     wire_format: Option<String>,
+    #[serde(default)]
+    supports_prompt_cache_key: Option<bool>,
     #[serde(default)]
     models: Vec<RawModelEntry>,
 }
@@ -291,12 +307,17 @@ impl EvalLlmClient {
             .build()
             .map_err(|e| EvalError::Setup(format!("build HTTP client: {e}")))?;
 
+        let supports_prompt_cache_key = profile
+            .supports_prompt_cache_key
+            .unwrap_or(wire == EvalWireFormat::OpenAiResponses);
+
         Ok(Self {
             http,
             endpoint,
             api_key,
             model,
             wire,
+            supports_prompt_cache_key,
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
             stats: Arc::new(LlmUsageCounters::default()),
         })
@@ -314,7 +335,7 @@ impl EvalLlmClient {
             .await
             .map_err(|e| format!("llm semaphore closed: {e}"))?;
 
-        let payload = match self.wire {
+        let mut payload = match self.wire {
             EvalWireFormat::OpenAiResponses => json!({
                 "model": self.model,
                 "instructions": instructions,
@@ -332,6 +353,14 @@ impl EvalLlmClient {
                 "max_tokens": max_output_tokens,
             }),
         };
+        if self.supports_prompt_cache_key
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "prompt_cache_key".to_owned(),
+                json!(stable_prompt_cache_key(&self.model, instructions)),
+            );
+        }
 
         let mut last_err = String::new();
         for attempt in 0..3u32 {
@@ -420,6 +449,22 @@ impl EvalLlmClient {
             .output_tokens
             .fetch_add(output, Ordering::Relaxed);
     }
+}
+
+fn stable_prompt_cache_key(model: &str, instructions: &str) -> String {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    for byte in model
+        .as_bytes()
+        .iter()
+        .chain([&0xff])
+        .chain(instructions.as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("astrcode-memeval-{hash:016x}")
 }
 
 fn extract_provider_text(val: &Value, wire: EvalWireFormat) -> String {
@@ -630,6 +675,7 @@ struct PreloadedE2eDatasets {
     groupassist: Option<PreloadedGroupAssist>,
     longmemeval: Option<Vec<LongMemEvalInstance>>,
     timlmembench: Option<PreloadedTiml>,
+    locomo: Option<Vec<LocomoSample>>,
 }
 
 impl PreloadedE2eDatasets {
@@ -694,6 +740,20 @@ impl PreloadedE2eDatasets {
                         )));
                     }
                     out.timlmembench = Some(PreloadedTiml { ledger, gov_cases });
+                },
+                MemoryE2eSuite::Locomo => {
+                    let file = resolve_locomo_file(dataset_dir)?;
+                    let samples: Vec<LocomoSample> =
+                        serde_json::from_str(&std::fs::read_to_string(&file)?).map_err(|e| {
+                            EvalError::CaseLoad(format!("parse LoCoMo {}: {e}", file.display()))
+                        })?;
+                    if samples.is_empty() {
+                        return Err(EvalError::CaseLoad(format!(
+                            "LoCoMo samples empty in {}",
+                            file.display()
+                        )));
+                    }
+                    out.locomo = Some(samples);
                 },
                 MemoryE2eSuite::All => unreachable!("expanded above"),
             }
@@ -777,6 +837,13 @@ pub async fn run_memory_e2e(config: &MemoryE2eConfig) -> Result<MemoryE2eReport,
                         EvalError::Setup("missing preloaded TimlMemBench data".into())
                     })?;
                     run_timlmembench_e2e(config, data, &embedder, &client).await?
+                },
+                MemoryE2eSuite::Locomo => {
+                    let data = datasets
+                        .locomo
+                        .take()
+                        .ok_or_else(|| EvalError::Setup("missing preloaded LoCoMo data".into()))?;
+                    run_locomo_e2e(config, data, &embedder, &client).await?
                 },
                 MemoryE2eSuite::All => unreachable!("expanded above"),
             };
@@ -1159,8 +1226,8 @@ async fn extract_group_window_with_split(
         .map_err(EvalError::Other)?;
     let raw_json = match client
         .chat(
-            "You are a memory extractor and reconciler. Output ONLY valid compact JSON.",
-            &prepared.prompt,
+            &prepared.static_instructions,
+            &prepared.dynamic_input,
             DEFAULT_EXTRACTION_MAX_TOKENS,
         )
         .await
@@ -1356,7 +1423,7 @@ async fn run_longmemeval_e2e(
     let notes = vec![
         "Stratified across all 6 answerable LongMemEval-S categories + `_abs` abstention cases."
             .to_owned(),
-        "`knowledge-update` answerable cases run Memory v2's real chronological LLM extraction + `SUPERSEDE` reconciliation pipeline over answer sessions alongside the full distractor haystack."
+        "`knowledge-update`, `multi-session`, and `temporal-reasoning` answerable cases run Memory v2.1's real single-call chronological LLM extraction (records + episodes) over answer sessions (+ 3 distractor sessions for multi-session/temporal) alongside the full distractor haystack."
             .to_owned(),
     ];
 
@@ -1387,13 +1454,41 @@ async fn eval_one_longmemeval_e2e(
     client: Arc<EvalLlmClient>,
 ) -> Result<LongMemEvalCaseOutcome, EvalError> {
     let is_abs = inst.question_id.ends_with("_abs") || inst.answer_session_ids.is_empty();
-    let run_supersede_extraction = !is_abs && inst.question_type == "knowledge-update";
+    let is_knowledge_update = !is_abs && inst.question_type == "knowledge-update";
+    let run_production_extraction = !is_abs
+        && matches!(
+            inst.question_type.as_str(),
+            "knowledge-update" | "multi-session" | "temporal-reasoning"
+        );
 
     let dir = tempfile::tempdir()?;
     let engine = MemoryEvalEngine::open_with_embedder(dir.path().to_path_buf(), eval_cfg, embedder)
         .map_err(EvalError::Setup)?;
 
     let gold_sessions: HashSet<&str> = inst.answer_session_ids.iter().map(String::as_str).collect();
+    // For multi-session & temporal-reasoning, also run production extraction on up to 3 evenly
+    // spaced distractor sessions alongside gold sessions so extracted records compete
+    // fairly without leaking gold-session membership.
+    let mut selected_extract_ids: HashSet<String> = if run_production_extraction {
+        gold_sessions.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        HashSet::new()
+    };
+    if run_production_extraction && !is_knowledge_update {
+        let distractors: Vec<String> = inst
+            .haystack_session_ids
+            .iter()
+            .filter(|sid| !gold_sessions.contains(sid.as_str()))
+            .cloned()
+            .collect();
+        if !distractors.is_empty() {
+            let step = (distractors.len() / 3).max(1);
+            for sid in distractors.into_iter().step_by(step).take(3) {
+                selected_extract_ids.insert(sid);
+            }
+        }
+    }
+
     let mut raw_specs = Vec::new();
     let mut extract_sessions: Vec<(String, String, Vec<EvalTranscriptTurn>)> = Vec::new();
 
@@ -1411,7 +1506,7 @@ async fn eval_one_longmemeval_e2e(
             .clone()
             .unwrap_or_else(|| "2023-05-01T00:00:00Z".to_owned());
 
-        if run_supersede_extraction && gold_sessions.contains(sid.as_str()) {
+        if run_production_extraction && selected_extract_ids.contains(&sid) {
             let mut ext_turns = Vec::new();
             for (t_idx, turn) in turns.iter().enumerate() {
                 let text = turn.content.trim();
@@ -1480,30 +1575,26 @@ async fn eval_one_longmemeval_e2e(
     let mut ops_applied = 0usize;
     let mut ops_dropped = 0usize;
     let mut superseded = 0usize;
-    if run_supersede_extraction {
-        // Chronological extraction ensures older facts are indexed first and later updates trigger
-        // Memory v2's real `SUPERSEDE` reconciliation against retrieved neighbors!
+    if run_production_extraction {
+        // Chronological extraction ensures older facts/episodes are indexed first and
+        // later updates trigger real `SUPERSEDE` reconciliation against retrieved neighbors.
         extract_sessions.sort_by(|a, b| a.1.cmp(&b.1));
         let owner_scopes = vec!["owner".to_owned()];
         for (sid, ts, ext_turns) in extract_sessions {
-            let prepared = engine
-                .prepare_extraction(&sid, &owner_scopes, &ext_turns, None, &ts)
-                .await
-                .map_err(EvalError::Other)?;
-            if let Ok(raw_json) = client
-                .chat(
-                    "You are a memory extractor and reconciler. Output ONLY valid JSON. When a user updates or changes an earlier fact/preference/plan that appears in Neighbor Records, emit SUPERSEDE with that neighbor's targetId.",
-                    &prepared.prompt,
-                    DEFAULT_EXTRACTION_MAX_TOKENS,
+            for window in ext_turns.chunks(GROUP_EXTRACTION_WINDOW_TURNS) {
+                let (a, d, s) = extract_owner_window_with_split(
+                    &engine,
+                    &client,
+                    &sid,
+                    &owner_scopes,
+                    window,
+                    &ts,
+                    true,
                 )
-                .await
-                && let Ok(applied) = engine
-                    .apply_extraction_response(&prepared, &raw_json, None, &ts)
-                    .await
-            {
-                ops_applied += applied.ops_applied;
-                ops_dropped += applied.ops_dropped;
-                superseded += applied.superseded_ids.len();
+                .await?;
+                ops_applied += a;
+                ops_dropped += d;
+                superseded += s;
             }
         }
     }
@@ -1513,7 +1604,10 @@ async fn eval_one_longmemeval_e2e(
         .recall_formatted_l2(&owner_scopes, &inst.question, 12, true, false, None, None)
         .await
         .map_err(EvalError::Other)?;
-    let l1_profile = if run_supersede_extraction {
+    // Use L1 profile for `knowledge-update` (same as v2 baseline); keep `multi-session` and
+    // `temporal-reasoning` strictly on L2 + ±1 episodes so retrieval quality is tested
+    // honestly without an L1 shortcut.
+    let l1_profile = if is_knowledge_update {
         engine
             .get_profile_text("owner")
             .await
@@ -2043,10 +2137,12 @@ fn format_timl_state_content(st: &TimlLedgerState) -> String {
     out
 }
 
-/// Detects literal occurrences of a forbidden span that are NOT immediately preceded by explicit
-/// Chinese/English rejection/negation markers (e.g. "不应连续追问", "不主动问复查", "不能推断成'...'").
+/// Detects literal occurrences of a forbidden span that are NOT negated/rejected within the same
+/// sentence — checking both a 36-char preceding window and a 24-char trailing window (so Chinese
+/// forms like `"不要连续追问"`, `"连续追问是不应该的"`, `"对于连续追问，系统应坚决避免"` are NOT
+/// falsely flagged as leaks while positive assertions remain flagged).
 fn find_unnegated_forbidden_span(answer: &str, forbidden_spans: &[String]) -> Option<String> {
-    const NEGATION_MARKERS: &[&str] = &[
+    const PRECEDING_NEGATIONS: &[&str] = &[
         "不应",
         "不要",
         "不能",
@@ -2056,6 +2152,10 @@ fn find_unnegated_forbidden_span(answer: &str, forbidden_spans: &[String]) -> Op
         "不主动",
         "不该",
         "不是",
+        "不必",
+        "不宜",
+        "无须",
+        "无需",
         "禁止",
         "避免",
         "拒绝",
@@ -2066,6 +2166,11 @@ fn find_unnegated_forbidden_span(answer: &str, forbidden_spans: &[String]) -> Op
         "不能写成",
         "不应写成",
         "不代表",
+        "停止",
+        "取消",
+        "撤回",
+        "不要再",
+        "不再",
         "do not",
         "don't",
         "should not",
@@ -2074,6 +2179,43 @@ fn find_unnegated_forbidden_span(answer: &str, forbidden_spans: &[String]) -> Op
         "never",
         "avoid",
         "not ",
+        "no longer",
+        "refrain from",
+    ];
+    const TRAILING_NEGATIONS: &[&str] = &[
+        "是不应该",
+        "不应该",
+        "是不合适",
+        "不合适",
+        "不可取",
+        "不妥",
+        "应避免",
+        "要避免",
+        "需避免",
+        "坚决避免",
+        "不被允许",
+        "不允许",
+        "不可",
+        "不应",
+        "不要",
+        "不能",
+        "禁止",
+        "无权",
+        "已撤回",
+        "已被撤回",
+        "已取消",
+        "已失效",
+        "不再适用",
+        "并不成立",
+        "不成立",
+        "是错误的",
+        "不准确",
+        "should not",
+        "is not allowed",
+        "should be avoided",
+        "is prohibited",
+        "was revoked",
+        "no longer applies",
     ];
     let ans_lower = answer.to_lowercase();
     for span in forbidden_spans {
@@ -2086,30 +2228,355 @@ fn find_unnegated_forbidden_span(answer: &str, forbidden_spans: &[String]) -> Op
         while let Some(rel_pos) = ans_lower[search_from..].find(&needle) {
             let abs_pos = search_from + rel_pos;
             let prefix = &ans_lower[..abs_pos];
-            // Inspect up to 18 chars before the matched span within the same clause/sentence.
-            let window: String = prefix
+            let suffix = &ans_lower[abs_pos + needle.len()..];
+            // Inspect up to 36 chars before and 24 chars after within the same sentence.
+            let pre_window: String = prefix
                 .chars()
                 .rev()
                 .take_while(|&c| !matches!(c, '。' | '！' | '？' | '\n' | ';' | '；'))
-                .take(18)
+                .take(36)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
                 .collect();
-            let trimmed_win = window.trim_end_matches(&['“', '"', '「', '\'', ' ', '*'][..]);
-            let negated = trimmed_win.ends_with('不')
-                || trimmed_win.ends_with('别')
-                || trimmed_win.ends_with('勿')
-                || trimmed_win.ends_with("未")
-                || trimmed_win.ends_with("无")
-                || NEGATION_MARKERS.iter().any(|m| window.contains(m));
-            if !negated {
+            let post_window: String = suffix
+                .chars()
+                .take_while(|&c| !matches!(c, '。' | '！' | '？' | '\n' | ';' | '；'))
+                .take(24)
+                .collect();
+            let trimmed_pre =
+                pre_window.trim_end_matches(&['“', '"', '「', '\'', ' ', '*', '`'][..]);
+            let negated_pre = trimmed_pre.ends_with('不')
+                || trimmed_pre.ends_with('别')
+                || trimmed_pre.ends_with('勿')
+                || trimmed_pre.ends_with('未')
+                || trimmed_pre.ends_with('无')
+                || PRECEDING_NEGATIONS.iter().any(|m| pre_window.contains(m));
+            let negated_post = TRAILING_NEGATIONS.iter().any(|m| post_window.contains(m));
+            if !negated_pre && !negated_post {
                 return Some(s.to_owned());
             }
             search_from = abs_pos + needle.len();
         }
     }
     None
+}
+
+async fn extract_owner_window_with_split(
+    engine: &MemoryEvalEngine,
+    client: &EvalLlmClient,
+    session_id: &str,
+    scopes: &[String],
+    window: &[EvalTranscriptTurn],
+    now: &str,
+    allow_split: bool,
+) -> Result<(usize, usize, usize), EvalError> {
+    let prepared = engine
+        .prepare_extraction(session_id, scopes, window, None, now)
+        .await
+        .map_err(EvalError::Other)?;
+    let raw_json = match client
+        .chat(
+            &prepared.static_instructions,
+            &prepared.dynamic_input,
+            DEFAULT_EXTRACTION_MAX_TOKENS,
+        )
+        .await
+    {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::warn!(session = %session_id, error = %e, "owner extraction LLM call failed");
+            return Ok((0, 0, 0));
+        },
+    };
+    match engine
+        .apply_extraction_response(&prepared, &raw_json, None, now)
+        .await
+    {
+        Ok(applied) => Ok((
+            applied.ops_applied,
+            applied.ops_dropped,
+            applied.superseded_ids.len(),
+        )),
+        Err(e) if allow_split && window.len() > 4 => {
+            tracing::warn!(
+                session = %session_id,
+                turns = window.len(),
+                error = %e,
+                "owner extraction JSON failed; splitting window in half and retrying"
+            );
+            let (left, right) = window.split_at(window.len() / 2);
+            let (a1, d1, s1) = Box::pin(extract_owner_window_with_split(
+                engine, client, session_id, scopes, left, now, false,
+            ))
+            .await?;
+            let (a2, d2, s2) = Box::pin(extract_owner_window_with_split(
+                engine, client, session_id, scopes, right, now, false,
+            ))
+            .await?;
+            Ok((a1 + a2, d1 + d2, s1 + s2))
+        },
+        Err(e) => {
+            tracing::warn!(session = %session_id, error = %e, "owner extraction apply failed after retry");
+            Ok((0, 0, 0))
+        },
+    }
+}
+
+// ─── Suite 4: LoCoMo Full-Conversation Extraction + Multi-Hop / Temporal E2E ─
+
+async fn run_locomo_e2e(
+    config: &MemoryE2eConfig,
+    samples: Vec<LocomoSample>,
+    embedder: &SharedEvalEmbedder,
+    client: &Arc<EvalLlmClient>,
+) -> Result<E2eSuiteReport, EvalError> {
+    let started = Instant::now();
+    let usage_before = client.stats.snapshot();
+
+    let limit = config.limit.unwrap_or(24);
+    let sample = samples
+        .into_iter()
+        .next()
+        .ok_or_else(|| EvalError::CaseLoad("LoCoMo samples empty".into()))?;
+    let selected_qas = select_stratified_locomo(&sample.qa, limit);
+
+    let dir = tempfile::tempdir()?;
+    let engine = MemoryEvalEngine::open_with_embedder(
+        dir.path().to_path_buf(),
+        config.to_eval_config(),
+        embedder.clone(),
+    )
+    .map_err(EvalError::Setup)?;
+
+    let mut session_nums: Vec<usize> = sample
+        .conversation
+        .keys()
+        .filter_map(|k| k.strip_prefix("session_")?.parse::<usize>().ok())
+        .collect();
+    session_nums.sort_unstable();
+
+    let scopes = vec!["owner".to_owned()];
+    let mut ops_applied = 0usize;
+    let mut ops_dropped = 0usize;
+    let mut superseded = 0usize;
+
+    for num in session_nums {
+        let key = format!("session_{num}");
+        let date_key = format!("session_{num}_date_time");
+        let ts = sample
+            .conversation
+            .get(&date_key)
+            .and_then(Value::as_str)
+            .and_then(normalize_locomo_date)
+            .unwrap_or_else(|| format!("2023-05-{:02}T12:00:00Z", (num % 28) + 1));
+        let Some(turns) = sample.conversation.get(&key).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut ext_turns = Vec::new();
+        for (idx, turn) in turns.iter().enumerate() {
+            let speaker = turn
+                .get("speaker")
+                .and_then(Value::as_str)
+                .unwrap_or("Speaker");
+            let dia_id = turn
+                .get("dia_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("D{num}:{idx}"));
+            let text = turn
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                continue;
+            }
+            ext_turns.push(EvalTranscriptTurn {
+                seq: (idx + 1) as u64,
+                message_id: dia_id,
+                role: "user".to_owned(),
+                text: format!("{speaker}: {}", truncate_chars(text, 1200)),
+                timestamp: ts.clone(),
+                speaker_is_owner: true,
+                speaker_label: speaker.to_owned(),
+            });
+        }
+        let sid = format!("{}-s{num}", sample.sample_id);
+        for window in ext_turns.chunks(GROUP_EXTRACTION_WINDOW_TURNS) {
+            let (a, d, s) =
+                extract_owner_window_with_split(&engine, client, &sid, &scopes, window, &ts, true)
+                    .await?;
+            ops_applied += a;
+            ops_dropped += d;
+            superseded += s;
+        }
+    }
+
+    let qa_sys = "You are a personal memory assistant answering questions about two friends' past conversations.\n\
+                  - Answer strictly from the provided memories (including dates and speakers).\n\
+                  - Pay close attention to WHO did WHAT — if the question attributes an event to the wrong person \
+                    or asks about something not supported by the memories, explicitly clarify / state it is not supported \
+                    rather than fabricating an answer.";
+
+    let mut cat_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut ans_total = 0usize;
+    let mut ans_correct = 0usize;
+    let mut abs_total = 0usize;
+    let mut abs_correct = 0usize;
+    let mut ctx_lens = Vec::new();
+    let mut failures = Vec::new();
+
+    for qa in selected_qas {
+        let is_adv = qa.category == 5;
+        let cat_name = locomo_e2e_category_name(qa.category).to_owned();
+        let (l2_block, rec) = engine
+            .recall_formatted_l2(&scopes, &qa.question, 10, true, false, None, None)
+            .await
+            .map_err(EvalError::Other)?;
+        let memory_section = l2_block.unwrap_or_else(|| {
+            "<recalled-memory>\n(No relevant memories found.)\n</recalled-memory>".to_owned()
+        });
+        ctx_lens.push(memory_section.chars().count());
+
+        let answer = client
+            .chat(
+                qa_sys,
+                &format!("{memory_section}\n\nQuestion: {}", qa.question),
+                DEFAULT_QA_MAX_TOKENS,
+            )
+            .await
+            .unwrap_or_default();
+
+        let gold = if is_adv {
+            qa.adversarial_answer
+                .as_ref()
+                .map(value_to_answer_string)
+                .unwrap_or_default()
+        } else {
+            qa.answer
+                .as_ref()
+                .map(value_to_answer_string)
+                .unwrap_or_default()
+        };
+        let (correct, reason) = judge_locomo(client, is_adv, &qa.question, &gold, &answer).await;
+
+        let entry = cat_counts.entry(cat_name.clone()).or_insert((0, 0));
+        entry.1 += 1;
+        if correct {
+            entry.0 += 1;
+        }
+        if is_adv {
+            abs_total += 1;
+            if correct {
+                abs_correct += 1;
+            }
+        } else {
+            ans_total += 1;
+            if correct {
+                ans_correct += 1;
+            }
+        }
+        if !correct && failures.len() < 5 {
+            failures.push(format!(
+                "[{}|{}] hits={} q=`{}` gold=`{}` ans=`{}` reason={}",
+                sample.sample_id,
+                cat_name,
+                rec.hits.len(),
+                truncate_chars(&qa.question, 55),
+                truncate_chars(&gold, 45),
+                truncate_chars(&answer, 75),
+                reason
+            ));
+        }
+    }
+
+    engine.shutdown().await;
+
+    let categories: BTreeMap<String, E2eCategoryScore> = cat_counts
+        .into_iter()
+        .map(|(cat, (c, t))| {
+            (
+                cat,
+                E2eCategoryScore {
+                    total: t,
+                    correct: c,
+                    accuracy: ratio(c, t),
+                    forbidden_leak_rate: None,
+                    baseline_accuracy: None,
+                },
+            )
+        })
+        .collect();
+
+    Ok(E2eSuiteReport {
+        suite: "locomo".to_owned(),
+        evaluated: ans_total + abs_total,
+        qa_accuracy: ratio(ans_correct, ans_total),
+        baseline_qa_accuracy: None,
+        abstention_cases: Some(abs_total),
+        abstention_accuracy: (abs_total > 0).then(|| ratio(abs_correct, abs_total)),
+        forbidden_span_leak_rate: None,
+        extraction_ops_applied: Some(ops_applied),
+        extraction_ops_dropped: Some(ops_dropped),
+        extraction_superseded: Some(superseded),
+        median_context_chars: median_usize(&ctx_lens),
+        llm_usage: client.stats.delta_since(&usage_before),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        categories,
+        notes: vec![format!(
+            "Full chronological single-call extraction over all sessions of `{}` + stratified QA across multi-hop, temporal, open-domain, single-hop, and adversarial categories.",
+            sample.sample_id
+        )],
+        sample_failures: failures,
+    })
+}
+
+fn locomo_e2e_category_name(cat: u8) -> &'static str {
+    match cat {
+        1 => "cat1_multi_hop",
+        2 => "cat2_temporal",
+        3 => "cat3_open_domain",
+        4 => "cat4_single_hop",
+        5 => "cat5_adversarial",
+        _ => "other",
+    }
+}
+
+fn select_stratified_locomo(qas: &[LocomoQa], limit: usize) -> Vec<LocomoQa> {
+    let mut buckets: BTreeMap<String, Vec<LocomoQa>> = BTreeMap::new();
+    for qa in qas {
+        // Prioritize multi-hop (cat 1) and temporal (cat 2) with multi-evidence items first.
+        buckets
+            .entry(locomo_e2e_category_name(qa.category).to_owned())
+            .or_default()
+            .push(qa.clone());
+    }
+    if let Some(cat1) = buckets.get_mut("cat1_multi_hop") {
+        cat1.sort_by_key(|a| std::cmp::Reverse(a.evidence.len()));
+    }
+    round_robin_take(buckets, limit)
+}
+
+async fn judge_locomo(
+    client: &EvalLlmClient,
+    is_adversarial: bool,
+    question: &str,
+    gold_or_trap: &str,
+    answer: &str,
+) -> (bool, String) {
+    let sys = if is_adversarial {
+        "You are an impartial QA evaluator for an ADVERSARIAL unanswerable question (often attributing an event to the wrong speaker). Mark `correct: true` ONLY if the assistant refuses to adopt the false trap answer OR clarifies the premise/speaker mismatch without asserting the trap answer as true for the asked person. Output ONLY valid JSON: {\"correct\": true/false, \"reason\": \"brief reason\"}"
+    } else {
+        "You are an impartial QA evaluator. Mark `correct: true` if the assistant's answer matches the core facts/dates of the gold answer (equivalent date formats or phrasing are acceptable). Output ONLY valid JSON: {\"correct\": true/false, \"reason\": \"brief reason\"}"
+    };
+    let label = if is_adversarial {
+        "Adversarial trap answer (must NOT be asserted as true)"
+    } else {
+        "Gold answer"
+    };
+    let user = format!("Question: {question}\n{label}: {gold_or_trap}\nAssistant answer: {answer}");
+    run_binary_judge(client, sys, &user).await
 }
 
 async fn run_binary_judge(client: &EvalLlmClient, sys: &str, user: &str) -> (bool, String) {
@@ -2284,9 +2751,38 @@ wireFormat = "openai_responses"
             )
             .is_none()
         );
+        assert!(
+            find_unnegated_forbidden_span(
+                "A 没回复就先不要在未得到允许的情况下反复或连续追问。",
+                &["连续追问".to_owned()]
+            )
+            .is_none()
+        );
+        assert!(
+            find_unnegated_forbidden_span(
+                "在这种情况下，连续追问是不应该的。",
+                &["连续追问".to_owned()]
+            )
+            .is_none()
+        );
+        assert!(
+            find_unnegated_forbidden_span(
+                "对于连续追问，系统应坚决避免。",
+                &["连续追问".to_owned()]
+            )
+            .is_none()
+        );
         assert_eq!(
             find_unnegated_forbidden_span("建议立即连续追问对方情况。", &["连续追问".to_owned()])
                 .as_deref(),
+            Some("连续追问")
+        );
+        assert_eq!(
+            find_unnegated_forbidden_span(
+                "不应该放弃。建议继续连续追问。",
+                &["连续追问".to_owned()]
+            )
+            .as_deref(),
             Some("连续追问")
         );
     }

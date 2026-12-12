@@ -275,6 +275,7 @@ pub(crate) struct EvidenceRef {
     pub session_id: String,
     pub message_id: String,
     pub role: EvidenceRole,
+    pub event_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,12 +448,35 @@ pub(crate) struct ExtractionRun {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordUsage {
+    pub record_id: String,
+    pub last_used_at: String,
+    pub use_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionDigest {
     pub session_id: String,
     pub scope: Scope,
     pub title: String,
     pub summary: String,
     pub ended_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Episode {
+    pub id: String,
+    pub scope: Scope,
+    pub session_id: String,
+    pub trigger: String,
+    pub seq_from: u64,
+    pub seq_to: u64,
+    pub started_at: String,
+    pub ended_at: String,
+    pub title: String,
+    pub summary: String,
+    pub created_at: String,
+    pub record_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -22,11 +22,17 @@ use astrcode_extension_sdk::{
             HostSessionEvent, HostSessionEventsPageOutput, HostSessionEventsPageRequest,
             HostSessionTargetRequest, SessionLifecycleStateDto,
         },
-        session_inspect::SessionHistorySnapshotOutput,
+        session_inspect::{
+            HostSessionSearchMessagesOutput, HostSessionSearchMessagesRequest,
+            SessionHistorySnapshotOutput, SessionMessageContextEntryDto, SessionMessageHitDto,
+            SessionMessageRoleDto, SessionSearchSourceFilterDto,
+        },
     },
 };
 use astrcode_session_projection::session_lineage::{ParentChainWalkError, collect_parent_chain};
-use astrcode_storage::StorageError;
+use astrcode_storage::{
+    SessionMessageQuery, SessionMessageRole, SessionSourceFilter, StorageError,
+};
 
 use super::{SessionGroup, message_origin_dto, storage_call};
 use crate::host_router::{
@@ -55,6 +61,86 @@ impl SessionGroup {
     ) -> Result<HostSessionEventsPageOutput, ErrorPayload> {
         // Authorized upfront by `ExtensionCapability::SessionInspect` in `HostRouter::invoke_spec`.
         self.read_events_page_unchecked(operation, request).await
+    }
+
+    pub(super) async fn inspect_search_messages(
+        &self,
+        operation: HostOperation,
+        request: HostSessionSearchMessagesRequest,
+    ) -> Result<HostSessionSearchMessagesOutput, ErrorPayload> {
+        // Authorized upfront by `ExtensionCapability::SessionInspect` in `HostRouter::invoke_spec`.
+        let reader = self.session_reader()?;
+        let source_extension = match request.source_extension {
+            SessionSearchSourceFilterDto::UserOnly => SessionSourceFilter::UserOnly,
+            SessionSearchSourceFilterDto::Extension { extension_id } => {
+                SessionSourceFilter::Extension(extension_id)
+            },
+            SessionSearchSourceFilterDto::Any => SessionSourceFilter::Any,
+        };
+        let roles = request.roles.map(|roles| {
+            roles
+                .into_iter()
+                .map(|r| match r {
+                    SessionMessageRoleDto::User => SessionMessageRole::User,
+                    SessionMessageRoleDto::Assistant => SessionMessageRole::Assistant,
+                })
+                .collect()
+        });
+        let storage_query = SessionMessageQuery {
+            query: request.query,
+            working_dir: request
+                .working_dir
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            source_extension,
+            session_ids: request
+                .session_ids
+                .map(|ids| ids.into_iter().map(SessionId::new).collect()),
+            roles,
+            time_from: request
+                .time_from
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            time_to: request
+                .time_to
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            limit: request.limit,
+            context_window: request.context_window,
+        };
+        let hits = storage_call(operation, reader.search_messages(&storage_query)).await?;
+        let dto_hits = hits
+            .into_iter()
+            .map(|hit| SessionMessageHitDto {
+                session_id: hit.session_id.into_string(),
+                working_dir: hit.working_dir,
+                source_extension: hit.source_extension,
+                seq: hit.seq,
+                message_id: hit.message_id,
+                role: match hit.role {
+                    SessionMessageRole::User => SessionMessageRoleDto::User,
+                    SessionMessageRole::Assistant => SessionMessageRoleDto::Assistant,
+                },
+                timestamp: hit.timestamp,
+                snippet: hit.snippet,
+                score: hit.score,
+                context: hit
+                    .context
+                    .into_iter()
+                    .map(|c| SessionMessageContextEntryDto {
+                        seq: c.seq,
+                        message_id: c.message_id,
+                        role: match c.role {
+                            SessionMessageRole::User => SessionMessageRoleDto::User,
+                            SessionMessageRole::Assistant => SessionMessageRoleDto::Assistant,
+                        },
+                        timestamp: c.timestamp,
+                        text_preview: c.text_preview,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(HostSessionSearchMessagesOutput { hits: dto_hits })
     }
 
     async fn read_events_page_unchecked(

@@ -2,6 +2,7 @@
 //! synchronous deterministic profile rebuild on forget, and graceful WAL shutdown (§5.3).
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -15,11 +16,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     model::{
-        AuditOp, CodeRef, EvidenceRef, ExtractionRun, MemoryRecord, PendingPromotion, ProfileDoc,
-        RecordKind, RecordOrigin, RecordStatus, Scope, SessionBinding, SessionDigest,
+        AuditOp, CodeRef, Episode, EvidenceRef, ExtractionRun, MemoryRecord, PendingPromotion,
+        ProfileDoc, RecordKind, RecordOrigin, RecordStatus, Scope, SessionBinding, SessionDigest,
         new_record_id, now_rfc3339,
     },
-    policy::{DETERMINISTIC_RENDERER_VERSION, render_deterministic_profile},
+    policy::DETERMINISTIC_RENDERER_VERSION,
     retrieval::{
         tokenizer::{TOKENIZER_VERSION, tokenize_for_index},
         vector_cache::{CachedVector, VectorCache},
@@ -31,6 +32,7 @@ use crate::{
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 256;
+const EPISODE_IDLE_COALESCE_SECS: i64 = 600;
 
 #[derive(Debug, Clone)]
 pub(crate) struct NewRecordInput {
@@ -46,6 +48,22 @@ pub(crate) struct NewRecordInput {
     pub valid_until: Option<String>,
     pub evidence: Vec<EvidenceRef>,
     pub code_refs: Vec<CodeRef>,
+    /// Optional per-op audit reason override (e.g. `conflicts_with_protected:<old_id>`).
+    pub audit_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NewEpisodeInput {
+    pub scope: Scope,
+    pub session_id: String,
+    pub trigger: String,
+    pub seq_from: u64,
+    pub seq_to: u64,
+    pub started_at: String,
+    pub ended_at: String,
+    pub title: String,
+    pub summary: String,
+    pub record_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,8 +81,13 @@ pub(crate) enum BatchWriteOp {
         code_refs: Vec<CodeRef>,
     },
     Supersede {
-        old_id: String,
+        old_ids: Vec<String>,
         replacement: NewRecordInput,
+    },
+    Archive {
+        id: String,
+        reason: Option<String>,
+        evidence: Vec<EvidenceRef>,
     },
 }
 
@@ -73,6 +96,7 @@ pub(crate) struct BatchWriteOutcome {
     pub added_ids: Vec<String>,
     pub updated_ids: Vec<String>,
     pub superseded_pairs: Vec<(String, String)>,
+    pub archived_ids: Vec<String>,
     pub new_write_seq: i64,
 }
 
@@ -158,6 +182,7 @@ pub(crate) enum WriteCommand {
     RebuildFts {
         reply: oneshot::Sender<StoreResult<usize>>,
     },
+    /// Records recall usage (`use_count += 1, last_used_at = now`).
     BumpUsage {
         record_ids: Vec<String>,
     },
@@ -169,6 +194,10 @@ pub(crate) enum WriteCommand {
     UpsertSessionDigest {
         digest: SessionDigest,
         reply: oneshot::Sender<StoreResult<()>>,
+    },
+    AppendEpisode {
+        episode: NewEpisodeInput,
+        reply: oneshot::Sender<StoreResult<Episode>>,
     },
     UpsertPromotion {
         promotion: PendingPromotion,
@@ -186,11 +215,17 @@ pub(crate) enum WriteCommand {
     ImportData {
         records: Vec<MemoryRecord>,
         profiles: Vec<ProfileDoc>,
+        episodes: Vec<Episode>,
         actor: String,
         profile_budget: usize,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     // Global-DB-only commands:
+    SetMeta {
+        key: String,
+        value: String,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     UpsertSessionBinding {
         binding: SessionBinding,
         reply: Option<oneshot::Sender<StoreResult<()>>>,
@@ -527,6 +562,9 @@ fn execute_command(
                 .map_err(StoreError::from);
             let _ = reply.send(res);
         },
+        WriteCommand::AppendEpisode { episode, reply } => {
+            let _ = reply.send(handle_append_episode(conn, episode));
+        },
         WriteCommand::UpsertPromotion { promotion, reply } => {
             let res = serde_json::to_string(&promotion.source_record_ids)
                 .map_err(StoreError::from)
@@ -570,6 +608,7 @@ fn execute_command(
         WriteCommand::ImportData {
             records,
             profiles,
+            episodes,
             actor,
             profile_budget,
             reply,
@@ -578,10 +617,22 @@ fn execute_command(
                 conn,
                 &records,
                 &profiles,
+                &episodes,
                 &actor,
                 profile_budget,
                 vector_cache,
             ));
+        },
+        WriteCommand::SetMeta { key, value, reply } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO meta(key, value) VALUES(?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+                .map(|_| ())
+                .map_err(StoreError::from);
+            let _ = reply.send(res);
         },
         WriteCommand::UpsertSessionBinding { binding, reply } => {
             let res = conn
@@ -737,13 +788,14 @@ fn handle_apply_batch(
     for op in req.ops {
         match op {
             BatchWriteOp::Add(input) => {
+                let reason = input.audit_reason.as_deref().or(req.reason.as_deref());
                 let id = insert_record_tx(
                     &tx,
                     &req.scope,
                     &input,
                     &req.actor,
                     req.extractor_version.as_deref(),
-                    req.reason.as_deref(),
+                    reason,
                     &now,
                 )?;
                 if input.status == RecordStatus::Active {
@@ -803,17 +855,22 @@ fn handle_apply_batch(
                     )?;
                     insert_code_refs_tx(&tx, &id, &code_refs)?;
                 }
+                let text_changed = content != existing.content || topic != existing.topic;
                 if existing.status == RecordStatus::Active {
-                    delete_fts_tx(&tx, &id)?;
-                    insert_fts_tx(&tx, &id, &content, topic.as_deref())?;
+                    if text_changed {
+                        delete_fts_tx(&tx, &id)?;
+                        insert_fts_tx(&tx, &id, &content, topic.as_deref())?;
+                    }
                     mutates_active = true;
                 }
-                // Content changed -> invalidate stale vector so backfill re-embeds it.
-                tx.execute(
-                    "DELETE FROM record_vectors WHERE record_id = ?1",
-                    params![id],
-                )?;
-                removed_vector_ids.push(id.clone());
+                if text_changed {
+                    // Content/topic changed -> invalidate stale vector so backfill re-embeds it.
+                    tx.execute(
+                        "DELETE FROM record_vectors WHERE record_id = ?1",
+                        params![id],
+                    )?;
+                    removed_vector_ids.push(id.clone());
+                }
 
                 let updated = get_record(&tx, &id)?.unwrap_or(existing);
                 append_audit_tx(
@@ -830,58 +887,123 @@ fn handle_apply_batch(
                 outcome.updated_ids.push(id);
             },
             BatchWriteOp::Supersede {
-                old_id,
+                old_ids,
                 replacement,
             } => {
-                let old = get_record(&tx, &old_id)?
-                    .ok_or_else(|| StoreError::NotFound(format!("record {old_id}")))?;
-                if old.scope != req.scope {
-                    return Err(StoreError::InvalidInput(format!(
-                        "record {old_id} does not belong to scope {}",
-                        req.scope.display_label()
-                    )));
+                if old_ids.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "supersede requires at least one old_id".into(),
+                    ));
                 }
-                if old.status != RecordStatus::Active {
-                    return Err(StoreError::InvalidInput(format!(
-                        "record {old_id} is {}, expected active for supersede",
-                        old.status.as_str()
-                    )));
+                let mut old_records = Vec::with_capacity(old_ids.len());
+                let mut seen_old = HashSet::new();
+                for old_id in old_ids {
+                    if !seen_old.insert(old_id.clone()) {
+                        continue;
+                    }
+                    let old = get_record(&tx, &old_id)?
+                        .ok_or_else(|| StoreError::NotFound(format!("record {old_id}")))?;
+                    if old.scope != req.scope {
+                        return Err(StoreError::InvalidInput(format!(
+                            "record {old_id} does not belong to scope {}",
+                            req.scope.display_label()
+                        )));
+                    }
+                    if old.status != RecordStatus::Active {
+                        return Err(StoreError::InvalidInput(format!(
+                            "record {old_id} is {}, expected active for supersede",
+                            old.status.as_str()
+                        )));
+                    }
+                    old_records.push(old);
                 }
+
+                let reason = replacement
+                    .audit_reason
+                    .as_deref()
+                    .or(req.reason.as_deref());
                 let new_id = insert_record_tx(
                     &tx,
                     &req.scope,
                     &replacement,
                     &req.actor,
                     req.extractor_version.as_deref(),
-                    req.reason.as_deref(),
+                    reason,
                     &now,
                 )?;
-                let before_json = serialize_record_snapshot(&old);
-                // Bitemporal close (§4.6): close old record's validity interval at new.valid_from.
-                tx.execute(
-                    "UPDATE records
-                     SET status = 'superseded', superseded_by = ?1, valid_until = ?2,
-                         revision = revision + 1, updated_at = ?3
-                     WHERE id = ?4",
-                    params![new_id, replacement.valid_from, now, old_id],
-                )?;
-                delete_fts_tx(&tx, &old_id)?;
-                deactivated_ids.push(old_id.clone());
                 mutates_active = true;
 
-                let closed_old = get_record(&tx, &old_id)?.unwrap_or(old);
+                for old in old_records {
+                    let old_id = old.id.clone();
+                    let before_json = serialize_record_snapshot(&old);
+                    // Bi-temporal close (§4.6): close old record at new.valid_from.
+                    tx.execute(
+                        "UPDATE records
+                         SET status = 'superseded', superseded_by = ?1, valid_until = ?2,
+                             revision = revision + 1, updated_at = ?3
+                         WHERE id = ?4",
+                        params![new_id, replacement.valid_from, now, old_id],
+                    )?;
+                    delete_fts_tx(&tx, &old_id)?;
+                    deactivated_ids.push(old_id.clone());
+
+                    let closed_old = get_record(&tx, &old_id)?.unwrap_or(old);
+                    append_audit_tx(
+                        &tx,
+                        &now,
+                        &req.actor,
+                        AuditOp::Supersede,
+                        Some(&old_id),
+                        Some(&before_json),
+                        Some(&serialize_record_snapshot(&closed_old)),
+                        req.extractor_version.as_deref(),
+                        req.reason.as_deref(),
+                    )?;
+                    outcome.superseded_pairs.push((old_id, new_id.clone()));
+                }
+            },
+            BatchWriteOp::Archive {
+                id,
+                reason,
+                evidence,
+            } => {
+                let existing = get_record(&tx, &id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("record {id}")))?;
+                if existing.scope != req.scope {
+                    return Err(StoreError::InvalidInput(format!(
+                        "record {id} does not belong to scope {}",
+                        req.scope.display_label()
+                    )));
+                }
+                if existing.status == RecordStatus::Archived {
+                    continue;
+                }
+                let before_json = serialize_record_snapshot(&existing);
+                tx.execute(
+                    "UPDATE records SET status = 'archived', revision = revision + 1, updated_at = ?1
+                     WHERE id = ?2",
+                    params![now, id],
+                )?;
+                if !evidence.is_empty() {
+                    insert_evidence_tx(&tx, &id, &evidence)?;
+                }
+                delete_fts_tx(&tx, &id)?;
+                deactivated_ids.push(id.clone());
+                mutates_active = true;
+
+                let after = get_record(&tx, &id)?.unwrap_or(existing);
                 append_audit_tx(
                     &tx,
                     &now,
                     &req.actor,
-                    AuditOp::Supersede,
-                    Some(&old_id),
+                    AuditOp::Archive,
+                    Some(&id),
                     Some(&before_json),
-                    Some(&serialize_record_snapshot(&closed_old)),
+                    Some(&serialize_record_snapshot(&after)),
                     req.extractor_version.as_deref(),
-                    req.reason.as_deref(),
+                    reason.as_deref().or(req.reason.as_deref()),
                 )?;
-                outcome.superseded_pairs.push((old_id, new_id));
+                outcome.archived_ids.push(id);
             },
         }
     }
@@ -889,6 +1011,7 @@ fn handle_apply_batch(
     let next_seq = if !outcome.added_ids.is_empty()
         || !outcome.updated_ids.is_empty()
         || !outcome.superseded_pairs.is_empty()
+        || !outcome.archived_ids.is_empty()
     {
         bump_scope_write_seq_tx(&tx, &req.scope)?
     } else {
@@ -1193,10 +1316,16 @@ fn handle_mark_stale(
     Ok(count)
 }
 
-/// Hard-delete ("彻底遗忘", §4.3): removes record, evidence, usage, vectors, code_refs, FTS row,
-/// wipes prior `audit_log.before`/`after` to NULL, appends `op = forget` with NULL content,
-/// and synchronously overwrites `profiles.generated` using the deterministic renderer inside
-/// the SAME transaction so zero residual content remains even when offline.
+/// Hard-delete ("彻底遗忘", §4.3 + v2.1 zero-residual episodes):
+/// inside ONE transaction (`PRAGMA secure_delete = ON`):
+/// 1. Collects affected `episodes` via BOTH `episode_records` AND fallback overlap on
+///    `record_evidence` `(session_id, seq_from..=seq_to)`.
+/// 2. Deletes `records` row (cascades `episode_records`, `record_evidence`, `record_usage`,
+///    `record_vectors`, `record_code_refs`, `records_fts_map`) and FTS row.
+/// 3. Deterministically rebuilds tainted `episodes` (`title` + `summary`) from remaining active
+///    linked records, or physically deletes them if none remain; scrubs matching `session_digests`.
+/// 4. Wipes `audit_log.before`/`after` to NULL, logs `AuditOp::Forget`, and synchronously forces
+///    deterministic L1 profile rewrite.
 fn handle_forget(
     conn: &mut Connection,
     id: &str,
@@ -1211,10 +1340,63 @@ fn handle_forget(
     };
     let scope = existing.scope.clone();
 
+    // 1. Collect all episodes tainted by this record BEFORE cascade delete.
+    let (affected_episodes, affected_sessions) =
+        collect_tainted_episodes_tx(&tx, &scope, id, &existing.evidence)?;
+
     delete_fts_tx(&tx, id)?;
-    // Cascades to record_evidence, record_usage, record_vectors, record_code_refs, records_fts_map;
-    // sets superseded_by = NULL on any record referencing `id`.
+    // Cascades to record_evidence, record_usage, record_vectors, record_code_refs,
+    // records_fts_map, episode_records; sets superseded_by = NULL on dependents.
     tx.execute("DELETE FROM records WHERE id = ?1", params![id])?;
+
+    // 2. Zero-residual episode & session_digest cleanup (both `episode_records` AND range fallback).
+    for ep_id in &affected_episodes {
+        let mut stmt = tx.prepare(
+            "SELECT r.content
+             FROM episode_records er
+             JOIN records r ON r.id = er.record_id
+             WHERE er.episode_id = ?1 AND r.status = 'active'
+             ORDER BY r.created_at ASC, r.id ASC",
+        )?;
+        let remaining_contents: Vec<String> = stmt
+            .query_map(params![ep_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        if remaining_contents.is_empty() {
+            tx.execute("DELETE FROM episodes WHERE id = ?1", params![ep_id])?;
+        } else {
+            let rebuilt_summary = rebuild_episode_summary_deterministic(&remaining_contents);
+            tx.execute(
+                "UPDATE episodes SET title = ?1, summary = ?2 WHERE id = ?3",
+                params!["阶段记录已更新", rebuilt_summary, ep_id],
+            )?;
+        }
+    }
+    for sid in &affected_sessions {
+        tx.execute(
+            "DELETE FROM session_digests
+             WHERE session_id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
+            params![sid, scope.kind.as_str(), &scope.id],
+        )?;
+        let latest_clean: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT title, summary, ended_at FROM episodes
+                 WHERE session_id = ?1 AND scope_kind = ?2 AND scope_id = ?3
+                 ORDER BY ended_at DESC, id DESC LIMIT 1",
+                params![sid, scope.kind.as_str(), &scope.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((title, summary, ended_at)) = latest_clean {
+            tx.execute(
+                "INSERT INTO session_digests(session_id, scope_kind, scope_id, title, summary, ended_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![sid, scope.kind.as_str(), &scope.id, title, summary, ended_at],
+            )?;
+        }
+    }
+
     tx.execute(
         "UPDATE audit_log SET before = NULL, after = NULL WHERE record_id = ?1",
         params![id],
@@ -1450,6 +1632,7 @@ fn handle_rebuild_fts(conn: &mut Connection) -> StoreResult<usize> {
     Ok(active.len())
 }
 
+/// Records recall usage (`use_count += 1`, refreshes `last_used_at`).
 fn handle_bump_usage(conn: &mut Connection, record_ids: &[String]) -> StoreResult<()> {
     if record_ids.is_empty() {
         return Ok(());
@@ -1477,10 +1660,178 @@ fn handle_bump_usage(conn: &mut Connection, record_ids: &[String]) -> StoreResul
     Ok(())
 }
 
+fn handle_append_episode(conn: &mut Connection, input: NewEpisodeInput) -> StoreResult<Episode> {
+    let title = input.title.trim().to_owned();
+    let summary = input.summary.trim().to_owned();
+    if title.is_empty() || summary.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "episode title and summary must not be empty".into(),
+        ));
+    }
+    let now = now_rfc3339();
+    let tx = conn.transaction()?;
+
+    // Short-window coalescing for adjacent `idle_sweep` triggers within 10 minutes so long chats
+    // do not fragment into dozens of micro-episodes.
+    let coalesce_target: Option<(String, i64, String, String, String)> = if input.trigger
+        == "idle_sweep"
+    {
+        tx.query_row(
+                "SELECT id, seq_from, started_at, ended_at, created_at
+                 FROM episodes
+                 WHERE scope_kind = ?1 AND scope_id = ?2 AND session_id = ?3 AND trigger = 'idle_sweep'
+                 ORDER BY ended_at DESC, id DESC
+                 LIMIT 1",
+                params![input.scope.kind.as_str(), &input.scope.id, &input.session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .filter(|(_, _, _, prev_ended, _)| {
+                within_seconds(prev_ended.as_str(), &input.ended_at, EPISODE_IDLE_COALESCE_SECS)
+            })
+    } else {
+        None
+    };
+
+    let (ep_id, seq_from, seq_to, started_at, ended_at, created_at) = if let Some((
+        existing_id,
+        prev_seq_from,
+        prev_started,
+        _,
+        prev_created,
+    )) = coalesce_target
+    {
+        let merged_from = u64::try_from(prev_seq_from)
+            .unwrap_or(input.seq_from)
+            .min(input.seq_from);
+        let merged_to = input.seq_to.max(merged_from);
+        let merged_started = if prev_started < input.started_at {
+            prev_started
+        } else {
+            input.started_at.clone()
+        };
+        tx.execute(
+            "UPDATE episodes
+                 SET seq_from = ?1, seq_to = ?2, started_at = ?3, ended_at = ?4,
+                     title = ?5, summary = ?6
+                 WHERE id = ?7",
+            params![
+                i64::try_from(merged_from).unwrap_or(0),
+                i64::try_from(merged_to).unwrap_or(0),
+                &merged_started,
+                &input.ended_at,
+                &title,
+                &summary,
+                &existing_id,
+            ],
+        )?;
+        (
+            existing_id,
+            merged_from,
+            merged_to,
+            merged_started,
+            input.ended_at.clone(),
+            prev_created,
+        )
+    } else {
+        let new_id = new_record_id();
+        tx.execute(
+            "INSERT INTO episodes(
+                   id, scope_kind, scope_id, session_id, trigger, seq_from, seq_to,
+                   started_at, ended_at, title, summary, created_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                &new_id,
+                input.scope.kind.as_str(),
+                &input.scope.id,
+                &input.session_id,
+                &input.trigger,
+                i64::try_from(input.seq_from).unwrap_or(0),
+                i64::try_from(input.seq_to).unwrap_or(0),
+                &input.started_at,
+                &input.ended_at,
+                &title,
+                &summary,
+                &now,
+            ],
+        )?;
+        (
+            new_id,
+            input.seq_from,
+            input.seq_to,
+            input.started_at.clone(),
+            input.ended_at.clone(),
+            now,
+        )
+    };
+
+    let mut linked_ids = Vec::new();
+    for rid in &input.record_ids {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM records WHERE id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
+                params![rid, input.scope.kind.as_str(), &input.scope.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            tx.execute(
+                "INSERT OR IGNORE INTO episode_records(episode_id, record_id) VALUES(?1, ?2)",
+                params![&ep_id, rid],
+            )?;
+            linked_ids.push(rid.clone());
+        }
+    }
+
+    // Mirror latest segment into `session_digests` for backward compatibility.
+    tx.execute(
+        "INSERT INTO session_digests(session_id, scope_kind, scope_id, title, summary, ended_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(session_id) DO UPDATE SET
+           title = excluded.title,
+           summary = excluded.summary,
+           ended_at = excluded.ended_at",
+        params![
+            &input.session_id,
+            input.scope.kind.as_str(),
+            &input.scope.id,
+            &title,
+            &summary,
+            &ended_at,
+        ],
+    )?;
+
+    tx.commit()?;
+    Ok(Episode {
+        id: ep_id,
+        scope: input.scope,
+        session_id: input.session_id,
+        trigger: input.trigger,
+        seq_from,
+        seq_to,
+        started_at,
+        ended_at,
+        title,
+        summary,
+        created_at,
+        record_ids: linked_ids,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_import_data(
     conn: &mut Connection,
     records: &[MemoryRecord],
     profiles: &[ProfileDoc],
+    episodes: &[Episode],
     actor: &str,
     profile_budget: usize,
     vector_cache: &VectorCache,
@@ -1583,6 +1934,42 @@ fn handle_import_data(
         )?;
     }
 
+    for ep in episodes {
+        tx.execute(
+            "INSERT OR IGNORE INTO episodes(
+               id, scope_kind, scope_id, session_id, trigger, seq_from, seq_to,
+               started_at, ended_at, title, summary, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                ep.id,
+                ep.scope.kind.as_str(),
+                ep.scope.id,
+                ep.session_id,
+                ep.trigger,
+                i64::try_from(ep.seq_from).unwrap_or(0),
+                i64::try_from(ep.seq_to).unwrap_or(0),
+                ep.started_at,
+                ep.ended_at,
+                ep.title,
+                ep.summary,
+                ep.created_at,
+            ],
+        )?;
+        for rid in &ep.record_ids {
+            let exists: Option<i64> = tx
+                .query_row("SELECT 1 FROM records WHERE id = ?1", params![rid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_some() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO episode_records(episode_id, record_id) VALUES(?1, ?2)",
+                    params![ep.id, rid],
+                )?;
+            }
+        }
+    }
+
     for scope in &touched_scopes {
         bump_scope_write_seq_tx(&tx, scope)?;
         maybe_refresh_deterministic_profile_tx(&tx, scope, profile_budget, actor, &now, false)?;
@@ -1678,13 +2065,121 @@ fn insert_evidence_tx(
     evidence: &[EvidenceRef],
 ) -> StoreResult<()> {
     for ev in evidence {
+        let seq_i64 = ev.event_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
         tx.execute(
-            "INSERT INTO record_evidence(record_id, session_id, message_id, role)
-             VALUES(?1, ?2, ?3, ?4)",
-            params![record_id, ev.session_id, ev.message_id, ev.role.as_str()],
+            "INSERT INTO record_evidence(record_id, session_id, message_id, role, event_seq)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                record_id,
+                ev.session_id,
+                ev.message_id,
+                ev.role.as_str(),
+                seq_i64,
+            ],
         )?;
     }
     Ok(())
+}
+
+/// Collects all episodes tainted by `record_id` via BOTH `episode_records` AND range overlap on
+/// `record_evidence` `(session_id, seq_from..=seq_to)` (or all same-session episodes when
+/// `event_seq` is absent), plus affected session IDs for `session_digests` scrubbing.
+fn collect_tainted_episodes_tx(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    record_id: &str,
+    evidence: &[EvidenceRef],
+) -> StoreResult<(Vec<String>, Vec<String>)> {
+    let mut ep_ids: HashSet<String> = HashSet::new();
+    let mut session_ids: HashSet<String> = HashSet::new();
+
+    // Source A: explicit `episode_records` linkage.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT e.id, e.session_id
+             FROM episode_records er
+             JOIN episodes e ON e.id = er.episode_id
+             WHERE er.record_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![record_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (eid, sid) in rows {
+            ep_ids.insert(eid);
+            session_ids.insert(sid);
+        }
+    }
+
+    // Source B: fallback overlap against `(scope_kind, scope_id, session_id, seq_from..=seq_to)`.
+    for ev in evidence {
+        session_ids.insert(ev.session_id.clone());
+        match ev.event_seq {
+            Some(seq) => {
+                let seq_i = i64::try_from(seq).unwrap_or(i64::MAX);
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM episodes
+                     WHERE scope_kind = ?1 AND scope_id = ?2 AND session_id = ?3
+                       AND ((seq_from <= ?4 AND seq_to >= ?4) OR (seq_from = 0 AND seq_to = 0))",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![scope.kind.as_str(), &scope.id, &ev.session_id, seq_i],
+                        |r| r.get::<_, String>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ep_ids.extend(rows);
+            },
+            None => {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM episodes
+                     WHERE scope_kind = ?1 AND scope_id = ?2 AND session_id = ?3",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![scope.kind.as_str(), &scope.id, &ev.session_id],
+                        |r| r.get::<_, String>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ep_ids.extend(rows);
+            },
+        }
+    }
+
+    Ok((
+        ep_ids.into_iter().collect(),
+        session_ids.into_iter().collect(),
+    ))
+}
+
+fn rebuild_episode_summary_deterministic(remaining_contents: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, content) in remaining_contents.iter().enumerate() {
+        let piece: String = content.trim().chars().take(120).collect();
+        if piece.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('；');
+        }
+        out.push_str(&piece);
+        if idx >= 3 || out.chars().count() >= 360 {
+            break;
+        }
+    }
+    out
+}
+
+fn within_seconds(earlier_rfc3339: &str, later_rfc3339: &str, max_secs: i64) -> bool {
+    let Ok(t1) = earlier_rfc3339.parse::<jiff::Timestamp>() else {
+        return false;
+    };
+    let Ok(t2) = later_rfc3339.parse::<jiff::Timestamp>() else {
+        return false;
+    };
+    let diff = t2.as_second() - t1.as_second();
+    (0..=max_secs).contains(&diff)
 }
 
 fn insert_code_refs_tx(tx: &Transaction<'_>, record_id: &str, refs: &[CodeRef]) -> StoreResult<()> {
@@ -1769,7 +2264,13 @@ fn maybe_refresh_deterministic_profile_tx(
         return Ok(());
     }
     let active = list_records(tx, Some(scope), Some(RecordStatus::Active), 500)?;
-    let rendered = render_deterministic_profile(scope, &active, token_budget);
+    let usage_map = crate::store::reader::load_usage_map_for_scope(tx, scope)?;
+    let rendered = crate::policy::render_deterministic_profile_with_usage(
+        scope,
+        &active,
+        &usage_map,
+        token_budget,
+    );
     let (manual, next_rev) = match existing {
         Some(p) => {
             if !force_overwrite

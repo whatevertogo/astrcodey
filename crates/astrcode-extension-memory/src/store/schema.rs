@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::retrieval::tokenizer::TOKENIZER_VERSION;
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SchemaError {
@@ -65,6 +65,14 @@ pub(crate) fn initialize_and_migrate(
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V2_MIGRATION)?;
         tx.pragma_update(None, "user_version", 2_i32)?;
+        tx.commit()?;
+        version = 2;
+    }
+
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V3_MIGRATION)?;
+        tx.pragma_update(None, "user_version", 3_i32)?;
         tx.commit()?;
     }
 
@@ -244,4 +252,48 @@ CREATE TABLE IF NOT EXISTS pending_promotions (
   created_at             TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_promotions_status ON pending_promotions(status, created_at DESC);
+"#;
+
+const SCHEMA_V3_MIGRATION: &str = r#"
+-- Add optional `event_seq` to `record_evidence` so `forget` can deterministically scrub
+-- episodes overlapping a forgotten record's `(session_id, seq_from..=seq_to)` range.
+ALTER TABLE record_evidence ADD COLUMN event_seq INTEGER;
+
+-- Multi-segment narrative timeline (replaces single-row `session_digests` overwrite).
+-- Uses `(scope_kind, scope_id, ended_at, id)` composite index for ±1 neighbor queries
+-- rather than physical `prev_id/next_id` FKs that fracture on `forget`.
+CREATE TABLE IF NOT EXISTS episodes (
+  id         TEXT PRIMARY KEY,
+  scope_kind TEXT NOT NULL,
+  scope_id   TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  trigger    TEXT NOT NULL,
+  seq_from   INTEGER NOT NULL DEFAULT 0,
+  seq_to     INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  ended_at   TEXT NOT NULL,
+  title      TEXT NOT NULL,
+  summary    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS episodes_timeline ON episodes(scope_kind, scope_id, ended_at, id);
+CREATE INDEX IF NOT EXISTS episodes_session  ON episodes(session_id, ended_at, id);
+
+CREATE TABLE IF NOT EXISTS episode_records (
+  episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  record_id  TEXT NOT NULL REFERENCES records(id)  ON DELETE CASCADE,
+  PRIMARY KEY (episode_id, record_id)
+);
+CREATE INDEX IF NOT EXISTS episode_records_record ON episode_records(record_id);
+
+-- Migrate existing v1/v2 `session_digests` rows once into `episodes`.
+INSERT OR IGNORE INTO episodes(
+  id, scope_kind, scope_id, session_id, trigger, seq_from, seq_to,
+  started_at, ended_at, title, summary, created_at
+)
+SELECT
+  'legacy-digest-' || session_id,
+  scope_kind, scope_id, session_id, 'legacy_digest', 0, 0,
+  ended_at, ended_at, title, summary, ended_at
+FROM session_digests;
 "#;

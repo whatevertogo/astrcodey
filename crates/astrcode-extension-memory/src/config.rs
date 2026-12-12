@@ -93,12 +93,30 @@ impl EmbeddingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExtractMode {
+    /// Accumulate dirty sessions during the day and run one batch extraction + dream consolidation
+    /// every `extract_interval_hours` (optionally near `extract_preferred_hour_local`) when idle.
+    #[default]
+    Daily,
+    /// Legacy immediate idle-sweep extraction after `idle_extract_secs` / `PostCompact` / `SessionShutdown`.
+    Idle,
+    /// Disable automatic background extraction; writes happen via `memory_save`, `POST /extract/run`,
+    /// or explicit `memory.ingest@2` service calls.
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct MemoryConfig {
     /// `"session"` (default, enables H1 prompt cache prefix reuse) or explicit `"profile/model"` / `"model_id"`.
     pub extraction_model: String,
     pub auto_extract: bool,
+    pub extract_mode: ExtractMode,
+    pub extract_interval_hours: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_preferred_hour_local: Option<u8>,
     pub idle_extract_secs: u64,
     pub prefix_cache_ttl_secs: u64,
     pub l2_auto_recall: bool,
@@ -111,10 +129,16 @@ pub(crate) struct MemoryConfig {
     pub dream_idle_secs: u64,
     pub dream_min_writes: usize,
     pub project_stale_days: u32,
+    /// Soft-archive unused `inferred` records of kind `event` or scope `person`/`group` after N days (0 disables).
+    pub ephemeral_stale_days: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vec_threshold_override: Option<f32>,
     pub cov_threshold: f32,
     pub idf_floor: f32,
+    /// Prepend `[YYYY-MM-DD]` anchor and sort L2 recalled items chronologically ascending.
+    pub enable_timeline_ordering: bool,
+    /// Write multi-segment `episodes` narratives and expand ±1 adjacent episodes in L2 recall.
+    pub enable_episodes: bool,
     pub embedding: EmbeddingConfig,
 }
 
@@ -123,9 +147,12 @@ impl Default for MemoryConfig {
         Self {
             extraction_model: "session".to_owned(),
             auto_extract: true,
+            extract_mode: ExtractMode::Daily,
+            extract_interval_hours: 24,
+            extract_preferred_hour_local: None,
             idle_extract_secs: 180,
             prefix_cache_ttl_secs: 240,
-            l2_auto_recall: true,
+            l2_auto_recall: false,
             l2_token_budget: 400,
             l1_owner_token_budget: 1500,
             l1_project_token_budget: 1000,
@@ -135,9 +162,12 @@ impl Default for MemoryConfig {
             dream_idle_secs: 600,
             dream_min_writes: 10,
             project_stale_days: 28,
+            ephemeral_stale_days: 30,
             vec_threshold_override: None,
             cov_threshold: 0.28,
             idf_floor: 1.1,
+            enable_timeline_ordering: true,
+            enable_episodes: true,
             embedding: EmbeddingConfig::default(),
         }
     }
@@ -157,6 +187,18 @@ impl MemoryConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ExtensionError> {
+        if !(1..=168).contains(&self.extract_interval_hours) {
+            return Err(invalid_memory_config(
+                "extractIntervalHours must be between 1 and 168",
+            ));
+        }
+        if let Some(hour) = self.extract_preferred_hour_local
+            && hour > 23
+        {
+            return Err(invalid_memory_config(
+                "extractPreferredHourLocal must be between 0 and 23",
+            ));
+        }
         if self.idle_extract_secs < 5 {
             return Err(invalid_memory_config(
                 "idleExtractSecs must be at least 5 seconds",
@@ -213,6 +255,9 @@ pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
         "enabled": enabled,
         "extractionModel": parsed.extraction_model,
         "autoExtract": parsed.auto_extract,
+        "extractMode": parsed.extract_mode,
+        "extractIntervalHours": parsed.extract_interval_hours,
+        "extractPreferredHourLocal": parsed.extract_preferred_hour_local,
         "idleExtractSecs": parsed.idle_extract_secs,
         "prefixCacheTtlSecs": parsed.prefix_cache_ttl_secs,
         "l2AutoRecall": parsed.l2_auto_recall,
@@ -225,9 +270,12 @@ pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
         "dreamIdleSecs": parsed.dream_idle_secs,
         "dreamMinWrites": parsed.dream_min_writes,
         "projectStaleDays": parsed.project_stale_days,
+        "ephemeralStaleDays": parsed.ephemeral_stale_days,
         "vecThresholdOverride": parsed.vec_threshold_override,
         "covThreshold": parsed.cov_threshold,
         "idfFloor": parsed.idf_floor,
+        "enableTimelineOrdering": parsed.enable_timeline_ordering,
+        "enableEpisodes": parsed.enable_episodes,
         "embedding": {
             "mode": parsed.embedding.mode,
             "apiBaseUrl": parsed.embedding.api_base_url,
@@ -275,6 +323,12 @@ struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_extract: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract_mode: Option<ExtractMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract_interval_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract_preferred_hour_local: Option<Option<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_extract_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_cache_ttl_secs: Option<u64>,
@@ -299,11 +353,17 @@ struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_stale_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    ephemeral_stale_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     vec_threshold_override: Option<Option<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cov_threshold: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idf_floor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enable_timeline_ordering: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enable_episodes: Option<bool>,
     #[serde(default, skip_serializing)]
     embedding: Option<EmbeddingPatch>,
 }
@@ -321,6 +381,9 @@ pub(crate) fn apply_config_update(
         .map_err(|error| invalid_memory_config(format!("failed to merge config patch: {error}")))?;
     if let Some(None) = parsed_patch.vec_threshold_override {
         map.remove("vecThresholdOverride");
+    }
+    if let Some(None) = parsed_patch.extract_preferred_hour_local {
+        map.remove("extractPreferredHourLocal");
     }
     if let Some(emb) = parsed_patch.embedding {
         mutate_object_section(&mut map, "embedding", |section| {

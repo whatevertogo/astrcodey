@@ -516,7 +516,7 @@ fn cold_reads_stop_at_the_length_confirmed_before_a_concurrent_append() {
 
     let replay = replay_events_at_path(&path, Some(confirmed_len), None, None).unwrap();
     let mut summary_file = std::fs::File::open(&path).unwrap();
-    let (summary, _) = read_summary_and_search_text_from_file(
+    let (summary, _, _, _) = read_summary_and_search_text_from_file(
         &mut summary_file,
         &path,
         session_id,

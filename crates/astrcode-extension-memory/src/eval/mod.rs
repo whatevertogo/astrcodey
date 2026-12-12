@@ -114,6 +114,9 @@ pub struct MemoryBenchConfig {
     pub idf_floor: f32,
     /// Optional vector cosine threshold override (`τ_vec`).
     pub vec_threshold_override: Option<f32>,
+    /// Memory v2.1 toggles (for A/B ablation).
+    pub enable_timeline_ordering: bool,
+    pub enable_episodes: bool,
     /// Whether absolute gating is active during recall (true = production L2 gate).
     pub apply_gate: bool,
     /// Optional output path for `recall-eval/score.py`-compatible `hits.jsonl`.
@@ -134,6 +137,8 @@ impl Default for MemoryBenchConfig {
             cov_threshold: def.cov_threshold,
             idf_floor: def.idf_floor,
             vec_threshold_override: def.vec_threshold_override,
+            enable_timeline_ordering: def.enable_timeline_ordering,
+            enable_episodes: def.enable_episodes,
             apply_gate: true,
             recall_eval_hits_output: None,
             python_bin: "python".to_owned(),
@@ -150,6 +155,8 @@ impl MemoryBenchConfig {
             idf_floor: self.idf_floor,
             vec_threshold_override: self.vec_threshold_override,
             token_budget: None,
+            enable_timeline_ordering: self.enable_timeline_ordering,
+            enable_episodes: self.enable_episodes,
         }
     }
 }

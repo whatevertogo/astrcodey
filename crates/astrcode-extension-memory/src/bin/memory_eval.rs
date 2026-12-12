@@ -62,6 +62,12 @@ enum Command {
         /// Override vector cosine gate threshold `τ_vec`.
         #[arg(long)]
         vec_threshold: Option<f32>,
+        /// Enable/disable L2 `[YYYY-MM-DD]` timeline ordering (v2.1 A/B switch).
+        #[arg(long)]
+        enable_timeline: Option<bool>,
+        /// Enable/disable multi-segment episodes & ±1 neighborhood expansion (v2.1 A/B switch).
+        #[arg(long)]
+        enable_episodes: Option<bool>,
         /// Disable absolute gating (for pure ranking comparison).
         #[arg(long)]
         no_gate: bool,
@@ -81,7 +87,7 @@ enum Command {
     /// Run live end-to-end LLM extraction + QA + Judge evaluation with fail-fast dataset preload
     /// and incremental per-suite disk checkpoints.
     E2e {
-        /// E2E suite selection (`all` | `group-assist` | `long-mem-eval` | `timl-mem-bench`).
+        /// E2E suite selection (`all` | `group-assist` | `long-mem-eval` | `timl-mem-bench` | `locomo`).
         #[arg(long, value_enum, default_value = "all")]
         suite: MemoryE2eSuite,
         /// External benchmark dataset root directory.
@@ -114,6 +120,12 @@ enum Command {
         /// Override vector cosine gate threshold `τ_vec`.
         #[arg(long)]
         vec_threshold: Option<f32>,
+        /// Enable/disable L2 `[YYYY-MM-DD]` timeline ordering (v2.1 A/B switch).
+        #[arg(long)]
+        enable_timeline: Option<bool>,
+        /// Enable/disable multi-segment episodes & ±1 neighborhood expansion (v2.1 A/B switch).
+        #[arg(long)]
+        enable_episodes: Option<bool>,
         /// Output format.
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
@@ -146,6 +158,8 @@ async fn main() -> ExitCode {
             cov_threshold,
             idf_floor,
             vec_threshold,
+            enable_timeline,
+            enable_episodes,
             no_gate,
             hits_output,
             python,
@@ -161,6 +175,9 @@ async fn main() -> ExitCode {
                 cov_threshold: cov_threshold.unwrap_or(defaults.cov_threshold),
                 idf_floor: idf_floor.unwrap_or(defaults.idf_floor),
                 vec_threshold_override: vec_threshold,
+                enable_timeline_ordering: enable_timeline
+                    .unwrap_or(defaults.enable_timeline_ordering),
+                enable_episodes: enable_episodes.unwrap_or(defaults.enable_episodes),
                 apply_gate: !no_gate,
                 recall_eval_hits_output: hits_output,
                 python_bin: python,
@@ -197,6 +214,8 @@ async fn main() -> ExitCode {
             cov_threshold,
             idf_floor,
             vec_threshold,
+            enable_timeline,
+            enable_episodes,
             format,
             output,
         } => {
@@ -216,6 +235,9 @@ async fn main() -> ExitCode {
                 cov_threshold: cov_threshold.unwrap_or(defaults.cov_threshold),
                 idf_floor: idf_floor.unwrap_or(defaults.idf_floor),
                 vec_threshold_override: vec_threshold,
+                enable_timeline_ordering: enable_timeline
+                    .unwrap_or(defaults.enable_timeline_ordering),
+                enable_episodes: enable_episodes.unwrap_or(defaults.enable_episodes),
                 output_path: output.clone(),
                 output_format: fmt,
             };

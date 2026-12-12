@@ -9,9 +9,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use crate::{
     model::{
-        AuditEntry, AuditOp, CodeRef, EvidenceRef, EvidenceRole, ExtractionRun, MemoryRecord,
-        OwnerKind, PendingPromotion, ProfileDoc, PromotionTarget, RecordKind, RecordOrigin,
-        RecordStatus, Scope, ScopeKind, SessionBinding, SessionDigest, SurfaceKind,
+        AuditEntry, AuditOp, CodeRef, Episode, EvidenceRef, EvidenceRole, ExtractionRun,
+        MemoryRecord, OwnerKind, PendingPromotion, ProfileDoc, PromotionTarget, RecordKind,
+        RecordOrigin, RecordStatus, RecordUsage, Scope, ScopeKind, SessionBinding, SessionDigest,
+        SurfaceKind, TimeRange,
     },
     retrieval::{tokenizer::QueryColumn, vector_cache::CachedVector},
     store::schema::SchemaError,
@@ -48,6 +49,61 @@ pub(crate) struct ScopeStats {
     pub stale_count: usize,
     pub superseded_count: usize,
     pub archived_count: usize,
+}
+
+/// Lightweight active-record projection used to build the L1 Topic Index without loading
+/// evidence or code-reference child rows.
+#[derive(Debug, Clone)]
+pub(crate) struct TopicIndexCandidate {
+    pub topic: Option<String>,
+    pub kind: RecordKind,
+    pub content: String,
+    pub latest_at: String,
+}
+
+pub(crate) fn get_meta_value(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+pub(crate) fn list_active_topic_candidates(
+    conn: &Connection,
+    scope: &Scope,
+) -> StoreResult<Vec<TopicIndexCandidate>> {
+    let mut stmt = conn.prepare(
+        "SELECT topic, kind, content, COALESCE(occurred_at, valid_from, updated_at)
+         FROM records
+         WHERE scope_kind = ?1 AND scope_id = ?2 AND status = 'active'
+         ORDER BY updated_at DESC, id DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![scope.kind.as_str(), &scope.id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (topic, kind_s, content, latest_at) in rows {
+        let Some(kind) = RecordKind::parse(&kind_s) else {
+            continue;
+        };
+        out.push(TopicIndexCandidate {
+            topic,
+            kind,
+            content,
+            latest_at,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn open_read_only(db_path: &Path) -> StoreResult<Connection> {
@@ -421,6 +477,22 @@ pub(crate) fn list_session_digests(
     scope: &Scope,
     limit: usize,
 ) -> StoreResult<Vec<SessionDigest>> {
+    // Prefer multi-segment `episodes` when present so L1.5 reflects ongoing long-session continuity;
+    // fall back to `session_digests` for legacy data.
+    let episodes = list_episodes(conn, scope, None, limit, false)?;
+    if !episodes.is_empty() {
+        return Ok(episodes
+            .into_iter()
+            .map(|ep| SessionDigest {
+                session_id: ep.session_id,
+                scope: ep.scope,
+                title: ep.title,
+                summary: ep.summary,
+                ended_at: ep.ended_at,
+            })
+            .collect());
+    }
+
     let mut stmt = conn.prepare(
         "SELECT session_id, scope_kind, scope_id, title, summary, ended_at
          FROM session_digests
@@ -461,6 +533,297 @@ pub(crate) fn list_session_digests(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn list_episodes(
+    conn: &Connection,
+    scope: &Scope,
+    time_range: Option<&TimeRange>,
+    limit: usize,
+    ascending: bool,
+) -> StoreResult<Vec<Episode>> {
+    let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let order = if ascending {
+        "ORDER BY ended_at ASC, id ASC"
+    } else {
+        "ORDER BY ended_at DESC, id DESC"
+    };
+    let sql = format!(
+        "SELECT id, scope_kind, scope_id, session_id, trigger, seq_from, seq_to,
+                started_at, ended_at, title, summary, created_at
+         FROM episodes
+         WHERE scope_kind = ?1 AND scope_id = ?2
+         {order}
+         LIMIT ?3"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![scope.kind.as_str(), &scope.id, limit],
+            map_episode_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for mut ep in rows {
+        if let Some(tr) = time_range
+            && !episode_matches_time_range(&ep, tr)
+        {
+            continue;
+        }
+        ep.record_ids = load_episode_record_ids(conn, &ep.id)?;
+        out.push(ep);
+    }
+    Ok(out)
+}
+
+/// Finds episodes in `scope` linked to any of `record_ids` via `episode_records`.
+pub(crate) fn find_episodes_for_records(
+    conn: &Connection,
+    scope: &Scope,
+    record_ids: &[String],
+) -> StoreResult<Vec<Episode>> {
+    if record_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT e.id, e.scope_kind, e.scope_id, e.session_id, e.trigger, e.seq_from, e.seq_to,
+                e.started_at, e.ended_at, e.title, e.summary, e.created_at
+         FROM episodes e
+         JOIN episode_records er ON er.episode_id = e.id
+         WHERE er.record_id = ?1 AND e.scope_kind = ?2 AND e.scope_id = ?3
+         ORDER BY e.ended_at ASC, e.id ASC",
+    )?;
+    for rid in record_ids {
+        let rows = stmt
+            .query_map(
+                params![rid, scope.kind.as_str(), &scope.id],
+                map_episode_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for mut ep in rows {
+            if seen.insert(ep.id.clone()) {
+                ep.record_ids = load_episode_record_ids(conn, &ep.id)?;
+                out.push(ep);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.ended_at.cmp(&b.ended_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+/// Fetches ±`radius_per_side` neighboring episodes strictly within `scope` using the
+/// `(scope_kind, scope_id, ended_at, id)` composite index (no physical `prev_id/next_id` FKs).
+pub(crate) fn adjacent_episodes(
+    conn: &Connection,
+    scope: &Scope,
+    seed_episodes: &[Episode],
+    radius_per_side: usize,
+) -> StoreResult<Vec<Episode>> {
+    if seed_episodes.is_empty() || radius_per_side == 0 {
+        return Ok(Vec::new());
+    }
+    let k = i64::try_from(radius_per_side).unwrap_or(1);
+    let mut seen: HashSet<String> = seed_episodes.iter().map(|e| e.id.clone()).collect();
+    let mut neighbors: Vec<Episode> = Vec::new();
+
+    let mut prev_stmt = conn.prepare(
+        "SELECT id, scope_kind, scope_id, session_id, trigger, seq_from, seq_to,
+                started_at, ended_at, title, summary, created_at
+         FROM episodes
+         WHERE scope_kind = ?1 AND scope_id = ?2
+           AND (ended_at < ?3 OR (ended_at = ?3 AND id < ?4))
+         ORDER BY ended_at DESC, id DESC
+         LIMIT ?5",
+    )?;
+    let mut next_stmt = conn.prepare(
+        "SELECT id, scope_kind, scope_id, session_id, trigger, seq_from, seq_to,
+                started_at, ended_at, title, summary, created_at
+         FROM episodes
+         WHERE scope_kind = ?1 AND scope_id = ?2
+           AND (ended_at > ?3 OR (ended_at = ?3 AND id > ?4))
+         ORDER BY ended_at ASC, id ASC
+         LIMIT ?5",
+    )?;
+
+    for seed in seed_episodes {
+        let prevs = prev_stmt
+            .query_map(
+                params![scope.kind.as_str(), &scope.id, &seed.ended_at, &seed.id, k],
+                map_episode_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for mut ep in prevs {
+            if seen.insert(ep.id.clone()) {
+                ep.record_ids = load_episode_record_ids(conn, &ep.id)?;
+                neighbors.push(ep);
+            }
+        }
+        let nexts = next_stmt
+            .query_map(
+                params![scope.kind.as_str(), &scope.id, &seed.ended_at, &seed.id, k],
+                map_episode_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for mut ep in nexts {
+            if seen.insert(ep.id.clone()) {
+                ep.record_ids = load_episode_record_ids(conn, &ep.id)?;
+                neighbors.push(ep);
+            }
+        }
+    }
+
+    neighbors.sort_by(|a, b| a.ended_at.cmp(&b.ended_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(neighbors)
+}
+
+/// Returns which of `record_ids` currently supersede at least one existing `status = 'superseded'`
+/// predecessor. Physically forgotten predecessors have already been deleted from `records`, so
+/// forgotten facts are structurally excluded.
+pub(crate) fn find_records_with_superseded_predecessor(
+    conn: &Connection,
+    record_ids: &[String],
+) -> StoreResult<HashSet<String>> {
+    let mut out = HashSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT 1 FROM records WHERE superseded_by = ?1 AND status = 'superseded' LIMIT 1",
+    )?;
+    for id in record_ids {
+        let exists: Option<i64> = stmt.query_row(params![id], |r| r.get(0)).optional()?;
+        if exists.is_some() {
+            out.insert(id.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Loads all `record_usage` rows for active records in `scope`.
+pub(crate) fn load_usage_map_for_scope(
+    conn: &Connection,
+    scope: &Scope,
+) -> StoreResult<HashMap<String, RecordUsage>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.record_id, u.last_used_at, u.use_count
+         FROM record_usage u
+         JOIN records r ON r.id = u.record_id
+         WHERE r.scope_kind = ?1 AND r.scope_id = ?2 AND r.status = 'active'",
+    )?;
+    let rows = stmt
+        .query_map(params![scope.kind.as_str(), &scope.id], |row| {
+            Ok(RecordUsage {
+                record_id: row.get(0)?,
+                last_used_at: row.get(1)?,
+                use_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().map(|u| (u.record_id.clone(), u)).collect())
+}
+
+/// Loads ALL active records in `scope` paired with optional `RecordUsage` (no 300-row truncation)
+/// so multi-bucket `dream` consolidation can inspect aging tail records.
+pub(crate) fn list_active_records_with_usage(
+    conn: &Connection,
+    scope: &Scope,
+) -> StoreResult<Vec<(MemoryRecord, Option<RecordUsage>)>> {
+    let records = list_records(conn, Some(scope), Some(RecordStatus::Active), usize::MAX)?;
+    let usage_map = load_usage_map_for_scope(conn, scope)?;
+    Ok(records
+        .into_iter()
+        .map(|rec| {
+            let u = usage_map.get(&rec.id).cloned();
+            (rec, u)
+        })
+        .collect())
+}
+
+/// Finds active record IDs belonging to crowded `topic` clusters (`>= min_cluster_size`) across
+/// the ENTIRE scope history (no 300-row recency cutoff).
+pub(crate) fn list_crowded_cluster_record_ids(
+    conn: &Connection,
+    scope: &Scope,
+    min_cluster_size: usize,
+    limit: usize,
+) -> StoreResult<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let min_n = i64::try_from(min_cluster_size.max(2)).unwrap_or(3);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    // Oldest-updated crowded topics first so legacy clusters never starve.
+    let mut topic_stmt = conn.prepare(
+        "SELECT LOWER(TRIM(topic)) AS norm_topic, COUNT(*) AS cnt, MIN(updated_at) AS oldest
+         FROM records
+         WHERE scope_kind = ?1 AND scope_id = ?2
+           AND status = 'active'
+           AND topic IS NOT NULL AND TRIM(topic) != ''
+         GROUP BY LOWER(TRIM(topic))
+         HAVING cnt >= ?3
+         ORDER BY cnt DESC, oldest ASC
+         LIMIT 16",
+    )?;
+    let topics: Vec<String> = topic_stmt
+        .query_map(params![scope.kind.as_str(), &scope.id, min_n], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(topic_stmt);
+
+    let mut topic_recs = conn.prepare(
+        "SELECT id FROM records
+         WHERE scope_kind = ?1 AND scope_id = ?2
+           AND status = 'active'
+           AND LOWER(TRIM(topic)) = ?3
+         ORDER BY updated_at ASC
+         LIMIT 12",
+    )?;
+    for topic in topics {
+        let ids = topic_recs
+            .query_map(params![scope.kind.as_str(), &scope.id, topic], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            if seen.insert(id.clone()) {
+                out.push(id);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_episode_record_ids(conn: &Connection, episode_id: &str) -> StoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT record_id FROM episode_records WHERE episode_id = ?1 ORDER BY record_id ASC",
+    )?;
+    let ids = stmt
+        .query_map(params![episode_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+fn episode_matches_time_range(ep: &Episode, tr: &TimeRange) -> bool {
+    if tr.is_empty() {
+        return true;
+    }
+    if let Some(ref from) = tr.from
+        && ep.ended_at.as_str() < from.as_str()
+    {
+        return false;
+    }
+    if let Some(ref to) = tr.to
+        && ep.started_at.as_str() > to.as_str()
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn get_session_binding(
@@ -510,6 +873,58 @@ pub(crate) fn get_session_binding(
         project_key,
         updated_at,
     }))
+}
+
+pub(crate) fn list_user_root_session_bindings(
+    conn: &Connection,
+    limit: usize,
+) -> StoreResult<Vec<SessionBinding>> {
+    let limit = i64::try_from(limit.max(1)).unwrap_or(500);
+    let mut stmt = conn.prepare(
+        "SELECT session_id, root_session_id, owner_kind, surface, counterpart, project_key, updated_at
+         FROM session_bindings
+         WHERE owner_kind = 'user' AND session_id = root_session_id
+         ORDER BY updated_at ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (
+        session_id,
+        root_session_id,
+        owner_raw,
+        surface_raw,
+        counterpart,
+        project_key,
+        updated_at,
+    ) in rows
+    {
+        let Some(owner_kind) = OwnerKind::from_stored(&owner_raw) else {
+            continue;
+        };
+        out.push(SessionBinding {
+            session_id,
+            root_session_id,
+            owner_kind,
+            surface: surface_raw.as_deref().and_then(SurfaceKind::parse),
+            counterpart,
+            project_key,
+            updated_at,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn list_suppressed_ranges(
@@ -700,6 +1115,7 @@ pub(crate) fn list_stale_inferred_project_record_ids(
          LEFT JOIN record_usage u ON u.record_id = r.id
          WHERE r.scope_kind = 'project'
            AND r.origin = 'inferred'
+           AND r.sensitive = 0
            AND r.status = 'active'
            AND COALESCE(u.last_used_at, r.updated_at) < ?1",
     )?;
@@ -709,25 +1125,78 @@ pub(crate) fn list_stale_inferred_project_record_ids(
     Ok(ids)
 }
 
+/// Lists active non-sensitive `inferred` records that are either `event` or belong to `person`/`group`
+/// scopes and have not been used/updated since `cutoff_rfc3339` (permanently exempts `manual`,
+/// `sensitive`, and `explicit` core records).
+pub(crate) fn list_stale_ephemeral_record_ids(
+    conn: &Connection,
+    scope: &Scope,
+    cutoff_rfc3339: &str,
+) -> StoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id
+         FROM records r
+         LEFT JOIN record_usage u ON u.record_id = r.id
+         WHERE r.scope_kind = ?1 AND r.scope_id = ?2
+           AND r.status = 'active'
+           AND r.origin = 'inferred'
+           AND r.sensitive = 0
+           AND (r.kind = 'event' OR r.scope_kind IN ('person', 'group'))
+           AND COALESCE(u.last_used_at, r.updated_at) < ?3",
+    )?;
+    let ids = stmt
+        .query_map(
+            params![scope.kind.as_str(), &scope.id, cutoff_rfc3339],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+/// Lists active records whose `valid_until` timestamp is already strictly in the past.
+pub(crate) fn list_expired_valid_until_record_ids(
+    conn: &Connection,
+    scope: &Scope,
+    now_rfc3339: &str,
+) -> StoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id
+         FROM records
+         WHERE scope_kind = ?1 AND scope_id = ?2
+           AND status = 'active'
+           AND valid_until IS NOT NULL AND valid_until != '' AND valid_until < ?3",
+    )?;
+    let ids = stmt
+        .query_map(
+            params![scope.kind.as_str(), &scope.id, now_rfc3339],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
 pub(crate) fn load_evidence(conn: &Connection, record_id: &str) -> StoreResult<Vec<EvidenceRef>> {
-    let mut stmt = conn
-        .prepare("SELECT session_id, message_id, role FROM record_evidence WHERE record_id = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT session_id, message_id, role, event_seq FROM record_evidence WHERE record_id = ?1",
+    )?;
     let rows = stmt
         .query_map(params![record_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::with_capacity(rows.len());
-    for (session_id, message_id, role_str) in rows {
+    for (session_id, message_id, role_str, seq_opt) in rows {
         if let Some(role) = EvidenceRole::parse(&role_str) {
             out.push(EvidenceRef {
                 session_id,
                 message_id,
                 role,
+                event_seq: seq_opt.and_then(|s| u64::try_from(s).ok()),
             });
         }
     }
@@ -848,5 +1317,43 @@ fn map_audit_row(row: &Row<'_>) -> rusqlite::Result<AuditEntry> {
         after: row.get(6)?,
         extractor_version: row.get(7)?,
         reason: row.get(8)?,
+    })
+}
+
+fn map_episode_row(row: &Row<'_>) -> rusqlite::Result<Episode> {
+    let sk: String = row.get(1)?;
+    let sid: String = row.get(2)?;
+    let scope_kind = ScopeKind::parse(&sk).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown episode scope_kind `{sk}`"),
+            )),
+        )
+    })?;
+    let scope = Scope::from_parts(scope_kind, sid).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
+    let seq_from: i64 = row.get(5)?;
+    let seq_to: i64 = row.get(6)?;
+    Ok(Episode {
+        id: row.get(0)?,
+        scope,
+        session_id: row.get(3)?,
+        trigger: row.get(4)?,
+        seq_from: u64::try_from(seq_from).unwrap_or(0),
+        seq_to: u64::try_from(seq_to).unwrap_or(0),
+        started_at: row.get(7)?,
+        ended_at: row.get(8)?,
+        title: row.get(9)?,
+        summary: row.get(10)?,
+        created_at: row.get(11)?,
+        record_ids: Vec::new(),
     })
 }

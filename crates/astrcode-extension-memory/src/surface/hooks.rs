@@ -24,16 +24,19 @@ use astrcode_extension_sdk::{
 
 use crate::{
     access::{AccessController, project_key_opt},
-    config::EXTENSION_ID,
+    config::{EXTENSION_ID, ExtractMode},
     model::{Scope, TimeRange, new_record_id},
     pipeline::{
         MemoryRuntime,
         extract::{ExtractionJob, latest_user_message_text},
     },
-    policy::{combine_profile_text, format_l1_prompt, format_l2_recalled_memory},
+    policy::{
+        L1_TOPIC_INDEX_TOKEN_BUDGET, L2FormatItem, combine_profile_text, format_l1_prompt,
+        format_l2_recalled_memory_with_context, render_topic_index,
+    },
     retrieval::{RecallRequest, recall, tokenizer::is_do_not_remember_intent},
     store::{
-        reader::{get_profile, list_session_digests},
+        reader::{get_profile, list_active_topic_candidates, list_session_digests},
         writer::WriteCommand,
     },
 };
@@ -74,38 +77,59 @@ impl PromptBuildHandler for MemoryPromptBuildHandler {
         }
 
         let cfg = state.config_snapshot();
-        let owner_profile = state
+        let (owner_profile, mut topic_candidates) = state
             .store
-            .read_global(|conn| get_profile(conn, &Scope::owner()))
+            .read_global(|conn| {
+                let prof = get_profile(conn, &Scope::owner())?;
+                let cands = list_active_topic_candidates(conn, &Scope::owner())?;
+                Ok((prof, cands))
+            })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, Vec::new()));
 
-        let (project_profile, project_digests) = if let Some(ref pk) = binding.project_key {
-            if let Ok(Some(handle)) = state.store.open_project_if_exists(pk).await {
-                // Schedule async M6 code-ref verification without blocking PromptBuild.
-                state.schedule_code_ref_check(pk.clone(), ctx.working_dir().to_path_buf());
-                let scope = Scope::project(pk);
-                state
-                    .store
-                    .read(&handle, move |conn| {
-                        let prof = get_profile(conn, &scope)?;
-                        let digests = list_session_digests(conn, &scope, 8)?;
-                        Ok((prof, digests))
-                    })
-                    .await
-                    .unwrap_or((None, Vec::new()))
+        let (project_profile, project_digests, project_topic_candidates) =
+            if let Some(ref pk) = binding.project_key {
+                if let Ok(Some(handle)) = state.store.open_project_if_exists(pk).await {
+                    // Schedule async M6 code-ref verification without blocking PromptBuild.
+                    state.schedule_code_ref_check(pk.clone(), ctx.working_dir().to_path_buf());
+                    let scope = Scope::project(pk);
+                    state
+                        .store
+                        .read(&handle, move |conn| {
+                            let prof = get_profile(conn, &scope)?;
+                            let digests = list_session_digests(conn, &scope, 8)?;
+                            let cands = list_active_topic_candidates(conn, &scope)?;
+                            Ok((prof, digests, cands))
+                        })
+                        .await
+                        .unwrap_or((None, Vec::new(), Vec::new()))
+                } else {
+                    (None, Vec::new(), Vec::new())
+                }
             } else {
-                (None, Vec::new())
-            }
-        } else {
-            (None, Vec::new())
-        };
+                (None, Vec::new(), Vec::new())
+            };
+
+        topic_candidates.extend(project_topic_candidates);
+        let mut rendered_corpus = String::new();
+        if let Some(body) = combine_profile_text(owner_profile.as_ref()) {
+            rendered_corpus.push_str(&body);
+            rendered_corpus.push('\n');
+        }
+        if let Some(body) = combine_profile_text(project_profile.as_ref()) {
+            rendered_corpus.push_str(&body);
+        }
+        let topic_index = render_topic_index(
+            &topic_candidates,
+            &rendered_corpus,
+            L1_TOPIC_INDEX_TOKEN_BUDGET,
+        );
 
         let mut contributions = PromptContributions::default();
         if let Some(prompt_block) = format_l1_prompt(
             owner_profile.as_ref(),
             project_profile.as_ref(),
+            topic_index.as_deref(),
             &project_digests,
             cfg.l15_project_token_budget,
         ) {
@@ -225,6 +249,8 @@ impl ProviderContributionHandler for MemoryProviderContributionHandler {
                 scopes: scopes.clone(),
                 query,
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: false,
                 token_budget: Some(cfg.l2_token_budget),
                 max_items: 8,
@@ -248,31 +274,39 @@ impl ProviderContributionHandler for MemoryProviderContributionHandler {
 
         // Deduplicate against text already present in L1 owner/project profiles (§7).
         let profile_corpus = load_l1_profile_corpus(&state, binding.project_key.as_deref()).await;
-        let filtered_hits: Vec<(crate::model::MemoryRecord, f32)> = outcome
+        let filtered_hits: Vec<L2FormatItem> = outcome
             .hits
             .into_iter()
             .filter(|h| {
                 let c = h.record.content.trim();
                 !c.is_empty() && !profile_corpus.contains(c)
             })
-            .map(|h| (h.record, h.score))
+            .map(|h| L2FormatItem {
+                record: h.record,
+                recently_superseded_predecessor: h.recently_superseded_predecessor,
+            })
             .collect();
 
-        let Some(block) = format_l2_recalled_memory(&filtered_hits) else {
+        let Some(block) = format_l2_recalled_memory_with_context(
+            &filtered_hits,
+            &outcome.expanded_episodes,
+            cfg.enable_timeline_ordering,
+        ) else {
             return Ok(None);
         };
 
         let contribution_id = new_record_id();
         let staged: Vec<(Scope, String)> = filtered_hits
             .iter()
-            .map(|(r, _)| (r.scope.clone(), r.id.clone()))
+            .map(|item| (item.record.scope.clone(), item.record.id.clone()))
             .collect();
-        state.stage_l2_contribution(ctx.session_id().as_str(), &contribution_id, &staged);
+        state.stage_l2_contribution(ctx.session_id().as_str(), &contribution_id, staged);
 
         tracing::debug!(
             session_id = %ctx.session_id(),
             candidates = outcome.debug.len(),
             injected = filtered_hits.len(),
+            episodes = outcome.expanded_episodes.len(),
             "prepared L2 ephemeral memory contribution"
         );
 
@@ -366,7 +400,8 @@ impl PostCompactHandler for MemoryPostCompactHandler {
         let Some(state) = self.runtime.state_opt() else {
             return Ok(());
         };
-        if !state.config_snapshot().auto_extract {
+        let cfg = state.config_snapshot();
+        if !cfg.auto_extract || cfg.extract_mode == ExtractMode::Manual {
             return Ok(());
         }
         let binding = state
@@ -379,6 +414,13 @@ impl PostCompactHandler for MemoryPostCompactHandler {
             )
             .await;
         if !AccessController::should_memory_auto_extract(&binding) {
+            return Ok(());
+        }
+
+        // In `daily` mode (default), only record the session as pending for the next daily
+        // consolidation batch instead of issuing an immediate background LLM call.
+        if cfg.extract_mode == ExtractMode::Daily {
+            state.mark_session_dirty(ctx.session_id().as_str(), binding.project_key);
             return Ok(());
         }
 
@@ -433,25 +475,34 @@ impl LifecycleHandler for MemorySessionShutdownHandler {
             .await;
 
         if cfg.auto_extract && AccessController::should_memory_auto_extract(&binding) {
-            let mut target_scopes = vec![Scope::owner()];
-            if let Some(pk) = binding.project_key.clone() {
-                target_scopes.push(Scope::project(pk));
+            match cfg.extract_mode {
+                ExtractMode::Daily => {
+                    // Keep the session queued in `pending_daily_sessions` for the daily batch.
+                    state.mark_session_dirty(sid, binding.project_key.clone());
+                },
+                ExtractMode::Idle => {
+                    let mut target_scopes = vec![Scope::owner()];
+                    if let Some(pk) = binding.project_key.clone() {
+                        target_scopes.push(Scope::project(pk));
+                    }
+                    let warm = state.is_prefix_cache_warm(sid, cfg.prefix_cache_ttl_secs);
+                    state.enqueue_extraction(ExtractionJob {
+                        session_id: sid.to_owned(),
+                        target_scopes,
+                        seq_from: None,
+                        seq_to: None,
+                        filter_message_ids: None,
+                        prefix_cursor: None,
+                        speakers: HashMap::new(),
+                        custom_instructions: None,
+                        surface: None,
+                        caller_extension_id: EXTENSION_ID.to_owned(),
+                        trigger: "session_shutdown".to_owned(),
+                        prefix_cache_warm: warm,
+                    });
+                },
+                ExtractMode::Manual => {},
             }
-            let warm = state.is_prefix_cache_warm(sid, cfg.prefix_cache_ttl_secs);
-            state.enqueue_extraction(ExtractionJob {
-                session_id: sid.to_owned(),
-                target_scopes,
-                seq_from: None,
-                seq_to: None,
-                filter_message_ids: None,
-                prefix_cursor: None,
-                speakers: HashMap::new(),
-                custom_instructions: None,
-                surface: None,
-                caller_extension_id: EXTENSION_ID.to_owned(),
-                trigger: "session_shutdown".to_owned(),
-                prefix_cache_warm: warm,
-            });
         }
 
         state.clear_session_runtime_state(sid);
@@ -469,6 +520,7 @@ impl LifecycleHandler for MemorySessionDeletedHandler {
         if let Some(state) = self.runtime.state_opt() {
             let sid = ctx.session_id().to_string();
             state.clear_session_runtime_state(&sid);
+            state.remove_pending_daily_session(&sid);
             let _ = state
                 .store
                 .global()

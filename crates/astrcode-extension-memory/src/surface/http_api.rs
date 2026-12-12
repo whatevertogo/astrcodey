@@ -20,19 +20,19 @@ use crate::{
         delete_local_potion_assets, download_potion_raw_files,
     },
     model::{
-        AuditEntry, MemoryRecord, PendingPromotion, PromotionTarget, RecordKind, RecordOrigin,
-        RecordStatus, Scope, TimeRange,
+        AuditEntry, Episode, MemoryRecord, PendingPromotion, PromotionTarget, RecordKind,
+        RecordOrigin, RecordStatus, Scope, TimeRange,
     },
     pipeline::{
         MemoryRuntime, MemoryState,
         extract::{profile_budget_for_scope, save_single_record_with_fast_path},
     },
-    policy::combine_profile_text,
+    policy::{combine_profile_text, record_date_label, record_timeline_anchor},
     retrieval::{RecallRequest, recall},
     store::{
         DbHandle,
         reader::{
-            get_profile, get_record, list_audit_log, list_extraction_runs_since,
+            get_profile, get_record, list_audit_log, list_episodes, list_extraction_runs_since,
             list_pending_promotions, list_records, list_scope_stats, list_session_digests,
         },
         writer::WriteCommand,
@@ -66,6 +66,9 @@ pub(crate) fn console_routes() -> Vec<ExtensionHttpRoute> {
             .description("Read generated and manual profile sections for a scope"),
         ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Put, "/profiles/manual")
             .description("Update read-only user manual section for a scope"),
+        ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/timeline").description(
+            "Inspect chronological timeline merging episodes, records, and superseded evolution",
+        ),
         ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/recall/debug")
             .description("Run hybrid recall debugger with per-candidate gate breakdown"),
         ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/export")
@@ -75,6 +78,8 @@ pub(crate) fn console_routes() -> Vec<ExtensionHttpRoute> {
             .max_body_bytes(MAX_EXTENSION_HTTP_BODY_BYTES),
         ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/dream/run")
             .description("Trigger idle dream consolidation manually"),
+        ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/extract/run")
+            .description("Trigger daily batch extraction and consolidation manually"),
         ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Delete, "/projects/{projectKey}")
             .description("Close and delete a project's memory database directory"),
         ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/promotions")
@@ -133,10 +138,12 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
             (ExtensionHttpMethod::Put, "/profiles/manual") => {
                 handle_update_manual_profile(&state, &ctx).await
             },
+            (ExtensionHttpMethod::Get, "/timeline") => handle_timeline(&state, &ctx).await,
             (ExtensionHttpMethod::Post, "/recall/debug") => handle_recall_debug(&state, &ctx).await,
             (ExtensionHttpMethod::Get, "/export") => handle_export(&state, &ctx).await,
             (ExtensionHttpMethod::Post, "/import") => handle_import(&state, &ctx).await,
             (ExtensionHttpMethod::Post, "/dream/run") => handle_dream_run(&state, &ctx).await,
+            (ExtensionHttpMethod::Post, "/extract/run") => handle_extract_run(&state, &ctx).await,
             (ExtensionHttpMethod::Delete, "/projects/{projectKey}") => {
                 handle_delete_project(&state, &ctx).await
             },
@@ -313,6 +320,7 @@ async fn handle_overview(state: &MemoryState) -> Result<ExtensionHttpResponse, E
         })
         .collect();
 
+    let cfg = state.config_snapshot();
     Ok(ExtensionHttpResponse::json(
         200,
         json!({
@@ -321,6 +329,9 @@ async fn handle_overview(state: &MemoryState) -> Result<ExtensionHttpResponse, E
             "staleTotal": stale_total,
             "pendingPromotions": promotions.len(),
             "ftsRebuilding": fts_rebuilding,
+            "extractMode": cfg.extract_mode,
+            "lastDailyExtractAt": state.last_daily_extract_at(),
+            "pendingDailySessions": state.pending_daily_session_count(),
             "projects": project_keys,
             "scopes": scope_dtos,
             "extraction7d": {
@@ -754,6 +765,8 @@ async fn handle_recall_debug(
                 from: body.time_from.filter(|s| !s.trim().is_empty()),
                 to: body.time_to.filter(|s| !s.trim().is_empty()),
             },
+            topic_filter: None,
+            kind_filter: None,
             include_history: body.include_history,
             token_budget: Some(cfg.l2_token_budget),
             max_items: body.limit.clamp(1, 30),
@@ -792,6 +805,11 @@ async fn handle_recall_debug(
         .iter()
         .map(|h| RecordDto::from_domain(&h.record))
         .collect();
+    let expanded_episodes: Vec<EpisodeDto> = outcome
+        .expanded_episodes
+        .iter()
+        .map(EpisodeDto::from_domain)
+        .collect();
 
     Ok(ExtensionHttpResponse::json(
         200,
@@ -800,9 +818,220 @@ async fn handle_recall_debug(
             "ftsDegraded": outcome.fts_degraded,
             "vecDegraded": outcome.vec_degraded,
             "hits": hits,
+            "expandedEpisodes": expanded_episodes,
             "candidates": candidates,
         }),
     ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeDto {
+    id: String,
+    scope: String,
+    session_id: String,
+    trigger: String,
+    seq_from: u64,
+    seq_to: u64,
+    started_at: String,
+    ended_at: String,
+    title: String,
+    summary: String,
+    record_ids: Vec<String>,
+    created_at: String,
+}
+
+impl EpisodeDto {
+    fn from_domain(ep: &Episode) -> Self {
+        Self {
+            id: ep.id.clone(),
+            scope: ep.scope.display_label(),
+            session_id: ep.session_id.clone(),
+            trigger: ep.trigger.clone(),
+            seq_from: ep.seq_from,
+            seq_to: ep.seq_to,
+            started_at: ep.started_at.clone(),
+            ended_at: ep.ended_at.clone(),
+            title: ep.title.clone(),
+            summary: ep.summary.clone(),
+            record_ids: ep.record_ids.clone(),
+            created_at: ep.created_at.clone(),
+        }
+    }
+}
+
+async fn handle_timeline(
+    state: &MemoryState,
+    ctx: &HttpContext,
+) -> Result<ExtensionHttpResponse, ExtensionError> {
+    let query = parse_query(ctx.request().query.as_deref());
+    let scope_raw = query
+        .get("scope")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("owner");
+    let scope = Scope::parse_wire(scope_raw).map_err(|e| ExtensionError::invalid_input(e, None))?;
+    let include_history = parse_bool_query(query.get("includeHistory").map(String::as_str), false);
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(150)
+        .clamp(1, 500);
+    let time_range = TimeRange {
+        from: query
+            .get("from")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        to: query
+            .get("to")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    };
+
+    let Some(handle) = state
+        .store
+        .handle_for_scope(&scope, false)
+        .await
+        .map_err(|e| ExtensionError::Internal(e.to_string()))?
+    else {
+        return Ok(ExtensionHttpResponse::json(
+            200,
+            json!({
+                "scope": scope.display_label(),
+                "episodes": [],
+                "records": [],
+                "items": [],
+            }),
+        ));
+    };
+
+    let sc = scope.clone();
+    let tr = time_range.clone();
+    let (episodes, all_records) = state
+        .store
+        .read(&handle, move |conn| {
+            let eps = list_episodes(conn, &sc, (!tr.is_empty()).then_some(&tr), limit, false)?;
+            let recs = list_records(conn, Some(&sc), None, limit.saturating_mul(2).max(200))?;
+            Ok((eps, recs))
+        })
+        .await
+        .map_err(|e| ExtensionError::Internal(e.to_string()))?;
+
+    // Group superseded records by their successor ID so the UI can show collapsible evolution.
+    let mut superseded_by_successor: std::collections::HashMap<String, Vec<MemoryRecord>> =
+        std::collections::HashMap::new();
+    for rec in &all_records {
+        if rec.status == RecordStatus::Superseded
+            && let Some(ref next_id) = rec.superseded_by
+        {
+            superseded_by_successor
+                .entry(next_id.clone())
+                .or_default()
+                .push(rec.clone());
+        }
+    }
+    for chain in superseded_by_successor.values_mut() {
+        chain.sort_by(|a, b| record_timeline_anchor(b).cmp(record_timeline_anchor(a)));
+    }
+
+    let mut filtered_records: Vec<MemoryRecord> = all_records
+        .into_iter()
+        .filter(|rec| {
+            if !include_history && rec.status != RecordStatus::Active {
+                return false;
+            }
+            record_matches_time_range(rec, &time_range)
+        })
+        .collect();
+    filtered_records.sort_by(|a, b| {
+        record_timeline_anchor(b)
+            .cmp(record_timeline_anchor(a))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    filtered_records.truncate(limit);
+
+    let episode_dtos: Vec<EpisodeDto> = episodes.iter().map(EpisodeDto::from_domain).collect();
+    let record_dtos: Vec<RecordDto> = filtered_records
+        .iter()
+        .map(RecordDto::from_domain)
+        .collect();
+
+    let mut merged: Vec<(String, String, Value)> = Vec::new();
+    for ep in &episodes {
+        let ts = ep.ended_at.clone();
+        let date: String = ts.chars().take(10).collect();
+        merged.push((
+            ts.clone(),
+            ep.id.clone(),
+            json!({
+                "itemType": "episode",
+                "timestamp": ts,
+                "date": date,
+                "episode": EpisodeDto::from_domain(ep),
+            }),
+        ));
+    }
+    for rec in &filtered_records {
+        // When `includeHistory` is true, predecessors already attached under a visible successor
+        // still appear in the collapsible chain; avoid hiding standalone superseded records whose
+        // successor is outside the current window.
+        let ts = record_timeline_anchor(rec).to_owned();
+        let date = record_date_label(rec).to_owned();
+        let history_dtos: Vec<RecordDto> = superseded_by_successor
+            .get(&rec.id)
+            .map(|list| list.iter().map(RecordDto::from_domain).collect())
+            .unwrap_or_default();
+        merged.push((
+            ts.clone(),
+            rec.id.clone(),
+            json!({
+                "itemType": "record",
+                "timestamp": ts,
+                "date": date,
+                "record": RecordDto::from_domain(rec),
+                "supersededHistory": history_dtos,
+            }),
+        ));
+    }
+    merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    merged.truncate(limit);
+    let items: Vec<Value> = merged.into_iter().map(|(_, _, v)| v).collect();
+
+    Ok(ExtensionHttpResponse::json(
+        200,
+        json!({
+            "scope": scope.display_label(),
+            "episodes": episode_dtos,
+            "records": record_dtos,
+            "items": items,
+        }),
+    ))
+}
+
+fn parse_bool_query(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => true,
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => false,
+        _ => default,
+    }
+}
+
+fn record_matches_time_range(rec: &MemoryRecord, tr: &TimeRange) -> bool {
+    if tr.is_empty() {
+        return true;
+    }
+    let anchor = record_timeline_anchor(rec);
+    if let Some(ref from) = tr.from
+        && anchor < from.as_str()
+    {
+        return false;
+    }
+    if let Some(ref to) = tr.to
+        && anchor > to.as_str()
+    {
+        return false;
+    }
+    true
 }
 
 async fn handle_export(
@@ -898,10 +1127,50 @@ async fn handle_dream_run(
             "scopesProcessed": report.scopes_processed,
             "expiredArchived": report.expired_archived,
             "unusedProjectArchived": report.unused_project_archived,
+            "ephemeralArchived": report.ephemeral_archived,
             "llmArchived": report.llm_archived,
             "llmSuperseded": report.llm_superseded,
             "profilesRebuilt": report.profiles_rebuilt,
             "promotionsCreated": report.promotions_created,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtractRunBody {
+    #[serde(default = "default_run_dream_true")]
+    run_dream: bool,
+}
+
+const fn default_run_dream_true() -> bool {
+    true
+}
+
+async fn handle_extract_run(
+    state: &MemoryState,
+    ctx: &HttpContext,
+) -> Result<ExtensionHttpResponse, ExtensionError> {
+    let body: ExtractRunBody = if ctx.request().body.is_null() {
+        ExtractRunBody { run_dream: true }
+    } else {
+        ctx.json()?
+    };
+    let report = state
+        .run_daily_consolidation("manual_extract", body.run_dream)
+        .await
+        .map_err(ExtensionError::Internal)?;
+    Ok(ExtensionHttpResponse::json(
+        200,
+        json!({
+            "sessionsScanned": report.sessions_scanned,
+            "sessionsExtracted": report.sessions_extracted,
+            "opsApplied": report.ops_applied,
+            "opsDropped": report.ops_dropped,
+            "superseded": report.superseded,
+            "dreamScopesRun": report.dream_scopes_run,
+            "lastDailyExtractAt": report.last_daily_extract_at,
+            "errors": report.errors,
         }),
     ))
 }

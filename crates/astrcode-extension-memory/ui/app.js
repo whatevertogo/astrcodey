@@ -8,6 +8,7 @@
   var TABS = [
     { id: 'overview', label: '概览与统计' },
     { id: 'records', label: '记忆与待确认' },
+    { id: 'timeline', label: '时间线' },
     { id: 'profiles', label: '画像与手写区' },
     { id: 'debug', label: '召回调试台' },
     { id: 'settings', label: '配置与 Embedding' },
@@ -28,9 +29,12 @@
   var DEFAULTS = {
     extractionModel: 'session',
     autoExtract: true,
+    extractMode: 'daily',
+    extractIntervalHours: 24,
+    extractPreferredHourLocal: '',
     idleExtractSecs: 180,
     prefixCacheTtlSecs: 240,
-    l2AutoRecall: true,
+    l2AutoRecall: false,
     l2TokenBudget: 400,
     l1OwnerTokenBudget: 1500,
     l1ProjectTokenBudget: 1000,
@@ -40,9 +44,12 @@
     dreamIdleSecs: 600,
     dreamMinWrites: 10,
     projectStaleDays: 28,
+    ephemeralStaleDays: 30,
     vecThresholdOverride: '',
-    covThreshold: 0.45,
+    covThreshold: 0.28,
     idfFloor: 1.1,
+    enableTimelineOrdering: true,
+    enableEpisodes: true,
     embeddingMode: 'auto',
     embeddingApiBaseUrl: '',
     embeddingApiKey: '',
@@ -61,6 +68,14 @@
       enabled: Boolean(cfg.enabled),
       extractionModel: cfg.extractionModel || DEFAULTS.extractionModel,
       autoExtract: cfg.autoExtract !== undefined ? Boolean(cfg.autoExtract) : DEFAULTS.autoExtract,
+      extractMode: cfg.extractMode || DEFAULTS.extractMode,
+      extractIntervalHours: String(
+        cfg.extractIntervalHours != null
+          ? cfg.extractIntervalHours
+          : DEFAULTS.extractIntervalHours
+      ),
+      extractPreferredHourLocal:
+        cfg.extractPreferredHourLocal != null ? String(cfg.extractPreferredHourLocal) : '',
       idleExtractSecs: String(
         cfg.idleExtractSecs != null ? cfg.idleExtractSecs : DEFAULTS.idleExtractSecs
       ),
@@ -94,10 +109,19 @@
       projectStaleDays: String(
         cfg.projectStaleDays != null ? cfg.projectStaleDays : DEFAULTS.projectStaleDays
       ),
+      ephemeralStaleDays: String(
+        cfg.ephemeralStaleDays != null ? cfg.ephemeralStaleDays : DEFAULTS.ephemeralStaleDays
+      ),
       vecThresholdOverride:
         cfg.vecThresholdOverride != null ? String(cfg.vecThresholdOverride) : '',
       covThreshold: String(cfg.covThreshold != null ? cfg.covThreshold : DEFAULTS.covThreshold),
       idfFloor: String(cfg.idfFloor != null ? cfg.idfFloor : DEFAULTS.idfFloor),
+      enableTimelineOrdering:
+        cfg.enableTimelineOrdering !== undefined
+          ? Boolean(cfg.enableTimelineOrdering)
+          : DEFAULTS.enableTimelineOrdering,
+      enableEpisodes:
+        cfg.enableEpisodes !== undefined ? Boolean(cfg.enableEpisodes) : DEFAULTS.enableEpisodes,
       embeddingMode: em.mode || DEFAULTS.embeddingMode,
       embeddingApiBaseUrl: em.apiBaseUrl || '',
       embeddingApiKey: '',
@@ -135,6 +159,11 @@
     newOccurredAt: '',
     profileData: null,
     manualDraft: '',
+    timelineScope: 'owner',
+    timelineFrom: '',
+    timelineTo: '',
+    timelineIncludeHistory: true,
+    timelineData: null,
     debugScopes: 'owner',
     debugQuery: '',
     debugTimeFrom: '',
@@ -142,6 +171,8 @@
     debugIncludeHistory: false,
     debugResult: null,
     auditEntries: [],
+    auditScopeFilter: 'all',
+    auditRecordIdFilter: '',
     exportScope: 'owner',
     exportContent: '',
     importContent: '',
@@ -299,6 +330,22 @@
         if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         state.records = (pair[0] && pair[0].records) || [];
         state.promotions = (pair[1] && pair[1].promotions) || [];
+      } else if (tab === 'timeline') {
+        var tqs =
+          '/timeline?scope=' +
+          encodeURIComponent(state.timelineScope) +
+          '&includeHistory=' +
+          (state.timelineIncludeHistory ? 'true' : 'false') +
+          '&limit=150';
+        if (state.timelineFrom.trim()) {
+          tqs += '&from=' + encodeURIComponent(state.timelineFrom.trim());
+        }
+        if (state.timelineTo.trim()) {
+          tqs += '&to=' + encodeURIComponent(state.timelineTo.trim());
+        }
+        var tl = await astrcode.api('GET', tqs);
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
+        state.timelineData = tl;
       } else if (tab === 'profiles') {
         var prof = await astrcode.api(
           'GET',
@@ -312,7 +359,14 @@
         if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         syncEmbeddingStatus(emb);
       } else if (tab === 'audit') {
-        var au = await astrcode.api('GET', '/audit?limit=100');
+        var aqs = '/audit?limit=100';
+        if (state.auditScopeFilter && state.auditScopeFilter !== 'all') {
+          aqs += '&scope=' + encodeURIComponent(state.auditScopeFilter);
+        }
+        if (state.auditRecordIdFilter && state.auditRecordIdFilter.trim()) {
+          aqs += '&recordId=' + encodeURIComponent(state.auditRecordIdFilter.trim());
+        }
+        var au = await astrcode.api('GET', aqs);
         if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         state.auditEntries = (au && au.entries) || [];
       }
@@ -339,6 +393,14 @@
     return n;
   }
 
+  function parseIntRange(val, label, min, max) {
+    var n = Number(String(val || '').trim());
+    if (!Number.isInteger(n) || n < min || n > max) {
+      throw new Error(label + ' 必须是 ' + min + ' 到 ' + max + ' 之间的整数');
+    }
+    return n;
+  }
+
   function parseFloatRange(val, label, min, max) {
     var n = Number(String(val || '').trim());
     if (!Number.isFinite(n) || n < min || n > max) {
@@ -356,6 +418,12 @@
         enabled: Boolean(f.enabled),
         extractionModel: (f.extractionModel || 'session').trim() || 'session',
         autoExtract: Boolean(f.autoExtract),
+        extractMode: f.extractMode || 'daily',
+        extractIntervalHours: parseIntMin(f.extractIntervalHours, '每日整理间隔（小时）', 1),
+        extractPreferredHourLocal:
+          String(f.extractPreferredHourLocal || '').trim() === ''
+            ? null
+            : parseIntRange(f.extractPreferredHourLocal, '每日整理优先本地整点', 0, 23),
         idleExtractSecs: parseIntMin(f.idleExtractSecs, '空闲抽取秒数', 5),
         prefixCacheTtlSecs: parseIntMin(f.prefixCacheTtlSecs, '前缀缓存有效期', 0),
         l2AutoRecall: Boolean(f.l2AutoRecall),
@@ -368,12 +436,15 @@
         dreamIdleSecs: parseIntMin(f.dreamIdleSecs, 'Dream 空闲秒数', 30),
         dreamMinWrites: parseIntMin(f.dreamMinWrites, 'Dream 触发写入次数', 1),
         projectStaleDays: parseIntMin(f.projectStaleDays, '项目记忆未使用过期天数', 0),
+        ephemeralStaleDays: parseIntMin(f.ephemeralStaleDays, '事件/群聊推断过期天数', 0),
         vecThresholdOverride:
           String(f.vecThresholdOverride || '').trim() === ''
             ? null
             : parseFloatRange(f.vecThresholdOverride, '向量余弦阈值覆写', 0, 1),
         covThreshold: parseFloatRange(f.covThreshold, 'IDF 覆盖率阈值', 0, 1),
         idfFloor: parseFloatRange(f.idfFloor, 'IDF 下限', 0, 20),
+        enableTimelineOrdering: Boolean(f.enableTimelineOrdering),
+        enableEpisodes: Boolean(f.enableEpisodes),
         embedding: {
           mode: f.embeddingMode,
           apiBaseUrl: f.embeddingApiBaseUrl,
@@ -518,6 +589,9 @@
         el(
           'div',
           { className: 'astr-kv-list' },
+          kvRow('抽取模式', String(ov.extractMode || 'daily')),
+          kvRow('上次每日整理', ov.lastDailyExtractAt || '尚未执行'),
+          kvRow('待整理会话数', String(ov.pendingDailySessions || 0)),
           kvRow('抽取次数', String(ex.runCount || 0)),
           kvRow('输入 Token', String(ex.inputTokens || 0)),
           kvRow('缓存命中 Token', String(ex.cachedTokens || 0) + ' (' + hitPct + ')'),
@@ -528,7 +602,30 @@
           { className: 'astr-row', style: { gap: '8px', marginTop: '12px' } },
           el('button', {
             className: 'astr-btn astr-btn-primary',
-            text: '立即运行 Dream 整理',
+            text: '立即执行今日整理（批抽 + Dream）',
+            onClick: function () {
+              runAction(async function () {
+                var r = await astrcode.api('POST', '/extract/run', { runDream: true });
+                setFeedback(
+                  'success',
+                  '今日整理完成：扫描 ' +
+                    (r.sessionsScanned || 0) +
+                    ' 个会话，抽取 ' +
+                    (r.sessionsExtracted || 0) +
+                    ' 个，写入 ' +
+                    (r.opsApplied || 0) +
+                    ' 条，Dream 作用域 ' +
+                    (r.dreamScopesRun || 0) +
+                    ' 个'
+                );
+                await refreshRuntimeData();
+                render();
+              }, '今日整理失败');
+            },
+          }),
+          el('button', {
+            className: 'astr-btn astr-btn-secondary',
+            text: '仅运行 Dream 整理',
             onClick: function () {
               runAction(async function () {
                 var r = await astrcode.api('POST', '/dream/run', {});
@@ -538,8 +635,10 @@
                     r.scopesProcessed +
                     ' 个作用域，重建画像 ' +
                     r.profilesRebuilt +
-                    ' 份，归档过期 ' +
-                    (r.expiredArchived + r.unusedProjectArchived) +
+                    ' 份，归档过期/闲置 ' +
+                    ((r.expiredArchived || 0) +
+                      (r.unusedProjectArchived || 0) +
+                      (r.ephemeralArchived || 0)) +
                     ' 条'
                 );
                 await refreshRuntimeData();
@@ -1007,6 +1106,201 @@
     );
   }
 
+  function jumpToAudit(recordId, scope) {
+    state.auditRecordIdFilter = recordId || '';
+    state.auditScopeFilter = scope || 'all';
+    switchTab('audit');
+  }
+
+  function renderTimeline() {
+    var tl = state.timelineData;
+    var items = (tl && tl.items) || [];
+    var groups = [];
+    var groupIndex = {};
+    items.forEach(function (item) {
+      var d = item.date || 'unknown';
+      if (groupIndex[d] == null) {
+        groupIndex[d] = groups.length;
+        groups.push({ date: d, entries: [] });
+      }
+      groups[groupIndex[d]].entries.push(item);
+    });
+
+    return el(
+      'div',
+      { className: 'astr-stack', style: { gap: '12px' } },
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '时间线浏览（Episodes + 原子记忆 + 演进链路）' }),
+        el(
+          'div',
+          { className: 'astr-row astr-wrap', style: { gap: '8px' } },
+          makeSelect(
+            knownScopes().map(function (s) {
+              return { value: s, label: s };
+            }),
+            state.timelineScope,
+            function (e) {
+              state.timelineScope = e.target.value;
+              runAction(async function () {
+                await loadTabData('timeline');
+                render();
+              });
+            }
+          ),
+          el('input', {
+            className: 'astr-input',
+            placeholder: 'from (YYYY-MM-DD / RFC3339)',
+            value: state.timelineFrom,
+            onInput: function (e) {
+              state.timelineFrom = e.target.value;
+            },
+          }),
+          el('input', {
+            className: 'astr-input',
+            placeholder: 'to (YYYY-MM-DD / RFC3339)',
+            value: state.timelineTo,
+            onInput: function (e) {
+              state.timelineTo = e.target.value;
+            },
+          }),
+          checkboxRow('包含历史/归档/已替换', state.timelineIncludeHistory, function (v) {
+            state.timelineIncludeHistory = v;
+            runAction(async function () {
+              await loadTabData('timeline');
+              render();
+            });
+          }),
+          el('button', {
+            className: 'astr-btn astr-btn-primary',
+            text: '查询时间线',
+            onClick: function () {
+              runAction(async function () {
+                await loadTabData('timeline');
+                render();
+              });
+            },
+          })
+        )
+      ),
+      groups.length
+        ? el(
+            'div',
+            { className: 'astr-stack', style: { gap: '12px' } },
+            groups.map(function (g) {
+              return el(
+                'div',
+                { className: 'astr-card' },
+                el('h3', { className: 'astr-card-title astr-mono', text: g.date }),
+                el(
+                  'div',
+                  { className: 'astr-stack', style: { gap: '8px' } },
+                  g.entries.map(function (item) {
+                    if (item.itemType === 'episode' && item.episode) {
+                      var ep = item.episode;
+                      return el(
+                        'div',
+                        {
+                          className: 'astr-card',
+                          style: { padding: '10px', border: '1px solid var(--astr-border)' },
+                        },
+                        el(
+                          'div',
+                          { className: 'astr-row astr-wrap', style: { gap: '6px' } },
+                          ui.badge('episode', 'accent'),
+                          ui.badge(ep.trigger, 'neutral'),
+                          el('strong', { text: ep.title || '阶段叙事' }),
+                          el('span', {
+                            className: 'astr-muted astr-mono',
+                            style: { fontSize: '12px' },
+                            text: 'session=' + ep.sessionId + ' · seq ' + ep.seqFrom + '..' + ep.seqTo,
+                          })
+                        ),
+                        el('p', { style: { margin: '6px 0 0 0' }, text: ep.summary })
+                      );
+                    }
+                    var r = item.record;
+                    if (!r) return null;
+                    var hist = item.supersededHistory || [];
+                    return el(
+                      'div',
+                      {
+                        className: 'astr-card',
+                        style: { padding: '10px', border: '1px solid var(--astr-border)' },
+                      },
+                      el(
+                        'div',
+                        { className: 'astr-row astr-between astr-wrap', style: { gap: '6px' } },
+                        el(
+                          'div',
+                          { className: 'astr-row astr-wrap', style: { gap: '6px' } },
+                          ui.badge(r.kind, 'accent'),
+                          ui.badge(r.status, r.status === 'active' ? 'success' : 'warning'),
+                          r.topic ? ui.badge('#' + r.topic, 'neutral') : null,
+                          el('span', {
+                            className: 'astr-muted astr-mono',
+                            style: { fontSize: '12px' },
+                            text: item.timestamp,
+                          })
+                        ),
+                        el('button', {
+                          className: 'astr-btn astr-btn-secondary astr-btn-sm',
+                          text: '查看审计',
+                          onClick: function () {
+                            jumpToAudit(r.id, r.scope);
+                          },
+                        })
+                      ),
+                      el('p', { style: { margin: '6px 0 4px 0' }, text: r.content }),
+                      hist.length
+                        ? el(
+                            'details',
+                            { style: { marginTop: '6px' } },
+                            el('summary', {
+                              className: 'astr-muted',
+                              style: { cursor: 'pointer', fontSize: '12px' },
+                              text: '查看已替换的 ' + hist.length + ' 条旧版本演进',
+                            }),
+                            el(
+                              'div',
+                              { className: 'astr-stack', style: { gap: '4px', marginTop: '6px' } },
+                              hist.map(function (old) {
+                                return el(
+                                  'div',
+                                  {
+                                    className: 'astr-muted',
+                                    style: { fontSize: '12px', paddingLeft: '10px' },
+                                  },
+                                  el('span', {
+                                    className: 'astr-mono',
+                                    text:
+                                      '[' +
+                                      (old.validFrom || '').slice(0, 10) +
+                                      ' → ' +
+                                      (old.validUntil ? old.validUntil.slice(0, 10) : '?') +
+                                      '] ',
+                                  }),
+                                  el('span', { text: old.content })
+                                );
+                              })
+                            )
+                          )
+                        : null
+                    );
+                  })
+                )
+              );
+            })
+          )
+        : el(
+            'div',
+            { className: 'astr-card' },
+            el('p', { className: 'astr-muted', text: '当前作用域与时间范围内暂无时间线条目' })
+          )
+    );
+  }
+
   function renderDebug() {
     var res = state.debugResult;
     return el(
@@ -1110,7 +1404,17 @@
                     el(
                       'tr',
                       null,
-                      ['状态', '作用域', '内容预览', 'BM25#', 'Cosine', 'IDF Cov', 'Max IDF', 'RRF', '原因'].map(
+                      [
+                        '状态',
+                        '作用域',
+                        '内容预览',
+                        'BM25#',
+                        'Cosine',
+                        'IDF Cov',
+                        'Max IDF',
+                        'RRF',
+                        '原因',
+                      ].map(
                         function (h) {
                           return el('th', { text: h });
                         }
@@ -1138,6 +1442,33 @@
                   )
                 )
               : el('p', { className: 'astr-muted', text: '无候选记录' })
+          )
+        : null,
+      res && res.expandedEpisodes && res.expandedEpisodes.length
+        ? el(
+            'div',
+            { className: 'astr-card' },
+            el('h3', {
+              className: 'astr-card-title',
+              text: '±1 时间邻域扩展 Episodes（' + res.expandedEpisodes.length + ' 段）',
+            }),
+            el(
+              'ul',
+              null,
+              res.expandedEpisodes.map(function (ep) {
+                return el('li', {
+                  text:
+                    '[' +
+                    (ep.endedAt || '').slice(0, 10) +
+                    ' · ' +
+                    ep.scope +
+                    '] ' +
+                    (ep.title || '阶段叙事') +
+                    '：' +
+                    ep.summary,
+                });
+              })
+            )
           )
         : null
     );
@@ -1177,9 +1508,33 @@
           checkboxRow('启用后台自动抽取与 Dream 整理', f.autoExtract, function (v) {
             f.autoExtract = v;
           }),
-          checkboxRow('启用 L2 每轮自动临时召回', f.l2AutoRecall, function (v) {
-            f.l2AutoRecall = v;
+          fieldRow(
+            '抽取节律模式 (extractMode)',
+            makeSelect(
+              [
+                { value: 'daily', label: 'daily（推荐：每日空闲批量整理 + Dream，保护主对话缓存）' },
+                { value: 'idle', label: 'idle（旧模式：会话空闲/压缩/结束立即后台抽取）' },
+                { value: 'manual', label: 'manual（仅显式 memory_save 或手动触发整理）' },
+              ],
+              f.extractMode,
+              function (e) {
+                f.extractMode = e.target.value;
+              }
+            )
+          ),
+          textInputRow('每日整理间隔（小时，1–168）', f.extractIntervalHours, function (v) {
+            f.extractIntervalHours = v;
           }),
+          textInputRow('优先触发本地整点（0–23，留空为满间隔空闲即触发）', f.extractPreferredHourLocal, function (v) {
+            f.extractPreferredHourLocal = v;
+          }),
+          checkboxRow(
+            '启用 L2 每轮自动临时召回（默认关闭，推荐依赖 L1 + Topic Index + 按需工具保护缓存）',
+            f.l2AutoRecall,
+            function (v) {
+              f.l2AutoRecall = v;
+            }
+          ),
           fieldRow(
             '抽取模型 (extractionModel)',
             makeSelect(modelOptions, f.extractionModel, function (e) {
@@ -1209,6 +1564,24 @@
           }),
           textInputRow('项目推断记忆未使用过期天数', f.projectStaleDays, function (v) {
             f.projectStaleDays = v;
+          }),
+          textInputRow('事件/群聊/他人推断记忆未使用软归档天数 (ephemeralStaleDays)', f.ephemeralStaleDays, function (v) {
+            f.ephemeralStaleDays = v;
+          })
+        )
+      ),
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: 'Memory v2.1 时间线与 Episodes 配置' }),
+        el(
+          'div',
+          { className: 'astr-stack', style: { gap: '10px' } },
+          checkboxRow('启用 L2 时间锚点与正序重排 (enableTimelineOrdering)', f.enableTimelineOrdering, function (v) {
+            f.enableTimelineOrdering = v;
+          }),
+          checkboxRow('启用多段 Episodes 与 ±1 时间邻域扩展 (enableEpisodes)', f.enableEpisodes, function (v) {
+            f.enableEpisodes = v;
           })
         )
       ),
@@ -1406,7 +1779,30 @@
       el(
         'div',
         { className: 'astr-card' },
-        el('h3', { className: 'astr-card-title', text: '追加式审计日志（最近 100 条）' }),
+        el(
+          'div',
+          { className: 'astr-row astr-between astr-wrap', style: { gap: '8px', marginBottom: '8px' } },
+          el('h3', { className: 'astr-card-title', text: '追加式审计日志（最近 100 条）' }),
+          state.auditRecordIdFilter
+            ? el(
+                'div',
+                { className: 'astr-row', style: { gap: '6px' } },
+                ui.badge('recordId=' + state.auditRecordIdFilter, 'accent'),
+                el('button', {
+                  className: 'astr-btn astr-btn-secondary astr-btn-sm',
+                  text: '清除筛选',
+                  onClick: function () {
+                    state.auditRecordIdFilter = '';
+                    state.auditScopeFilter = 'all';
+                    runAction(async function () {
+                      await loadTabData('audit');
+                      render();
+                    });
+                  },
+                })
+              )
+            : null
+        ),
         state.auditEntries.length
           ? el(
               'table',
@@ -1533,6 +1929,7 @@
     var content;
     if (state.tab === 'overview') content = renderOverview();
     else if (state.tab === 'records') content = renderRecords();
+    else if (state.tab === 'timeline') content = renderTimeline();
     else if (state.tab === 'profiles') content = renderProfiles();
     else if (state.tab === 'debug') content = renderDebug();
     else if (state.tab === 'settings') content = renderSettings();

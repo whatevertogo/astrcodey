@@ -172,6 +172,7 @@ mod tests {
             HostOperation::SessionInspectReadModel,
             HostOperation::SessionInspectProviderMessages,
             HostOperation::SessionInspectEventsPage,
+            HostOperation::SessionInspectSearchMessages,
         ];
         let covered = expected_operations.iter().copied().collect::<HashSet<_>>();
         let expected = crate::host::internal::HOST_OPERATION_SPECS
@@ -450,6 +451,10 @@ mod tests {
                 .unwrap()
                 .events_page(HostSessionEventsPageRequest::new("session-1")),
         )
+        .await;
+        expect_backend_error(host.session_inspect().unwrap().search_messages(
+            crate::wire::session_inspect::HostSessionSearchMessagesRequest::new("hello"),
+        ))
         .await;
 
         assert_eq!(*invoker.operations.lock().unwrap(), expected_operations);

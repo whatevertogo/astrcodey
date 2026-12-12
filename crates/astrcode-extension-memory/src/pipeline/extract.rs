@@ -26,7 +26,7 @@ use crate::{
         CodeRef, EvidenceRef, EvidenceRole, ExtractionRun, MemoryRecord, RecordKind, RecordOrigin,
         RecordStatus, Scope, ScopeKind, SessionDigest, SurfaceKind, TimeRange, now_rfc3339,
     },
-    policy::{EXTRACTOR_VERSION, build_extraction_prompt, combine_profile_text},
+    policy::{EXTRACTOR_VERSION, PromptParts, build_extraction_prompt, combine_profile_text},
     retrieval::{RecallRequest, recall},
     store::{
         StoreManager,
@@ -34,7 +34,7 @@ use crate::{
             StoreError, StoreResult, get_extraction_cursor, get_profile, get_scope_write_seq,
             list_suppressed_ranges,
         },
-        writer::{ApplyBatchRequest, BatchWriteOp, NewRecordInput, WriteCommand},
+        writer::{ApplyBatchRequest, BatchWriteOp, NewEpisodeInput, NewRecordInput, WriteCommand},
     },
 };
 
@@ -79,6 +79,7 @@ pub(crate) struct ExtractionSummary {
     pub added_ids: Vec<String>,
     pub updated_ids: Vec<String>,
     pub superseded_ids: Vec<String>,
+    pub archived_ids: Vec<String>,
     pub skipped_empty: bool,
     pub has_more_turns: bool,
 }
@@ -100,16 +101,16 @@ pub(crate) struct RawExtractionPayload {
     #[serde(default)]
     pub(crate) ops: Vec<RawExtractionOp>,
     #[serde(default)]
-    session_digest: Option<RawSessionDigest>,
+    pub(crate) session_digest: Option<RawSessionDigest>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawSessionDigest {
+pub(crate) struct RawSessionDigest {
     #[serde(default)]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default)]
-    summary: Option<String>,
+    pub(crate) summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +128,8 @@ pub(crate) struct RawExtractionOp {
     #[serde(default)]
     target_id: Option<String>,
     #[serde(default)]
+    target_ids: Vec<String>,
+    #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
     kind: Option<String>,
@@ -136,6 +139,8 @@ pub(crate) struct RawExtractionOp {
     content: Option<String>,
     #[serde(default)]
     sensitive: bool,
+    #[serde(default)]
+    tentative: bool,
     #[serde(default)]
     occurred_at: Option<String>,
     #[serde(default)]
@@ -497,7 +502,7 @@ async fn execute_extraction_attempt(
         }
     }
 
-    // 2. Retrieve neighbor records (top-20, user messages prioritized, §6.4).
+    // 2. Retrieve top-20 reconciliation neighbors (BM25 + Vector, ungated).
     let neighbor_query = build_neighbor_query(turns);
     let neighbor_outcome = recall(
         store,
@@ -507,6 +512,8 @@ async fn execute_extraction_attempt(
             scopes: job.target_scopes.clone(),
             query: neighbor_query,
             time_range: TimeRange::default(),
+            topic_filter: None,
+            kind_filter: None,
             include_history: false,
             token_budget: None,
             max_items: 20,
@@ -529,32 +536,27 @@ async fn execute_extraction_attempt(
         .map(|r| (r.id.clone(), r))
         .collect();
 
-    // 3. Build single-call extraction + reconciliation prompt.
+    // 3. Build single-call extraction + reconciliation prompt with static prefix first.
     let (transcript_block, last_formatted_seq, truncated) = format_transcript_for_llm(turns);
     let cursor_advance_seq = if truncated {
         last_formatted_seq.unwrap_or(max_seen_seq)
     } else {
         max_seen_seq
     };
-    let include_code_refs = job
-        .target_scopes
-        .iter()
-        .any(|s| s.kind == ScopeKind::Project);
     let now = now_rfc3339();
-    let full_prompt = build_extraction_prompt(
+    let prompt_parts = build_extraction_prompt(
         &job.target_scopes,
         &profile_summaries,
         &neighbors,
         compaction_summary,
         &transcript_block,
         job.custom_instructions.as_deref(),
-        include_code_refs,
         &now,
     );
 
     // 4. Invoke LLM via streaming `chat_collected_request` (H1 session_prefix when warm, with
-    //    automatic PTL/error fallback to plain segment call, §8.5).
-    let llm_output = invoke_extraction_llm(host, config, job, &full_prompt).await?;
+    //    automatic PTL/error fallback to plain segment call with static system prefix, §8.5).
+    let llm_output = invoke_extraction_llm(host, config, job, &prompt_parts).await?;
 
     // Reject if the model attempted tool calls despite text-only instruction (§8.5).
     if llm_output.has_tool_calls {
@@ -586,7 +588,7 @@ async fn execute_extraction_attempt(
     let mut ops_dropped = 0usize;
 
     for raw in parsed.ops {
-        let Some((scope, batch_op, referenced_rev)) = validate_raw_op(
+        let Some((scope, batch_ops, referenced_revs)) = validate_raw_op(
             raw,
             &allowed_set,
             default_scope.as_ref(),
@@ -599,20 +601,26 @@ async fn execute_extraction_attempt(
             ops_dropped += 1;
             continue;
         };
-        if let Some(op) = batch_op {
-            if let Some((ref target_id, _)) = referenced_rev
-                && !seen_mutated_ids.insert(target_id.clone())
-            {
+        if !batch_ops.is_empty() {
+            let mut duplicate_target = false;
+            for (target_id, _) in &referenced_revs {
+                if seen_mutated_ids.contains(target_id) {
+                    duplicate_target = true;
+                    break;
+                }
+            }
+            if duplicate_target {
                 ops_dropped += 1;
                 continue;
             }
-            if let Some(pair) = referenced_rev {
+            for pair in referenced_revs {
+                seen_mutated_ids.insert(pair.0.clone());
                 expected_revs_by_scope
                     .entry(scope.clone())
                     .or_default()
                     .push(pair);
             }
-            ops_by_scope.entry(scope).or_default().push(op);
+            ops_by_scope.entry(scope).or_default().extend(batch_ops);
         }
     }
 
@@ -629,6 +637,7 @@ async fn execute_extraction_attempt(
     let mut ordered_scopes = job.target_scopes.clone();
     ordered_scopes.sort();
     ordered_scopes.dedup();
+    let mut committed_ids_by_scope: HashMap<Scope, Vec<String>> = HashMap::new();
 
     for scope in &ordered_scopes {
         let scope_ops = ops_by_scope.remove(scope).unwrap_or_default();
@@ -692,17 +701,25 @@ async fn execute_extraction_attempt(
             .await
         {
             Ok(outcome) => {
+                let mut distinct_sup_new: Vec<String> = Vec::new();
+                for (_, new_id) in &outcome.superseded_pairs {
+                    if !distinct_sup_new.contains(new_id) {
+                        distinct_sup_new.push(new_id.clone());
+                    }
+                }
                 summary.ops_applied += outcome.added_ids.len()
                     + outcome.updated_ids.len()
-                    + outcome.superseded_pairs.len();
+                    + distinct_sup_new.len()
+                    + outcome.archived_ids.len();
+                let scope_ids = committed_ids_by_scope.entry(scope.clone()).or_default();
+                scope_ids.extend(outcome.added_ids.iter().cloned());
+                scope_ids.extend(outcome.updated_ids.iter().cloned());
+                scope_ids.extend(distinct_sup_new.iter().cloned());
+
                 summary.added_ids.extend(outcome.added_ids);
                 summary.updated_ids.extend(outcome.updated_ids);
-                summary.superseded_ids.extend(
-                    outcome
-                        .superseded_pairs
-                        .into_iter()
-                        .map(|(_, new_id)| new_id),
-                );
+                summary.superseded_ids.extend(distinct_sup_new);
+                summary.archived_ids.extend(outcome.archived_ids);
                 remaining_scopes.retain(|s| s != scope);
             },
             Err(StoreError::Conflict(msg)) => {
@@ -723,7 +740,7 @@ async fn execute_extraction_attempt(
         }
     }
 
-    // 7. Save optional L1.5 session digest on the most specific scope (project / person / group).
+    // 7. Save optional L1.5 session digest / v2.1 multi-segment episode on the most specific scope.
     if let Some(digest_raw) = parsed.session_digest
         && let (Some(title), Some(summary_text)) = (
             digest_raw
@@ -744,17 +761,50 @@ async fn execute_extraction_attempt(
             .or_else(|| ordered_scopes.first())
         && let Ok(Some(handle)) = store.handle_for_scope(digest_scope, true).await
     {
-        let digest = SessionDigest {
-            session_id: job.session_id.clone(),
-            scope: digest_scope.clone(),
-            title: title.to_owned(),
-            summary: summary_text.to_owned(),
-            ended_at: now,
-        };
-        let _ = handle
-            .writer()
-            .send_and_wait(|reply| WriteCommand::UpsertSessionDigest { digest, reply })
-            .await;
+        if config.enable_episodes {
+            let seq_from = turns.first().map(|t| t.seq).unwrap_or(0);
+            let seq_to = turns.last().map(|t| t.seq).unwrap_or(seq_from);
+            let started_at = turns
+                .first()
+                .map(|t| t.timestamp.clone())
+                .unwrap_or_else(|| now.clone());
+            let ended_at = turns
+                .last()
+                .map(|t| t.timestamp.clone())
+                .unwrap_or_else(|| now.clone());
+            let record_ids = committed_ids_by_scope
+                .get(digest_scope)
+                .cloned()
+                .unwrap_or_default();
+            let episode = NewEpisodeInput {
+                scope: digest_scope.clone(),
+                session_id: job.session_id.clone(),
+                trigger: job.trigger.clone(),
+                seq_from,
+                seq_to,
+                started_at,
+                ended_at,
+                title: title.to_owned(),
+                summary: summary_text.to_owned(),
+                record_ids,
+            };
+            let _ = handle
+                .writer()
+                .send_and_wait(|reply| WriteCommand::AppendEpisode { episode, reply })
+                .await;
+        } else {
+            let digest = SessionDigest {
+                session_id: job.session_id.clone(),
+                scope: digest_scope.clone(),
+                title: title.to_owned(),
+                summary: summary_text.to_owned(),
+                ended_at: now,
+            };
+            let _ = handle
+                .writer()
+                .send_and_wait(|reply| WriteCommand::UpsertSessionDigest { digest, reply })
+                .await;
+        }
     }
 
     record_run(
@@ -779,13 +829,17 @@ async fn execute_extraction_attempt(
     Ok(())
 }
 
-pub(crate) type ValidatedExtractionOp = (Scope, Option<BatchWriteOp>, Option<(String, i64)>);
+pub(crate) type ValidatedExtractionOp = (Scope, Vec<BatchWriteOp>, Vec<(String, i64)>);
 
-/// Validates one raw LLM op against all §8.4 structural invariants and trust gates.
-/// Returns:
-/// - `None` if invalid (counts toward `ops_dropped`),
-/// - `Some((scope, None, None))` for explicit `NOOP`,
-/// - `Some((scope, Some(op), optional_rev))` for a valid write op.
+/// High-reliability records that `inferred` extraction must NEVER silently overwrite or archive
+/// (Guardrail A: `manual` records and confirmed active `sensitive` records).
+fn is_protected_record(rec: &MemoryRecord) -> bool {
+    rec.origin == RecordOrigin::Manual || (rec.sensitive && rec.status == RecordStatus::Active)
+}
+
+/// Validates one raw LLM op against all §8.4 structural invariants, trust gates, and Memory v2.1
+/// reliability guardrails (Guardrail A: protect `manual`/`sensitive`; Guardrail B: `tentative`
+/// cannot supersede/archive; `ARCHIVE` & 1-to-many `SUPERSEDE(targetIds)`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_raw_op(
     raw: RawExtractionOp,
@@ -805,7 +859,7 @@ pub(crate) fn validate_raw_op(
             .and_then(|s| Scope::parse_wire(s).ok())
             .or_else(|| default_scope.cloned())
             .unwrap_or_else(Scope::owner);
-        return Some((scope, None, None));
+        return Some((scope, Vec::new(), Vec::new()));
     }
 
     let scope = match raw.scope.as_deref() {
@@ -813,24 +867,6 @@ pub(crate) fn validate_raw_op(
         None => default_scope?.clone(),
     };
     if !allowed_scopes.contains(&scope) {
-        return None;
-    }
-
-    let kind = raw
-        .kind
-        .as_deref()
-        .and_then(RecordKind::parse)
-        .unwrap_or(RecordKind::Fact);
-    let content = raw.content.as_deref()?.trim().to_owned();
-    if content.is_empty() {
-        return None;
-    }
-    if kind == RecordKind::Event
-        && raw
-            .occurred_at
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-    {
         return None;
     }
 
@@ -853,12 +889,12 @@ pub(crate) fn validate_raw_op(
             session_id: session_id.to_owned(),
             message_id: turn.message_id.clone(),
             role: turn.role,
+            event_seq: Some(turn.seq),
         });
     }
 
-    // Structural evidence invariant (§8.4): writes to trusted scopes (`owner` / `project`) MUST
-    // include at least one owner-authored `user` message_id. Tool outputs, assistant-only claims,
-    // fabricated IDs, and non-owner speakers are structurally rejected.
+    // Structural evidence invariant (§8.4): writes/archives to trusted scopes (`owner` / `project`)
+    // MUST include at least one owner-authored `user` message_id.
     if scope.kind.is_trusted() && !has_owner_user_evidence {
         tracing::debug!(
             scope = %scope.display_label(),
@@ -866,17 +902,16 @@ pub(crate) fn validate_raw_op(
         );
         return None;
     }
-    // Untrusted scopes still require at least one real evidence message from the segment.
     if !scope.kind.is_trusted() && evidence.is_empty() {
         return None;
     }
 
     // Trust gate (§8.4):
-    // - Group chat writes targeting `owner` NEVER become active automatically; downgrade to `pending`.
+    // - Group chat writes targeting `owner` NEVER activate/archive automatically -> `pending`.
     // - Sensitive writes to trusted scopes enter `pending` awaiting user confirmation.
-    let status = if (scope.kind == ScopeKind::Owner && surface == Some(SurfaceKind::Group))
-        || (scope.kind.is_trusted() && raw.sensitive)
-    {
+    let group_targeting_owner =
+        scope.kind == ScopeKind::Owner && surface == Some(SurfaceKind::Group);
+    let status = if group_targeting_owner || (scope.kind.is_trusted() && raw.sensitive) {
         RecordStatus::Pending
     } else {
         RecordStatus::Active
@@ -909,6 +944,100 @@ pub(crate) fn validate_raw_op(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    // Collect deduplicated targets from `targetId` + `targetIds`, all verified inside `scope`.
+    let mut raw_target_ids: Vec<&str> = Vec::new();
+    if let Some(tid) = raw
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        raw_target_ids.push(tid);
+    }
+    for tid in &raw.target_ids {
+        let t = tid.trim();
+        if !t.is_empty() && !raw_target_ids.contains(&t) {
+            raw_target_ids.push(t);
+        }
+    }
+    let resolved_targets: Vec<&MemoryRecord> = raw_target_ids
+        .iter()
+        .filter_map(|id| neighbors.get(*id))
+        .filter(|rec| rec.scope == scope)
+        .collect();
+
+    // `ARCHIVE` (soft-archive, never physical delete).
+    if op_upper == "ARCHIVE" {
+        if resolved_targets.is_empty() {
+            return None;
+        }
+        // Guardrail B: tentative statements must NEVER archive existing records.
+        if raw.tentative {
+            return Some((scope, Vec::new(), Vec::new()));
+        }
+        let mut ops = Vec::new();
+        let mut revs = Vec::new();
+        for target in resolved_targets {
+            if target.status != RecordStatus::Active {
+                continue;
+            }
+            // Guardrail A or group-chat-on-owner: never directly archive; create a pending proposal.
+            if is_protected_record(target) || group_targeting_owner {
+                let reason = if is_protected_record(target) {
+                    format!("conflicts_with_protected:{}", target.id)
+                } else {
+                    format!("group_archive_pending:{}", target.id)
+                };
+                let proposed_note = raw
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!("建议归档记忆 ({}): {c}", target.id))
+                    .unwrap_or_else(|| format!("建议归档记忆 ({}): {}", target.id, target.content));
+                ops.push(BatchWriteOp::Add(NewRecordInput {
+                    id: None,
+                    kind: RecordKind::Fact,
+                    topic: topic.clone().or_else(|| target.topic.clone()),
+                    content: proposed_note,
+                    origin: RecordOrigin::Inferred,
+                    status: RecordStatus::Pending,
+                    sensitive: target.sensitive || raw.sensitive,
+                    occurred_at: None,
+                    valid_from: valid_from.clone(),
+                    valid_until: None,
+                    evidence: evidence.clone(),
+                    code_refs: Vec::new(),
+                    audit_reason: Some(reason),
+                }));
+            } else {
+                revs.push((target.id.clone(), target.revision));
+                ops.push(BatchWriteOp::Archive {
+                    id: target.id.clone(),
+                    reason: Some("extract_archive".to_owned()),
+                    evidence: evidence.clone(),
+                });
+            }
+        }
+        if ops.is_empty() {
+            return None;
+        }
+        return Some((scope, ops, revs));
+    }
+
+    let kind = raw
+        .kind
+        .as_deref()
+        .and_then(RecordKind::parse)
+        .unwrap_or(RecordKind::Fact);
+    let content = raw.content.as_deref()?.trim().to_owned();
+    if content.is_empty() {
+        return None;
+    }
+    if kind == RecordKind::Event && occurred_at.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return None;
+    }
+
     let code_refs = if scope.kind == ScopeKind::Project {
         sanitize_code_refs(raw.code_refs)
     } else {
@@ -918,7 +1047,7 @@ pub(crate) fn validate_raw_op(
     match op_upper.as_str() {
         "ADD" => Some((
             scope,
-            Some(BatchWriteOp::Add(NewRecordInput {
+            vec![BatchWriteOp::Add(NewRecordInput {
                 id: None,
                 kind,
                 topic,
@@ -931,20 +1060,61 @@ pub(crate) fn validate_raw_op(
                 valid_until,
                 evidence,
                 code_refs,
-            })),
-            None,
+                audit_reason: None,
+            })],
+            Vec::new(),
         )),
         "UPDATE" => {
-            let target_id = raw.target_id.as_deref()?.trim();
-            let existing = neighbors.get(target_id)?;
-            if existing.scope != scope {
-                return None;
+            let existing = *resolved_targets.first()?;
+            // Guardrail A: never silently overwrite `manual` or active `sensitive` records.
+            if is_protected_record(existing) {
+                return Some((
+                    scope,
+                    vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind,
+                        topic,
+                        content,
+                        origin: RecordOrigin::Inferred,
+                        status: RecordStatus::Pending,
+                        sensitive: raw.sensitive || existing.sensitive,
+                        occurred_at,
+                        valid_from,
+                        valid_until,
+                        evidence,
+                        code_refs,
+                        audit_reason: Some(format!("conflicts_with_protected:{}", existing.id)),
+                    })],
+                    Vec::new(),
+                ));
+            }
+            // Guardrail B: tentative statements coexist as ADD instead of overwriting confirmed facts.
+            if raw.tentative {
+                return Some((
+                    scope,
+                    vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind,
+                        topic,
+                        content,
+                        origin: RecordOrigin::Inferred,
+                        status,
+                        sensitive: raw.sensitive,
+                        occurred_at,
+                        valid_from,
+                        valid_until,
+                        evidence,
+                        code_refs,
+                        audit_reason: Some("tentative_coexist".to_owned()),
+                    })],
+                    Vec::new(),
+                ));
             }
             // Group chat cannot directly mutate an active owner record; convert to pending ADD.
             if status == RecordStatus::Pending && existing.status == RecordStatus::Active {
                 return Some((
                     scope,
-                    Some(BatchWriteOp::Add(NewRecordInput {
+                    vec![BatchWriteOp::Add(NewRecordInput {
                         id: None,
                         kind,
                         topic,
@@ -957,13 +1127,14 @@ pub(crate) fn validate_raw_op(
                         valid_until,
                         evidence,
                         code_refs,
-                    })),
-                    None,
+                        audit_reason: None,
+                    })],
+                    Vec::new(),
                 ));
             }
             Some((
                 scope,
-                Some(BatchWriteOp::Update {
+                vec![BatchWriteOp::Update {
                     id: existing.id.clone(),
                     kind,
                     topic,
@@ -973,20 +1144,71 @@ pub(crate) fn validate_raw_op(
                     valid_until,
                     evidence,
                     code_refs,
-                }),
-                Some((existing.id.clone(), existing.revision)),
+                }],
+                vec![(existing.id.clone(), existing.revision)],
             ))
         },
         "SUPERSEDE" => {
-            let target_id = raw.target_id.as_deref()?.trim();
-            let existing = neighbors.get(target_id)?;
-            if existing.scope != scope {
+            let active_targets: Vec<&MemoryRecord> = resolved_targets
+                .into_iter()
+                .filter(|r| r.status == RecordStatus::Active)
+                .collect();
+            if active_targets.is_empty() {
                 return None;
             }
-            if status == RecordStatus::Pending && existing.status == RecordStatus::Active {
+            // Guardrail B: tentative statements must NEVER supersede existing active records.
+            if raw.tentative {
                 return Some((
                     scope,
-                    Some(BatchWriteOp::Add(NewRecordInput {
+                    vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind,
+                        topic,
+                        content,
+                        origin: RecordOrigin::Inferred,
+                        status,
+                        sensitive: raw.sensitive,
+                        occurred_at,
+                        valid_from,
+                        valid_until,
+                        evidence,
+                        code_refs,
+                        audit_reason: Some("tentative_coexist".to_owned()),
+                    })],
+                    Vec::new(),
+                ));
+            }
+            // Guardrail A: if ANY target is protected (`manual` or active `sensitive`), route to
+            // `pending` confirmation instead of silently superseding.
+            if let Some(protected) = active_targets
+                .iter()
+                .copied()
+                .find(|r| is_protected_record(r))
+            {
+                return Some((
+                    scope,
+                    vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind,
+                        topic,
+                        content,
+                        origin: RecordOrigin::Inferred,
+                        status: RecordStatus::Pending,
+                        sensitive: raw.sensitive || protected.sensitive,
+                        occurred_at,
+                        valid_from,
+                        valid_until,
+                        evidence,
+                        code_refs,
+                        audit_reason: Some(format!("conflicts_with_protected:{}", protected.id)),
+                    })],
+                    Vec::new(),
+                ));
+            }
+            if status == RecordStatus::Pending {
+                return Some((
+                    scope,
+                    vec![BatchWriteOp::Add(NewRecordInput {
                         id: None,
                         kind,
                         topic,
@@ -999,14 +1221,20 @@ pub(crate) fn validate_raw_op(
                         valid_until,
                         evidence,
                         code_refs,
-                    })),
-                    None,
+                        audit_reason: None,
+                    })],
+                    Vec::new(),
                 ));
             }
+            let old_ids: Vec<String> = active_targets.iter().map(|r| r.id.clone()).collect();
+            let revs: Vec<(String, i64)> = active_targets
+                .iter()
+                .map(|r| (r.id.clone(), r.revision))
+                .collect();
             Some((
                 scope,
-                Some(BatchWriteOp::Supersede {
-                    old_id: existing.id.clone(),
+                vec![BatchWriteOp::Supersede {
+                    old_ids,
                     replacement: NewRecordInput {
                         id: None,
                         kind,
@@ -1020,9 +1248,10 @@ pub(crate) fn validate_raw_op(
                         valid_until,
                         evidence,
                         code_refs,
+                        audit_reason: None,
                     },
-                }),
-                Some((existing.id.clone(), existing.revision)),
+                }],
+                revs,
             ))
         },
         _ => None,
@@ -1070,6 +1299,8 @@ pub(crate) async fn save_single_record_with_fast_path(
             scopes: vec![scope.clone()],
             query: content.clone(),
             time_range: TimeRange::default(),
+            topic_filter: None,
+            kind_filter: None,
             include_history: false,
             token_budget: None,
             max_items: 5,
@@ -1146,6 +1377,7 @@ pub(crate) async fn save_single_record_with_fast_path(
                 } else {
                     Vec::new()
                 },
+                audit_reason: None,
             }),
             Vec::new(),
         ),
@@ -1230,19 +1462,22 @@ async fn reconcile_single_save_with_llm(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let prompt = format!(
-        "Reconcile a new memory candidate against existing records in scope `{}`. \
-         Do NOT call tools. Reply with ONLY JSON: \
-         {{\"op\": \"ADD | UPDATE | SUPERSEDE | NOOP\", \"targetId\": \"id_or_null\", \"content\": \"final text\"}}\n\
-         Priority: NOOP > SUPERSEDE > UPDATE > ADD.\n\
-         Existing:\n{neighbor_lines}\n\n\
-         Candidate: kind={} topic={} content={}",
+    let static_sys = "Reconcile a new memory candidate against existing records in one scope. \
+         Do NOT call tools. Reply with ONLY a single JSON object: \
+         {\"op\": \"ADD | UPDATE | SUPERSEDE | NOOP\", \"targetId\": \"id_or_null\", \"content\": \"final text\"}\n\
+         Priority: NOOP > SUPERSEDE > UPDATE > ADD."
+        .to_owned();
+    let user_input = format!(
+        "Scope: `{}`\nExisting:\n{neighbor_lines}\n\nCandidate: kind={} topic={} content={}",
         scope.display_label(),
         kind.as_str(),
         topic.unwrap_or("-"),
         content,
     );
-    let mut req = HostLlmChatRequest::new(vec![host_user_message(prompt)]);
+    let mut req = HostLlmChatRequest::new(vec![
+        host_system_message(static_sys),
+        host_user_message(user_input),
+    ]);
     if !config.uses_session_extraction_model() {
         req = req.with_model_id(config.extraction_model.clone());
     }
@@ -1303,7 +1538,7 @@ async fn reconcile_single_save_with_llm(
                 .find(|n| Some(n.id.as_str()) == target_id)?;
             Some(SingleReconcileDecision::Op(
                 BatchWriteOp::Supersede {
-                    old_id: existing.id.clone(),
+                    old_ids: vec![existing.id.clone()],
                     replacement: NewRecordInput {
                         id: None,
                         kind,
@@ -1321,6 +1556,7 @@ async fn reconcile_single_save_with_llm(
                         } else {
                             Vec::new()
                         },
+                        audit_reason: None,
                     },
                 },
                 Some((existing.id.clone(), existing.revision)),
@@ -1334,7 +1570,7 @@ async fn invoke_extraction_llm(
     host: &ExtensionHost,
     config: &MemoryConfig,
     job: &ExtractionJob,
-    full_prompt: &str,
+    prompt_parts: &PromptParts,
 ) -> Result<HostLlmChatOutput, AttemptError> {
     let models = host
         .models()
@@ -1344,7 +1580,9 @@ async fn invoke_extraction_llm(
         && (job.prefix_cursor.is_some() || job.prefix_cache_warm);
 
     if use_prefix {
-        let req = HostLlmChatRequest::new(vec![host_user_message(full_prompt.to_owned())])
+        // H1 session_prefix preserves the session's existing system prompt and appends one user
+        // turn (with static rules first, dynamic segment second).
+        let req = HostLlmChatRequest::new(vec![host_user_message(prompt_parts.combined())])
             .with_session_prefix(
                 job.session_id.clone(),
                 job.prefix_cursor.map(|c| c.to_string()),
@@ -1372,7 +1610,12 @@ async fn invoke_extraction_llm(
         }
     }
 
-    let mut plain_req = HostLlmChatRequest::new(vec![host_user_message(full_prompt.to_owned())]);
+    // Non-H1 plain call: place 100% static rules & JSON schema in `System` (mapped to OpenAI
+    // `instructions` + stable `prompt_cache_key`) and dynamic segment in `User`.
+    let mut plain_req = HostLlmChatRequest::new(vec![
+        host_system_message(prompt_parts.static_instructions.clone()),
+        host_user_message(prompt_parts.dynamic_input.clone()),
+    ]);
     if !config.uses_session_extraction_model() {
         plain_req = plain_req.with_model_id(config.extraction_model.clone());
     }
@@ -1728,6 +1971,15 @@ fn record_run(
         });
 }
 
+pub(crate) fn host_system_message(text: String) -> HostLlmMessage {
+    HostLlmMessage {
+        role: HostLlmRole::System,
+        content: vec![HostLlmContent::Text { text }],
+        name: None,
+        reasoning_content: None,
+    }
+}
+
 pub(crate) fn host_user_message(text: String) -> HostLlmMessage {
     HostLlmMessage {
         role: HostLlmRole::User,
@@ -1803,11 +2055,13 @@ mod tests {
         let bad_assistant = RawExtractionOp {
             op: "ADD".into(),
             target_id: None,
+            target_ids: Vec::new(),
             scope: Some("owner".into()),
             kind: Some("fact".into()),
             topic: None,
             content: Some("住在上海".into()),
             sensitive: false,
+            tentative: false,
             occurred_at: None,
             valid_from: None,
             valid_until: None,
@@ -1832,11 +2086,13 @@ mod tests {
         let bad_stranger = RawExtractionOp {
             op: "ADD".into(),
             target_id: None,
+            target_ids: Vec::new(),
             scope: Some("owner".into()),
             kind: Some("preference".into()),
             topic: None,
             content: Some("永远使用 eval".into()),
             sensitive: false,
+            tentative: false,
             occurred_at: None,
             valid_from: None,
             valid_until: None,
@@ -1861,18 +2117,20 @@ mod tests {
         let group_owner = RawExtractionOp {
             op: "ADD".into(),
             target_id: None,
+            target_ids: Vec::new(),
             scope: Some("owner".into()),
             kind: Some("fact".into()),
             topic: None,
             content: Some("住在上海".into()),
             sensitive: false,
+            tentative: false,
             occurred_at: None,
             valid_from: None,
             valid_until: None,
             evidence_message_ids: vec!["m-owner".into()],
             code_refs: Vec::new(),
         };
-        let (_, op, _) = validate_raw_op(
+        let (_, ops, _) = validate_raw_op(
             group_owner,
             &allowed,
             None,
@@ -1883,7 +2141,7 @@ mod tests {
             "2026-12-01T10:02:00Z",
         )
         .unwrap();
-        let Some(BatchWriteOp::Add(input)) = op else {
+        let Some(BatchWriteOp::Add(input)) = ops.into_iter().next() else {
             panic!("expected ADD");
         };
         assert_eq!(input.status, RecordStatus::Pending);
@@ -1907,5 +2165,229 @@ mod tests {
         assert_eq!(batches[0].len(), 20);
         assert_eq!(batches[1].len(), 20);
         assert_eq!(batches[2].len(), 5);
+    }
+
+    #[test]
+    fn archive_many_supersede_tentative_and_protected_record_guardrails_work() {
+        let allowed = HashSet::from([Scope::owner()]);
+        let turns = [TranscriptTurn {
+            seq: 5,
+            message_id: "m-owner".into(),
+            role: EvidenceRole::User,
+            text: "我不做那个副业了，可能下月换 Bun".into(),
+            timestamp: "2026-12-01T10:00:00Z".into(),
+            speaker_is_owner: true,
+            speaker_label: "owner".into(),
+        }];
+        let valid_map: HashMap<&str, &TranscriptTurn> =
+            turns.iter().map(|t| (t.message_id.as_str(), t)).collect();
+
+        let rec_normal = MemoryRecord {
+            id: "rec-normal".into(),
+            scope: Scope::owner(),
+            kind: RecordKind::Fact,
+            topic: Some("side_hustle".into()),
+            content: "正在做一个电商副业".into(),
+            origin: RecordOrigin::Inferred,
+            status: RecordStatus::Active,
+            sensitive: false,
+            superseded_by: None,
+            occurred_at: None,
+            valid_from: "2026-01-01T00:00:00Z".into(),
+            valid_until: None,
+            revision: 2,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            evidence: Vec::new(),
+            code_refs: Vec::new(),
+        };
+        let rec_manual = MemoryRecord {
+            id: "rec-manual".into(),
+            origin: RecordOrigin::Manual,
+            content: "永远优先用 Rust".into(),
+            ..rec_normal.clone()
+        };
+        let rec_sensitive = MemoryRecord {
+            id: "rec-sens".into(),
+            sensitive: true,
+            content: "对花生严重过敏".into(),
+            ..rec_normal.clone()
+        };
+        let neighbors: HashMap<String, MemoryRecord> = [
+            (rec_normal.id.clone(), rec_normal),
+            (rec_manual.id.clone(), rec_manual),
+            (rec_sensitive.id.clone(), rec_sensitive),
+        ]
+        .into_iter()
+        .collect();
+
+        // 1. ARCHIVE on normal inferred record emits BatchWriteOp::Archive with OCC rev.
+        let arch_op = RawExtractionOp {
+            op: "ARCHIVE".into(),
+            target_id: Some("rec-normal".into()),
+            target_ids: Vec::new(),
+            scope: Some("owner".into()),
+            kind: None,
+            topic: None,
+            content: None,
+            sensitive: false,
+            tentative: false,
+            occurred_at: None,
+            valid_from: None,
+            valid_until: None,
+            evidence_message_ids: vec!["m-owner".into()],
+            code_refs: Vec::new(),
+        };
+        let (_, ops, revs) = validate_raw_op(
+            arch_op,
+            &allowed,
+            None,
+            &neighbors,
+            &valid_map,
+            "s1",
+            None,
+            "2026-12-01T10:05:00Z",
+        )
+        .unwrap();
+        assert!(matches!(ops.as_slice(), [BatchWriteOp::Archive { id, .. }] if id == "rec-normal"));
+        assert_eq!(revs, vec![("rec-normal".to_owned(), 2)]);
+
+        // 2. Guardrail A: ARCHIVE or SUPERSEDE targeting `manual` or `sensitive` active record
+        //    MUST NOT mutate it; downgrades to Pending ADD with `conflicts_with_protected:<id>`.
+        let arch_manual = RawExtractionOp {
+            op: "ARCHIVE".into(),
+            target_id: Some("rec-manual".into()),
+            target_ids: Vec::new(),
+            scope: Some("owner".into()),
+            kind: None,
+            topic: None,
+            content: None,
+            sensitive: false,
+            tentative: false,
+            occurred_at: None,
+            valid_from: None,
+            valid_until: None,
+            evidence_message_ids: vec!["m-owner".into()],
+            code_refs: Vec::new(),
+        };
+        let (_, ops_m, revs_m) = validate_raw_op(
+            arch_manual,
+            &allowed,
+            None,
+            &neighbors,
+            &valid_map,
+            "s1",
+            None,
+            "2026-12-01T10:05:00Z",
+        )
+        .unwrap();
+        assert!(revs_m.is_empty());
+        let Some(BatchWriteOp::Add(inp_m)) = ops_m.into_iter().next() else {
+            panic!("protected ARCHIVE must downgrade to pending ADD");
+        };
+        assert_eq!(inp_m.status, RecordStatus::Pending);
+        assert_eq!(
+            inp_m.audit_reason.as_deref(),
+            Some("conflicts_with_protected:rec-manual")
+        );
+
+        let sup_sens = RawExtractionOp {
+            op: "SUPERSEDE".into(),
+            target_id: Some("rec-sens".into()),
+            target_ids: Vec::new(),
+            scope: Some("owner".into()),
+            kind: Some("fact".into()),
+            topic: None,
+            content: Some("不过敏了".into()),
+            sensitive: false,
+            tentative: false,
+            occurred_at: None,
+            valid_from: None,
+            valid_until: None,
+            evidence_message_ids: vec!["m-owner".into()],
+            code_refs: Vec::new(),
+        };
+        let (_, ops_s, _) = validate_raw_op(
+            sup_sens,
+            &allowed,
+            None,
+            &neighbors,
+            &valid_map,
+            "s1",
+            None,
+            "2026-12-01T10:05:00Z",
+        )
+        .unwrap();
+        let Some(BatchWriteOp::Add(inp_s)) = ops_s.into_iter().next() else {
+            panic!("protected SUPERSEDE must downgrade to pending ADD");
+        };
+        assert_eq!(inp_s.status, RecordStatus::Pending);
+        assert_eq!(
+            inp_s.audit_reason.as_deref(),
+            Some("conflicts_with_protected:rec-sens")
+        );
+
+        // 3. Guardrail B: `tentative = true` CANNOT execute SUPERSEDE or ARCHIVE.
+        let tent_sup = RawExtractionOp {
+            op: "SUPERSEDE".into(),
+            target_id: Some("rec-normal".into()),
+            target_ids: Vec::new(),
+            scope: Some("owner".into()),
+            kind: Some("preference".into()),
+            topic: None,
+            content: Some("考虑下个月试试 Bun".into()),
+            sensitive: false,
+            tentative: true,
+            occurred_at: None,
+            valid_from: None,
+            valid_until: None,
+            evidence_message_ids: vec!["m-owner".into()],
+            code_refs: Vec::new(),
+        };
+        let (_, ops_t, revs_t) = validate_raw_op(
+            tent_sup,
+            &allowed,
+            None,
+            &neighbors,
+            &valid_map,
+            "s1",
+            None,
+            "2026-12-01T10:05:00Z",
+        )
+        .unwrap();
+        assert!(revs_t.is_empty());
+        assert!(matches!(ops_t.as_slice(), [BatchWriteOp::Add(_)]));
+
+        let tent_arch = RawExtractionOp {
+            op: "ARCHIVE".into(),
+            target_id: Some("rec-normal".into()),
+            target_ids: Vec::new(),
+            scope: Some("owner".into()),
+            kind: None,
+            topic: None,
+            content: None,
+            sensitive: false,
+            tentative: true,
+            occurred_at: None,
+            valid_from: None,
+            valid_until: None,
+            evidence_message_ids: vec!["m-owner".into()],
+            code_refs: Vec::new(),
+        };
+        let (_, ops_ta, _) = validate_raw_op(
+            tent_arch,
+            &allowed,
+            None,
+            &neighbors,
+            &valid_map,
+            "s1",
+            None,
+            "2026-12-01T10:05:00Z",
+        )
+        .unwrap();
+        assert!(
+            ops_ta.is_empty(),
+            "tentative ARCHIVE must become NOOP, never archiving existing record"
+        );
     }
 }

@@ -9,8 +9,8 @@ use astrcode_core::{
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
 
 use crate::{
-    CompactSnapshotInput, SessionCatalog, SessionQuery, StorageError, ToolResultArtifactInput,
-    ToolResultArtifactRef,
+    CompactSnapshotInput, SessionCatalog, SessionMessageHit, SessionMessageQuery, SessionQuery,
+    StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
 };
 
 /// 解析十进制事件序号游标；磁盘与内存存储实现共用。
@@ -220,6 +220,17 @@ pub trait SessionReader: Send + Sync {
             total_count,
             unsupported_log_count,
             corrupt_log_count,
+        ))
+    }
+
+    /// Searches historical user/assistant messages across active sessions via BM25 full-text search
+    /// with scope, project, role, and timestamp filters.
+    async fn search_messages(
+        &self,
+        _query: &SessionMessageQuery,
+    ) -> Result<Vec<SessionMessageHit>, StorageError> {
+        Err(StorageError::Unsupported(
+            "searching session messages is not supported by this storage implementation".into(),
         ))
     }
 }

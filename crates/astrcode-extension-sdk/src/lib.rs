@@ -8,7 +8,9 @@ pub mod extension;
 
 // Shared primitives moved to astrcode-core (both the host runtime and
 // bundled extensions consume them); re-exported here to keep the SDK path stable.
-pub use astrcode_core::{discovery, frontmatter, hostpaths, runtime_ports, shell, time, transport};
+pub use astrcode_core::{
+    discovery, frontmatter, hostpaths, runtime_ports, shell, time, tokenizer, transport,
+};
 
 pub mod config {
     use std::collections::HashSet;

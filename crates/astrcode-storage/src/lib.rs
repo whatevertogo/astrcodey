@@ -27,6 +27,8 @@ pub use traits::{
     SessionStore, ToolResultArtifactStore,
 };
 pub use types::{
-    CompactSnapshotInput, SessionCatalog, SessionQuery, ToolResultArtifactInput,
+    CompactSnapshotInput, MAX_SEARCH_MESSAGES_CONTEXT_WINDOW, MAX_SEARCH_MESSAGES_LIMIT,
+    SessionCatalog, SessionMessageContextEntry, SessionMessageHit, SessionMessageQuery,
+    SessionMessageRole, SessionQuery, SessionSourceFilter, ToolResultArtifactInput,
     ToolResultArtifactRef,
 };

@@ -19,13 +19,14 @@ use crate::{
         profile_budget_for_scope, validate_raw_op,
     },
     policy::{
-        EXTRACTOR_VERSION, build_extraction_prompt, combine_profile_text, format_l2_recalled_memory,
+        EXTRACTOR_VERSION, L2FormatItem, build_extraction_prompt, combine_profile_text,
+        format_l2_recalled_memory_with_context,
     },
     retrieval::{RecallRequest, recall},
     store::{
         StoreManager,
-        reader::{get_profile, get_record},
-        writer::{ApplyBatchRequest, BatchWriteOp, NewRecordInput, WriteCommand},
+        reader::{get_profile, get_record, list_episodes},
+        writer::{ApplyBatchRequest, BatchWriteOp, NewEpisodeInput, NewRecordInput, WriteCommand},
     },
 };
 
@@ -39,6 +40,8 @@ pub struct MemoryEvalConfig {
     pub idf_floor: f32,
     pub vec_threshold_override: Option<f32>,
     pub token_budget: Option<usize>,
+    pub enable_timeline_ordering: bool,
+    pub enable_episodes: bool,
 }
 
 impl Default for MemoryEvalConfig {
@@ -51,6 +54,8 @@ impl Default for MemoryEvalConfig {
             idf_floor: def.idf_floor,
             vec_threshold_override: def.vec_threshold_override,
             token_budget: None,
+            enable_timeline_ordering: def.enable_timeline_ordering,
+            enable_episodes: def.enable_episodes,
         }
     }
 }
@@ -96,7 +101,8 @@ pub struct EvalTranscriptTurn {
 /// [`MemoryEvalEngine::apply_extraction_response`] so E2E benchmarks run the exact production
 /// reconciliation and trust-gate validation logic.
 pub struct EvalPreparedExtraction {
-    pub prompt: String,
+    pub static_instructions: String,
+    pub dynamic_input: String,
     session_id: String,
     target_scopes: Vec<Scope>,
     turns: Vec<TranscriptTurn>,
@@ -171,6 +177,8 @@ fn build_memory_config(eval_cfg: &MemoryEvalConfig) -> Result<MemoryConfig, Stri
         cov_threshold: eval_cfg.cov_threshold,
         idf_floor: eval_cfg.idf_floor,
         vec_threshold_override: eval_cfg.vec_threshold_override,
+        enable_timeline_ordering: eval_cfg.enable_timeline_ordering,
+        enable_episodes: eval_cfg.enable_episodes,
         embedding: EmbeddingConfig {
             mode,
             local_model_dir: eval_cfg
@@ -233,6 +241,7 @@ impl MemoryEvalEngine {
                     session_id: sid,
                     message_id: mid,
                     role: EvidenceRole::User,
+                    event_seq: None,
                 }],
                 _ => Vec::new(),
             };
@@ -258,6 +267,7 @@ impl MemoryEvalEngine {
                 valid_until: rec.valid_until,
                 evidence,
                 code_refs: Vec::new(),
+                audit_reason: None,
             };
             by_scope.entry(scope).or_default().push((input, is_active));
         }
@@ -382,7 +392,7 @@ impl MemoryEvalEngine {
                     expected_write_seq: None,
                     expected_revisions: Vec::new(),
                     ops: vec![BatchWriteOp::Supersede {
-                        old_id: old_id.to_owned(),
+                        old_ids: vec![old_id.to_owned()],
                         replacement: NewRecordInput {
                             id: replacement.id,
                             kind,
@@ -396,6 +406,7 @@ impl MemoryEvalEngine {
                             valid_until: replacement.valid_until,
                             evidence: Vec::new(),
                             code_refs: Vec::new(),
+                            audit_reason: None,
                         },
                     }],
                     actor: "eval".into(),
@@ -506,6 +517,8 @@ impl MemoryEvalEngine {
                     from: time_from,
                     to: time_to,
                 },
+                topic_filter: None,
+                kind_filter: None,
                 include_history,
                 token_budget: None,
                 max_items,
@@ -574,6 +587,8 @@ impl MemoryEvalEngine {
                     from: time_from,
                     to: time_to,
                 },
+                topic_filter: None,
+                kind_filter: None,
                 include_history,
                 token_budget: None,
                 max_items,
@@ -585,12 +600,19 @@ impl MemoryEvalEngine {
         .await
         .map_err(|e| e.to_string())?;
 
-        let raw_pairs: Vec<(MemoryRecord, f32)> = outcome
+        let format_items: Vec<L2FormatItem> = outcome
             .hits
             .iter()
-            .map(|h| (h.record.clone(), h.score))
+            .map(|h| L2FormatItem {
+                record: h.record.clone(),
+                recently_superseded_predecessor: h.recently_superseded_predecessor,
+            })
             .collect();
-        let formatted = format_l2_recalled_memory(&raw_pairs);
+        let formatted = format_l2_recalled_memory_with_context(
+            &format_items,
+            &outcome.expanded_episodes,
+            self.config.enable_timeline_ordering,
+        );
 
         let mut total_chars = 0usize;
         let mut hits = Vec::with_capacity(outcome.hits.len());
@@ -699,8 +721,10 @@ impl MemoryEvalEngine {
             &self.config,
             &RecallRequest {
                 scopes: target_scopes.clone(),
-                query: neighbor_query,
+                query: neighbor_query.clone(),
                 time_range: TimeRange::default(),
+                topic_filter: None,
+                kind_filter: None,
                 include_history: false,
                 token_budget: None,
                 max_items: 20,
@@ -724,20 +748,19 @@ impl MemoryEvalEngine {
             .collect();
 
         let (transcript_block, _, _) = format_transcript_for_llm(&internal_turns);
-        let include_code_refs = target_scopes.iter().any(|s| s.kind == ScopeKind::Project);
-        let prompt = build_extraction_prompt(
+        let prompt_parts = build_extraction_prompt(
             &target_scopes,
             &profile_summaries,
             &neighbors,
             None,
             &transcript_block,
             custom_instructions,
-            include_code_refs,
             now,
         );
 
         Ok(EvalPreparedExtraction {
-            prompt,
+            static_instructions: prompt_parts.static_instructions,
+            dynamic_input: prompt_parts.dynamic_input,
             session_id: session_id.to_owned(),
             target_scopes,
             turns: internal_turns,
@@ -770,7 +793,7 @@ impl MemoryEvalEngine {
         let mut summary = EvalExtractionApplySummary::default();
 
         for raw in parsed.ops {
-            let Some((scope, batch_op, referenced_rev)) = validate_raw_op(
+            let Some((scope, batch_ops, referenced_revs)) = validate_raw_op(
                 raw,
                 &allowed_set,
                 default_scope.as_ref(),
@@ -783,18 +806,23 @@ impl MemoryEvalEngine {
                 summary.ops_dropped += 1;
                 continue;
             };
-            if let Some(op) = batch_op {
-                if let Some((ref target_id, _)) = referenced_rev
-                    && !seen_mutated_ids.insert(target_id.clone())
+            if !batch_ops.is_empty() {
+                if referenced_revs
+                    .iter()
+                    .any(|(tid, _)| seen_mutated_ids.contains(tid))
                 {
                     summary.ops_dropped += 1;
                     continue;
                 }
-                ops_by_scope.entry(scope).or_default().push(op);
+                for (tid, _) in referenced_revs {
+                    seen_mutated_ids.insert(tid);
+                }
+                ops_by_scope.entry(scope).or_default().extend(batch_ops);
             }
         }
 
         let backend = self.embedding.clone();
+        let mut committed_ids_by_scope: HashMap<Scope, Vec<String>> = HashMap::new();
         for scope in &prepared.target_scopes {
             let Some(scope_ops) = ops_by_scope.remove(scope) else {
                 continue;
@@ -830,19 +858,28 @@ impl MemoryEvalEngine {
                 .await
                 .map_err(|e| e.to_string())?;
 
+            let mut distinct_sup_new: Vec<String> = Vec::new();
+            for (_, new_id) in &outcome.superseded_pairs {
+                if !distinct_sup_new.contains(new_id) {
+                    distinct_sup_new.push(new_id.clone());
+                }
+            }
             let mut touched_ids = Vec::new();
             touched_ids.extend(outcome.added_ids.iter().cloned());
             touched_ids.extend(outcome.updated_ids.iter().cloned());
-            touched_ids.extend(outcome.superseded_pairs.iter().map(|(_, n)| n.clone()));
+            touched_ids.extend(distinct_sup_new.iter().cloned());
+            committed_ids_by_scope
+                .entry(scope.clone())
+                .or_default()
+                .extend(touched_ids.iter().cloned());
 
             summary.ops_applied += outcome.added_ids.len()
                 + outcome.updated_ids.len()
-                + outcome.superseded_pairs.len();
+                + distinct_sup_new.len()
+                + outcome.archived_ids.len();
             summary.added_ids.extend(outcome.added_ids);
             summary.updated_ids.extend(outcome.updated_ids);
-            summary
-                .superseded_ids
-                .extend(outcome.superseded_pairs.into_iter().map(|(_, n)| n));
+            summary.superseded_ids.extend(distinct_sup_new);
 
             if let Some(ref emb) = backend
                 && !touched_ids.is_empty()
@@ -890,7 +927,136 @@ impl MemoryEvalEngine {
             }
         }
 
+        // Persist multi-segment episode when `enable_episodes` is active and `sessionDigest` was returned.
+        if self.config.enable_episodes
+            && let Some(digest_raw) = parsed.session_digest
+            && let (Some(title), Some(summary_text)) = (
+                digest_raw
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                digest_raw
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            && let Some(ep_scope) = prepared
+                .target_scopes
+                .iter()
+                .rev()
+                .find(|s| s.kind != ScopeKind::Owner)
+                .or_else(|| prepared.target_scopes.first())
+            && let Ok(Some(handle)) = self.store.handle_for_scope(ep_scope, true).await
+        {
+            let seq_from = prepared.turns.first().map(|t| t.seq).unwrap_or(0);
+            let seq_to = prepared.turns.last().map(|t| t.seq).unwrap_or(seq_from);
+            let started_at = prepared
+                .turns
+                .first()
+                .map(|t| t.timestamp.clone())
+                .unwrap_or_else(|| now.to_owned());
+            let ended_at = prepared
+                .turns
+                .last()
+                .map(|t| t.timestamp.clone())
+                .unwrap_or_else(|| now.to_owned());
+            let record_ids = committed_ids_by_scope
+                .get(ep_scope)
+                .cloned()
+                .unwrap_or_default();
+            let episode = NewEpisodeInput {
+                scope: ep_scope.clone(),
+                session_id: prepared.session_id.clone(),
+                trigger: "ingest".to_owned(),
+                seq_from,
+                seq_to,
+                started_at,
+                ended_at,
+                title: title.to_owned(),
+                summary: summary_text.to_owned(),
+                record_ids,
+            };
+            let _ = handle
+                .writer()
+                .send_and_wait(|reply| WriteCommand::AppendEpisode { episode, reply })
+                .await;
+        }
+
         Ok(summary)
+    }
+
+    /// Seeds linked episodes for existing active records so governance benchmarks (`TimlMemBench`)
+    /// verify zero-residual `forget` across `episodes` and `episode_records`.
+    pub async fn seed_episodes_for_records(
+        &self,
+        scope_wire: &str,
+        items: &[(String, String, String, String)], // (record_id, session_id, topic, content)
+    ) -> Result<(), String> {
+        if !self.config.enable_episodes {
+            return Ok(());
+        }
+        let scope = Scope::parse_wire(scope_wire)?;
+        let Some(handle) = self
+            .store
+            .handle_for_scope(&scope, true)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let now = now_rfc3339();
+        for (idx, (rid, sid, topic, content)) in items.iter().enumerate() {
+            let episode = NewEpisodeInput {
+                scope: scope.clone(),
+                session_id: sid.clone(),
+                trigger: "ingest".to_owned(),
+                seq_from: (idx + 1) as u64,
+                seq_to: (idx + 1) as u64,
+                started_at: now.clone(),
+                ended_at: now.clone(),
+                title: topic.clone(),
+                summary: content.chars().take(120).collect(),
+                record_ids: vec![rid.clone()],
+            };
+            handle
+                .writer()
+                .send_and_wait(|reply| WriteCommand::AppendEpisode { episode, reply })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Counts any episode still referencing a physically forgotten record ID. Must be `0`.
+    pub async fn count_leaked_episode_refs(
+        &self,
+        scope_wire: &str,
+        forgotten_ids: &HashSet<String>,
+    ) -> Result<usize, String> {
+        let scope = Scope::parse_wire(scope_wire)?;
+        let Some(handle) = self
+            .store
+            .handle_for_scope(&scope, false)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(0);
+        };
+        let sc = scope.clone();
+        let episodes = self
+            .store
+            .read(&handle, move |conn| {
+                list_episodes(conn, &sc, None, 10_000, true)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(episodes
+            .iter()
+            .filter(|ep| ep.record_ids.iter().any(|rid| forgotten_ids.contains(rid)))
+            .count())
     }
 
     pub async fn shutdown(&self) {

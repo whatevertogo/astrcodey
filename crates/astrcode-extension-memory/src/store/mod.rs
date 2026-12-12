@@ -18,12 +18,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     model::{
-        CodeRef, EvidenceRef, EvidenceRole, MemoryRecord, ProfileDoc, RecordKind, RecordOrigin,
-        RecordStatus, Scope, now_rfc3339,
+        CodeRef, Episode, EvidenceRef, EvidenceRole, MemoryRecord, ProfileDoc, RecordKind,
+        RecordOrigin, RecordStatus, Scope, now_rfc3339,
     },
     retrieval::vector_cache::VectorCache,
     store::{
-        reader::{StoreError, StoreResult, get_profile, list_records, open_read_only},
+        reader::{
+            StoreError, StoreResult, get_profile, list_episodes, list_records, open_read_only,
+        },
         schema::CURRENT_SCHEMA_VERSION,
         writer::{DbWriter, WriteCommand},
     },
@@ -364,11 +366,12 @@ impl StoreManager {
             return Ok(lines.join("\n"));
         };
         let scope_clone = scope.clone();
-        let (records, profile) = self
+        let (records, profile, episodes) = self
             .read(&handle, move |conn| {
                 let records = list_records(conn, Some(&scope_clone), None, usize::MAX)?;
                 let profile = get_profile(conn, &scope_clone)?;
-                Ok((records, profile))
+                let episodes = list_episodes(conn, &scope_clone, None, usize::MAX, true)?;
+                Ok((records, profile, episodes))
             })
             .await?;
 
@@ -381,6 +384,11 @@ impl StoreManager {
             lines.push(serde_json::to_string(&ExportLine::Record(Box::new(
                 ExportRecord::from_domain(rec),
             )))?);
+        }
+        for ep in &episodes {
+            lines.push(serde_json::to_string(&ExportLine::Episode(
+                ExportEpisode::from_domain(ep),
+            ))?);
         }
         Ok(lines.join("\n"))
     }
@@ -396,8 +404,10 @@ impl StoreManager {
     ) -> StoreResult<ImportSummary> {
         let mut global_records = Vec::new();
         let mut global_profiles = Vec::new();
+        let mut global_episodes = Vec::new();
         let mut project_records: HashMap<String, Vec<MemoryRecord>> = HashMap::new();
         let mut project_profiles: HashMap<String, Vec<ProfileDoc>> = HashMap::new();
+        let mut project_episodes: HashMap<String, Vec<Episode>> = HashMap::new();
         let mut scopes_touched = HashSet::new();
 
         for (idx, raw_line) in jsonl.lines().enumerate() {
@@ -440,11 +450,24 @@ impl StoreManager {
                         global_records.push(rec);
                     }
                 },
+                ExportLine::Episode(ep) => {
+                    let dom = ep.into_domain().map_err(StoreError::InvalidInput)?;
+                    scopes_touched.insert(dom.scope.display_label());
+                    if dom.scope.kind.lives_in_project_db() {
+                        project_episodes
+                            .entry(dom.scope.id.clone())
+                            .or_default()
+                            .push(dom);
+                    } else {
+                        global_episodes.push(dom);
+                    }
+                },
             }
         }
 
         let mut total_imported = 0usize;
-        if !global_records.is_empty() || !global_profiles.is_empty() {
+        if !global_records.is_empty() || !global_profiles.is_empty() || !global_episodes.is_empty()
+        {
             let budget = owner_budget.max(entity_budget);
             let actor_s = actor.to_owned();
             total_imported += self
@@ -453,6 +476,7 @@ impl StoreManager {
                 .send_and_wait(|reply| WriteCommand::ImportData {
                     records: global_records,
                     profiles: global_profiles,
+                    episodes: global_episodes,
                     actor: actor_s,
                     profile_budget: budget,
                     reply,
@@ -462,16 +486,19 @@ impl StoreManager {
 
         let mut all_project_keys: HashSet<String> = project_records.keys().cloned().collect();
         all_project_keys.extend(project_profiles.keys().cloned());
+        all_project_keys.extend(project_episodes.keys().cloned());
         for key in all_project_keys {
             let handle = self.open_project(&key).await?;
             let recs = project_records.remove(&key).unwrap_or_default();
             let profs = project_profiles.remove(&key).unwrap_or_default();
+            let eps = project_episodes.remove(&key).unwrap_or_default();
             let actor_s = actor.to_owned();
             total_imported += handle
                 .writer
                 .send_and_wait(|reply| WriteCommand::ImportData {
                     records: recs,
                     profiles: profs,
+                    episodes: eps,
                     actor: actor_s,
                     profile_budget: project_budget,
                     reply,
@@ -518,6 +545,7 @@ enum ExportLine {
     },
     Profile(ExportProfile),
     Record(Box<ExportRecord>),
+    Episode(ExportEpisode),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -561,6 +589,8 @@ struct ExportEvidence {
     session_id: String,
     message_id: String,
     role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_seq: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -627,6 +657,7 @@ impl ExportRecord {
                     session_id: e.session_id.clone(),
                     message_id: e.message_id.clone(),
                     role: e.role.as_str().to_owned(),
+                    event_seq: e.event_seq,
                 })
                 .collect(),
             code_refs: r
@@ -657,6 +688,7 @@ impl ExportRecord {
                 session_id: ev.session_id,
                 message_id: ev.message_id,
                 role,
+                event_seq: ev.event_seq,
             });
         }
         let code_refs = self
@@ -686,6 +718,62 @@ impl ExportRecord {
             updated_at: self.updated_at,
             evidence,
             code_refs,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportEpisode {
+    id: String,
+    scope: String,
+    session_id: String,
+    trigger: String,
+    #[serde(default)]
+    seq_from: u64,
+    #[serde(default)]
+    seq_to: u64,
+    started_at: String,
+    ended_at: String,
+    title: String,
+    summary: String,
+    created_at: String,
+    #[serde(default)]
+    record_ids: Vec<String>,
+}
+
+impl ExportEpisode {
+    fn from_domain(ep: &Episode) -> Self {
+        Self {
+            id: ep.id.clone(),
+            scope: ep.scope.display_label(),
+            session_id: ep.session_id.clone(),
+            trigger: ep.trigger.clone(),
+            seq_from: ep.seq_from,
+            seq_to: ep.seq_to,
+            started_at: ep.started_at.clone(),
+            ended_at: ep.ended_at.clone(),
+            title: ep.title.clone(),
+            summary: ep.summary.clone(),
+            created_at: ep.created_at.clone(),
+            record_ids: ep.record_ids.clone(),
+        }
+    }
+
+    fn into_domain(self) -> Result<Episode, String> {
+        Ok(Episode {
+            id: self.id,
+            scope: Scope::parse_wire(&self.scope)?,
+            session_id: self.session_id,
+            trigger: self.trigger,
+            seq_from: self.seq_from,
+            seq_to: self.seq_to,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            title: self.title,
+            summary: self.summary,
+            created_at: self.created_at,
+            record_ids: self.record_ids,
         })
     }
 }
@@ -737,6 +825,7 @@ mod tests {
                             valid_until: None,
                             evidence: Vec::new(),
                             code_refs: Vec::new(),
+                            audit_reason: None,
                         }),
                         BatchWriteOp::Add(NewRecordInput {
                             id: None,
@@ -751,6 +840,7 @@ mod tests {
                             valid_until: None,
                             evidence: Vec::new(),
                             code_refs: Vec::new(),
+                            audit_reason: None,
                         }),
                     ],
                     actor: "user".into(),
@@ -816,7 +906,7 @@ mod tests {
                     expected_write_seq: Some(add_res.new_write_seq),
                     expected_revisions: vec![(id_pnpm.clone(), 1)],
                     ops: vec![BatchWriteOp::Supersede {
-                        old_id: id_pnpm.clone(),
+                        old_ids: vec![id_pnpm.clone()],
                         replacement: NewRecordInput {
                             id: None,
                             kind: RecordKind::Preference,
@@ -830,6 +920,7 @@ mod tests {
                             valid_until: None,
                             evidence: Vec::new(),
                             code_refs: Vec::new(),
+                            audit_reason: None,
                         },
                     }],
                     actor: "extraction".into(),
@@ -962,5 +1053,292 @@ mod tests {
                 SchemaError::UnsupportedNewerVersion { .. }
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn schema_v3_many_supersede_archive_and_zero_residual_episode_forget() {
+        let dir = TempDir::new().unwrap();
+        let store = StoreManager::open(dir.path().to_path_buf()).unwrap();
+        let proj_scope = Scope::project("demo-v21");
+        let proj = store.open_project("demo-v21").await.unwrap();
+
+        // 1. Add 2 old DB facts + 1 temp fact, then atomically 1-to-Many SUPERSEDE both DB facts
+        //    and soft-ARCHIVE the temp fact.
+        let add = proj
+            .writer()
+            .send_and_wait(|reply| WriteCommand::ApplyBatch {
+                req: ApplyBatchRequest {
+                    scope: proj_scope.clone(),
+                    expected_write_seq: None,
+                    expected_revisions: Vec::new(),
+                    ops: vec![
+                        BatchWriteOp::Add(NewRecordInput {
+                            id: None,
+                            kind: RecordKind::Decision,
+                            topic: Some("db".into()),
+                            content: "主数据库使用 Postgres".into(),
+                            origin: RecordOrigin::Inferred,
+                            status: RecordStatus::Active,
+                            sensitive: false,
+                            occurred_at: None,
+                            valid_from: "2026-01-01T00:00:00Z".into(),
+                            valid_until: None,
+                            evidence: vec![EvidenceRef {
+                                session_id: "sess-1".into(),
+                                message_id: "m1".into(),
+                                role: EvidenceRole::User,
+                                event_seq: Some(10),
+                            }],
+                            code_refs: Vec::new(),
+                            audit_reason: None,
+                        }),
+                        BatchWriteOp::Add(NewRecordInput {
+                            id: None,
+                            kind: RecordKind::Fact,
+                            topic: Some("db".into()),
+                            content: "Postgres 版本锁定 15".into(),
+                            origin: RecordOrigin::Inferred,
+                            status: RecordStatus::Active,
+                            sensitive: false,
+                            occurred_at: None,
+                            valid_from: "2026-01-02T00:00:00Z".into(),
+                            valid_until: None,
+                            evidence: Vec::new(),
+                            code_refs: Vec::new(),
+                            audit_reason: None,
+                        }),
+                        BatchWriteOp::Add(NewRecordInput {
+                            id: None,
+                            kind: RecordKind::Decision,
+                            topic: Some("temp_flag".into()),
+                            content: "临时开启灰度开关".into(),
+                            origin: RecordOrigin::Inferred,
+                            status: RecordStatus::Active,
+                            sensitive: false,
+                            occurred_at: None,
+                            valid_from: "2026-01-03T00:00:00Z".into(),
+                            valid_until: None,
+                            evidence: Vec::new(),
+                            code_refs: Vec::new(),
+                            audit_reason: None,
+                        }),
+                    ],
+                    actor: "extraction".into(),
+                    extractor_version: Some("v2.5".into()),
+                    reason: None,
+                    cursor_advance: None,
+                    profile_budget: 1000,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        let db1 = add.added_ids[0].clone();
+        let db2 = add.added_ids[1].clone();
+        let flag_id = add.added_ids[2].clone();
+
+        let sup = proj
+            .writer()
+            .send_and_wait(|reply| WriteCommand::ApplyBatch {
+                req: ApplyBatchRequest {
+                    scope: proj_scope.clone(),
+                    expected_write_seq: None,
+                    expected_revisions: vec![
+                        (db1.clone(), 1),
+                        (db2.clone(), 1),
+                        (flag_id.clone(), 1),
+                    ],
+                    ops: vec![
+                        BatchWriteOp::Supersede {
+                            old_ids: vec![db1.clone(), db2.clone()],
+                            replacement: NewRecordInput {
+                                id: None,
+                                kind: RecordKind::Decision,
+                                topic: Some("db".into()),
+                                content: "主数据库全面迁移到 SQLite".into(),
+                                origin: RecordOrigin::Inferred,
+                                status: RecordStatus::Active,
+                                sensitive: false,
+                                occurred_at: None,
+                                valid_from: "2026-06-01T00:00:00Z".into(),
+                                valid_until: None,
+                                evidence: Vec::new(),
+                                code_refs: Vec::new(),
+                                audit_reason: None,
+                            },
+                        },
+                        BatchWriteOp::Archive {
+                            id: flag_id.clone(),
+                            reason: Some("flag_removed".into()),
+                            evidence: Vec::new(),
+                        },
+                    ],
+                    actor: "extraction".into(),
+                    extractor_version: Some("v2.5".into()),
+                    reason: None,
+                    cursor_advance: None,
+                    profile_budget: 1000,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sup.superseded_pairs.len(), 2);
+        assert_eq!(sup.archived_ids, vec![flag_id.clone()]);
+
+        let (r1, r2, rflag) = {
+            let id1 = db1.clone();
+            let id2 = db2.clone();
+            let idf = flag_id.clone();
+            store
+                .read(&proj, move |conn| {
+                    Ok((
+                        get_record(conn, &id1)?.unwrap(),
+                        get_record(conn, &id2)?.unwrap(),
+                        get_record(conn, &idf)?.unwrap(),
+                    ))
+                })
+                .await
+                .unwrap()
+        };
+        assert_eq!(r1.status, RecordStatus::Superseded);
+        assert_eq!(r1.valid_until.as_deref(), Some("2026-06-01T00:00:00Z"));
+        assert_eq!(r2.status, RecordStatus::Superseded);
+        assert_eq!(r2.valid_until.as_deref(), Some("2026-06-01T00:00:00Z"));
+        assert_eq!(rflag.status, RecordStatus::Archived);
+
+        // 2. Zero-residual `forget` across linked episode (`episode_records`) AND range-fallback
+        //    episode (`seq_from..=seq_to`) + `session_digests`.
+        let g = Arc::clone(store.global());
+        let owner_add = g
+            .writer()
+            .send_and_wait(|reply| WriteCommand::ApplyBatch {
+                req: ApplyBatchRequest {
+                    scope: Scope::owner(),
+                    expected_write_seq: None,
+                    expected_revisions: Vec::new(),
+                    ops: vec![
+                        BatchWriteOp::Add(NewRecordInput {
+                            id: None,
+                            kind: RecordKind::Fact,
+                            topic: Some("secret".into()),
+                            content: "老王的秘密代号 SECRET_XY99 在暗网登记".into(),
+                            origin: RecordOrigin::Explicit,
+                            status: RecordStatus::Active,
+                            sensitive: true,
+                            occurred_at: None,
+                            valid_from: "2026-12-01T10:00:00Z".into(),
+                            valid_until: None,
+                            evidence: vec![EvidenceRef {
+                                session_id: "sess-forget".into(),
+                                message_id: "m-sec".into(),
+                                role: EvidenceRole::User,
+                                event_seq: Some(42),
+                            }],
+                            code_refs: Vec::new(),
+                            audit_reason: None,
+                        }),
+                        BatchWriteOp::Add(NewRecordInput {
+                            id: None,
+                            kind: RecordKind::Fact,
+                            topic: Some("friend".into()),
+                            content: "老王喜欢打羽毛球".into(),
+                            origin: RecordOrigin::Explicit,
+                            status: RecordStatus::Active,
+                            sensitive: false,
+                            occurred_at: None,
+                            valid_from: "2026-12-01T10:01:00Z".into(),
+                            valid_until: None,
+                            evidence: vec![EvidenceRef {
+                                session_id: "sess-forget".into(),
+                                message_id: "m-safe".into(),
+                                role: EvidenceRole::User,
+                                event_seq: Some(43),
+                            }],
+                            code_refs: Vec::new(),
+                            audit_reason: None,
+                        }),
+                    ],
+                    actor: "user".into(),
+                    extractor_version: None,
+                    reason: None,
+                    cursor_advance: None,
+                    profile_budget: 1500,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        let secret_id = owner_add.added_ids[0].clone();
+        let safe_id = owner_add.added_ids[1].clone();
+
+        // Episode A: linked via `episode_records` to BOTH `secret_id` and `safe_id`.
+        let ep_linked = g
+            .writer()
+            .send_and_wait(|reply| WriteCommand::AppendEpisode {
+                episode: crate::store::writer::NewEpisodeInput {
+                    scope: Scope::owner(),
+                    session_id: "sess-linked".into(),
+                    trigger: "ingest".into(),
+                    seq_from: 1,
+                    seq_to: 10,
+                    started_at: "2026-12-01T10:00:00Z".into(),
+                    ended_at: "2026-12-01T10:05:00Z".into(),
+                    title: "讨论 SECRET_XY99 与羽毛球".into(),
+                    summary: "提到 SECRET_XY99 以及老王打羽毛球".into(),
+                    record_ids: vec![secret_id.clone(), safe_id.clone()],
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+
+        // Episode B: NOT linked via `episode_records`, ONLY overlaps `(sess-forget, seq 40..=50)`!
+        let ep_range_only = g
+            .writer()
+            .send_and_wait(|reply| WriteCommand::AppendEpisode {
+                episode: crate::store::writer::NewEpisodeInput {
+                    scope: Scope::owner(),
+                    session_id: "sess-forget".into(),
+                    trigger: "ingest".into(),
+                    seq_from: 40,
+                    seq_to: 50,
+                    started_at: "2026-12-01T10:00:00Z".into(),
+                    ended_at: "2026-12-01T10:10:00Z".into(),
+                    title: "纯叙事含 SECRET_XY99".into(),
+                    summary: "叙事摘要里出现了 SECRET_XY99".into(),
+                    record_ids: Vec::new(),
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+
+        // Execute hard forget!
+        store
+            .forget_record(&g, &secret_id, "user", 1500)
+            .await
+            .unwrap();
+
+        let episodes_after = store
+            .read_global(|conn| list_episodes(conn, &Scope::owner(), None, 50, true))
+            .await
+            .unwrap();
+
+        // Range-only Episode B (no remaining linked active records) MUST be physically deleted.
+        assert!(
+            !episodes_after.iter().any(|e| e.id == ep_range_only.id),
+            "range-overlapping pure narrative episode must be deleted on forget"
+        );
+        // Linked Episode A MUST be synchronously rebuilt WITHOUT SECRET_XY99 in title OR summary.
+        let rebuilt_ep = episodes_after
+            .iter()
+            .find(|e| e.id == ep_linked.id)
+            .expect("episode with remaining active record should be deterministically rebuilt");
+        assert!(!rebuilt_ep.title.contains("SECRET_XY99"));
+        assert!(!rebuilt_ep.summary.contains("SECRET_XY99"));
+        assert!(rebuilt_ep.summary.contains("羽毛球"));
+
+        store.shutdown().await;
     }
 }

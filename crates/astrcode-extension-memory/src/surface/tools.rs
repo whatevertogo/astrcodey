@@ -3,21 +3,25 @@
 //! Hard authorization invariant (§4.5): every `ToolHandler::execute` resolves the calling session's
 //! lineage (`AccessController`) and enforces `SessionToolPolicy` independently of tool hiding.
 
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, tool},
     extension::{ExtensionCall, ExtensionError, ToolContext, ToolHandler, ToolPlanContext},
     hostpaths::validate_relative_path_components,
     tool::{ToolExecutionResult, ToolPlan, ToolResult},
-    wire::session::HostSessionEventsPageRequest,
+    wire::session_inspect::{HostSessionSearchMessagesRequest, SessionSearchSourceFilterDto},
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    access::{AccessController, project_key_opt},
-    model::{CodeRef, RecordKind, RecordOrigin, Scope, ScopeKind, TimeRange},
+    access::AccessController,
+    model::{CodeRef, OwnerKind, RecordKind, RecordOrigin, Scope, ScopeKind, TimeRange},
     pipeline::{
         MemoryRuntime,
         extract::{
@@ -26,15 +30,22 @@ use crate::{
         },
     },
     retrieval::{RecallRequest, recall},
-    store::writer::WriteCommand,
+    store::{
+        reader::{list_episodes, list_session_digests},
+        writer::WriteCommand,
+    },
 };
 
 pub(crate) fn memory_save_definition() -> ExtensionToolDefinition {
     tool("memory_save")
         .description(
-            "Explicitly save a durable user or project memory (fact, preference, feedback, \
-             decision, reference, or event). Automatically checks high-similarity neighbors for \
-             reconciliation.",
+            "Explicitly save a durable user or project memory synchronously. \
+             SAVE ONLY: user role & preferences (`preference`/`fact`), user corrections & workflow \
+             rules (`feedback`, include a brief Why when known), non-derivable project decisions, \
+             deadlines & context (`decision`/`fact`), and pointers to external docs/tools/trackers \
+             (`reference`). \
+             NEVER SAVE: facts derivable from current codebase/file tree/git log, one-off shell \
+             commands, temporary debug/build errors, or unconfirmed guesses.",
         )
         .parameters(json!({
             "type": "object",
@@ -78,17 +89,27 @@ pub(crate) fn memory_save_definition() -> ExtensionToolDefinition {
 pub(crate) fn memory_search_definition() -> ExtensionToolDefinition {
     tool("memory_search")
         .description(
-            "Search persistent memories using hybrid BM25 + vector retrieval. Supports optional \
-             time-range filtering and historical replacement chains (`includeHistory: true`).",
+            "Search persistent memories using hybrid BM25 + vector retrieval, or browse a \
+             chronological timeline by `timeRange`, `topic`, or `kind` with an empty `query`. \
+             Supports historical replacement chains (`includeHistory: true`).",
         )
         .parameters(json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "query": { "type": "string", "description": "Search query (may be empty if timeRange is set)." },
+                "query": { "type": "string", "description": "Search query (may be empty if timeRange, topic, or kind is set)." },
                 "scope": {
                     "type": "string",
                     "description": "Optional scope filter: 'all', 'owner', 'project', or explicit scope wire label."
+                },
+                "topic": {
+                    "type": "string",
+                    "description": "Optional topic filter (case-insensitive substring match)."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["fact", "preference", "feedback", "decision", "reference", "event"],
+                    "description": "Optional record kind filter."
                 },
                 "timeRange": {
                     "type": "object",
@@ -132,14 +153,18 @@ pub(crate) fn memory_forget_definition() -> ExtensionToolDefinition {
 pub(crate) fn history_search_definition() -> ExtensionToolDefinition {
     tool("history_search")
         .description(
-            "Search raw historical session transcripts (user/assistant messages) on demand when \
-             synthesized memory does not contain exact past details.",
+            "Search raw historical session transcripts (user/assistant messages) by keyword, OR \
+             omit/leave `query` empty to list recent sessions in reverse chronological order \
+             (with summaries and timestamps) for questions like 'what did we work on yesterday/last week?'.",
         )
         .parameters(json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "query": { "type": "string", "description": "Keywords or phrase to search in past transcripts." },
+                "query": {
+                    "type": "string",
+                    "description": "Keywords or phrase to search in past transcripts. Omit or leave empty to list recent sessions."
+                },
                 "timeRange": {
                     "type": "object",
                     "additionalProperties": false,
@@ -150,8 +175,7 @@ pub(crate) fn history_search_definition() -> ExtensionToolDefinition {
                 },
                 "currentProjectOnly": { "type": "boolean", "default": true },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 10 }
-            },
-            "required": ["query"]
+            }
         }))
         .strict()
         .build()
@@ -202,6 +226,10 @@ struct MemorySearchArgs {
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
     time_range: Option<TimeRangeArg>,
     #[serde(default)]
     include_history: bool,
@@ -229,6 +257,7 @@ struct MemoryForgetArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HistorySearchArgs {
+    #[serde(default)]
     query: String,
     #[serde(default)]
     time_range: Option<TimeRangeArg>,
@@ -407,6 +436,23 @@ impl ToolHandler for MemorySearchHandler {
 
         let args: MemorySearchArgs = ctx.arguments()?;
         let scopes = filter_readable_scopes(&policy.readable_scopes, args.scope.as_deref())?;
+        let topic_filter = args
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let kind_filter = match args
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(k) => Some(RecordKind::parse(k).ok_or_else(|| {
+                ExtensionError::invalid_input(format!("invalid kind `{k}`"), None)
+            })?),
+            None => None,
+        };
         let time_range = args
             .time_range
             .map(|tr| TimeRange {
@@ -414,25 +460,30 @@ impl ToolHandler for MemorySearchHandler {
                 to: tr.to.filter(|s| !s.trim().is_empty()),
             })
             .unwrap_or_default();
-        if args.query.trim().is_empty() && time_range.is_empty() {
-            return Ok(
-                ToolResult::error("provide either a non-empty `query` or a `timeRange`.").into(),
-            );
+        let has_query = !args.query.trim().is_empty();
+        if !has_query && time_range.is_empty() && topic_filter.is_none() && kind_filter.is_none() {
+            return Ok(ToolResult::error(
+                "provide a non-empty `query` or at least one of `timeRange`, `topic`, `kind`.",
+            )
+            .into());
         }
 
         let cfg = state.config_snapshot();
         let emb = state.active_embedding();
-        let outcome = recall(
+        let max_items = args.limit.clamp(1, 30);
+        let mut outcome = recall(
             &state.store,
             emb.as_ref(),
             &cfg,
             &RecallRequest {
-                scopes,
-                query: args.query,
-                time_range,
+                scopes: scopes.clone(),
+                query: args.query.clone(),
+                time_range: time_range.clone(),
+                topic_filter: topic_filter.clone(),
+                kind_filter,
                 include_history: args.include_history,
                 token_budget: None,
-                max_items: args.limit.clamp(1, 30),
+                max_items,
                 exclude_record_ids: HashSet::new(),
                 apply_gate: true,
                 skip_if_empty_tokens: false,
@@ -440,6 +491,39 @@ impl ToolHandler for MemorySearchHandler {
         )
         .await
         .map_err(|e| ExtensionError::Internal(e.to_string()))?;
+
+        // Explicit `memory_search` tool calls (unlike silent L2 auto-recall) fall back to top
+        // low-confidence candidates with relevance scores when strict gating returns empty.
+        let mut low_confidence_fallback = false;
+        if outcome.hits.is_empty() && has_query {
+            let mut fallback = recall(
+                &state.store,
+                emb.as_ref(),
+                &cfg,
+                &RecallRequest {
+                    scopes,
+                    query: args.query,
+                    time_range,
+                    topic_filter,
+                    kind_filter,
+                    include_history: args.include_history,
+                    token_budget: None,
+                    max_items: max_items.min(5),
+                    exclude_record_ids: HashSet::new(),
+                    apply_gate: false,
+                    skip_if_empty_tokens: false,
+                },
+            )
+            .await
+            .map_err(|e| ExtensionError::Internal(e.to_string()))?;
+            fallback.hits.retain(|hit| {
+                hit.lexical_coverage > 0.0 || hit.vec_cosine.is_some_and(|cos| cos >= 0.15)
+            });
+            if !fallback.hits.is_empty() {
+                low_confidence_fallback = true;
+                outcome = fallback;
+            }
+        }
 
         // Fire-and-forget usage tracking for returned records.
         let mut global_ids = Vec::new();
@@ -487,6 +571,8 @@ impl ToolHandler for MemorySearchHandler {
                     "validUntil": hit.record.valid_until,
                     "occurredAt": hit.record.occurred_at,
                     "score": hit.score,
+                    "vecCosine": hit.vec_cosine,
+                    "lexicalCoverage": hit.lexical_coverage,
                 });
                 if args.include_history && !hit.history.is_empty() {
                     let hist: Vec<serde_json::Value> = hit
@@ -512,6 +598,7 @@ impl ToolHandler for MemorySearchHandler {
 
         let body = json!({
             "count": results.len(),
+            "lowConfidenceFallback": low_confidence_fallback,
             "ftsDegraded": outcome.fts_degraded,
             "vecDegraded": outcome.vec_degraded,
             "records": results,
@@ -654,130 +741,235 @@ impl ToolHandler for HistorySearchHandler {
         }
 
         let args: HistorySearchArgs = ctx.arguments()?;
-        let needle_lower = args.query.trim().to_ascii_lowercase();
-        if needle_lower.is_empty() {
-            return Ok(ToolResult::error("query must not be empty.").into());
-        }
-        let terms: Vec<&str> = needle_lower
-            .split_whitespace()
-            .filter(|t| !t.is_empty())
-            .collect();
+        let query = args.query.trim();
         let limit = args.limit.clamp(1, 30);
         let time_from = args
             .time_range
             .as_ref()
             .and_then(|t| t.from.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let time_to = args
             .time_range
             .as_ref()
             .and_then(|t| t.to.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        // Only apply project working_dir filtering for user-owned coding sessions; owner direct
+        // channel chats have no project scope and should search across the owner's user sessions.
+        let working_dir = (args.current_project_only && binding.owner_kind == OwnerKind::User)
+            .then(|| ctx.working_dir().to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty());
 
         let inspect = ctx
             .host()
             .session_inspect()
             .map_err(|e| ExtensionError::Internal(e.to_string()))?;
-        let mut sessions = inspect
-            .list()
-            .await
-            .map_err(|e| ExtensionError::Internal(e.to_string()))?
-            .sessions;
 
-        // Only search user-owned sessions (never external extension sessions like group chats).
-        let current_project_key = project_key_opt(ctx.working_dir());
-        sessions.retain(|s| {
-            if s.source_extension.is_some() {
-                return false;
-            }
-            if args.current_project_only
-                && let Some(ref cur_pk) = current_project_key
-            {
-                let sess_pk = project_key_opt(Path::new(&s.working_dir));
-                if sess_pk.as_deref() != Some(cur_pk.as_str()) {
-                    return false;
-                }
-            }
-            true
-        });
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        sessions.truncate(30);
-
-        let mut matches = Vec::new();
-        for sess in sessions {
-            if matches.len() >= limit {
-                break;
-            }
-            let mut cursor: Option<String> = None;
-            for _ in 0..10 {
-                let Ok(page) = inspect
-                    .events_page(HostSessionEventsPageRequest {
-                        session_id: sess.session_id.clone(),
-                        cursor: cursor.clone(),
-                        limit: 200,
-                    })
-                    .await
-                else {
-                    break;
-                };
-                for ev in &page.events {
-                    if let Some(from) = time_from
-                        && ev.timestamp.as_str() < from
-                    {
-                        continue;
-                    }
-                    if let Some(to) = time_to
-                        && ev.timestamp.as_str() > to
-                    {
-                        continue;
-                    }
-                    let ev_type = ev.payload.get("type").and_then(|v| v.as_str());
-                    let role = match ev_type {
-                        Some("user_message") => "user",
-                        Some("assistant_message") => "assistant",
-                        _ => continue,
-                    };
-                    let Some(text) = ev.payload.get("text").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let lower = text.to_ascii_lowercase();
-                    if terms.iter().all(|t| lower.contains(t)) {
-                        let message_id = ev
-                            .payload
-                            .get("message_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let excerpt: String = text.chars().take(360).collect();
-                        matches.push(json!({
-                            "sessionId": sess.session_id,
-                            "messageId": message_id,
-                            "seq": ev.seq,
-                            "role": role,
-                            "timestamp": ev.timestamp,
-                            "excerpt": excerpt,
-                        }));
-                        if matches.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                if matches.len() >= limit || !page.has_more || page.events.is_empty() {
-                    break;
-                }
-                cursor = Some(page.next_cursor);
-            }
+        if query.is_empty() {
+            return execute_recent_sessions_history(
+                &state,
+                &binding,
+                &inspect,
+                working_dir.as_deref(),
+                time_from.as_deref(),
+                time_to.as_deref(),
+                limit,
+            )
+            .await;
         }
+
+        // Always enforce `UserOnly` so external extension sessions (channels group/person chats)
+        // can NEVER leak into coding or owner direct history search.
+        let output = inspect
+            .search_messages(HostSessionSearchMessagesRequest {
+                query: query.to_owned(),
+                working_dir,
+                source_extension: SessionSearchSourceFilterDto::UserOnly,
+                session_ids: None,
+                roles: None,
+                time_from,
+                time_to,
+                limit,
+                context_window: 1,
+            })
+            .await
+            .map_err(|e| ExtensionError::Internal(e.to_string()))?;
+
+        let matches: Vec<serde_json::Value> = output
+            .hits
+            .into_iter()
+            .map(|hit| {
+                let context: Vec<serde_json::Value> = hit
+                    .context
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "seq": c.seq,
+                            "messageId": c.message_id,
+                            "role": c.role,
+                            "timestamp": c.timestamp,
+                            "textPreview": c.text_preview,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "sessionId": hit.session_id,
+                    "workingDir": hit.working_dir,
+                    "messageId": hit.message_id,
+                    "seq": hit.seq,
+                    "role": hit.role,
+                    "timestamp": hit.timestamp,
+                    "snippet": hit.snippet,
+                    "score": hit.score,
+                    "context": context,
+                })
+            })
+            .collect();
 
         Ok(ToolResult::success(
             json!({
+                "mode": "message_search",
                 "count": matches.len(),
                 "matches": matches,
             })
             .to_string(),
         )
         .into())
+    }
+}
+
+async fn execute_recent_sessions_history(
+    state: &crate::pipeline::MemoryState,
+    binding: &crate::model::SessionBinding,
+    inspect: &astrcode_extension_sdk::host::SessionInspectClient,
+    working_dir_filter: Option<&str>,
+    time_from: Option<&str>,
+    time_to: Option<&str>,
+    limit: usize,
+) -> Result<ToolExecutionResult, ExtensionError> {
+    let listed = inspect
+        .list()
+        .await
+        .map_err(|e| ExtensionError::Internal(e.to_string()))?;
+
+    // Load available digests & latest episodes for owner + current project to enrich session list.
+    let mut digest_map: HashMap<String, (String, String, String)> = HashMap::new();
+    if let Ok((digests, episodes)) = state
+        .store
+        .read_global(|conn| {
+            let d = list_session_digests(conn, &Scope::owner(), 100)?;
+            let e = list_episodes(conn, &Scope::owner(), None, 100, false)?;
+            Ok((d, e))
+        })
+        .await
+    {
+        for ep in episodes {
+            digest_map
+                .entry(ep.session_id)
+                .or_insert((ep.title, ep.summary, ep.ended_at));
+        }
+        for d in digests {
+            digest_map.insert(d.session_id, (d.title, d.summary, d.ended_at));
+        }
+    }
+    if let Some(ref pk) = binding.project_key
+        && let Ok(Some(handle)) = state.store.open_project_if_exists(pk).await
+    {
+        let scope = Scope::project(pk);
+        if let Ok((digests, episodes)) = state
+            .store
+            .read(&handle, move |conn| {
+                let d = list_session_digests(conn, &scope, 100)?;
+                let e = list_episodes(conn, &scope, None, 100, false)?;
+                Ok((d, e))
+            })
+            .await
+        {
+            for ep in episodes {
+                digest_map
+                    .entry(ep.session_id)
+                    .or_insert((ep.title, ep.summary, ep.ended_at));
+            }
+            for d in digests {
+                digest_map.insert(d.session_id, (d.title, d.summary, d.ended_at));
+            }
+        }
+    }
+
+    let mut sessions: Vec<serde_json::Value> = Vec::new();
+    let mut filtered_items: Vec<_> = listed
+        .sessions
+        .into_iter()
+        // Strictly enforce `UserOnly` (exclude external extension sessions & subagents).
+        .filter(|s| s.source_extension.is_none() && s.parent_session_id.is_none())
+        .filter(|s| working_dir_filter.is_none_or(|wd| s.working_dir == wd))
+        .filter(|s| {
+            let ts = s.updated_at.as_str();
+            if let Some(from) = time_from
+                && ts < from
+            {
+                return false;
+            }
+            if let Some(to) = time_to
+                && ts > to
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    filtered_items.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.session_id.cmp(&a.session_id))
+    });
+    filtered_items.truncate(limit);
+
+    for item in filtered_items {
+        let digest = digest_map.get(&item.session_id);
+        let first_msg = item
+            .first_user_message
+            .as_deref()
+            .map(|s| truncate_preview_chars(s.trim(), 240))
+            .filter(|s| !s.is_empty());
+        let title = digest
+            .map(|(t, _, _)| t.clone())
+            .or_else(|| first_msg.clone());
+        let summary = digest
+            .map(|(_, s, _)| s.clone())
+            .or_else(|| first_msg.clone());
+        sessions.push(json!({
+            "sessionId": item.session_id,
+            "workingDir": item.working_dir,
+            "createdAt": item.created_at,
+            "updatedAt": item.updated_at,
+            "title": title,
+            "summary": summary,
+            "firstUserMessage": first_msg,
+        }));
+    }
+
+    Ok(ToolResult::success(
+        json!({
+            "mode": "recent_sessions",
+            "count": sessions.len(),
+            "sessions": sessions,
+        })
+        .to_string(),
+    )
+    .into())
+}
+
+fn truncate_preview_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
     }
 }
 

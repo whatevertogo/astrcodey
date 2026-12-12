@@ -31,15 +31,18 @@ use astrcode_extension_sdk::{
     llm::LlmMessage,
     model_stream::ModelStream,
     testing::{HookContextBuilder, ToolContextBuilder},
+    tokenizer::{tokenize_for_index, tokenize_query},
     types::{MessageId, project_key_from_path},
     wire::{
         host::llm::{HostLlmChatOutput, HostLlmUsage},
         protocol::ModelStreamEvent,
         session::{HostSessionEvent, HostSessionEventsPageOutput, HostSessionEventsPageRequest},
         session_inspect::{
-            HostSessionInspectRequest, SessionInspectListItem, SessionInspectListOutput,
+            HostSessionInspectRequest, HostSessionSearchMessagesOutput,
+            HostSessionSearchMessagesRequest, SessionInspectListItem, SessionInspectListOutput,
             SessionInspectReadModel, SessionInspectReadModelOutput, SessionInspectSnapshot,
-            SessionInspectSnapshotOutput,
+            SessionInspectSnapshotOutput, SessionMessageContextEntryDto, SessionMessageHitDto,
+            SessionMessageRoleDto, SessionSearchSourceFilterDto,
         },
     },
 };
@@ -56,6 +59,7 @@ struct EvalHostState {
     events: HashMap<String, Vec<HostSessionEvent>>,
     list_items: Vec<SessionInspectListItem>,
     llm_responses: Vec<String>,
+    llm_requests: Vec<Value>,
     llm_call_count: AtomicUsize,
 }
 
@@ -155,6 +159,119 @@ impl HostInvoker for EvalHost {
                 })
                 .unwrap())
             },
+            HostOperation::SessionInspectSearchMessages => {
+                let req: HostSessionSearchMessagesRequest = serde_json::from_value(input).unwrap();
+                let st = self.state.lock().unwrap();
+                let q = tokenize_query(&req.query);
+                let mut hits = Vec::new();
+                for item in &st.list_items {
+                    match &req.source_extension {
+                        SessionSearchSourceFilterDto::UserOnly
+                            if item.source_extension.is_some() =>
+                        {
+                            continue;
+                        },
+                        SessionSearchSourceFilterDto::Extension { extension_id }
+                            if item.source_extension.as_deref() != Some(extension_id.as_str()) =>
+                        {
+                            continue;
+                        },
+                        _ => {},
+                    }
+                    if let Some(ref wd) = req.working_dir
+                        && &item.working_dir != wd
+                    {
+                        continue;
+                    }
+                    if let Some(ref ids) = req.session_ids
+                        && !ids.iter().any(|id| id == &item.session_id)
+                    {
+                        continue;
+                    }
+                    let evs = st.events.get(&item.session_id).cloned().unwrap_or_default();
+                    let msgs: Vec<(u64, Option<String>, SessionMessageRoleDto, String, String)> =
+                        evs.iter()
+                            .filter_map(|ev| {
+                                let role = match ev.payload.get("type").and_then(Value::as_str)? {
+                                    "user_message" => SessionMessageRoleDto::User,
+                                    "assistant_message" => SessionMessageRoleDto::Assistant,
+                                    _ => return None,
+                                };
+                                let text = ev
+                                    .payload
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let mid = ev
+                                    .payload
+                                    .get("message_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                Some((ev.seq, mid, role, ev.timestamp.clone(), text))
+                            })
+                            .collect();
+                    for (idx, (seq, mid, role, ts, text)) in msgs.iter().enumerate() {
+                        if let Some(ref from) = req.time_from
+                            && ts.as_str() < from.as_str()
+                        {
+                            continue;
+                        }
+                        if let Some(ref to) = req.time_to
+                            && ts.as_str() > to.as_str()
+                        {
+                            continue;
+                        }
+                        let doc = tokenize_for_index(text, None);
+                        let matched = q
+                            .tokens
+                            .iter()
+                            .filter(|t| doc.bi.contains(t) || doc.uni.contains(t))
+                            .count();
+                        if matched == 0 {
+                            continue;
+                        }
+                        let mut context = Vec::new();
+                        if req.context_window > 0 {
+                            if idx > 0 {
+                                let (cseq, cmid, crole, cts, ctext) = &msgs[idx - 1];
+                                context.push(SessionMessageContextEntryDto {
+                                    seq: *cseq,
+                                    message_id: cmid.clone(),
+                                    role: *crole,
+                                    timestamp: cts.clone(),
+                                    text_preview: ctext.clone(),
+                                });
+                            }
+                            if idx + 1 < msgs.len() {
+                                let (cseq, cmid, crole, cts, ctext) = &msgs[idx + 1];
+                                context.push(SessionMessageContextEntryDto {
+                                    seq: *cseq,
+                                    message_id: cmid.clone(),
+                                    role: *crole,
+                                    timestamp: cts.clone(),
+                                    text_preview: ctext.clone(),
+                                });
+                            }
+                        }
+                        hits.push(SessionMessageHitDto {
+                            session_id: item.session_id.clone(),
+                            working_dir: item.working_dir.clone(),
+                            source_extension: item.source_extension.clone(),
+                            seq: *seq,
+                            message_id: mid.clone(),
+                            role: *role,
+                            timestamp: ts.clone(),
+                            snippet: text.clone(),
+                            score: matched as f64,
+                            context,
+                        });
+                    }
+                }
+                hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+                hits.truncate(req.limit);
+                Ok(serde_json::to_value(HostSessionSearchMessagesOutput { hits }).unwrap())
+            },
             HostOperation::LlmListModels => Ok(json!({
                 "models": [{
                     "profile_name": "default",
@@ -172,7 +289,7 @@ impl HostInvoker for EvalHost {
     async fn invoke_stream(
         &self,
         operation: HostOperation,
-        _input: Value,
+        input: Value,
     ) -> Result<ModelStream, HostError> {
         if operation != HostOperation::LlmChat {
             return Err(HostError::new(
@@ -182,6 +299,7 @@ impl HostInvoker for EvalHost {
         }
         let mut st = self.state.lock().unwrap();
         st.llm_call_count.fetch_add(1, Ordering::SeqCst);
+        st.llm_requests.push(input);
         let text = if st.llm_responses.is_empty() {
             r#"{"ops":[]}"#.to_owned()
         } else {
@@ -233,12 +351,25 @@ struct EvalFixture {
 
 impl EvalFixture {
     async fn start() -> Self {
+        Self::start_with_config(json!({ "embedding": { "mode": "none" } })).await
+    }
+
+    async fn start_with_config(config_json: Value) -> Self {
         let temp = TempDir::new().unwrap();
         let store_dir = temp.path().join("state");
         let workspace_dir = temp.path().join("repo");
         std::fs::create_dir_all(&store_dir).unwrap();
         std::fs::create_dir_all(&workspace_dir).unwrap();
+        Self::start_at(Some(temp), store_dir, workspace_dir, config_json).await
+    }
 
+    async fn start_at(
+        temp: Option<TempDir>,
+        store_dir: PathBuf,
+        workspace_dir: PathBuf,
+        config_json: Value,
+    ) -> Self {
+        let _temp = temp.unwrap_or_else(|| TempDir::new().unwrap());
         let (invoker, host_state) = EvalHost::new();
         let host = extension_host(
             Arc::new(invoker),
@@ -258,6 +389,7 @@ impl EvalFixture {
                     HostOperation::SessionInspectSnapshot,
                     HostOperation::SessionInspectReadModel,
                     HostOperation::SessionInspectEventsPage,
+                    HostOperation::SessionInspectSearchMessages,
                 ],
                 true,
                 true,
@@ -272,7 +404,7 @@ impl EvalFixture {
         let paths = extension_paths(EXT_ID, Some(&store_dir), None);
         let call = extension_call_context(EXT_ID, paths, host.clone(), CancellationToken::new());
         let tasks = extension_tasks(EXT_ID);
-        let cfg = extension_config(EXT_ID, json!({ "embedding": { "mode": "none" } }));
+        let cfg = extension_config(EXT_ID, config_json);
         ext.start(extension_start_context(
             call,
             tasks,
@@ -283,7 +415,7 @@ impl EvalFixture {
         .unwrap();
 
         Self {
-            _temp: temp,
+            _temp,
             store_dir,
             workspace_dir,
             host,
@@ -509,11 +641,68 @@ async fn eval_fail_closed_injection_tool_hiding_and_lazy_fork_lineage() {
         .await;
     assert!(denied_save.is_error);
 
-    // 5. L2 ProviderContribution for user session uses `AppendMessages` (NEVER `ReplaceMessages`)!
-    // Save a fact not in L1 (an Event is excluded from L1 profile sections) so L2 injects it.
+    // 5. Default coding config disables silent L2 auto-recall (`l2AutoRecall = false`) to protect
+    //    the main session prompt cache, and surfaces non-L1 Event records via the L1 Topic Index!
     let ev_save = fx
         .call_tool(
             "user-root",
+            "memory_save",
+            json!({
+                "scope": "owner",
+                "kind": "event",
+                "topic": "hotpot_chat",
+                "content": "2026-12-10 和老王在静安寺吃火锅聊了 Rust 架构",
+                "occurredAt": "2026-12-10T12:00:00Z"
+            }),
+        )
+        .await;
+    assert!(!ev_save.is_error);
+
+    let default_l2 = prov
+        .prepare(
+            fx.hook_builder("user-root-2")
+                .build_provider(vec![LlmMessage::user("上次和老王吃火锅聊了什么")]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        default_l2.is_none(),
+        "default coding config must keep l2AutoRecall=false to preserve main prompt cache"
+    );
+
+    // Next PromptBuild injects L1 profile + verify-before-trust discipline + Topic Index for `hotpot_chat`!
+    let user_pb3 = fx
+        .hook_builder("user-root-3")
+        .build_prompt_with_lineage(Vec::new(), None, None);
+    let contrib3 = pb.handle(user_pb3).await.unwrap();
+    let l1_text = contrib3.system_prompts.join("\n");
+    assert!(
+        l1_text.contains("先核实再相信") && l1_text.contains("必须先检查当前代码库核实"),
+        "L1 prompt must enforce verify-before-trust discipline: {l1_text}"
+    );
+    assert!(
+        l1_text.contains("### 更多记忆索引 (Topic Index)") && l1_text.contains("hotpot_chat (1条"),
+        "L1 prompt must surface non-L1 active records in Topic Index: {l1_text}"
+    );
+
+    // Explicit opt-in `l2AutoRecall: true` uses `AppendMessages` (NEVER `ReplaceMessages`).
+    let fx_l2 = EvalFixture::start_with_config(json!({
+        "embedding": { "mode": "none" },
+        "l2AutoRecall": true
+    }))
+    .await;
+    let pb_l2 = &fx_l2.regs.prompt_build()[0].1;
+    let _ = pb_l2
+        .handle(
+            fx_l2
+                .hook_builder("l2-user")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+    let ev_l2 = fx_l2
+        .call_tool(
+            "l2-user",
             "memory_save",
             json!({
                 "scope": "owner",
@@ -523,21 +712,23 @@ async fn eval_fail_closed_injection_tool_hiding_and_lazy_fork_lineage() {
             }),
         )
         .await;
-    assert!(!ev_save.is_error);
-
-    let l2_prepared = prov
+    assert!(!ev_l2.is_error);
+    let l2_prepared = fx_l2.regs.provider_contributions()[0]
+        .1
         .prepare(
-            fx.hook_builder("user-root-2")
+            fx_l2
+                .hook_builder("l2-user")
                 .build_provider(vec![LlmMessage::user("上次和老王吃火锅聊了什么")]),
         )
         .await
         .unwrap()
-        .expect("event should be recalled via L2");
+        .expect("opt-in l2AutoRecall should recall event via L2");
     let (_, effect) = l2_prepared.into_parts();
     assert!(
         matches!(effect, PreparedProviderEffect::AppendMessages(ref msgs) if msgs.len() == 1),
         "L2 MUST use AppendMessages to preserve ConversationPrefix cache"
     );
+    fx_l2.stop().await;
 
     // 6. Forked child subagent that skipped PromptBuild resolves lineage lazily via SessionInspect.snapshot!
     {
@@ -980,11 +1171,13 @@ async fn eval_http_console_hard_forget_project_deleted_and_history_search() {
         "ProjectDeleted must close SQLite handle and delete project memory directory"
     );
 
-    // 4. `history_search` searches user-owned session transcripts via SessionInspect.list + events_page.
+    // 4. `history_search` uses kernel `SessionInspect.search_messages` (`UserOnly`, ±1 context,
+    //    Chinese 2-char + code identifiers), supports empty-query recent-sessions browsing, and
+    //    rejects group/non-owner sessions!
     {
         let mut st = fx.host_state.lock().unwrap();
         st.list_items.push(SessionInspectListItem {
-            session_id: "past-user-session".into(),
+            session_id: "past-user-session-old".into(),
             working_dir: fx.workspace_dir.to_string_lossy().into_owned(),
             model_id: "eval-model".into(),
             parent_session_id: None,
@@ -992,21 +1185,66 @@ async fn eval_http_console_hard_forget_project_deleted_and_history_search() {
             created_at: "2026-12-01T10:00:00Z".into(),
             updated_at: "2026-12-01T10:05:00Z".into(),
             phase: astrcode_extension_sdk::wire::session::SessionPhaseDto::Idle,
-            latest_cursor: "2".into(),
+            latest_cursor: "3".into(),
             first_user_message: Some("排查 PostgreSQL 连接池泄漏".into()),
         });
+        st.list_items.push(SessionInspectListItem {
+            session_id: "past-user-session-new".into(),
+            working_dir: fx.workspace_dir.to_string_lossy().into_owned(),
+            model_id: "eval-model".into(),
+            parent_session_id: None,
+            source_extension: None,
+            created_at: "2026-12-12T08:00:00Z".into(),
+            updated_at: "2026-12-12T09:30:00Z".into(),
+            phase: astrcode_extension_sdk::wire::session::SessionPhaseDto::Idle,
+            latest_cursor: "2".into(),
+            first_user_message: Some("重构 FTS5 预分词与 search_messages 索引".into()),
+        });
+        // External extension session (channels group chat) that MUST NEVER leak into `UserOnly`.
+        st.list_items.push(SessionInspectListItem {
+            session_id: "channels-group-secret".into(),
+            working_dir: fx.workspace_dir.to_string_lossy().into_owned(),
+            model_id: "eval-model".into(),
+            parent_session_id: None,
+            source_extension: Some("astrcode-channels".into()),
+            created_at: "2026-12-12T10:00:00Z".into(),
+            updated_at: "2026-12-12T10:05:00Z".into(),
+            phase: astrcode_extension_sdk::wire::session::SessionPhaseDto::Idle,
+            latest_cursor: "1".into(),
+            first_user_message: Some("群聊讨论 PostgreSQL 连接池和重构".into()),
+        });
         st.events.insert(
-            "past-user-session".into(),
+            "past-user-session-old".into(),
+            vec![
+                user_event(
+                    1,
+                    "past-user-session-old",
+                    "m-pg-1",
+                    "排查 PostgreSQL 连接池泄漏问题，最终发现是忘记释放事务",
+                    "2026-12-01T10:02:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "past-user-session-old",
+                    "m-pg-2",
+                    "建议给 PgPoolConfig 加上 idle_timeout 并在 drop 时 rollback",
+                    "2026-12-01T10:03:00Z",
+                ),
+            ],
+        );
+        st.events.insert(
+            "channels-group-secret".into(),
             vec![user_event(
                 1,
-                "past-user-session",
-                "m-pg-1",
-                "排查 PostgreSQL 连接池泄漏问题，最终发现是忘记释放事务",
-                "2026-12-01T10:02:00Z",
+                "channels-group-secret",
+                "m-chan-leak",
+                "群聊里提到的 PostgreSQL 连接池秘密内容",
+                "2026-12-12T10:02:00Z",
             )],
         );
     }
 
+    // 4a. Keyword search (Chinese + code identifier) returns match + ±1 context, excludes channels!
     let hist = fx
         .call_tool(
             "coding-1",
@@ -1015,8 +1253,76 @@ async fn eval_http_console_hard_forget_project_deleted_and_history_search() {
         )
         .await;
     assert!(!hist.is_error, "{}", hist.content);
+    let hist_json: Value = serde_json::from_str(&hist.content).unwrap();
+    assert_eq!(hist_json["mode"], "message_search");
+    assert_eq!(hist_json["count"], 1);
     assert!(hist.content.contains("m-pg-1"));
     assert!(hist.content.contains("忘记释放事务"));
+    assert!(
+        hist.content.contains("idle_timeout"),
+        "±1 context must include follow-up reply"
+    );
+    assert!(
+        !hist.content.contains("channels-group-secret") && !hist.content.contains("m-chan-leak"),
+        "UserOnly filter must never leak external extension sessions"
+    );
+
+    // 4b. Empty/omitted `query` enters `recent_sessions` mode sorted reverse-chronologically,
+    //     respecting `timeRange` and excluding channels sessions!
+    let recent = fx
+        .call_tool("coding-1", "history_search", json!({ "limit": 5 }))
+        .await;
+    assert!(!recent.is_error, "{}", recent.content);
+    let recent_json: Value = serde_json::from_str(&recent.content).unwrap();
+    assert_eq!(recent_json["mode"], "recent_sessions");
+    let sess_arr = recent_json["sessions"].as_array().unwrap();
+    assert_eq!(
+        sess_arr.len(),
+        2,
+        "must exclude channels session: {recent_json}"
+    );
+    assert_eq!(sess_arr[0]["sessionId"], "past-user-session-new");
+    assert_eq!(sess_arr[1]["sessionId"], "past-user-session-old");
+
+    let recent_filtered = fx
+        .call_tool(
+            "coding-1",
+            "history_search",
+            json!({
+                "query": "",
+                "timeRange": { "from": "2026-12-10T00:00:00Z" }
+            }),
+        )
+        .await;
+    assert!(!recent_filtered.is_error, "{}", recent_filtered.content);
+    let rf_json: Value = serde_json::from_str(&recent_filtered.content).unwrap();
+    assert_eq!(rf_json["count"], 1);
+    assert_eq!(rf_json["sessions"][0]["sessionId"], "past-user-session-new");
+
+    // 4c. Group chat session is DENIED from calling `history_search`!
+    let _ = fx
+        .call_service(
+            "astrcode-channels",
+            "memory.context.bind@2",
+            json!({
+                "sessionId": "chan-grp-hist",
+                "surface": "group",
+                "counterpart": "group:feishu:g-hist"
+            }),
+        )
+        .await
+        .unwrap();
+    let denied_hist = fx
+        .call_tool(
+            "chan-grp-hist",
+            "history_search",
+            json!({ "query": "PostgreSQL" }),
+        )
+        .await;
+    assert!(
+        denied_hist.is_error,
+        "group session must be denied from history_search"
+    );
 
     // 5. Recall debug endpoint returns per-candidate gate diagnostics.
     let dbg = fx
@@ -1035,4 +1341,406 @@ async fn eval_http_console_hard_forget_project_deleted_and_history_search() {
     let _ = Path::new(".");
 
     fx.stop().await;
+}
+
+#[tokio::test]
+async fn eval_m1_memory_search_low_confidence_fallback_and_timeline_browse() {
+    let fx = EvalFixture::start_with_config(json!({
+        "embedding": { "mode": "none" },
+        "l2AutoRecall": true
+    }))
+    .await;
+    let pb = &fx.regs.prompt_build()[0].1;
+    let _ = pb
+        .handle(
+            fx.hook_builder("coding-m1")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+
+    // Save two dated records under the same topic in reverse chronological insertion order.
+    let r2 = fx
+        .call_tool(
+            "coding-m1",
+            "memory_save",
+            json!({
+                "scope": "owner",
+                "kind": "event",
+                "topic": "deploy_pipeline",
+                "occurredAt": "2026-12-08T10:00:00Z",
+                "content": "在生产环境上线了 Canary 金丝雀发布流水线"
+            }),
+        )
+        .await;
+    assert!(!r2.is_error, "{}", r2.content);
+
+    let r1 = fx
+        .call_tool(
+            "coding-m1",
+            "memory_save",
+            json!({
+                "scope": "owner",
+                "kind": "event",
+                "topic": "deploy_pipeline",
+                "occurredAt": "2026-11-20T10:00:00Z",
+                "content": "完成 Staging 预发集群与 Prometheus 告警对接"
+            }),
+        )
+        .await;
+    assert!(!r1.is_error, "{}", r1.content);
+
+    // 1. Explicit timeline browse (empty query + topic + kind) returns chronological ascending order.
+    let tl = fx
+        .call_tool(
+            "coding-m1",
+            "memory_search",
+            json!({
+                "query": "",
+                "scope": "owner",
+                "topic": "deploy-pipeline",
+                "kind": "event"
+            }),
+        )
+        .await;
+    assert!(!tl.is_error, "{}", tl.content);
+    let tl_json: Value = serde_json::from_str(&tl.content).unwrap();
+    assert_eq!(tl_json["lowConfidenceFallback"], false);
+    let recs = tl_json["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert!(
+        recs[0]["content"].as_str().unwrap().contains("Staging"),
+        "2026-11-20 must precede 2026-12-08 in timeline browse: {tl_json}"
+    );
+    assert!(recs[1]["content"].as_str().unwrap().contains("Canary"));
+
+    // 2. A verbose query with only 1 matching token ("Canary") fails strict lexical coverage gate
+    //    (1/7 < 0.28), so explicit `memory_search` degrades to low-confidence fallback with scores.
+    let low_conf = fx
+        .call_tool(
+            "coding-m1",
+            "memory_search",
+            json!({
+                "scope": "owner",
+                "query": "Canary alpha beta gamma delta epsilon zeta eta"
+            }),
+        )
+        .await;
+    assert!(!low_conf.is_error, "{}", low_conf.content);
+    let lc_json: Value = serde_json::from_str(&low_conf.content).unwrap();
+    assert_eq!(lc_json["lowConfidenceFallback"], true);
+    let lc_recs = lc_json["records"].as_array().unwrap();
+    assert_eq!(lc_recs.len(), 1);
+    assert!(lc_recs[0]["content"].as_str().unwrap().contains("Canary"));
+    assert!(lc_recs[0]["lexicalCoverage"].as_f64().unwrap() > 0.0);
+
+    // 3. Meanwhile silent L2 auto-recall remains strictly gated and injects NOTHING for that same query!
+    let provider_handler = &fx.regs.provider_contributions()[0].1;
+    let l2 = provider_handler
+        .prepare(fx.hook_builder("coding-m1").build_provider(vec![
+            astrcode_extension_sdk::llm::LlmMessage::user(
+                "Canary alpha beta gamma delta epsilon zeta eta",
+            ),
+        ]))
+        .await
+        .unwrap();
+    assert!(
+        l2.is_none(),
+        "L2 auto-recall must stay strictly gated and never trigger low-confidence fallback"
+    );
+
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn eval_v2_1_timeline_episodes_debug_and_daily_consolidation() {
+    let temp = TempDir::new().unwrap();
+    let store_dir = temp.path().join("state");
+    let workspace_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+
+    let fx = EvalFixture::start_at(
+        None,
+        store_dir.clone(),
+        workspace_dir.clone(),
+        json!({ "embedding": { "mode": "none" }, "extractMode": "daily" }),
+    )
+    .await;
+    let pb = &fx.regs.prompt_build()[0].1;
+    let _ = pb
+        .handle(
+            fx.hook_builder("coding-daily-s1")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+    let _ = pb
+        .handle(
+            fx.hook_builder("coding-daily-s2")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+
+    let proj_key = project_key_from_path(&workspace_dir);
+    let proj_scope = format!("project:{proj_key}");
+    // Seed two sessions with realistic events and deterministic extraction + dream responses.
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        st.list_items.push(SessionInspectListItem {
+            session_id: "coding-daily-s1".into(),
+            working_dir: workspace_dir.to_string_lossy().into_owned(),
+            model_id: "eval-model".into(),
+            parent_session_id: None,
+            source_extension: None,
+            created_at: "2026-12-01T09:00:00Z".into(),
+            updated_at: "2026-12-01T09:05:00Z".into(),
+            phase: astrcode_extension_sdk::wire::session::SessionPhaseDto::Idle,
+            latest_cursor: "2".into(),
+            first_user_message: Some("Alice 加入 Nebula 团队".into()),
+        });
+        st.list_items.push(SessionInspectListItem {
+            session_id: "coding-daily-s2".into(),
+            working_dir: workspace_dir.to_string_lossy().into_owned(),
+            model_id: "eval-model".into(),
+            parent_session_id: None,
+            source_extension: None,
+            created_at: "2026-12-05T14:00:00Z".into(),
+            updated_at: "2026-12-05T14:05:00Z".into(),
+            phase: astrcode_extension_sdk::wire::session::SessionPhaseDto::Idle,
+            latest_cursor: "2".into(),
+            first_user_message: Some("Nebula 边缘网关部署在 CloudflareWorkers".into()),
+        });
+        st.events.insert(
+            "coding-daily-s1".into(),
+            vec![
+                user_event(
+                    1,
+                    "coding-daily-s1",
+                    "m4-u1",
+                    "Alice 刚刚加入了 Nebula 研发团队负责核心后端。",
+                    "2026-12-01T09:00:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "coding-daily-s1",
+                    "m4-a1",
+                    "好的，已了解 Alice 在 Nebula 团队。",
+                    "2026-12-01T09:01:00Z",
+                ),
+            ],
+        );
+        st.events.insert(
+            "coding-daily-s2".into(),
+            vec![
+                user_event(
+                    1,
+                    "coding-daily-s2",
+                    "m4-u2",
+                    "Nebula 的边缘网关统一部署在 CloudflareWorkers 平台。",
+                    "2026-12-05T14:00:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "coding-daily-s2",
+                    "m4-a2",
+                    "明白，Nebula 边缘网关部署在 CloudflareWorkers。",
+                    "2026-12-05T14:01:00Z",
+                ),
+            ],
+        );
+        st.llm_responses.push(
+            json!({
+                "ops": [{
+                    "op": "ADD",
+                    "scope": proj_scope,
+                    "kind": "fact",
+                    "topic": "team_member",
+                    "content": "Alice 加入了 Nebula 研发团队",
+                    "validFrom": "2026-12-01T09:00:00Z",
+                    "evidenceMessageIds": ["m4-u1"]
+                }],
+                "sessionDigest": {
+                    "title": "Nebula 团队入职",
+                    "summary": "确认 Alice 加入 Nebula 研发团队负责核心后端"
+                }
+            })
+            .to_string(),
+        );
+        st.llm_responses.push(
+            json!({
+                "ops": [{
+                    "op": "ADD",
+                    "scope": proj_scope,
+                    "kind": "decision",
+                    "topic": "edge_platform",
+                    "content": "Nebula 的边缘网关部署在 CloudflareWorkers",
+                    "validFrom": "2026-12-05T14:00:00Z",
+                    "evidenceMessageIds": ["m4-u2"]
+                }],
+                "sessionDigest": {
+                    "title": "边缘网关部署决策",
+                    "summary": "决定将 Nebula 边缘网关统一部署在 CloudflareWorkers"
+                }
+            })
+            .to_string(),
+        );
+        // Dream response for the changed project scope.
+        st.llm_responses.push(
+            json!({
+                "archiveIds": [],
+                "supersedes": [],
+                "profileMarkdown": "### 约定与决策\n- Nebula 的边缘网关部署在 CloudflareWorkers\n\n### 背景事实\n- Alice 加入了 Nebula 研发团队",
+                "agentsMdSuggestions": []
+            })
+            .to_string(),
+        );
+    }
+
+    // 1. In `daily` mode, TurnEnd & SessionShutdown MUST NOT trigger immediate LLM extraction!
+    let turn_end = fx
+        .regs
+        .lifecycle()
+        .iter()
+        .find(|(ev, _, _, _)| *ev == LifecycleEvent::TurnEnd)
+        .unwrap()
+        .3
+        .clone();
+    let sess_shutdown = fx
+        .regs
+        .lifecycle()
+        .iter()
+        .find(|(ev, _, _, _)| *ev == LifecycleEvent::SessionShutdown)
+        .unwrap()
+        .3
+        .clone();
+    turn_end
+        .handle(fx.hook_builder("coding-daily-s1").build_lifecycle(None, 0))
+        .await
+        .unwrap();
+    sess_shutdown
+        .handle(fx.hook_builder("coding-daily-s1").build_lifecycle(None, 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.host_state
+            .lock()
+            .unwrap()
+            .llm_call_count
+            .load(Ordering::SeqCst),
+        0,
+        "daily mode must not fire immediate LLM calls on TurnEnd or SessionShutdown"
+    );
+
+    // 2. Trigger manual daily consolidation via POST /extract/run -> extracts both sessions
+    //    chronologically using plain snippet calls with byte-identical static system prefix!
+    let ext_run = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/extract/run",
+            &[],
+            None,
+            json!({ "runDream": true }),
+        )
+        .await;
+    assert_eq!(ext_run.status, 200, "{}", ext_run.body);
+    assert_eq!(ext_run.body["sessionsExtracted"], 2, "{}", ext_run.body);
+    assert_eq!(ext_run.body["opsApplied"], 2, "{}", ext_run.body);
+    assert!(
+        ext_run.body["dreamScopesRun"].as_u64().unwrap_or(0) >= 1,
+        "changed scopes should trigger dream: {}",
+        ext_run.body
+    );
+    let persisted_ts = ext_run.body["lastDailyExtractAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!persisted_ts.is_empty());
+
+    // Verify both extraction calls used identical static `system` message & NO `session_prefix`!
+    {
+        let st = fx.host_state.lock().unwrap();
+        assert!(st.llm_requests.len() >= 2);
+        let req0 = &st.llm_requests[0];
+        let req1 = &st.llm_requests[1];
+        assert!(req0.get("session_prefix").is_none_or(Value::is_null));
+        assert!(req1.get("session_prefix").is_none_or(Value::is_null));
+        assert_eq!(req0["messages"][0]["role"], "system");
+        assert_eq!(
+            req0["messages"][0]["content"], req1["messages"][0]["content"],
+            "daily batch extraction must share byte-identical static system prompt prefix"
+        );
+    }
+
+    // 3. Verify GET /timeline returns both episodes and both records merged chronologically.
+    let tl_query = format!("scope={proj_scope}&includeHistory=true");
+    let tl_resp = fx
+        .call_http(
+            ExtensionHttpMethod::Get,
+            "/timeline",
+            &[],
+            Some(&tl_query),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(tl_resp.status, 200);
+    assert_eq!(tl_resp.body["scope"], proj_scope);
+    assert_eq!(tl_resp.body["episodes"].as_array().unwrap().len(), 2);
+    assert_eq!(tl_resp.body["records"].as_array().unwrap().len(), 2);
+    assert_eq!(tl_resp.body["items"].as_array().unwrap().len(), 4);
+
+    // 4. Verify POST /recall/debug exposes expanded ±1 episodes without removed KG/PPR fields.
+    let debug_resp = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/recall/debug",
+            &[],
+            None,
+            json!({
+                "scopes": ["owner", proj_scope],
+                "query": "Alice",
+                "limit": 10
+            }),
+        )
+        .await;
+    assert_eq!(debug_resp.status, 200);
+    assert!(
+        !debug_resp.body["expandedEpisodes"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected ±1 expanded episodes in debug output: {}",
+        debug_resp.body
+    );
+
+    // 5. Stop and restart extension against the SAME store_dir: `lastDailyExtractAt` must persist!
+    fx.stop().await;
+
+    let fx_restarted = EvalFixture::start_at(
+        None,
+        store_dir,
+        workspace_dir,
+        json!({ "embedding": { "mode": "none" }, "extractMode": "daily" }),
+    )
+    .await;
+    let ov_after = fx_restarted
+        .call_http(
+            ExtensionHttpMethod::Get,
+            "/overview",
+            &[],
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(ov_after.status, 200);
+    assert_eq!(ov_after.body["extractMode"], "daily");
+    assert_eq!(
+        ov_after.body["lastDailyExtractAt"].as_str(),
+        Some(persisted_ts.as_str()),
+        "last_daily_extract_at must survive daemon restart via meta table"
+    );
+
+    fx_restarted.stop().await;
+    drop(temp);
 }
