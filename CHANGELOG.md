@@ -5,6 +5,13 @@ All notable changes to AstrCode are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/) (while on `0.x.y`, breaking changes
 bump `minor` and backward-compatible changes bump `patch`).
+## [0.5.1] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- **desktop,extensions,frontend**: 补齐桌面端 CSP、清理失效插件重载按钮并修复 CI 阻塞 ([8cd223d7](https://github.com/whatevertogo/astrcodey/commit/8cd223d729df19c73ea8c8d631b8ffba6b71e60a))
+- **dependencies**: Downgrade tokio-tungstenite to 0.29.0 and update zstd to disable default features ([3983cb07](https://github.com/whatevertogo/astrcodey/commit/3983cb0787e700ac53196df77f8d74038bc97db7))
+
 ## [0.5.0] - 2026-12-12
 
 ### ✨ Features
