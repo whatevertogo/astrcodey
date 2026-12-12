@@ -10,6 +10,8 @@ publish.workspace = true
 astrcode-infra = { path = "../crates/astrcode-infra", features = ["log", "daemon-client"] }
 tauri = { workspace = true, features = ["tray-icon"] }
 tauri-plugin-dialog = { workspace = true }
+open = { workspace = true }
+url = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

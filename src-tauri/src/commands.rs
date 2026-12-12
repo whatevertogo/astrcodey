@@ -209,6 +209,20 @@ impl DaemonConnectionState {
         }
     }
 
+    /// Returns the currently attached daemon port when the lease is alive.
+    pub fn current_port(&self) -> Option<u16> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = inner
+            .lease
+            .as_ref()
+            .is_some_and(DaemonLeaseHandle::is_alive);
+        if alive && inner.port > 0 {
+            u16::try_from(inner.port).ok()
+        } else {
+            None
+        }
+    }
+
     fn current_live_target(&self) -> Option<(i32, String)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let alive = inner
@@ -503,6 +517,13 @@ pub async fn select_directory(app: AppHandle) -> Result<Option<String>, String> 
         let _ = tx.send(path.map(|p| p.to_string()));
     });
     rx.await.map_err(|_| "dialog cancelled".to_string())
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = crate::external_url::ValidatedExternalUrl::parse(&url)
+        .map_err(|error| error.to_string())?;
+    crate::external_url::open_url_async(validated).await
 }
 
 #[tauri::command]

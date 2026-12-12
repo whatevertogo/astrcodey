@@ -31,7 +31,8 @@
     "profile:ui-render": "esbuild scripts/ui-render-performance.mjs --bundle --platform=node --format=cjs --outfile=../target/frontend-ui-render/bench.cjs && node ../target/frontend-ui-render/bench.cjs",
     "test:session-stream": "esbuild src/store/sessionStreamController.ts src/store/pendingQueue.ts --bundle --platform=node --format=esm --outdir=../target/frontend-session-stream && node scripts/session-stream-controller.test.mjs",
     "test:settings-model-options": "esbuild src/components/Settings/settingsSupport.ts --bundle --platform=node --format=esm --outfile=../target/frontend-settings-model-options/settingsSupport.js && node scripts/settings-model-options.test.mjs",
-    "check": "npm run check:protocol && npm run typecheck && npm run lint && npm run format:check && npm run test:contract && npm run test:dev-server && npm run test:assistant-run && npm run test:conversation-history && npm run test:streaming-cache && npm run test:tool-renderers && npm run test:delta && npm run test:session-stream && npm run test:settings-model-options"
+    "test:external-links": "esbuild scripts/external-links.test.mjs --bundle --platform=node --format=cjs --outfile=../target/frontend-external-links/test.cjs && node ../target/frontend-external-links/test.cjs",
+    "check": "npm run check:protocol && npm run typecheck && npm run lint && npm run format:check && npm run test:contract && npm run test:dev-server && npm run test:assistant-run && npm run test:conversation-history && npm run test:streaming-cache && npm run test:tool-renderers && npm run test:delta && npm run test:session-stream && npm run test:settings-model-options && npm run test:external-links"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
