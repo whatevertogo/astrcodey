@@ -292,19 +292,105 @@ fn compile_anthropic_schema(schema: &mut Value, elide_validation_constraints: bo
         return;
     };
     if elide_validation_constraints {
+        let mut elided = Vec::new();
         for &keyword in ANTHROPIC_ELIDABLE_VALIDATION_KEYWORDS {
-            object.remove(keyword);
+            if let Some(value) = object.remove(keyword) {
+                elided.push((keyword, value));
+            }
         }
         if object
             .get("minItems")
             .and_then(Value::as_u64)
             .is_some_and(|minimum| minimum > 1)
+            && let Some(value) = object.remove("minItems")
         {
-            object.remove("minItems");
+            elided.push(("minItems", value));
         }
+        append_elided_constraints_to_description(object, &elided);
     }
     if is_object_schema_object(object) {
         object.insert("additionalProperties".into(), Value::Bool(false));
+    }
+}
+
+fn append_elided_constraints_to_description(
+    object: &mut Map<String, Value>,
+    elided: &[(&str, Value)],
+) {
+    if elided.is_empty() {
+        return;
+    }
+    let find = |name: &str| elided.iter().find(|(key, _)| *key == name).map(|(_, v)| v);
+    let mut notes = Vec::new();
+
+    match (find("minimum"), find("maximum")) {
+        (Some(min), Some(max)) => notes.push(format!("{min}..={max}")),
+        (Some(min), None) => notes.push(format!(">= {min}")),
+        (None, Some(max)) => notes.push(format!("<= {max}")),
+        (None, None) => {},
+    }
+    if let Some(min) = find("exclusiveMinimum") {
+        notes.push(format!("> {min}"));
+    }
+    if let Some(max) = find("exclusiveMaximum") {
+        notes.push(format!("< {max}"));
+    }
+    if let Some(factor) = find("multipleOf") {
+        notes.push(format!("multiple of {factor}"));
+    }
+    match (find("minLength"), find("maxLength")) {
+        (Some(min), Some(max)) => notes.push(format!("length {min}..={max}")),
+        (Some(min), None) => notes.push(format!("min length {min}")),
+        (None, Some(max)) => notes.push(format!("max length {max}")),
+        (None, None) => {},
+    }
+    match (find("minItems"), find("maxItems")) {
+        (Some(min), Some(max)) => notes.push(format!("items {min}..={max}")),
+        (Some(min), None) => notes.push(format!("min items {min}")),
+        (None, Some(max)) => notes.push(format!("max items {max}")),
+        (None, None) => {},
+    }
+    if find("uniqueItems").and_then(Value::as_bool) == Some(true) {
+        notes.push("unique items".into());
+    }
+    for (keyword, value) in elided {
+        if !matches!(
+            *keyword,
+            "minimum"
+                | "maximum"
+                | "exclusiveMinimum"
+                | "exclusiveMaximum"
+                | "multipleOf"
+                | "minLength"
+                | "maxLength"
+                | "minItems"
+                | "maxItems"
+                | "uniqueItems"
+        ) {
+            notes.push(format!("{keyword}={value}"));
+        }
+    }
+
+    if notes.is_empty() {
+        return;
+    }
+    let summary = notes.join(", ");
+    match object.get_mut("description") {
+        Some(Value::String(existing)) => {
+            let trimmed = existing.trim_end();
+            if trimmed.is_empty() {
+                *existing = format!("Constraints: {summary}.");
+            } else {
+                *existing = format!("{trimmed} (constraints: {summary})");
+            }
+        },
+        None => {
+            object.insert(
+                "description".into(),
+                Value::String(format!("Constraints: {summary}.")),
+            );
+        },
+        Some(_) => {},
     }
 }
 
@@ -431,10 +517,18 @@ mod tests {
         assert_eq!(anthropic["required"], json!(["query"]));
         assert!(anthropic["properties"]["options"]["type"].is_string());
         assert!(anthropic["properties"]["query"].get("minLength").is_none());
+        assert_eq!(
+            anthropic["properties"]["query"]["description"],
+            json!("Constraints: min length 1.")
+        );
         assert!(
             anthropic["properties"]["options"]["properties"]["limit"]
                 .get("minimum")
                 .is_none()
+        );
+        assert_eq!(
+            anthropic["properties"]["options"]["properties"]["limit"]["description"],
+            json!("Constraints: >= 1.")
         );
         assert_eq!(anthropic["additionalProperties"], false);
         assert_eq!(
@@ -633,5 +727,69 @@ mod tests {
         assert!(prepared[0].strict);
         assert!(prepared[1].strict);
         assert_eq!(prepared[1].parameters["required"], json!(["maybe"]));
+    }
+
+    #[test]
+    fn anthropic_elided_constraints_are_preserved_in_field_descriptions() {
+        let bounded = [tool(
+            "bounded",
+            json!({
+                "type": "object",
+                "properties": {
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 600,
+                        "description": "Execution deadline in seconds."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1, "maxLength": 32 },
+                        "minItems": 2,
+                        "maxItems": 8,
+                        "uniqueItems": true
+                    },
+                    "singleRequiredItem": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "uniqueItems": false,
+                        "description": "At least one item."
+                    }
+                }
+            }),
+        )];
+
+        let prepared = prepare_strict_tools(&bounded, true, StrictToolProvider::Anthropic)
+            .expect("bundled schema should compile for Anthropic");
+        let props = &prepared[0].parameters["properties"];
+
+        assert!(props["timeout"].get("minimum").is_none());
+        assert!(props["timeout"].get("maximum").is_none());
+        assert_eq!(
+            props["timeout"]["description"],
+            json!("Execution deadline in seconds. (constraints: 1..=600)")
+        );
+
+        assert!(props["tags"].get("minItems").is_none());
+        assert!(props["tags"].get("maxItems").is_none());
+        assert!(props["tags"].get("uniqueItems").is_none());
+        assert_eq!(
+            props["tags"]["description"],
+            json!("Constraints: items 2..=8, unique items.")
+        );
+        assert_eq!(
+            props["tags"]["items"]["description"],
+            json!("Constraints: length 1..=32.")
+        );
+
+        // `minItems: 1` is supported by Anthropic and must remain untouched; `uniqueItems: false`
+        // is a no-op and must not clutter the existing description.
+        assert_eq!(props["singleRequiredItem"]["minItems"], json!(1));
+        assert!(props["singleRequiredItem"].get("uniqueItems").is_none());
+        assert_eq!(
+            props["singleRequiredItem"]["description"],
+            json!("At least one item.")
+        );
     }
 }

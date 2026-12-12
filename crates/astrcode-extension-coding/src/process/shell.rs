@@ -23,10 +23,30 @@ use serde::Deserialize;
 use crate::invalid_input;
 
 const DEFAULT_YIELD_TIME_MS: u64 = 10_000;
-const MAX_YIELD_TIME_MS: u64 = 30_000;
 const MAX_RESPONSE_OUTPUT_BYTES: usize = 1024 * 1024;
 const HEAD_RESPONSE_OUTPUT_BYTES: usize = 256 * 1024;
 const TAIL_RESPONSE_OUTPUT_BYTES: usize = MAX_RESPONSE_OUTPUT_BYTES - HEAD_RESPONSE_OUTPUT_BYTES;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EffectiveWait {
+    wait_ms: u64,
+    clamped_from_ms: Option<u64>,
+}
+
+fn resolve_wait_ms(requested: Option<u64>) -> EffectiveWait {
+    let requested_ms = requested.unwrap_or(DEFAULT_YIELD_TIME_MS);
+    if requested_ms > HOST_PROCESS_MAX_WAIT_MS {
+        EffectiveWait {
+            wait_ms: HOST_PROCESS_MAX_WAIT_MS,
+            clamped_from_ms: Some(requested_ms),
+        }
+    } else {
+        EffectiveWait {
+            wait_ms: requested_ms,
+            clamped_from_ms: None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct BoundedOutput {
@@ -258,18 +278,21 @@ impl ToolHandler for ShellHandler {
             process.close_stdin(handle.id.clone()).await?;
         }
 
-        let wait_ms = if args.run_in_background {
-            0
+        let wait = if args.run_in_background {
+            EffectiveWait {
+                wait_ms: 0,
+                clamped_from_ms: None,
+            }
         } else {
-            args.yield_time_ms.unwrap_or(DEFAULT_YIELD_TIME_MS)
+            resolve_wait_ms(args.yield_time_ms)
         };
-        let output = collect_output(&context, &handle.id, wait_ms).await?;
+        let output = collect_output(&context, &handle.id, wait.wait_ms).await?;
         if output.state.is_running() {
             process
                 .promote(HostProcessTargetRequest { id: handle.id })
                 .await?;
         }
-        let mut result = render_process_result(output, args.intent.clone());
+        let mut result = render_process_result(output, args.intent.clone(), wait);
         add_invocation_metadata(
             &mut result,
             &args,
@@ -335,13 +358,9 @@ impl ToolHandler for ShellPollHandler {
             process.close_stdin(shell_id.to_owned()).await?;
         }
 
-        let output = collect_output(
-            &context,
-            shell_id,
-            args.block_until_ms.unwrap_or(DEFAULT_YIELD_TIME_MS),
-        )
-        .await?;
-        Ok(render_process_result(output, None).into())
+        let wait = resolve_wait_ms(args.block_until_ms);
+        let output = collect_output(&context, shell_id, wait.wait_ms).await?;
+        Ok(render_process_result(output, None, wait).into())
     }
 }
 
@@ -415,15 +434,6 @@ fn validate_start(args: &ShellStartArgs) -> Result<(), ExtensionError> {
         ));
     }
     if args
-        .yield_time_ms
-        .is_some_and(|wait| wait > MAX_YIELD_TIME_MS)
-    {
-        return Err(invalid_input(
-            "yieldTimeMs must not exceed 30000",
-            "set yieldTimeMs to a value between 0 and 30000; use timeout for an execution deadline",
-        ));
-    }
-    if args
         .stdin
         .as_ref()
         .is_some_and(|input| input.len() > HOST_PROCESS_MAX_STDIN_BYTES)
@@ -441,15 +451,6 @@ fn validate_poll(args: &ShellPollArgs) -> Result<(), ExtensionError> {
         return Err(invalid_input(
             "shellId cannot be empty",
             "pass the shellId returned by a running shell command",
-        ));
-    }
-    if args
-        .block_until_ms
-        .is_some_and(|wait| wait > HOST_PROCESS_MAX_WAIT_MS)
-    {
-        return Err(invalid_input(
-            "blockUntilMs must not exceed 600000",
-            "set blockUntilMs to a value between 0 and 600000",
         ));
     }
     if args.action == ShellPollAction::Kill && args.stdin.is_some() {
@@ -666,7 +667,11 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn render_process_result(output: ProcessPresentation, intent: Option<String>) -> ToolResult {
+fn render_process_result(
+    output: ProcessPresentation,
+    intent: Option<String>,
+    wait: EffectiveWait,
+) -> ToolResult {
     if output.state.is_running() {
         background_result(
             output.id,
@@ -675,6 +680,7 @@ fn render_process_result(output: ProcessPresentation, intent: Option<String>) ->
             output.stdout_bytes,
             output.stderr_bytes,
             output.dropped_bytes,
+            wait,
         )
     } else {
         render_completed(output, intent)
@@ -767,14 +773,22 @@ fn background_result(
     stdout_bytes: usize,
     stderr_bytes: usize,
     dropped_bytes: usize,
+    wait: EffectiveWait,
 ) -> ToolResult {
+    let status = match (wait.wait_ms, wait.clamped_from_ms) {
+        (0, _) => "Process is still running.".into(),
+        (waited_ms, Some(requested_ms)) => {
+            format!(
+                "Process is still running after {waited_ms}ms (wait clamped from \
+                 {requested_ms}ms)."
+            )
+        },
+        (waited_ms, None) => format!("Process is still running after {waited_ms}ms."),
+    };
     let content = if output.is_empty() {
-        format!("Process is still running. Continue with shell_poll using shellId: {id}")
+        format!("{status} Continue with shell_poll using shellId: {id}")
     } else {
-        format!(
-            "Process is still running. Continue with shell_poll using shellId: {id}\nOutput so \
-             far:\n{output}"
-        )
+        format!("{status} Continue with shell_poll using shellId: {id}\nOutput so far:\n{output}")
     };
     ToolResult::success(content).with_metadata(BTreeMap::from([
         ("shellId".into(), serde_json::json!(id)),
@@ -797,17 +811,20 @@ pub(super) fn definition() -> ToolDefinition {
                  set cwd explicitly.\n\n",
                 "When NOT to use:\n- File search or reading files → `grep`/`glob`/`read`\n",
                 "- Interactive commands that require a TTY are not supported\n\n",
-                "Tips:\n- yieldTimeMs controls how long this call waits (default 10000ms, max \
-                 30000ms).\n",
+                "Tips:\n- yieldTimeMs controls how long this call waits (default 10000ms, capped \
+                 at 600000ms). Commands that finish sooner return immediately; omit it for \
+                 ordinary commands and estimate conservatively to avoid blocking on commands that \
+                 might hang.\n",
                 "- A running command returns shellId; continue, feed input, or stop it with \
                  `shell_poll`. Do not rerun it.\n",
                 "- Set keepStdinOpen=true only when you plan to send follow-up input via \
                  `shell_poll`; otherwise stdin closes immediately after optional initial \
                  `stdin`.\n",
-                "- runInBackground returns immediately. It does not set an execution timeout.\n",
-                "- timeout is an optional 1-600s execution deadline, independent of yieldTimeMs \
-                 and polling. Without timeout or configured shellTimeoutSecs, the process runs \
-                 until exit or session cleanup.\n",
+                "- runInBackground returns immediately (equivalent to yieldTimeMs=0). It does not \
+                 set an execution timeout.\n",
+                "- timeout is an optional 1-600s execution deadline that terminates the process, \
+                 independent of yieldTimeMs and polling. Without timeout or configured \
+                 shellTimeoutSecs, the process runs until exit or session cleanup.\n",
                 "- Set cwd instead of using cd. Shell state does not persist between calls; use \
                  `shell_session` when you need persistent cwd, env vars, or activated \
                  virtualenvs.\n",
@@ -822,19 +839,41 @@ pub(super) fn definition() -> ToolDefinition {
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string" },
-                "intent": { "type": "string" },
-                "cwd": { "type": "string" },
-                "timeout": { "type": "integer", "minimum": 1, "maximum": 600 },
-                "stdin": { "type": "string" },
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to execute."
+                },
+                "intent": {
+                    "type": "string",
+                    "description": "Brief summary of why this command is run (shown in UI and approval prompts)."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory for the command. Defaults to the session working directory."
+                },
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "description": "Optional execution deadline in seconds (1-600s). Terminates the process if exceeded; independent of yieldTimeMs."
+                },
+                "stdin": {
+                    "type": "string",
+                    "description": "Optional text to write to the process stdin after startup."
+                },
                 "keepStdinOpen": {
                     "type": "boolean",
                     "description": "Keep stdin pipe open after startup so subsequent shell_poll calls can send input."
                 },
-                "runInBackground": { "type": "boolean" },
+                "runInBackground": {
+                    "type": "boolean",
+                    "description": "Return a shellId immediately without waiting (equivalent to yieldTimeMs=0). Does not set an execution timeout."
+                },
                 "yieldTimeMs": {
-                    "type": "integer", "minimum": 0, "maximum": 30000,
-                    "description": "Wait budget for this response only; does not terminate the command."
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": HOST_PROCESS_MAX_WAIT_MS,
+                    "description": "Wait budget in milliseconds for this response only (default 10000ms, capped at 600000ms). Commands that finish sooner return immediately; omit for ordinary commands and estimate conservatively to avoid blocking on hanging commands. Expiry returns shellId for shell_poll and does not terminate the process."
                 }
             },
             "required": ["command"],
@@ -859,8 +898,8 @@ pub(super) fn poll_definition() -> ToolDefinition {
                 "blockUntilMs": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 600000,
-                    "description": "Collect output until exit or this wait budget expires, default 10000ms. Does not change the command execution deadline."
+                    "maximum": HOST_PROCESS_MAX_WAIT_MS,
+                    "description": "Wait budget in milliseconds to collect output until exit or expiry (default 10000ms, capped at 600000ms). Does not change the command execution deadline."
                 },
                 "stdin": {
                     "type": "string",
@@ -939,13 +978,52 @@ mod tests {
             action: ShellPollAction::Kill,
         };
         assert!(validate_poll(&valid_kill).is_ok());
-        for (wait, valid) in [(0, true), (30_000, true), (30_001, false)] {
+        for wait in [
+            0,
+            30_000,
+            45_000,
+            HOST_PROCESS_MAX_WAIT_MS,
+            HOST_PROCESS_MAX_WAIT_MS + 1,
+        ] {
             let start: ShellStartArgs = serde_json::from_value(serde_json::json!({
                 "command": "true", "yieldTimeMs": wait,
             }))
             .unwrap();
-            assert_eq!(validate_start(&start).is_ok(), valid);
+            assert!(
+                validate_start(&start).is_ok(),
+                "wait={wait} should clamp instead of failing"
+            );
+
+            let poll: ShellPollArgs = serde_json::from_value(serde_json::json!({
+                "shellId": "process-1", "blockUntilMs": wait,
+            }))
+            .unwrap();
+            assert!(
+                validate_poll(&poll).is_ok(),
+                "blockUntilMs={wait} should clamp instead of failing"
+            );
         }
+        assert_eq!(
+            resolve_wait_ms(None),
+            EffectiveWait {
+                wait_ms: DEFAULT_YIELD_TIME_MS,
+                clamped_from_ms: None,
+            }
+        );
+        assert_eq!(
+            resolve_wait_ms(Some(45_000)),
+            EffectiveWait {
+                wait_ms: 45_000,
+                clamped_from_ms: None,
+            }
+        );
+        assert_eq!(
+            resolve_wait_ms(Some(HOST_PROCESS_MAX_WAIT_MS + 5_000)),
+            EffectiveWait {
+                wait_ms: HOST_PROCESS_MAX_WAIT_MS,
+                clamped_from_ms: Some(HOST_PROCESS_MAX_WAIT_MS + 5_000),
+            }
+        );
     }
 
     #[test]
@@ -1031,7 +1109,42 @@ mod tests {
             },
             Some("stop server".into()),
         );
-        let running = background_result("running".into(), None, "partial".into(), 7, 0, 0);
+        let running = background_result(
+            "running".into(),
+            None,
+            "partial".into(),
+            7,
+            0,
+            0,
+            EffectiveWait {
+                wait_ms: 0,
+                clamped_from_ms: None,
+            },
+        );
+        let running_waited = background_result(
+            "running-waited".into(),
+            None,
+            String::new(),
+            0,
+            0,
+            0,
+            EffectiveWait {
+                wait_ms: 45_000,
+                clamped_from_ms: None,
+            },
+        );
+        let running_clamped = background_result(
+            "running-clamped".into(),
+            None,
+            String::new(),
+            0,
+            0,
+            0,
+            EffectiveWait {
+                wait_ms: HOST_PROCESS_MAX_WAIT_MS,
+                clamped_from_ms: Some(HOST_PROCESS_MAX_WAIT_MS + 10_000),
+            },
+        );
 
         assert!(!succeeded.is_error);
         assert_eq!(succeeded.error, None);
@@ -1047,9 +1160,31 @@ mod tests {
         assert!(killed.content.contains("terminated as requested"));
         assert_eq!(running.metadata["executionStatus"], "running");
         assert!(
-            [&succeeded, &failed, &killed, &running]
-                .into_iter()
-                .all(|result| result.duration_ms.is_none())
+            running
+                .content
+                .starts_with("Process is still running. Continue")
+        );
+        assert!(
+            running_waited
+                .content
+                .starts_with("Process is still running after 45000ms.")
+        );
+        assert!(
+            running_clamped.content.starts_with(
+                "Process is still running after 600000ms (wait clamped from 610000ms)."
+            )
+        );
+        assert!(
+            [
+                &succeeded,
+                &failed,
+                &killed,
+                &running,
+                &running_waited,
+                &running_clamped
+            ]
+            .into_iter()
+            .all(|result| result.duration_ms.is_none())
         );
     }
 }

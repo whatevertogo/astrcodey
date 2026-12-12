@@ -95,14 +95,22 @@ assert.match(todoMarkup, /Verify fixes/)
 
 const shellContext = toolContext(
   'shell',
-  { command: 'echo ok', timeout: 30 },
-  { command: 'echo ok', timeoutSecs: 180 }
+  {
+    command: 'echo line1\necho line2',
+    timeout: 30,
+    yieldTimeMs: 45_000,
+    runInBackground: true,
+  },
+  { command: 'echo line1\necho line2', timeoutSecs: 180 }
 )
 const shellRenderer = getToolRenderer(shellContext)
 assert.equal(shellRenderer?.id, 'builtin:shell')
 const shellDetails = renderToStaticMarkup(shellRenderer.render?.(shellContext))
+assert.match(shellDetails, /whitespace-pre-wrap/)
 assert.match(shellDetails, /timeout.*180s/)
 assert.doesNotMatch(shellDetails, /timeout.*30s/)
+assert.match(shellDetails, /yieldTimeMs.*45000ms/)
+assert.match(shellDetails, /background.*true/)
 
 const shellPollContext = toolContext(
   'shell_poll',
@@ -111,12 +119,11 @@ const shellPollContext = toolContext(
   'partial output'
 )
 assert.equal(getToolRenderer(shellPollContext)?.id, 'builtin:shell')
-assert.match(
-  renderToStaticMarkup(
-    getToolRenderer(shellPollContext)?.render?.(shellPollContext)
-  ),
-  /poll process-1/
+const shellPollDetails = renderToStaticMarkup(
+  getToolRenderer(shellPollContext)?.render?.(shellPollContext)
 )
+assert.match(shellPollDetails, /poll process-1/)
+assert.match(shellPollDetails, /blockUntilMs.*1000ms/)
 
 // Presentation intent: an extension tool (no name-matched renderer) declares
 // metadata.presentation and is dispatched to the mapped built-in renderer.

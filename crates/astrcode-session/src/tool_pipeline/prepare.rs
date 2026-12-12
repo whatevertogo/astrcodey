@@ -4,7 +4,7 @@ use astrcode_core::{
     event::TurnCompletionReason,
     hooks::{HookInput, PreToolUseAdmission, PreToolUsePayload},
     permission::ApprovalSource,
-    tool::{ExecutionMode, ToolDefinition, ToolPlanningContext, access::ToolPlan},
+    tool::{ExecutionMode, ToolDefinition, ToolError, ToolPlanningContext, access::ToolPlan},
 };
 
 use super::{ToolCalls, events::declare_tool_batch};
@@ -120,15 +120,17 @@ impl ToolCalls {
                 return Err(TurnError::Aborted);
             },
             Err(error) => {
+                let message = match error {
+                    ToolError::InvalidArguments(_) => error.to_string(),
+                    other => format!("failed to plan tool resources: {other}"),
+                };
                 return Ok(self.build_prepared_invocation(
                     tc,
                     index,
                     tool_input,
                     ToolPlan::default(),
                     declared_mode,
-                    PreparedToolDisposition::Rejected {
-                        error: format!("failed to plan tool resources: {error}"),
-                    },
+                    PreparedToolDisposition::Rejected { error: message },
                 ));
             },
         };
@@ -940,5 +942,146 @@ mod tests {
             observations.admission.lock().unwrap().is_empty(),
             "PreToolUse hook must NOT run for statically denied tools"
         );
+    }
+
+    #[tokio::test]
+    async fn plan_rejection_preserves_invalid_arguments_without_resource_prefix() {
+        struct FailingPlanTool;
+
+        #[async_trait::async_trait]
+        impl Tool for FailingPlanTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "failingPlan".into(),
+                    description: String::new(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "mode": {"type": "string"}
+                        },
+                        "required": ["mode"]
+                    }),
+                    strict: false,
+                    origin: ToolOrigin::Extension,
+                }
+            }
+
+            async fn plan(
+                &self,
+                arguments: &serde_json::Value,
+                _ctx: &ToolPlanningContext,
+            ) -> Result<ToolPlan, ToolError> {
+                match arguments.get("mode").and_then(|v| v.as_str()) {
+                    Some("invalid") => Err(ToolError::InvalidArguments(
+                        "timeout must be between 1 and 600 seconds".into(),
+                    )),
+                    _ => Err(ToolError::Execution("planner crashed".into())),
+                }
+            }
+
+            async fn execute(
+                &self,
+                _arguments: serde_json::Value,
+                _ctx: &ToolExecutionContext,
+            ) -> Result<ToolExecutionResult, ToolError> {
+                unreachable!("failing plan test does not execute tools")
+            }
+        }
+
+        let hooks: Arc<dyn TurnHooks> = Arc::new(astrcode_core::runtime_ports::NoopRuntimePorts);
+        let runtime_services = test_runtime_services_with_hooks(Arc::clone(&hooks));
+        let store: Arc<dyn astrcode_storage::SessionStore> = Arc::new(InMemoryEventStore::new());
+        let runtime = Arc::new(SessionRuntimeState::new(new_session_id(), store));
+        let session = Session::create_with_params(SessionCreateParams {
+            working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            model_id: "mock-model".into(),
+            model_override: None,
+            parent_session_id: None,
+            tool_selection: None,
+            source_extension: None,
+            extra_system_prompt: None,
+            initial_system_prompt: None,
+            runtime,
+            runtime_services: Arc::clone(&runtime_services),
+        })
+        .await
+        .unwrap();
+        session
+            .runtime()
+            .approval_history()
+            .ensure_loaded(None)
+            .await
+            .unwrap();
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FailingPlanTool)).unwrap();
+        let registry = Arc::new(registry);
+        let visible_tools: Arc<[ToolDefinition]> = registry
+            .list_tool_snapshots()
+            .into_iter()
+            .map(|s| s.definition)
+            .collect::<Vec<_>>()
+            .into();
+        let state = session.read_model().await.unwrap();
+        let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
+        let (llm, model_selection) = runtime_generation
+            .resolve_session_llm(&state.identity)
+            .unwrap();
+        let turn = TurnToolContext::for_turn(
+            &session,
+            &runtime_generation,
+            state.identity.working_dir.clone(),
+            llm,
+            model_selection,
+            new_turn_id(),
+            Default::default(),
+            None,
+            CancellationToken::new(),
+        );
+        let calls = ToolCalls::new(turn, Arc::clone(&registry), hooks, session, 1);
+
+        let invalid_call = StreamedToolCall {
+            provider_call_id: "call-invalid-arg".into(),
+            call_id: "call-invalid-arg".into(),
+            name: "failingPlan".into(),
+            arguments: r#"{"mode": "invalid"}"#.into(),
+        };
+        let invalid_prepared = calls
+            .prepare_single_tool_call(
+                &invalid_call,
+                0,
+                &visible_tools,
+                &mut ToolCallDeduplicator::new(),
+                Some(TurnCompletionReason::ToolCalls),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            invalid_prepared.disposition,
+            PreparedToolDisposition::Rejected { ref error }
+                if error == "Invalid arguments: timeout must be between 1 and 600 seconds"
+        ));
+
+        let exec_call = StreamedToolCall {
+            provider_call_id: "call-plan-err".into(),
+            call_id: "call-plan-err".into(),
+            name: "failingPlan".into(),
+            arguments: r#"{"mode": "boom"}"#.into(),
+        };
+        let exec_prepared = calls
+            .prepare_single_tool_call(
+                &exec_call,
+                1,
+                &visible_tools,
+                &mut ToolCallDeduplicator::new(),
+                Some(TurnCompletionReason::ToolCalls),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            exec_prepared.disposition,
+            PreparedToolDisposition::Rejected { ref error }
+                if error == "failed to plan tool resources: Execution error: planner crashed"
+        ));
     }
 }

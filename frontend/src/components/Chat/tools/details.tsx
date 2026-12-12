@@ -166,6 +166,9 @@ export function ShellToolDetails({ block }: { block: ToolCall }) {
   const exitCode = numberValue(meta, 'exitCode')
   const timeout =
     numberValue(meta, 'timeoutSecs') ?? numberValue(args, 'timeout')
+  const yieldTimeMs = numberValue(args, 'yieldTimeMs')
+  const blockUntilMs = numberValue(args, 'blockUntilMs')
+  const runInBackground = boolValue(args, 'runInBackground')
   const timedOut = boolValue(meta, 'timedOut')
   const stdoutBytes = numberValue(meta, 'stdoutBytes')
   const stderrBytes = numberValue(meta, 'stderrBytes')
@@ -188,7 +191,7 @@ export function ShellToolDetails({ block }: { block: ToolCall }) {
       <div className="pb-3">
         <div className="mb-3 font-mono text-[13px] leading-relaxed text-code-text">
           <span className="select-none text-text-muted">$ </span>
-          <span className="wrap-break-word">
+          <span className="whitespace-pre-wrap wrap-break-word">
             {invocation || '(empty command)'}
           </span>
         </div>
@@ -211,6 +214,18 @@ export function ShellToolDetails({ block }: { block: ToolCall }) {
           <MetaRow
             label="timeout"
             value={timeout != null ? `${timeout}s` : undefined}
+          />
+          <MetaRow
+            label="yieldTimeMs"
+            value={yieldTimeMs != null ? `${yieldTimeMs}ms` : undefined}
+          />
+          <MetaRow
+            label="blockUntilMs"
+            value={blockUntilMs != null ? `${blockUntilMs}ms` : undefined}
+          />
+          <MetaRow
+            label="background"
+            value={runInBackground ? 'true' : undefined}
           />
           <MetaRow
             label="output"
