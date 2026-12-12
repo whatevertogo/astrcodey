@@ -176,7 +176,6 @@ mod tests {
         let expected = crate::host::internal::HOST_OPERATION_SPECS
             .iter()
             .map(|spec| spec.operation)
-            .filter(|operation| *operation != HostOperation::EventEmit)
             .collect::<HashSet<_>>();
         assert_eq!(covered, expected, "in-process client operation coverage");
         let invoker = Arc::new(RecordingInvoker {

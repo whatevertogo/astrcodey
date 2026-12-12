@@ -1,4 +1,4 @@
-//! 宿主能力路由 — 唯一实现 `astrcode.*` RPC 与扩展事件发射。
+//! 宿主能力路由 — 唯一实现 `astrcode.*` RPC。
 
 mod capability;
 mod context;
@@ -18,7 +18,6 @@ mod workspace_patch;
 
 use std::{
     any::Any,
-    collections::HashMap,
     future::Future,
     path::PathBuf,
     sync::{
@@ -29,10 +28,6 @@ use std::{
 };
 
 use astrcode_core::{
-    event::{
-        CustomEventAudience, CustomEventData, EventDeliveryReceipt, EventPayload, EventSender,
-        LiveEventPayload,
-    },
     llm::{LlmProvider, ModelProviderResolver},
     tool::{
         FileObservationStore, SessionOperations, ToolResultArtifactReader,
@@ -41,8 +36,8 @@ use astrcode_core::{
 };
 use astrcode_extension_sdk::{
     extension::{
-        CustomEventDeclaration, CustomEventDelivery, ExtensionCapability, ExtensionError,
-        ExtensionHttpRequest, ExtensionHttpResponse, ExtensionTaskError, ExtensionTasks,
+        ExtensionCapability, ExtensionError, ExtensionHttpRequest, ExtensionHttpResponse,
+        ExtensionTaskError, ExtensionTasks,
     },
     host::{
         HostOperation,
@@ -352,7 +347,6 @@ pub(crate) struct InvokeContext {
     /// 操作拥有者固定的 provider 与模型标识；无作用域和启动期调用不存在。
     pub(crate) llm_provider: Option<Arc<dyn LlmProvider>>,
     pub(crate) model_id: Option<String>,
-    pub(crate) event_tx: Option<EventSender>,
     /// Present only for tool execution; every actual Host operation must fit this lease.
     pub(crate) resource_lease: Option<ResourceLease>,
     /// Tool planning contexts reject every nested Host operation.
@@ -360,7 +354,6 @@ pub(crate) struct InvokeContext {
     pub(crate) working_dir: Option<String>,
     pub(crate) cancel_token: Option<CancellationToken>,
     pub(crate) tasks: Option<ExtensionTasks>,
-    pub(crate) event_declarations: HashMap<String, CustomEventDeclaration>,
     pub(crate) declared_capabilities: Vec<ExtensionCapability>,
     pub(crate) generation_gate: ExtensionGenerationGate,
     /// Extension-to-extension HTTP dispatcher bound to the caller's runtime snapshot.
@@ -751,7 +744,6 @@ fn enforce_static_resource_lease(
         HostOperationGroup::Session => HostResource::Session,
         HostOperationGroup::Network => HostResource::Network,
         HostOperationGroup::ExtensionHttp => HostResource::ExtensionHttp,
-        HostOperationGroup::Context if operation == HostOperation::EventEmit => HostResource::Event,
         HostOperationGroup::Context => HostResource::Session,
     };
     enforce_resource_lease(operation, ctx, &[ResourceAccess::host(resource)])
@@ -781,124 +773,6 @@ fn ensure_required_context(
         HostContextRequirement::Session => ctx.require_session_id(operation).map(|_| ()),
         HostContextRequirement::Workspace => ctx.require_working_dir(operation).map(|_| ()),
     }
-}
-
-pub(super) async fn emit_for_sink_confirmed(
-    extension_id: &str,
-    declarations: &HashMap<String, CustomEventDeclaration>,
-    event_tx: &EventSender,
-    event_type: &str,
-    schema_version: u32,
-    payload: Value,
-) -> Result<EventDeliveryReceipt, ExtensionError> {
-    let payload = validated_custom_event_payload(
-        extension_id,
-        declarations,
-        event_type,
-        schema_version,
-        payload,
-    )?;
-    event_tx
-        .send_confirmed(payload)
-        .await
-        .map_err(ExtensionError::from)
-}
-
-fn validated_custom_event_payload(
-    extension_id: &str,
-    declarations: &HashMap<String, CustomEventDeclaration>,
-    event_type: &str,
-    schema_version: u32,
-    payload: Value,
-) -> Result<EventPayload, ExtensionError> {
-    let delivery = validate_emit(declarations, event_type, schema_version, &payload)?;
-    Ok(custom_event_payload(
-        extension_id,
-        event_type,
-        schema_version,
-        delivery,
-        payload,
-    ))
-}
-
-pub(crate) fn custom_event_payload(
-    extension_id: &str,
-    event_type: &str,
-    schema_version: u32,
-    delivery: CustomEventDelivery,
-    payload: Value,
-) -> EventPayload {
-    let audience = match delivery {
-        CustomEventDelivery::SessionLive => CustomEventAudience::Session,
-        CustomEventDelivery::GlobalLive => CustomEventAudience::Global,
-    };
-    let event = CustomEventData {
-        extension_id: extension_id.to_owned(),
-        event_type: event_type.to_owned(),
-        schema_version,
-        audience,
-        payload,
-    };
-    EventPayload::Live(LiveEventPayload::CustomEvent(event))
-}
-
-struct BoundedByteCounter {
-    written: usize,
-    limit: usize,
-}
-
-impl std::io::Write for BoundedByteCounter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.written = self.written.saturating_add(buf.len());
-        if self.written > self.limit {
-            return Err(std::io::Error::other("payload byte limit exceeded"));
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn validate_emit(
-    declarations: &HashMap<String, CustomEventDeclaration>,
-    event_type: &str,
-    schema_version: u32,
-    payload: &Value,
-) -> Result<CustomEventDelivery, ExtensionError> {
-    let decl = declarations.get(event_type).ok_or_else(|| {
-        ExtensionError::Internal(format!("undeclared custom event type: {event_type}"))
-    })?;
-    if schema_version != decl.schema_version {
-        return Err(ExtensionError::Internal(format!(
-            "schema_version {schema_version} does not match declared {} for {event_type}",
-            decl.schema_version
-        )));
-    }
-    let mut counter = BoundedByteCounter {
-        written: 0,
-        limit: decl.max_payload_bytes,
-    };
-    if let Err(error) = serde_json::to_writer(&mut counter, payload) {
-        if counter.written > decl.max_payload_bytes && error.is_io() {
-            return Err(ExtensionError::Internal(format!(
-                "payload exceeds {} bytes for {event_type}",
-                decl.max_payload_bytes
-            )));
-        }
-        return Err(ExtensionError::Internal(error.to_string()));
-    }
-    Ok(decl.delivery)
-}
-
-pub(crate) fn decls_to_map(
-    decls: &[CustomEventDeclaration],
-) -> HashMap<String, CustomEventDeclaration> {
-    decls
-        .iter()
-        .map(|d| (d.event_type.clone(), d.clone()))
-        .collect()
 }
 
 /// 构造 trusted bundled extensions 与 worker 共用的受限出站网络服务。
@@ -1033,44 +907,6 @@ mod tests {
         release_tx.send(()).expect("finish blocking write");
         assert!(drain.await.expect("drain task should not panic"));
         assert!(completed.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn custom_event_emission_requires_the_declared_version_and_payload_bound() {
-        let declarations = decls_to_map(&[CustomEventDeclaration {
-            event_type: "probe.completed".into(),
-            schema_version: 2,
-            delivery: CustomEventDelivery::SessionLive,
-            max_payload_bytes: 8,
-        }]);
-
-        assert!(validate_emit(&declarations, "probe.completed", 2, &json!({})).is_ok());
-        for (event_type, version, payload) in [
-            ("probe.completed", 1, json!({})),
-            ("probe.completed", 3, json!({})),
-            ("probe.completed", 2, json!({ "too": "large" })),
-            ("undeclared", 2, json!({})),
-        ] {
-            assert!(
-                validate_emit(&declarations, event_type, version, &payload).is_err(),
-                "{event_type} v{version} must be rejected"
-            );
-        }
-
-        for (delivery, expected_audience) in [
-            (
-                CustomEventDelivery::SessionLive,
-                CustomEventAudience::Session,
-            ),
-            (CustomEventDelivery::GlobalLive, CustomEventAudience::Global),
-        ] {
-            let payload =
-                custom_event_payload("consumer", "probe.completed", 2, delivery, json!({}));
-            let EventPayload::Live(LiveEventPayload::CustomEvent(event)) = payload else {
-                panic!("custom-event delivery must produce a live custom-event payload");
-            };
-            assert_eq!(event.audience, expected_audience);
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

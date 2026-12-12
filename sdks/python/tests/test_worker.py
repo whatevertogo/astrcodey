@@ -11,8 +11,6 @@ from harness import FakeHostBase
 from memory import MemoryTransport
 from test_handshake import ALL_FEATURES
 from s5r import (
-    CustomEventDeclaration,
-    CustomEventDelivery,
     DependencyKind,
     ExtensionCapability,
     HandlerResult,
@@ -1782,16 +1780,6 @@ class HookPriorityTest(unittest.TestCase):
         self.assertEqual(cmd.name, " /My_Cmd ")
         self.assertEqual(worker._command_manifest[0]["name"], "my_cmd")
 
-        decl = CustomEventDeclaration(
-            event_type="  ev.done  ",
-            schema_version=1,
-            delivery=CustomEventDelivery.SESSION_LIVE,
-            max_payload_bytes=512,
-        )
-        worker.custom_event(decl)
-        self.assertEqual(decl.event_type, "  ev.done  ")
-        self.assertEqual(worker._custom_event_manifest[0]["event_type"], "ev.done")
-
     def test_registrations_after_serve_starts_are_rejected(self) -> None:
         async def run() -> None:
             worker = Worker(EXT_ID, "0.1.0")
@@ -1815,14 +1803,6 @@ class HookPriorityTest(unittest.TestCase):
                 lambda: worker.on_provider_request_error(noop),
                 lambda: worker.on_continue_after_stop(1, noop),
                 lambda: worker.command(SlashCommand(name="late", description=""), noop),
-                lambda: worker.custom_event(
-                    CustomEventDeclaration(
-                        event_type="late",
-                        schema_version=1,
-                        delivery=CustomEventDelivery.SESSION_LIVE,
-                        max_payload_bytes=64,
-                    )
-                ),
                 lambda: worker.service(ServiceKey.parse("a@1"), noop),
                 lambda: worker.dependency(
                     ServiceKey.parse("b@1"), DependencyKind.OPTIONAL

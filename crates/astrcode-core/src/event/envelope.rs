@@ -5,7 +5,7 @@ use std::ops::Deref;
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
-use super::payload::{CustomEventData, DurableEventPayload, LiveEventPayload};
+use super::payload::{DurableEventPayload, LiveEventPayload};
 use crate::types::*;
 
 /// 会话的执行阶段。
@@ -187,14 +187,6 @@ impl EventPayload {
         match self {
             Self::Durable(_) => None,
             Self::Live(payload) => Some(payload),
-        }
-    }
-
-    /// 返回 live custom event 数据（扩展自定义事件仅走瞬态 live 通知通道）。
-    pub fn custom_event(&self) -> Option<&CustomEventData> {
-        match self {
-            Self::Live(LiveEventPayload::CustomEvent(event)) => Some(event),
-            _ => None,
         }
     }
 }

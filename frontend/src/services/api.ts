@@ -4,7 +4,6 @@ import type { RenderSpec } from '../types/render-spec'
 import {
   decodeConversationItemsPage,
   decodeConversationState,
-  decodePendingAskUserQuestionsResponse,
 } from './protocol'
 import type {
   ConfigReloadResponseDto,
@@ -229,43 +228,6 @@ export async function getConversationItems(
     await request<unknown>(
       `${sessionPath(sessionId, '/conversation/items')}${suffix}`
     )
-  )
-}
-
-export async function listPendingAskUserQuestions(signal?: AbortSignal) {
-  return decodePendingAskUserQuestionsResponse(
-    await requestExtensionHttp<unknown>(
-      'astrcode-ask-user',
-      'GET',
-      '/questions',
-      undefined,
-      { signal }
-    )
-  )
-}
-
-export async function respondAskUserQuestion(
-  sessionId: string,
-  callId: string,
-  answers: Record<string, string>
-): Promise<void> {
-  await requestExtensionHttp<unknown>(
-    'astrcode-ask-user',
-    'POST',
-    `/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(callId)}/respond`,
-    { answers }
-  )
-}
-
-export async function rejectAskUserQuestion(
-  sessionId: string,
-  callId: string
-): Promise<void> {
-  await requestExtensionHttp<unknown>(
-    'astrcode-ask-user',
-    'POST',
-    `/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(callId)}/reject`,
-    {}
   )
 }
 

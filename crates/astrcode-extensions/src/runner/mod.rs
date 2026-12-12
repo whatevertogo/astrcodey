@@ -12,7 +12,6 @@ use std::{
 
 use arc_swap::ArcSwap;
 use astrcode_core::{
-    event::{EventPayload, EventSender},
     runtime_ports::{
         PromptContributor, ProviderRequestAcknowledgements, ProviderRequestPreparation,
         RuntimePortError, RuntimeSnapshotProvider, RuntimeSnapshotState, SessionOperationsProvider,
@@ -34,7 +33,7 @@ use astrcode_extension_sdk::extension::{
     *,
 };
 use futures_util::FutureExt;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock};
 
 mod commands;
 mod dependency;
@@ -155,8 +154,6 @@ struct HostBindings {
     runtime_change_publisher: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// 会话原子操作能力（在 bind_session_ops() 调用前为 None）。
     session_ops: Arc<parking_lot::RwLock<Option<Arc<dyn SessionOperations>>>>,
-    /// 扩展 `start()` 阶段取得的进程级事件通道。
-    startup_event_tx: Option<EventSender>,
     /// 进程内 SDK host 与磁盘扩展共同使用的能力路由。
     host_router: Arc<crate::host_router::HostRouter>,
 }
@@ -195,7 +192,6 @@ impl ExtensionRunnerBuilder {
             bindings: parking_lot::RwLock::new(HostBindings {
                 runtime_change_publisher: None,
                 session_ops: Arc::new(parking_lot::RwLock::new(None)),
-                startup_event_tx: None,
                 host_router,
             }),
             diagnostics: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
@@ -945,7 +941,6 @@ impl ExtensionRunner {
         let session_ops = {
             let mut bindings = self.bindings.write();
             bindings.runtime_change_publisher = None;
-            bindings.startup_event_tx = None;
             Arc::clone(&bindings.session_ops)
         };
         *session_ops.write() = None;
@@ -1317,18 +1312,15 @@ impl ExtensionRunner {
             return Err(Box::new((error, None)));
         }
 
-        let startup_event_tx = self.bindings.read().startup_event_tx.clone();
         let call = retain_call_cancellation(
             self.extension_call_context_factory()
                 .make_extension_call_context(
                     &extension_id,
                     instance_id,
                     &capabilities,
-                    manifest.registrations.custom_event_declarations(),
                     tasks.clone(),
                     ExtensionCallContextInput {
                         working_dir: startup_working_dir.map(std::path::PathBuf::from),
-                        event_tx: startup_event_tx,
                         generation_gate: generation_gate.clone(),
                         public_http_dispatcher: Some(public_http_dispatcher.clone()),
                         service_dispatcher: Some(service_dispatcher.clone()),
@@ -1537,13 +1529,6 @@ impl ExtensionRunner {
     /// 获取共享的 session_ops 引用。
     fn session_ops_ref(&self) -> Arc<parking_lot::RwLock<Option<Arc<dyn SessionOperations>>>> {
         Arc::clone(&self.bindings.read().session_ops)
-    }
-
-    /// 为后续启动的扩展绑定启动阶段自定义事件通道。
-    ///
-    /// 该通道不属于某个 session；宿主负责决定如何消费这些进程级事件。
-    pub fn bind_startup_event_channel(&self, event_tx: mpsc::UnboundedSender<EventPayload>) {
-        self.bindings.write().startup_event_tx = Some(event_tx.into());
     }
 }
 

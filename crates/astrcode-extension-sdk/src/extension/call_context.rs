@@ -11,7 +11,7 @@ use std::{
 use astrcode_core::types::SessionId;
 use tokio_util::sync::CancellationToken;
 
-use super::{CustomEventEmitter, ExtensionConfig, ExtensionPaths, ExtensionTasks};
+use super::{ExtensionConfig, ExtensionPaths, ExtensionTasks};
 use crate::host::ExtensionHost;
 
 /// Facts and scoped capabilities shared by extension calls.
@@ -23,7 +23,6 @@ pub struct ExtensionCallContext {
     extension_id: Arc<str>,
     paths: ExtensionPaths,
     host: ExtensionHost,
-    events: CustomEventEmitter,
     cancellation: Arc<CallCancellation>,
 }
 
@@ -45,14 +44,12 @@ impl ExtensionCallContext {
         extension_id: impl Into<String>,
         paths: ExtensionPaths,
         host: ExtensionHost,
-        events: CustomEventEmitter,
         cancellation: CancellationToken,
     ) -> Self {
         Self {
             extension_id: Arc::from(extension_id.into()),
             paths,
             host,
-            events,
             cancellation: Arc::new(CallCancellation {
                 token: cancellation,
                 cancel_on_drop: AtomicBool::new(true),
@@ -81,10 +78,6 @@ impl ExtensionCallContext {
 
     pub fn host(&self) -> &ExtensionHost {
         &self.host
-    }
-
-    pub fn events(&self) -> &CustomEventEmitter {
-        &self.events
     }
 
     pub fn cancellation(&self) -> &CancellationToken {
@@ -121,10 +114,6 @@ pub trait ExtensionCall {
 
     fn host(&self) -> &ExtensionHost {
         self.call().host()
-    }
-
-    fn events(&self) -> &CustomEventEmitter {
-        self.call().events()
     }
 
     fn cancellation(&self) -> &CancellationToken {
@@ -224,7 +213,6 @@ impl std::fmt::Debug for ExtensionCallContext {
             .debug_struct("ExtensionCallContext")
             .field("extension_id", &self.extension_id)
             .field("paths", &self.paths)
-            .field("events", &self.events)
             .field("cancelled", &self.cancellation.token.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -338,7 +326,6 @@ mod tests {
             "startup-probe",
             ExtensionPaths::from_runtime("startup-probe", Some(Path::new("/global")), None),
             host,
-            CustomEventEmitter::default(),
             cancellation,
         );
         let ctx = ExtensionStartContext::from_runtime(
@@ -383,7 +370,6 @@ mod tests {
             "drop-probe",
             ExtensionPaths::default(),
             host,
-            CustomEventEmitter::default(),
             cancellation,
         );
 
@@ -411,7 +397,6 @@ mod tests {
             "generation-probe",
             ExtensionPaths::default(),
             host,
-            CustomEventEmitter::default(),
             cancellation,
         )
         .retain_cancellation_after_context_drop();

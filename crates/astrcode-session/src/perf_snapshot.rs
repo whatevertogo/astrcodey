@@ -135,7 +135,6 @@ fn live_payload_type(payload: &LiveEventPayload) -> &'static str {
         LiveEventPayload::CompactionEnded { .. } => "compaction_ended",
         LiveEventPayload::CompactionStarted => "compaction_started",
         LiveEventPayload::ErrorOccurred { .. } => "error_occurred",
-        LiveEventPayload::CustomEvent(_) => "custom_event",
     }
 }
 
@@ -277,12 +276,6 @@ fn live_payload_details(payload: &LiveEventPayload) -> String {
             outcome: astrcode_core::event::CompactionOutcome::Completed { messages_removed },
         } => {
             format!("messages_removed={messages_removed}")
-        },
-        LiveEventPayload::CustomEvent(event) => {
-            format!(
-                "extension={} event={}",
-                event.extension_id, event.event_type
-            )
         },
         _ => String::new(),
     }

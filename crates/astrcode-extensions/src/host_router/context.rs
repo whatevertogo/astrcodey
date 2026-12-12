@@ -1,4 +1,4 @@
-//! Extension-scoped state and event capabilities.
+//! Extension-scoped session state capabilities.
 
 use std::{
     collections::HashMap,
@@ -7,16 +7,12 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use astrcode_core::{
-    config::defaults::extension_data_dir,
-    event::{EventDeliveryReceipt, EventSendError},
-};
+use astrcode_core::config::defaults::extension_data_dir;
 use astrcode_extension_sdk::{
-    extension::{ExtensionError, ExtensionTasks},
+    extension::ExtensionTasks,
     host::{
-        Acknowledgement, HOST_SESSION_STATE_VALUE_MAX_BYTES, HostEventEmitOutput,
-        HostEventEmitRequest, HostOperation, HostSessionStateReadOutput,
-        HostSessionStateReadRequest, HostSessionStateWriteRequest,
+        Acknowledgement, HOST_SESSION_STATE_VALUE_MAX_BYTES, HostOperation,
+        HostSessionStateReadOutput, HostSessionStateReadRequest, HostSessionStateWriteRequest,
         internal::{HostOperationGroup, operations},
         validate_session_state_key,
     },
@@ -26,8 +22,8 @@ use astrcode_extension_sdk::{
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::{
-    HostPayload, InvokeContext, acknowledgement, backend_unavailable, emit_for_sink_confirmed,
-    io_error, route_ops, run_blocking_io, run_blocking_io_to_completion,
+    HostPayload, InvokeContext, acknowledgement, backend_unavailable, io_error, route_ops,
+    run_blocking_io, run_blocking_io_to_completion,
 };
 
 #[derive(Default)]
@@ -111,7 +107,6 @@ pub(super) async fn invoke(
         HostOperationGroup::Context,
         SessionStateRead => operations::SessionStateRead => |request| read_state(request, ctx, state_writes),
         SessionStateWrite => operations::SessionStateWrite => |request| write_state(request, ctx, state_writes),
-        EventEmit => operations::EventEmit => |request| emit_event(request, ctx),
     )
 }
 
@@ -170,48 +165,6 @@ async fn write_state(
     )
     .await?;
     Ok(acknowledgement())
-}
-
-async fn emit_event(
-    request: HostEventEmitRequest,
-    ctx: &InvokeContext,
-) -> Result<HostEventEmitOutput, ErrorPayload> {
-    let extension_id = ctx.require_extension_id()?;
-    let event_tx = ctx
-        .event_tx
-        .as_ref()
-        .ok_or_else(|| backend_unavailable("event_tx not configured in context"))?;
-    let receipt = emit_for_sink_confirmed(
-        extension_id,
-        &ctx.event_declarations,
-        event_tx,
-        &request.event_type,
-        request.schema_version,
-        request.payload,
-    )
-    .await
-    .map_err(event_emit_error)?;
-    Ok(match receipt {
-        EventDeliveryReceipt::Accepted => HostEventEmitOutput::Accepted,
-        EventDeliveryReceipt::LiveAccepted { event_id } => HostEventEmitOutput::LiveAccepted {
-            event_id: event_id.into_string(),
-        },
-        EventDeliveryReceipt::Persisted { event_id, .. } => HostEventEmitOutput::LiveAccepted {
-            event_id: event_id.into_string(),
-        },
-    })
-}
-
-fn event_emit_error(error: ExtensionError) -> ErrorPayload {
-    match error {
-        ExtensionError::EventSend(EventSendError::Full) => {
-            ErrorPayload::new(WireErrorCode::PeerBusy, error.to_string()).retryable(true)
-        },
-        ExtensionError::EventSend(EventSendError::Closed) => {
-            ErrorPayload::new(WireErrorCode::BackendUnavailable, error.to_string())
-        },
-        error => ErrorPayload::new(WireErrorCode::EmitFailed, error.to_string()),
-    }
 }
 
 #[cfg(test)]

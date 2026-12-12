@@ -19,7 +19,7 @@ pub use outcome::{
     ToolCallOutcome, TurnCompletionReason, TurnEndReason,
 };
 pub use payload::{
-    AssistantDelta, CompactionDetails, CustomEventAudience, CustomEventData, DurableEventPayload,
+    AssistantDelta, CompactionDetails, CustomEventAudience, DurableEventPayload,
     LegacyCustomEventData, LiveEventPayload, ParentSessionRef, SessionStarted,
     TranscriptRewriteReason,
 };

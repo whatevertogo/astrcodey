@@ -99,34 +99,6 @@ assert.equal(progressAgentSession.delta.agentSession.kind, 'progress')
 assert.equal(progressAgentSession.delta.agentSession.phase, 'thinking')
 assert.equal(progressAgentSession.delta.agentSession.currentTool, undefined)
 
-const customEvent = decodeConversationStreamEnvelope({
-  sessionId: 'session-1',
-  cursor: { value: '10' },
-  delta: {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.pending',
-    schemaVersion: 1,
-    payload: { sessionId: 'session-1', callId: 'call-1', questions: [] },
-  },
-})
-assert.equal(customEvent.delta.kind, 'customEvent')
-assert.equal(customEvent.delta.extensionId, 'astrcode-ask-user')
-assert.equal(customEvent.delta.payload.callId, 'call-1')
-
-const scalarExtensionEvent = decodeConversationStreamEnvelope({
-  sessionId: 'session-1',
-  cursor: { value: '10' },
-  delta: {
-    kind: 'customEvent',
-    extensionId: 'extension',
-    eventType: 'scalar',
-    schemaVersion: 1,
-    payload: ['valid', 'json'],
-  },
-})
-assert.deepEqual(scalarExtensionEvent.delta.payload, ['valid', 'json'])
-
 const approvalRequested = decodeConversationStreamEnvelope({
   sessionId: 'session-1',
   cursor: { value: '11' },

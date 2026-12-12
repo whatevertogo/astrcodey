@@ -47,7 +47,6 @@ class HostResource:
     SESSION = "session"
     MODEL = "model"
     NETWORK = "network"
-    EVENT = "event"
     EXTENSION_HTTP = "extension_http"
     EXTENSION_SERVICE = "extension_service"
     STORAGE = "storage"

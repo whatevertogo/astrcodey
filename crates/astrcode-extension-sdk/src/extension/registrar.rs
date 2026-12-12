@@ -5,13 +5,12 @@ use serde::{Deserialize, Serialize};
 use super::{
     AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandDiscoveryHandler,
     CommandHandler, ContinueAfterStopHandler, ContinueAfterStopOptions,
-    ContinueAfterStopRegistration, CustomEventDeclaration, ExtensionCapability,
-    ExtensionHttpAccess, ExtensionHttpHandler, ExtensionHttpRoute, ExtensionHttpRouteRegistration,
-    ExtensionManifest, HookMode, LifecycleEvent, LifecycleHandler, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
-    PostCompactHandler, PostToolUseHandler, PreCompactHandler, PreToolUseHandler,
-    PromptBuildHandler, ProviderContributionHandler, ProviderRequestErrorHandler,
-    ProviderRequestErrorOptions, ProviderRequestErrorRegistration, SlashCommand,
-    ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
+    ContinueAfterStopRegistration, ExtensionCapability, ExtensionHttpAccess, ExtensionHttpHandler,
+    ExtensionHttpRoute, ExtensionHttpRouteRegistration, ExtensionManifest, HookMode,
+    LifecycleEvent, LifecycleHandler, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
+    PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
+    ProviderRequestErrorHandler, ProviderRequestErrorOptions, ProviderRequestErrorRegistration,
+    SlashCommand, ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
     ToolInputTransformHandler, ToolUseRegistration, UserMessageEnvelopeHandler,
     UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
     registration_validation::{
@@ -75,7 +74,6 @@ pub struct ExtensionRegistrations {
     continue_after_stop: Vec<ContinueAfterStopRegistration<dyn ContinueAfterStopHandler>>,
     user_message_envelope: Vec<UserMessageEnvelopeRegistration<dyn UserMessageEnvelopeHandler>>,
     lifecycle: Vec<(LifecycleEvent, HookMode, i32, Arc<dyn LifecycleHandler>)>,
-    custom_event_declarations: Vec<CustomEventDeclaration>,
 }
 
 #[derive(Clone)]
@@ -165,13 +163,6 @@ impl Registrar {
         canonical_registration_name(&mut binding.key);
         let _ = canonicalize_command_name(&mut binding.command);
         self.registrations.keybindings.push(binding);
-    }
-
-    pub fn declare_custom_event(&mut self, mut declaration: CustomEventDeclaration) {
-        canonical_registration_name(&mut declaration.event_type);
-        self.registrations
-            .custom_event_declarations
-            .push(declaration);
     }
 
     pub fn on_tool_input_transform(
@@ -460,10 +451,6 @@ impl ExtensionRegistrations {
         &self.keybindings
     }
 
-    pub fn custom_event_declarations(&self) -> &[CustomEventDeclaration] {
-        &self.custom_event_declarations
-    }
-
     fn validate(&mut self, manifest: &ExtensionManifest) -> Result<(), RegistrationError> {
         let extension_id = manifest.id();
         let capabilities = manifest.capabilities();
@@ -482,13 +469,6 @@ impl ExtensionRegistrations {
             }
         }
 
-        require_capability(
-            extension_id,
-            capabilities,
-            !self.custom_event_declarations.is_empty(),
-            "event",
-            ExtensionCapability::EmitCustomEvents,
-        )?;
         require_capability(
             extension_id,
             capabilities,
@@ -628,32 +608,6 @@ impl ExtensionRegistrations {
                     format!(
                         "keybinding `{}` targets unknown static command `{}`",
                         binding.key, binding.command
-                    ),
-                ));
-            }
-        }
-
-        let mut event_types = HashSet::new();
-        for event in &self.custom_event_declarations {
-            let event_type = event.event_type.as_str();
-            if event_type.is_empty() || !event_types.insert(event_type) {
-                return Err(invalid_registration(
-                    extension_id,
-                    format!("invalid or duplicate custom event `{event_type}`"),
-                ));
-            }
-            if event.schema_version == 0 {
-                return Err(invalid_registration(
-                    extension_id,
-                    format!("custom event `{event_type}` requires a non-zero schema version"),
-                ));
-            }
-            if !(1..=MAX_CUSTOM_EVENT_PAYLOAD_BYTES).contains(&event.max_payload_bytes) {
-                return Err(invalid_registration(
-                    extension_id,
-                    format!(
-                        "custom event `{event_type}` payload limit must be between 1 and \
-                         {MAX_CUSTOM_EVENT_PAYLOAD_BYTES} bytes"
                     ),
                 ));
             }
@@ -802,8 +756,7 @@ mod tests {
     use crate::{
         builder::{command, command_handler, manifest, tool, tool_handler},
         extension::{
-            CommandDiscovery, CommandDiscoveryContext, CustomEventDelivery, ExtensionCommandResult,
-            ExtensionError,
+            CommandDiscovery, CommandDiscoveryContext, ExtensionCommandResult, ExtensionError,
         },
         tool::{ToolPlan, ToolResult},
     };
@@ -817,39 +770,6 @@ mod tests {
             _ctx: CommandDiscoveryContext,
         ) -> Result<CommandDiscovery, ExtensionError> {
             Ok(CommandDiscovery::new(Vec::new()))
-        }
-    }
-
-    fn finish_with_event_limit(max_payload_bytes: usize) -> Result<(), RegistrationError> {
-        let mut registrar = Registrar::new();
-        registrar.declare_custom_event(CustomEventDeclaration {
-            event_type: "test.completed".into(),
-            schema_version: 1,
-            delivery: CustomEventDelivery::SessionLive,
-            max_payload_bytes,
-        });
-        registrar
-            .finish(
-                manifest("event-limit-test")
-                    .version("1.0.0")
-                    .capability(ExtensionCapability::EmitCustomEvents)
-                    .build(),
-            )
-            .map(|_| ())
-    }
-
-    #[test]
-    fn event_payload_limit_accepts_host_ceiling_only() {
-        for (max_payload_bytes, accepted) in [
-            (0, false),
-            (MAX_CUSTOM_EVENT_PAYLOAD_BYTES, true),
-            (MAX_CUSTOM_EVENT_PAYLOAD_BYTES + 1, false),
-        ] {
-            assert_eq!(
-                finish_with_event_limit(max_payload_bytes).is_ok(),
-                accepted,
-                "unexpected validation result for {max_payload_bytes} bytes"
-            );
         }
     }
 
@@ -875,18 +795,11 @@ mod tests {
             arguments: String::new(),
             description: String::new(),
         });
-        registrar.declare_custom_event(CustomEventDeclaration {
-            event_type: "  review.completed  ".into(),
-            schema_version: 1,
-            delivery: CustomEventDelivery::SessionLive,
-            max_payload_bytes: 1024,
-        });
 
         let (_, registrations) = registrar
             .finish(
                 manifest("canonical-registration-test")
                     .version("1.0.0")
-                    .capability(ExtensionCapability::EmitCustomEvents)
                     .build(),
             )
             .expect("canonical registrations");
@@ -895,10 +808,6 @@ mod tests {
         assert_eq!(registrations.commands()[0].0.name, "inspect");
         assert_eq!(registrations.keybindings()[0].key, "ctrl+i");
         assert_eq!(registrations.keybindings()[0].command, "inspect");
-        assert_eq!(
-            registrations.custom_event_declarations()[0].event_type,
-            "review.completed"
-        );
     }
 
     #[test]

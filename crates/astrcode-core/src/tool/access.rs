@@ -26,7 +26,6 @@ pub enum HostResource {
     Session,
     Model,
     Network,
-    Event,
     ExtensionHttp,
     ExtensionService,
     Storage,

@@ -305,7 +305,7 @@ cargo test --workspace --all-features
 | 上下文 | `TurnAbortedContext`、`TranscriptRewritten`、`SessionForked` | `CompactionStarted`、`CompactionEnded` | 上下文的实际改变持久化；压缩进度只通知当前订阅者。前缀指纹和 source cursor 保护仍在提交边界校验。 |
 | 展示补充 | `RecapGenerated` | 无 | 供展示的回顾保留来源，不隐式改写模型上下文。 |
 | 诊断 | `ErrorOccurred` | `ErrorOccurred` | durable 保存诊断，live 通知可恢复错误；执行是否失败以对应终态为准。 |
-| 扩展 | `LegacyCustomEvent`（仅兼容读） | `CustomEvent` | `CustomEvent` 仅保留实时 UI/SSE 推送（`SessionLive`），不写入持久 EventLog；旧日志中的 `custom_event` 仅按 `LegacyCustomEvent` 读入并回放为 no-op。跨插件数据由插件自有存储 + 版本化服务提供，通过 `MessageId` 锚点与 `SessionDeleted` 生命周期钩子协同。 |
+| 扩展 | `LegacyCustomEvent`（仅兼容读） | 无 | 运行时不再写入或推送 `custom_event`；历史 v3 日志中的 `custom_event` 仅按 `LegacyCustomEvent` 读入并回放为 no-op。跨插件数据由插件自有存储 + 版本化服务提供，通过 `MessageId` 锚点与 `SessionDeleted` 生命周期钩子协同。 |
 
 `LlmEvent` 属于 provider（模型接口）的输出边界。`ToolCallArgumentsCompleted` 只表示参数生成完毕，不表示工具执行完成；其余 provider 增量、用量、重试和结束通知继续由流消费者转换成 session 事件。
 

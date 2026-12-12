@@ -175,9 +175,6 @@ impl Extension for S5rExtension {
                 }),
             );
         }
-        for decl in &registration.custom_events {
-            reg.declare_custom_event(decl.clone());
-        }
         for tool_def in &registration.tools {
             let mut execution_policy = tool_def.execution_policy();
             execution_policy.timeout = execution_policy.timeout.or(Some(DEFAULT_INVOKE_TIMEOUT));

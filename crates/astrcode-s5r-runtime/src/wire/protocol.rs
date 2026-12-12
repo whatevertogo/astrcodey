@@ -24,7 +24,6 @@ pub const S5R_STACK: &str = "astrcode";
 const FEATURE_EXTENSION_SERVICES_V1: &str = "extension_services_v1";
 const FEATURE_NESTED_INVOKE_V1: &str = "nested_invoke_v1";
 const FEATURE_MODEL_STREAM_V1: &str = "model_stream_v1";
-const FEATURE_CUSTOM_EVENT_V1: &str = "custom_event_v1";
 const FEATURE_CONFIG_API_V1: &str = "config_api_v1";
 const FEATURE_PROVIDER_REWRITE_V1: &str = "provider_rewrite_v1";
 pub const CAP_HANDLER_INVOKE: &str = "handler.invoke";
@@ -156,10 +155,6 @@ impl FeatureName {
 
     pub fn model_stream_v1() -> Self {
         Self(FEATURE_MODEL_STREAM_V1.into())
-    }
-
-    pub fn custom_event_v1() -> Self {
-        Self(FEATURE_CUSTOM_EVENT_V1.into())
     }
 
     pub fn config_api_v1() -> Self {
@@ -464,8 +459,8 @@ mod tests {
 
         let error = negotiate_features(
             &local,
-            &[FeatureName::custom_event_v1()],
-            &[FeatureName::custom_event_v1()],
+            &[FeatureName::config_api_v1()],
+            &[FeatureName::config_api_v1()],
         )
         .unwrap_err();
         assert_eq!(error.code_enum(), Some(WireErrorCode::UnsupportedFeature));

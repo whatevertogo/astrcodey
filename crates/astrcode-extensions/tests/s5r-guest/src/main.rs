@@ -13,9 +13,9 @@ use astrcode_extension_sdk::{
     config::{apply_optional_string_field, apply_secret_field, non_empty_trimmed},
     extension::{
         CommandAvailability, CommandCompletionContext, CommandCompletionItem, CommandCompletions,
-        CommandContext, CommandHandler, CustomEventDeclaration, CustomEventDelivery, Extension,
-        ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionConfigUpdate,
-        ExtensionError, ExtensionHttpDispatchRequest, ExtensionHttpMethod, ExtensionHttpResponse,
+        CommandContext, CommandHandler, Extension, ExtensionCall, ExtensionCapability,
+        ExtensionCommandResult, ExtensionConfigUpdate, ExtensionError,
+        ExtensionHttpDispatchRequest, ExtensionHttpMethod, ExtensionHttpResponse,
         ExtensionHttpRoute, ExtensionManifest, ExtensionStopContext, PreToolUseContext,
         PreToolUseHandler, PreToolUseResult, Registrar, ServiceContext, ServiceHandler, ServiceKey,
         ToolPlanContext,
@@ -188,12 +188,15 @@ struct GuestPreToolUseHook;
 #[async_trait]
 impl PreToolUseHandler for GuestPreToolUseHook {
     async fn handle(&self, ctx: PreToolUseContext) -> Result<PreToolUseResult, ExtensionError> {
-        if ctx.tool_name() == "emit_hook_probe" {
-            // This probe must inherit the active hook's request-scoped event context.
-            ctx.events()
-                .emit("s5r_guest.probe", &json!({ "from": "pre_tool_use" }))
-                .await
-                .map_err(|error| ExtensionError::Internal(error.to_string()))?;
+        if ctx.tool_name() == "state_hook_probe" {
+            // This probe must inherit the active hook's request-scoped session context.
+            ctx.host()
+                .session_state()?
+                .write(HostSessionStateWriteRequest {
+                    key: "pre_tool_use_probe".into(),
+                    content: "from_pre_tool_use".into(),
+                })
+                .await?;
             return Ok(PreToolUseResult::Allow);
         }
         if ctx.tool_name() == "bash" {
@@ -214,7 +217,6 @@ impl Extension for S5rGuestExtension {
         manifest(EXT_ID)
             .version("0.1.0")
             .capability(ExtensionCapability::Model)
-            .capability(ExtensionCapability::EmitCustomEvents)
             .capability(ExtensionCapability::WorkspaceRead)
             .capability(ExtensionCapability::SessionInspect)
             .capability(ExtensionCapability::PublicHttp)
@@ -224,13 +226,6 @@ impl Extension for S5rGuestExtension {
     }
 
     fn register(&self, registrar: &mut Registrar) {
-        registrar.declare_custom_event(CustomEventDeclaration {
-            event_type: "s5r_guest.probe".into(),
-            schema_version: 1,
-            delivery: CustomEventDelivery::SessionLive,
-            max_payload_bytes: 4096,
-        });
-
         registrar.tool(
             tool("ping")
                 .description("Returns pong")

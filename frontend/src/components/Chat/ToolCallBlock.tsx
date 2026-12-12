@@ -18,8 +18,6 @@ import { toolArgs, toolMeta } from './tools/helpers'
 import { DefaultToolDetails, GuardedDetails } from './tools/shared'
 import { buildStreamingAgentSpec } from './tools/agentSpec'
 import { AgentChildSessionPanel } from './tools/AgentChildSessionPanel'
-import { AskUserCard } from './tools/AskUserCard'
-import { isPendingAskUser } from './tools/askUser'
 import { ToolApprovalCard } from './tools/ToolApprovalCard'
 import { Icon } from '../ui/Icon'
 
@@ -33,12 +31,10 @@ interface ToolCallBlockProps {
 
 function ToolDetails({
   toolContext,
-  approvalUi,
   renderer,
   agentChildUi,
 }: {
   toolContext: ToolRendererContext
-  approvalUi: ReactNode | null
   renderer?: ToolRenderer
   agentChildUi?: ReactNode | null
 }) {
@@ -50,7 +46,6 @@ function ToolDetails({
       </div>
     )
   }
-  if (approvalUi) return approvalUi
   const rendered = renderer?.render?.(toolContext)
   if (rendered !== undefined) {
     if (rendered === null) return agentChildUi ?? null
@@ -143,10 +138,6 @@ function ToolCallDetailsPanel({
     agentSpec,
   }
   const renderer = getToolRenderer(context)
-  const approvalUi =
-    block.name === 'askUser' ? (
-      <AskUserCard block={block} sessionId={sessionId} args={args} />
-    ) : null
 
   const detailArgs = showRaw ? formatArgs(args, block.arguments) : ''
   const detailMeta = showRaw ? formatMetadata(block.metadata) : ''
@@ -216,7 +207,6 @@ function ToolCallDetailsPanel({
             <div className="min-w-0">
               <ToolDetails
                 toolContext={context}
-                approvalUi={approvalUi}
                 renderer={renderer}
                 agentChildUi={agentChildUi}
               />
@@ -238,14 +228,13 @@ function ToolCallBlock({
   const [isOpen, setIsOpen] = useState(defaultOpen)
   const gatePending =
     !toolCallIsTerminal(block.status) && block.approval != null
-  const forceOpen = isPendingAskUser(block) || gatePending
-  const open = forceOpen || isOpen
+  const open = gatePending || isOpen
 
   return (
     <GuardedDetails
       className="group/row block max-w-full min-w-0 text-text-secondary"
       open={open}
-      forceOpen={forceOpen}
+      forceOpen={gatePending}
       onOpenChange={setIsOpen}
     >
       <summary className="flex min-h-7 max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-0.5 text-[12.5px] leading-snug text-text-secondary select-none transition-colors duration-100 hover:bg-surface-muted/70 hover:text-text-primary group-open/row:bg-surface-muted/50 [&::-webkit-details-marker]:hidden">

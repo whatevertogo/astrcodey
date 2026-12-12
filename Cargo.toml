@@ -14,7 +14,6 @@ members = [
     "crates/astrcode-extension-worker",
     "crates/astrcode-s5r-runtime",
     "crates/astrcode-builtin-extensions",
-    "crates/astrcode-extension-ask-user",
     "crates/astrcode-extension-future-tasks",
     "crates/astrcode-extension-coding",
     "crates/astrcode-extension-lsp",

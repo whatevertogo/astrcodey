@@ -388,8 +388,7 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
         match state.notification_rx.try_recv() {
             Ok(notification) => match notification.as_ref() {
                 RuntimeNotification::ExtensionRegistryChanged
-                | RuntimeNotification::ExtensionCommandResult { .. }
-                | RuntimeNotification::GlobalCustomEvent { .. } => {
+                | RuntimeNotification::ExtensionCommandResult { .. } => {
                     buffered.push(LiveInput::Notification(notification));
                 },
                 _ => {},
@@ -510,25 +509,6 @@ fn push_notification_sse_items(state: &mut LiveStreamState, notification: &Runti
                 }
             };
             ConversationDeltaDto::AppendBlock { block }
-        },
-        RuntimeNotification::GlobalCustomEvent {
-            session_id,
-            extension_id,
-            event_type,
-            schema_version,
-            payload,
-        } => {
-            // Current-session global custom events already arrive on `event_rx`; skip the
-            // global notification copy here to avoid duplicate delivery.
-            if *session_id == state.session_id {
-                return;
-            }
-            ConversationDeltaDto::CustomEvent {
-                extension_id: extension_id.clone(),
-                event_type: event_type.clone(),
-                schema_version: *schema_version,
-                payload: payload.clone(),
-            }
         },
     };
 

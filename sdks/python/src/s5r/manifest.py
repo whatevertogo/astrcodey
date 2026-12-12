@@ -72,7 +72,6 @@ class ExtensionCapability:
     PUBLIC_HTTP_DISPATCH = "public_http_dispatch"
     MODEL = "model"
     SESSION_HISTORY = "session_history"
-    EMIT_CUSTOM_EVENTS = "emit_custom_events"
     WORKSPACE_READ = "workspace_read"
     WORKSPACE_WRITE = "workspace_write"
     WORKSPACE_SENSITIVE_PATHS = "workspace_sensitive_paths"
@@ -96,19 +95,6 @@ class TransportFeature:
 
 
 ALL_TRANSPORT_FEATURES = frozenset({TransportFeature.AUTHENTICATED_HTTP})
-
-
-class CustomEventDelivery:
-    SESSION_LIVE = "session_live"
-    GLOBAL_LIVE = "global_live"
-
-
-ALL_CUSTOM_EVENT_DELIVERIES = frozenset(
-    {
-        CustomEventDelivery.SESSION_LIVE,
-        CustomEventDelivery.GLOBAL_LIVE,
-    }
-)
 
 
 class CommandAvailability:
@@ -227,17 +213,6 @@ class SlashCommand:
     argument_completions: bool = False
     priority: int = 0
     availability: str = CommandAvailability.ALL_TRANSPORTS
-
-    def to_manifest(self) -> dict[str, Any]:
-        return _dataclass_to_manifest(self)
-
-
-@dataclass
-class CustomEventDeclaration:
-    event_type: str
-    schema_version: int
-    delivery: str
-    max_payload_bytes: int
 
     def to_manifest(self) -> dict[str, Any]:
         return _dataclass_to_manifest(self)

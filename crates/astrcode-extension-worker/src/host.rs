@@ -9,15 +9,12 @@ use std::{
 #[cfg(any(test, feature = "testing"))]
 use astrcode_extension_sdk::extension::ExtensionCapability;
 use astrcode_extension_sdk::{
-    event::{EventDeliveryReceipt, EventSendError},
     extension::{
-        CustomEventDelivery, ExtensionCallContext,
-        internal::{
-            CustomEventSink, EventId, custom_event_emitter, extension_call_context, extension_paths,
-        },
+        ExtensionCallContext,
+        internal::{extension_call_context, extension_paths},
     },
     host::{
-        HostError, HostEventEmitOutput, HostEventEmitRequest, HostOperation,
+        HostError, HostOperation,
         internal::{HostInvoker, HostScope, extension_host},
     },
     model_stream::ModelStream,
@@ -170,59 +167,6 @@ impl HostInvoker for WorkerHostInvoker {
     }
 }
 
-struct WorkerCustomEventSink {
-    api: Arc<dyn HostApi>,
-}
-
-#[async_trait]
-impl CustomEventSink for WorkerCustomEventSink {
-    async fn emit(
-        &self,
-        event_type: &str,
-        schema_version: u32,
-        _delivery: CustomEventDelivery,
-        payload: Value,
-    ) -> Result<EventDeliveryReceipt, EventSendError> {
-        if !self.api.host_supports(HostOperation::EventEmit) {
-            return Err(EventSendError::PublishFailed(
-                "host does not support astrcode.event.emit".into(),
-            ));
-        }
-        let request = HostEventEmitRequest {
-            event_type: event_type.to_owned(),
-            schema_version,
-            payload,
-        };
-        let input = serde_json::to_value(request)
-            .map_err(|error| EventSendError::PublishFailed(error.to_string()))?;
-        let raw = self
-            .api
-            .call(HostOperation::EventEmit.wire_name(), input)
-            .await
-            .map_err(|error| EventSendError::PublishFailed(error.message))?;
-        let output: HostEventEmitOutput = serde_json::from_value(raw)
-            .map_err(|error| EventSendError::PublishFailed(format!("invalid emit ack: {error}")))?;
-        Ok(match output {
-            HostEventEmitOutput::Accepted => EventDeliveryReceipt::Accepted,
-            HostEventEmitOutput::LiveAccepted { event_id } => EventDeliveryReceipt::LiveAccepted {
-                event_id: EventId::new(event_id),
-            },
-        })
-    }
-
-    fn try_emit(
-        &self,
-        _event_type: &str,
-        _schema_version: u32,
-        _delivery: CustomEventDelivery,
-        _payload: Value,
-    ) -> Result<(), EventSendError> {
-        Err(EventSendError::PublishFailed(
-            "synchronous try_emit is unsupported over S5R; use async emit".into(),
-        ))
-    }
-}
-
 pub(crate) fn parse_host_operations(names: &[String]) -> Vec<HostOperation> {
     names
         .iter()
@@ -244,17 +188,9 @@ pub(crate) fn build_call_context(
         session_context_available,
         workspace_context_available,
     );
-    let host = extension_host(
-        Arc::new(WorkerHostInvoker {
-            api: Arc::clone(&api),
-        }),
-        scope,
-    );
-    let sink = (!compiled.custom_event_declarations.is_empty())
-        .then(|| Arc::new(WorkerCustomEventSink { api }) as Arc<dyn CustomEventSink>);
-    let events = custom_event_emitter(compiled.custom_event_declarations.iter().cloned(), sink);
+    let host = extension_host(Arc::new(WorkerHostInvoker { api }), scope);
     let paths = extension_paths(&compiled.extension_id, None, None);
-    extension_call_context(&compiled.extension_id, paths, host, events, cancellation)
+    extension_call_context(&compiled.extension_id, paths, host, cancellation)
 }
 
 /// Builds a scoped [`ExtensionHost`] backed by an injected [`HostApi`] for tests.
@@ -299,65 +235,34 @@ pub async fn invoke_host(
 
 #[cfg(test)]
 mod tests {
-    use astrcode_extension_sdk::{WireErrorCode, extension::CustomEventDeclaration};
+    use astrcode_extension_sdk::WireErrorCode;
     use serde_json::json;
 
     use super::*;
 
     struct MockHost;
 
-    struct DummyExt;
-    impl astrcode_extension_sdk::extension::Extension for DummyExt {
-        fn manifest(&self) -> astrcode_extension_sdk::extension::ExtensionManifest {
-            astrcode_extension_sdk::builder::manifest("worker-ext")
-                .version("1.0.0")
-                .capability(ExtensionCapability::EmitCustomEvents)
-                .build()
-        }
-
-        fn register(&self, registrar: &mut astrcode_extension_sdk::extension::Registrar) {
-            registrar.declare_custom_event(CustomEventDeclaration {
-                event_type: "worker.probe".into(),
-                schema_version: 1,
-                delivery: CustomEventDelivery::SessionLive,
-                max_payload_bytes: 1024,
-            });
-        }
-    }
-
     #[async_trait]
     impl HostApi for MockHost {
         fn host_supports(&self, operation: HostOperation) -> bool {
             matches!(
                 operation,
-                HostOperation::StorageGet | HostOperation::EventEmit | HostOperation::LlmChat
+                HostOperation::StorageGet | HostOperation::LlmChat
             )
         }
 
         async fn call(&self, capability: &str, input: Value) -> Result<Value, ErrorPayload> {
             match capability {
                 "astrcode.storage.get" => Ok(json!({ "value": input["key"] })),
-                "astrcode.event.emit" => Ok(json!({
-                    "status": "live_accepted",
-                    "publication": { "event_id": "evt-1" }
-                })),
                 other => Ok(json!({ "echo": other, "input": input })),
             }
         }
     }
 
     #[tokio::test]
-    async fn host_from_api_and_event_sink_bridge_sdk_contracts() {
+    async fn host_from_api_bridges_sdk_contracts() {
         let api: Arc<dyn HostApi> = Arc::new(MockHost);
-        let host = host_from_api(
-            [
-                ExtensionCapability::Model,
-                ExtensionCapability::EmitCustomEvents,
-            ],
-            Arc::clone(&api),
-            true,
-            true,
-        );
+        let host = host_from_api([ExtensionCapability::Model], Arc::clone(&api), true, true);
 
         assert_eq!(
             host.storage().unwrap().get("prefs").await.unwrap(),
@@ -367,33 +272,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(echo["echo"], "astrcode.custom.probe");
-
-        let compiled = crate::manifest::compile_extension(&DummyExt).unwrap();
-        let call = build_call_context(
-            &compiled,
-            &[HostOperation::EventEmit],
-            api,
-            CancellationToken::new(),
-            true,
-            true,
-        );
-        let receipt = call
-            .events()
-            .emit("worker.probe", &json!({ "ok": true }))
-            .await
-            .unwrap();
-        assert_eq!(
-            receipt,
-            EventDeliveryReceipt::LiveAccepted {
-                event_id: EventId::new("evt-1"),
-            }
-        );
-
-        let err = call
-            .events()
-            .try_emit("worker.probe", &json!({ "ok": true }))
-            .unwrap_err();
-        assert!(err.to_string().contains("try_emit is unsupported"));
     }
 
     #[tokio::test]

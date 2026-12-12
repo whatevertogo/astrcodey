@@ -659,9 +659,9 @@ mod tests {
     use astrcode_core::{
         compaction::CompactStrategy,
         event::{
-            CompactionDetails, CustomEventData, DurableEventPayload, EventPayload,
-            LiveEventPayload, PersistedSystemPrompt, SessionStarted, SystemPromptSource,
-            TranscriptRewriteReason, transcript_prefix_fingerprint,
+            CompactionDetails, DurableEventPayload, EventPayload, LiveEventPayload,
+            PersistedSystemPrompt, SessionStarted, SystemPromptSource, TranscriptRewriteReason,
+            transcript_prefix_fingerprint,
         },
         llm::{LlmMessage, TranscriptMessage},
         tool::SessionToolSelection,
@@ -1192,16 +1192,7 @@ mod tests {
             required_sink
                 .publish_live_required(
                     required_journal,
-                    LiveEvent::session(
-                        required_session_id,
-                        LiveEventPayload::CustomEvent(CustomEventData {
-                            extension_id: "ask-user".into(),
-                            event_type: "pending".into(),
-                            schema_version: 1,
-                            audience: astrcode_core::event::CustomEventAudience::Session,
-                            payload: serde_json::json!({}),
-                        }),
-                    ),
+                    LiveEvent::session(required_session_id, LiveEventPayload::CompactionStarted),
                 )
                 .await
         });
@@ -1216,10 +1207,7 @@ mod tests {
         assert_eq!(events_rx.recv().await.unwrap().seq, Some(0));
         assert!(matches!(
             events_rx.recv().await.unwrap().payload,
-            EventPayload::Live(LiveEventPayload::CustomEvent(CustomEventData {
-                ref event_type,
-                ..
-            })) if event_type == "pending"
+            EventPayload::Live(LiveEventPayload::CompactionStarted)
         ));
     }
 

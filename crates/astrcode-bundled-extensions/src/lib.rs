@@ -88,13 +88,6 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
         factory: astrcode_extension_mode::extension,
         validate_config: reject_non_empty_config,
     },
-    #[cfg(feature = "ask-user")]
-    BundledExtensionSpec {
-        id: "astrcode-ask-user",
-        default_enabled: true,
-        factory: astrcode_extension_ask_user::extension,
-        validate_config: reject_non_empty_config,
-    },
     #[cfg(feature = "goal")]
     BundledExtensionSpec {
         id: "astrcode-goal",

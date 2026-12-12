@@ -53,7 +53,6 @@ fn backend_available(
         HostBackendRequirement::GlobalStoreDirAndTasks => {
             router.global_store_dir.is_some() && ctx.tasks.is_some()
         },
-        HostBackendRequirement::EventSender => ctx.event_tx.is_some(),
         HostBackendRequirement::WorkspaceDir => {
             router.workspace.has_root(ctx.working_dir.as_deref())
         },

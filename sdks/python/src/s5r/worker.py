@@ -32,13 +32,11 @@ from .host import BackgroundHost, _HostBinding, _current_binding
 from .manifest import (
     ALL_CAPABILITIES,
     ALL_COMMAND_AVAILABILITIES,
-    ALL_CUSTOM_EVENT_DELIVERIES,
     ALL_EXTENSION_HTTP_METHODS,
     ALL_HOOK_MODES,
     ALL_LIFECYCLE_EVENTS,
     ALL_TRANSPORT_FEATURES,
     CompactEvent,
-    CustomEventDeclaration,
     ExtensionCapability,
     ExtensionHttpRoute,
     FIXED_HOOK_MODES,
@@ -61,7 +59,6 @@ from .protocol import (
     CONFORMANCE_UNARY,
     CONFORMANCE_UNKNOWN_ERROR,
     CONFORMANCE_WAIT_FOR_CANCEL,
-    FEATURE_CUSTOM_EVENT_V1,
     FEATURE_EXTENSION_SERVICES_V1,
     FEATURE_MODEL_STREAM_V1,
     FEATURE_NESTED_INVOKE_V1,
@@ -101,7 +98,6 @@ _SUPPORTED_FEATURES = frozenset(
     {
         FEATURE_NESTED_INVOKE_V1,
         FEATURE_MODEL_STREAM_V1,
-        FEATURE_CUSTOM_EVENT_V1,
         FEATURE_EXTENSION_SERVICES_V1,
         FEATURE_PROVIDER_REWRITE_V1,
     }
@@ -207,7 +203,6 @@ class Worker:
         self._tool_manifest: list[dict[str, Any]] = []
         self._hook_manifest: list[dict[str, Any]] = []
         self._command_manifest: list[dict[str, Any]] = []
-        self._custom_event_manifest: list[dict[str, Any]] = []
         self._http_route_manifest: list[dict[str, Any]] = []
 
     # ── registration ────────────────────────────────────────────────────────
@@ -601,35 +596,6 @@ class Worker:
         self._command_manifest.append(normalized.to_manifest())
         return handler
 
-    def custom_event(self, declaration: CustomEventDeclaration) -> None:
-        """Declare an emittable custom-event schema."""
-        self._ensure_not_serving("custom_event()")
-        if declaration.delivery not in ALL_CUSTOM_EVENT_DELIVERIES:
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT,
-                f"unknown custom event delivery {declaration.delivery!r}",
-            )
-        if (
-            isinstance(declaration.schema_version, bool)
-            or not isinstance(declaration.schema_version, int)
-            or declaration.schema_version <= 0
-        ):
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT,
-                "custom event schema_version must be a positive integer",
-            )
-        if (
-            isinstance(declaration.max_payload_bytes, bool)
-            or not isinstance(declaration.max_payload_bytes, int)
-            or declaration.max_payload_bytes <= 0
-        ):
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT,
-                "custom event max_payload_bytes must be a positive integer",
-            )
-        normalized = replace(declaration, event_type=declaration.event_type.strip())
-        self._custom_event_manifest.append(normalized.to_manifest())
-
     def service(
         self, key: ServiceKey, handler: ServiceHandlerFn | None = None
     ) -> ServiceHandlerFn | Callable[[ServiceHandlerFn], ServiceHandlerFn]:
@@ -849,8 +815,6 @@ class Worker:
         required: list[str] = []
         if self._uses_services():
             required.append(FEATURE_EXTENSION_SERVICES_V1)
-        if self._custom_event_manifest:
-            required.append(FEATURE_CUSTOM_EVENT_V1)
         if LifecycleEvent.PROVIDER_REQUEST_ERROR in self._hooks:
             required.append(FEATURE_PROVIDER_REWRITE_V1)
         return sorted(required)
@@ -969,7 +933,6 @@ class Worker:
             "hooks": list(self._hook_manifest),
             "commands": list(self._command_manifest),
             "http_routes": list(self._http_route_manifest),
-            "custom_events": list(self._custom_event_manifest),
         }
 
         if self._services:

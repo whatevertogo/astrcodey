@@ -25,7 +25,6 @@ pub struct ExtensionDeclarationSnapshot {
     pub commands: Vec<astrcode_extension_sdk::extension::SlashCommand>,
     pub dynamic_commands: bool,
     pub keybindings: Vec<astrcode_extension_sdk::extension::Keybinding>,
-    pub custom_events: Vec<CustomEventDeclaration>,
     pub http_routes: Vec<ExtensionHttpRoute>,
     pub workbench_views: Vec<WorkbenchView>,
 }
@@ -122,7 +121,6 @@ pub(super) fn declaration_snapshot(
             .collect(),
         dynamic_commands: !registrations.command_discoveries().is_empty(),
         keybindings: registrations.keybindings().to_vec(),
-        custom_events: registrations.custom_event_declarations().to_vec(),
         http_routes: registrations
             .http_routes()
             .iter()

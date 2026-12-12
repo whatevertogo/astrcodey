@@ -158,16 +158,6 @@ host_operations! {
         description: "Invoke a declared plugin service",
         cancelable: true,
     }
-    EventEmit {
-        name: "astrcode.event.emit",
-        required: Some(ExtensionCapability::EmitCustomEvents),
-        context: None,
-        group: Context,
-        backend: EventSender,
-        request: crate::wire::host::HostEventEmitRequest,
-        response: crate::wire::host::HostEventEmitOutput,
-        description: "Emit a declared extension event",
-    }
     ExtensionHttpPublic {
         name: "astrcode.extension.http.public",
         required: Some(ExtensionCapability::PublicHttpDispatch),
@@ -761,7 +751,6 @@ pub enum HostBackendRequirement {
     SessionStoreDirAndTasks,
     GlobalStoreDir,
     GlobalStoreDirAndTasks,
-    EventSender,
     WorkspaceDir,
     WorkspaceDirAndTasks,
     ToolResultReader,

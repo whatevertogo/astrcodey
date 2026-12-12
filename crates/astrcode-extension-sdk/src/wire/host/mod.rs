@@ -207,7 +207,6 @@ macro_rules! bounded_usize_deserializer {
         }
     };
 }
-pub mod event;
 pub mod llm;
 pub mod network;
 pub mod process;
@@ -217,7 +216,6 @@ pub mod storage;
 pub mod tool_result;
 pub mod workspace;
 
-pub use event::{HostEventEmitOutput, HostEventEmitRequest};
 pub use llm::{
     HostAvailableModel, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
     HostLlmContent, HostLlmMessage, HostLlmRole,
@@ -331,15 +329,6 @@ mod tests {
         };
 
         assert_contracts!(
-            HostEventEmitRequest {
-                event_type: "review.completed".into(),
-                schema_version: 1,
-                payload: json!({ "status": "ok" }),
-            },
-            HostEventEmitOutput::LiveAccepted {
-                event_id: "event-1".into(),
-            },
-            HostEventEmitOutput::Accepted,
             HostSessionStateReadRequest { key: "goal".into() },
             HostSessionStateReadOutput {
                 content: Some("active".into()),
@@ -621,28 +610,6 @@ mod tests {
             }))
             .is_err()
         );
-        for value in [
-            json!({ "event_type": "review.completed", "payload": {} }),
-            json!({ "event_type": "review.completed", "schema_version": 1 }),
-            json!({ "event_type": "", "schema_version": 1, "payload": {} }),
-            json!({ "event_type": "review.completed", "schema_version": 0, "payload": {} }),
-            json!({
-                "event_type": "review.completed",
-                "schema_version": u64::from(u32::MAX) + 1,
-                "payload": {}
-            }),
-            json!({
-                "event_type": "review.completed",
-                "schema_version": 1,
-                "payload": {},
-                "extra": true
-            }),
-        ] {
-            assert!(
-                serde_json::from_value::<HostEventEmitRequest>(value.clone()).is_err(),
-                "accepted invalid event emit request: {value}"
-            );
-        }
 
         for value in [
             json!({}),

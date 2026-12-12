@@ -45,27 +45,12 @@ pub struct SessionStarted {
     pub initial_system_prompt: PersistedSystemPrompt,
 }
 
-/// Host-attributed audience for a custom event.
-///
-/// Persistence remains encoded by the outer durable/live payload type. The audience is carried
-/// with the event so transport fan-out never has to infer product semantics from an extension id
-/// or event name.
+/// Host-attributed audience preserved for decoding historical v3 `custom_event` records.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomEventAudience {
     Session,
     Global,
-}
-
-/// 实时自定义事件事实（仅走内存 live 通知通道，不写入会话日志）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct CustomEventData {
-    pub extension_id: String,
-    pub event_type: String,
-    pub schema_version: u32,
-    pub audience: CustomEventAudience,
-    pub payload: serde_json::Value,
 }
 
 /// 历史 v3 会话日志中残留的旧 durable `custom_event` 只读兼容载荷。
@@ -313,7 +298,6 @@ pub enum LiveEventPayload {
         message: String,
         recoverable: bool,
     },
-    CustomEvent(CustomEventData),
 }
 
 
@@ -341,21 +325,6 @@ mod tests {
             .unwrap()
             .remove("audience");
         assert!(serde_json::from_value::<DurableEventPayload>(incomplete_legacy).is_err());
-
-        let live = LiveEventPayload::CustomEvent(CustomEventData {
-            extension_id: "ext".into(),
-            event_type: "thing".into(),
-            schema_version: 1,
-            audience: CustomEventAudience::Global,
-            payload: serde_json::json!({}),
-        });
-        let live_json = serde_json::to_value(&live).unwrap();
-        assert_eq!(live_json["type"], "custom_event");
-        assert_eq!(live_json["audience"], "global");
-        assert_eq!(
-            serde_json::from_value::<LiveEventPayload>(live_json).unwrap(),
-            live
-        );
 
         let mut configured = serde_json::json!({
             "type": "system_prompt_configured",

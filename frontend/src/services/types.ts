@@ -229,34 +229,6 @@ export interface ConversationStreamEnvelope {
   delta: ConversationDelta
 }
 
-export interface AskUserOption {
-  label: string
-  description: string
-  preview?: string
-  recommended?: boolean
-}
-
-export interface AskUserQuestion {
-  question: string
-  header: string
-  options: AskUserOption[]
-  multiSelect?: boolean
-}
-
-export interface PendingAskUserQuestion {
-  sessionId: string
-  callId: string
-  questions: AskUserQuestion[]
-  metadata?: { source?: string }
-  autoSelectAt?: number
-  serverTime?: number
-  receivedAtMonotonic: number
-}
-
-export interface PendingAskUserQuestionsResponse {
-  questions: PendingAskUserQuestion[]
-}
-
 export type ConversationDelta =
   | { kind: 'toolArgumentsDelta'; callId: string; delta: string }
   | { kind: 'toolExecutionStarted'; callId: string }
@@ -289,13 +261,6 @@ export type ConversationDelta =
   | { kind: 'agentSessionUpdated'; agentSession: AgentSessionUpdate }
   | { kind: 'agentSessionRemoved'; childSessionId: string }
   | { kind: 'extensionRegistryChanged' }
-  | {
-      kind: 'customEvent'
-      extensionId: string
-      eventType: string
-      schemaVersion: number
-      payload: unknown
-    }
   | {
       kind: 'toolApprovalRequested'
       approval: ToolApproval

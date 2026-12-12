@@ -2,8 +2,8 @@
 
 use astrcode_core::{
     event::{
-        AgentSessionOutcome, AssistantDelta, CompactionOutcome, CustomEventData,
-        DurableEventPayload, Event, EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,
+        AgentSessionOutcome, AssistantDelta, CompactionOutcome, DurableEventPayload, Event,
+        EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,
     },
     llm::LlmContent,
     tool::parse_tool_arguments,
@@ -66,9 +66,6 @@ pub(crate) fn apply_runtime_event(state: &mut AppState, event: &RuntimeStreamEve
                 state.needs_extension_refresh = true;
                 state.status_text = "Reloading commands…".to_string();
             },
-            // Raw events already arrive via `RuntimeNotification::Event`; ignore duplicate global
-            // copy.
-            RuntimeNotification::GlobalCustomEvent { .. } => {},
         },
     }
 }
@@ -497,20 +494,16 @@ fn apply_session_event(state: &mut AppState, event: &Event) {
         EventPayload::Durable(DurableEventPayload::ModelIdChanged { model_id }) => {
             state.model_name = model_id.clone();
         },
-        EventPayload::Durable(DurableEventPayload::SessionModelConfigured { selection }) => {
-            if let Some(selection) = selection {
-                state.model_name = selection.model_id.clone();
-            }
+        EventPayload::Durable(DurableEventPayload::SessionModelConfigured {
+            selection: Some(selection),
+        }) => {
+            state.model_name = selection.model_id.clone();
         },
         EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
         | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
             state.show_error(message.clone());
         },
-        _ => {
-            if let Some(custom) = event.payload.custom_event() {
-                apply_custom_event(state, custom);
-            }
-        },
+        _ => {},
     }
 }
 
@@ -573,13 +566,6 @@ fn cleanup_child_mapping(state: &mut AppState, call_id: &str) {
     state
         .child_session_map
         .retain(|_, mapped_call_id| mapped_call_id != call_id);
-}
-
-fn apply_custom_event(state: &mut AppState, custom: &CustomEventData) {
-    let preview = inline_preview(&custom.payload.to_string(), 96);
-    state
-        .transcript
-        .push_notice(custom.event_type.clone(), preview, NoticeTone::Info);
 }
 
 /// Rebuilds the structured transcript from a resumed session read model.

@@ -9,7 +9,6 @@ use std::{
 };
 
 use astrcode_core::{
-    event::{CustomEventData, EventPayload, LiveEventPayload},
     llm::{LlmEvent, testing::ScriptedLlm},
     tool::{
         ExecutionMode, Tool, ToolCapabilities, ToolExecutionContext,
@@ -309,7 +308,6 @@ fn full_host_test_lease(working_dir: &str) -> ResourceLease {
             HostResource::Session,
             HostResource::Model,
             HostResource::Network,
-            HostResource::Event,
             HostResource::ExtensionHttp,
             HostResource::ExtensionService,
         ]
@@ -570,15 +568,20 @@ async fn s5r_session_state_roundtrips_via_typed_host_client() {
 }
 
 #[tokio::test]
-async fn s5r_pre_tool_use_blocks_and_emits_event() {
+async fn s5r_pre_tool_use_blocks_and_inherits_session_context() {
     let (_ext_dir, runner) = runner_with_s5r(mock_router()).await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = tempfile::tempdir().unwrap();
     let ctx = HookInput::new(
-        runtime_hook_call().with_event_tx(Some(tx.into())),
+        RuntimeHookCallContext::new(
+            "e2e-session",
+            "/tmp",
+            ModelSelection::simple("test"),
+            Some(store.path().to_path_buf()),
+        ),
         PreToolUsePayload::new(
             "call-1".into(),
-            "emit_hook_probe",
+            "state_hook_probe",
             serde_json::json!({}),
             astrcode_core::permission::ApprovalMode::Manual,
             Vec::new(),
@@ -592,23 +595,10 @@ async fn s5r_pre_tool_use_blocks_and_emits_event() {
         .unwrap();
     assert!(matches!(result, PreToolUseAdmission::Allow));
 
-    let payload = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-        .await
-        .expect("timeout")
-        .expect("channel closed");
-    match payload {
-        EventPayload::Live(LiveEventPayload::CustomEvent(CustomEventData {
-            extension_id,
-            event_type,
-            payload,
-            ..
-        })) => {
-            assert_eq!(extension_id, "s5r-guest-demo");
-            assert_eq!(event_type, "s5r_guest.probe");
-            assert_eq!(payload["from"], "pre_tool_use");
-        },
-        other => panic!("unexpected: {other:?}"),
-    }
+    let probe_path =
+        astrcode_core::config::defaults::extension_data_dir(store.path(), "s5r-guest-demo")
+            .join("pre_tool_use_probe");
+    assert_eq!(fs::read_to_string(probe_path).unwrap(), "from_pre_tool_use");
 
     let block_ctx = pre_tool_use_ctx(
         "bash",

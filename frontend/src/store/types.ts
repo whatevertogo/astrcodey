@@ -4,7 +4,6 @@ import type {
   ConversationControlState,
   ExtensionStateView,
   KeybindingInfo,
-  PendingAskUserQuestion,
   PromptAttachment,
   SessionListItem,
   SlashCommandInfo,
@@ -66,11 +65,6 @@ export interface AppState {
   extensions: ExtensionStateView[]
   transientHint: string | null
   pendingMessages: PendingMessage[]
-  pendingAskUserQuestions: Record<string, PendingAskUserQuestion>
-  resolvedAskUserCallIds: Record<string, string>
-  pendingAskUserRefreshInFlight: boolean
-  askUserEventRevision: number
-  askUserExtensionAvailable: boolean | null
   composerDeliveryMode: MessageDelivery
 
   initServer: () => Promise<void>
@@ -84,7 +78,6 @@ export interface AppState {
   refreshConversationSnapshot: () => Promise<string | null>
   loadOlderConversationItems: () => Promise<void>
   returnToLatestConversation: () => Promise<void>
-  refreshPendingAskUserQuestions: () => Promise<void>
   refreshExtensionData: (options?: { rethrow?: boolean }) => Promise<void>
   refreshCommands: () => Promise<void>
   executeExtensionCommand: (

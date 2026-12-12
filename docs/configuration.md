@@ -243,7 +243,7 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 
 ## 7. 扩展启停（`runtime.extensionStates`）
 
-全部 13 个第一方内置扩展的默认开关如下（与 `BUNDLED_EXTENSION_CATALOG` 及 [`extension-system.md`](extension-system.md) 一致；`/compact` 与 `/recap` 为宿主内置会话命令，不再由单独扩展承载）：
+全部 12 个第一方内置扩展的默认开关如下（与 `BUNDLED_EXTENSION_CATALOG` 及 [`extension-system.md`](extension-system.md) 一致；`/compact` 与 `/recap` 为宿主内置会话命令，不再由单独扩展承载）：
 
 | 扩展 ID | 默认 | 说明 |
 |---------|------|------|
@@ -254,7 +254,6 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 | `astrcode-skill` | 启用 | `SKILL.md` 发现、`Skill` 工具与动态斜杠命令 |
 | `astrcode-todo-tool` | 启用 | Todo 进度追踪工具（`todoWrite`） |
 | `astrcode-mode` | 启用 | Code / Plan 模式切换与只读门控 |
-| `astrcode-ask-user` | 启用 | `askUser` 结构化提问交互 |
 | `astrcode-goal` | 启用 | session goal 与自动续跑 |
 | `astrcode-web-tools` | 启用 | `web-search` / `fetch-url` |
 | `astrcode-future-tasks` | 启用 | 定时（5 字段 cron）与一次性 Future Tasks 调度器 |
@@ -540,7 +539,7 @@ extensions = ["rs"]
 
 ### 8.6 `astrcode-future-tasks` 与其他无配置内置扩展
 
-`astrcode-future-tasks`（数据保存在 `~/.astrcode/extension_data/astrcode-future-tasks/future_tasks.db`）以及 `astrcode-agent-tools`、`astrcode-mcp`、`astrcode-skill`、`astrcode-todo-tool`、`astrcode-mode`、`astrcode-ask-user`、`astrcode-goal` 不接受 `[extensions.<id>]` 下的配置字段，写入任何非空字段都会在配置校验期被拒绝。
+`astrcode-future-tasks`（数据保存在 `~/.astrcode/extension_data/astrcode-future-tasks/future_tasks.db`）以及 `astrcode-agent-tools`、`astrcode-mcp`、`astrcode-skill`、`astrcode-todo-tool`、`astrcode-mode`、`astrcode-goal` 不接受 `[extensions.<id>]` 下的配置字段，写入任何非空字段都会在配置校验期被拒绝。
 
 ### 8.7 MCP（**不在** `extensions` 内）
 

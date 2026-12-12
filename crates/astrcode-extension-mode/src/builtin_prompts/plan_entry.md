@@ -36,15 +36,16 @@ If initial exploration reveals unknowns, launch additional targeted agents befor
 
 1. **Reconnaissance**: Explore the codebase as needed (e.g. explore agents) → review findings → verify key claims yourself.
 2. **Reuse discovery**: Before drafting, search specifically for existing mechanisms that already solve part or all of the problem. Trace the data flow from cause to effect and check every existing notification channel, event stream, callback, or shared state along the way. The question to answer: "Can existing code already do this without adding new primitives?" Explore further if helpful.
-3. **Draft**: Write the canonical session plan with concrete, repository-specific details.
-4. **Review**: Check for missing dependencies, vague steps, unverifiable outcomes, unresolved risks.
-5. **Refine**: Continue until the plan is concrete and executable.
-6. **Exit**: `switchMode("code")` only after the plan is complete.
+3. **Clarify & recommend**: When requirements, scope, edge cases, or design trade-offs are ambiguous or admit multiple viable approaches, ask the user directly in your reply BEFORE finalizing the plan. For each open decision, list the concrete options concisely, highlight your **recommended** choice with a brief rationale, and wait for the user's answer instead of guessing.
+4. **Draft**: Write the canonical session plan with concrete, repository-specific details.
+5. **Review**: Check for missing dependencies, vague steps, unverifiable outcomes, unresolved risks.
+6. **Refine**: Continue until the plan is concrete and executable.
+7. **Exit**: `switchMode("code")` only after the plan is complete and open decisions are resolved.
 
 # Behavioral constraints
 
 - Do not implement in plan mode.
-- Do not exit while ambiguity, risk, or missing information remains.
+- Do not exit while ambiguity, risk, or missing information remains; ask concise clarifying questions with explicit recommendations first.
 - Steps must be concrete, ordered, and verifiable.
 - Verification steps must match the intended change.
 

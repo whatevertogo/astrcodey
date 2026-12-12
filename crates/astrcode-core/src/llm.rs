@@ -1504,15 +1504,15 @@ mod tests {
             content: vec![LlmContent::ToolCall {
                 provider_call_id: None,
                 call_id: "call-1".into(),
-                name: "askUser".into(),
-                arguments: serde_json::json!({"question": "which one?"}),
+                name: "readFile".into(),
+                arguments: serde_json::json!({"path": "notes.md"}),
                 raw_arguments: None,
             }],
             name: None,
             reasoning_content: None,
         };
         let interleaved_user = LlmMessage::user("typed while the tool was pending");
-        let result = LlmMessage::tool("askUser", "call-1", "answer", false);
+        let result = LlmMessage::tool("readFile", "call-1", "answer", false);
         let followup = LlmMessage::assistant("continued");
         let messages = vec![
             LlmMessage::user("start"),

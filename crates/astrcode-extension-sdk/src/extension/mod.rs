@@ -7,7 +7,6 @@
 //! loading, routing, and process management live in `astrcode-extensions`.
 
 mod call_context;
-mod events;
 mod hooks;
 mod http;
 mod lifecycle;
@@ -30,16 +29,12 @@ pub mod internal;
 
 pub use astrcode_core::{
     compaction::{CompactStrategy, CompactTrigger},
+    hooks::LifecycleEvent,
     tool::SessionToolSelection,
 };
 pub use call_context::{
     ExtensionCall, ExtensionCallContext, ExtensionStartContext, SessionCallContext,
     WorkspaceCallContext,
-};
-pub use events::{
-    CustomEventDeclaration, CustomEventDelivery, CustomEventEmitError, CustomEventEmitter,
-    DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES, DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, LifecycleEvent,
-    MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
 };
 pub use hooks::{
     AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandAvailability,

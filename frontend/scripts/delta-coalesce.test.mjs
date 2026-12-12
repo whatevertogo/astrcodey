@@ -5,10 +5,7 @@ import {
   applyCoalescedDeltas,
   coalesceDeltas,
 } from '../../target/frontend-delta/coalesce.js'
-import {
-  mergePendingAskUserSnapshot,
-  reduceConversationDeltas,
-} from '../../target/frontend-delta/applyDelta.js'
+import { reduceConversationDeltas } from '../../target/frontend-delta/applyDelta.js'
 import { applyConversationDeltaEffects } from '../../target/frontend-delta/effects.js'
 import { ConversationDeltaFrameBuffer } from '../../target/frontend-delta/frameBuffer.js'
 
@@ -83,10 +80,6 @@ const transientLifecycle = reduceConversationDeltas(
     cursor: '1',
     compactSubmitting: false,
     agentSessions: [],
-    pendingAskUserQuestions: {},
-    resolvedAskUserCallIds: {},
-    pendingAskUserRefreshInFlight: false,
-    askUserEventRevision: 0,
     transientHint: null,
   },
   [
@@ -164,10 +157,6 @@ const frameState = {
       currentTool: 'read',
     },
   ],
-  pendingAskUserQuestions: {},
-  resolvedAskUserCallIds: {},
-  pendingAskUserRefreshInFlight: false,
-  askUserEventRevision: 0,
   transientHint: null,
 }
 const framePatch = reduceConversationDeltas(
@@ -265,191 +254,6 @@ const approvalResolvedPatch = reduceConversationDeltas(
   ]
 )
 assert.equal(approvalResolvedPatch.blocks?.[0].approval, undefined)
-
-const askUserPending = {
-  sessionId: 'session-1',
-  callId: 'call-1',
-  autoSelectAt: 60_000,
-  questions: [
-    {
-      question: 'Which approach?',
-      header: 'Approach',
-      options: [
-        { label: 'A', description: 'First', recommended: true },
-        { label: 'B', description: 'Second' },
-      ],
-    },
-  ],
-}
-const askUserPatch = reduceConversationDeltas(frameState, [
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.pending',
-    schemaVersion: 1,
-    payload: askUserPending,
-  },
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.pending',
-    schemaVersion: 1,
-    payload: askUserPending,
-  },
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.resolved',
-    schemaVersion: 1,
-    payload: { sessionId: 'session-1', callId: 'call-1' },
-  },
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.pending',
-    schemaVersion: 1,
-    payload: { ...askUserPending, questions: [...askUserPending.questions] },
-  },
-])
-assert.equal(
-  askUserPatch.pendingAskUserQuestions['session-1:call-1']?.callId,
-  'call-1'
-)
-assert.equal(
-  askUserPatch.pendingAskUserQuestions['session-1:call-1']?.questions.length,
-  1
-)
-assert.equal(
-  askUserPatch.pendingAskUserQuestions['session-1:call-1']?.questions[0]
-    .options[0].recommended,
-  true,
-  'the recommended flag must survive wire decoding'
-)
-assert.equal(
-  askUserPatch.pendingAskUserQuestions['session-1:call-1']?.autoSelectAt,
-  60_000,
-  'the server auto-select deadline must survive wire decoding'
-)
-assert.equal(askUserPatch.resolvedAskUserCallIds, undefined)
-
-const collisionPatch = reduceConversationDeltas(frameState, [
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.pending',
-    schemaVersion: 1,
-    payload: askUserPending,
-  },
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.pending',
-    schemaVersion: 1,
-    payload: { ...askUserPending, sessionId: 'session-2' },
-  },
-  {
-    kind: 'customEvent',
-    extensionId: 'astrcode-ask-user',
-    eventType: 'ask_user.resolved',
-    schemaVersion: 1,
-    payload: { sessionId: 'session-1', callId: 'call-1' },
-  },
-])
-assert.equal(
-  collisionPatch.pendingAskUserQuestions['session-2:call-1']?.sessionId,
-  'session-2',
-  'a callId reused by another session must not be dropped or mis-resolved'
-)
-assert.equal(
-  collisionPatch.pendingAskUserQuestions['session-1:call-1'],
-  undefined
-)
-
-const resolvedDuringRefreshPatch = reduceConversationDeltas(
-  { ...frameState, pendingAskUserRefreshInFlight: true },
-  [
-    {
-      kind: 'customEvent',
-      extensionId: 'astrcode-ask-user',
-      eventType: 'ask_user.resolved',
-      schemaVersion: 1,
-      payload: { sessionId: 'session-1', callId: 'call-during-refresh' },
-    },
-  ]
-)
-assert.deepEqual(resolvedDuringRefreshPatch.resolvedAskUserCallIds, {
-  'session-1:call-during-refresh': 'session-1',
-})
-
-const pendingDuringSnapshot = {
-  ...askUserPending,
-  callId: 'call-new',
-}
-const otherSessionPending = {
-  ...askUserPending,
-  sessionId: 'session-2',
-  callId: 'call-other',
-}
-assert.deepEqual(
-  mergePendingAskUserSnapshot(
-    {
-      'session-1:call-old': askUserPending,
-      'session-1:call-new': pendingDuringSnapshot,
-      'session-2:call-other': otherSessionPending,
-    },
-    { 'session-1:call-resolved': 'session-1' },
-    [
-      { ...askUserPending, callId: 'call-resolved' },
-      { ...askUserPending, callId: 'call-snapshot' },
-      otherSessionPending,
-    ],
-    {
-      'session-1:call-old': askUserPending,
-      'session-2:call-other': otherSessionPending,
-    },
-    true
-  ),
-  {
-    pendingAskUserQuestions: {
-      'session-2:call-other': otherSessionPending,
-      'session-1:call-snapshot': { ...askUserPending, callId: 'call-snapshot' },
-      'session-1:call-new': pendingDuringSnapshot,
-    },
-    resolvedAskUserCallIds: {},
-  },
-  'global REST recovery must restore every session, preserve newer SSE pending events, and ignore resolved tombstones'
-)
-assert.deepEqual(
-  mergePendingAskUserSnapshot(
-    {},
-    { 'session-1:call-1': 'session-1' },
-    [askUserPending],
-    {},
-    false
-  ),
-  {
-    pendingAskUserQuestions: { 'session-1:call-1': askUserPending },
-    resolvedAskUserCallIds: {},
-  },
-  'an authoritative REST snapshot must allow a reused call ID'
-)
-
-const reusedCallIdPending = {
-  ...askUserPending,
-  questions: [{ ...askUserPending.questions[0], question: 'new question' }],
-  autoSelectAt: 90_000,
-}
-assert.deepEqual(
-  mergePendingAskUserSnapshot(
-    { 'session-1:call-1': reusedCallIdPending },
-    {},
-    [askUserPending],
-    { 'session-1:call-1': askUserPending },
-    true
-  ).pendingAskUserQuestions,
-  { 'session-1:call-1': reusedCallIdPending },
-  'a new question that reuses a resolved call ID must replace the stale snapshot entry'
-)
 
 const frameBuffer = new ConversationDeltaFrameBuffer({
   maxDeltas: 4,
@@ -562,10 +366,6 @@ const reducerInitialState = {
   cursor: '1',
   compactSubmitting: false,
   agentSessions: [],
-  pendingAskUserQuestions: {},
-  resolvedAskUserCallIds: {},
-  pendingAskUserRefreshInFlight: false,
-  askUserEventRevision: 0,
   transientHint: null,
 }
 const reducerPatch = reduceConversationDeltas(
@@ -578,10 +378,6 @@ assert.deepEqual(
     ...reducerInitialState,
     ...reducerPatch,
     compactSubmitting: undefined,
-    pendingAskUserQuestions: undefined,
-    resolvedAskUserCallIds: undefined,
-    pendingAskUserRefreshInFlight: undefined,
-    askUserEventRevision: undefined,
     transientHint: undefined,
     settledToolCount: undefined,
     settledMutationCount: undefined,
@@ -589,10 +385,6 @@ assert.deepEqual(
   {
     ...reducerFixture.expected,
     compactSubmitting: undefined,
-    pendingAskUserQuestions: undefined,
-    resolvedAskUserCallIds: undefined,
-    pendingAskUserRefreshInFlight: undefined,
-    askUserEventRevision: undefined,
     transientHint: undefined,
     settledToolCount: undefined,
     settledMutationCount: undefined,

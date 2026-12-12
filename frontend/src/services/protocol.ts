@@ -10,8 +10,6 @@ import {
 import type {
   AgentSessionLink,
   AgentSessionUpdate,
-  AskUserOption,
-  AskUserQuestion,
   ConversationBlock,
   ConversationControlState,
   ConversationCursor,
@@ -19,8 +17,6 @@ import type {
   ConversationItemsPage,
   ConversationState,
   ConversationStreamEnvelope,
-  PendingAskUserQuestion,
-  PendingAskUserQuestionsResponse,
   PromptAttachmentWire,
   ToolApproval,
 } from './types'
@@ -79,13 +75,6 @@ function requiredBoolean(source: JsonObject, name: string): boolean {
     throw new ProtocolDecodeError(`expected boolean ${name}`)
   }
   return value
-}
-
-function optionalBoolean(
-  source: JsonObject,
-  name: string
-): boolean | undefined {
-  return source[name] == null ? undefined : requiredBoolean(source, name)
 }
 
 function optionalObject(
@@ -354,17 +343,6 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
       }
     case 'extensionRegistryChanged':
       return { kind }
-    case 'customEvent':
-      if (!('payload' in object)) {
-        throw new ProtocolDecodeError('missing payload')
-      }
-      return {
-        kind,
-        extensionId: requiredString(object, 'extensionId'),
-        eventType: requiredString(object, 'eventType'),
-        schemaVersion: requiredNumber(object, 'schemaVersion'),
-        payload: object.payload,
-      }
     case 'toolApprovalRequested':
       return {
         kind,
@@ -378,85 +356,6 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
       }
     default:
       throw new ProtocolDecodeError(`invalid delta kind ${kind}`)
-  }
-}
-
-export function decodeAskUserOption(value: unknown): AskUserOption {
-  const object = decodeObject(value, 'ask-user option')
-  const preview = optionalString(object, 'preview')
-  return {
-    label: requiredString(object, 'label'),
-    description: requiredString(object, 'description'),
-    preview: preview?.trim() ? preview : undefined,
-    recommended: optionalBoolean(object, 'recommended'),
-  }
-}
-
-export function decodeAskUserQuestion(value: unknown): AskUserQuestion {
-  const object = decodeObject(value, 'ask-user question')
-  return {
-    question: requiredString(object, 'question'),
-    header: requiredString(object, 'header'),
-    options: arrayField(object, 'options').map(decodeAskUserOption),
-    multiSelect: optionalBoolean(object, 'multiSelect'),
-  }
-}
-
-export function decodePendingAskUserQuestion(
-  value: unknown,
-  nowMs: number = performance.now()
-): PendingAskUserQuestion {
-  const object = decodeObject(value, 'pending ask-user question')
-  const metadata = optionalObject(object, 'metadata')
-  return {
-    sessionId: requiredString(object, 'sessionId'),
-    callId: requiredString(object, 'callId'),
-    questions: arrayField(object, 'questions').map(decodeAskUserQuestion),
-    autoSelectAt: optionalNumber(object, 'autoSelectAt'),
-    metadata: metadata
-      ? { source: optionalString(metadata, 'source') }
-      : undefined,
-    serverTime: optionalNumber(object, 'serverTime'),
-    receivedAtMonotonic: nowMs,
-  }
-}
-
-export type DecodedAskUserCustomEvent =
-  | { kind: 'pending'; question: PendingAskUserQuestion }
-  | { kind: 'resolved'; sessionId: string; callId: string }
-
-export function decodeAskUserCustomEvent(
-  eventType: string,
-  payload: unknown,
-  nowMs: number
-): DecodedAskUserCustomEvent | null {
-  if (eventType === 'ask_user.pending') {
-    return {
-      kind: 'pending',
-      question: decodePendingAskUserQuestion(payload, nowMs),
-    }
-  }
-  if (eventType === 'ask_user.resolved') {
-    if (!isObject(payload)) return null
-    const sessionId = payload.sessionId
-    const callId = payload.callId
-    if (typeof sessionId !== 'string' || typeof callId !== 'string') {
-      return null
-    }
-    return { kind: 'resolved', sessionId, callId }
-  }
-  return null
-}
-
-export function decodePendingAskUserQuestionsResponse(
-  value: unknown,
-  nowMs: number = performance.now()
-): PendingAskUserQuestionsResponse {
-  const object = decodeObject(value, 'pending ask-user questions response')
-  return {
-    questions: arrayField(object, 'questions').map((item) =>
-      decodePendingAskUserQuestion(item, nowMs)
-    ),
   }
 }
 

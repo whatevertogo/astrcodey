@@ -76,7 +76,6 @@ where
         FeatureName::nested_invoke_v1(),
         FeatureName::extension_services_v1(),
         FeatureName::model_stream_v1(),
-        FeatureName::custom_event_v1(),
         FeatureName::config_api_v1(),
         FeatureName::provider_rewrite_v1(),
     ]);
@@ -89,11 +88,6 @@ where
         initialization
             .required_features
             .insert(FeatureName::extension_services_v1());
-    }
-    if !initialization.manifest.custom_events.is_empty() {
-        initialization
-            .required_features
-            .insert(FeatureName::custom_event_v1());
     }
     if initialization
         .manifest
@@ -1173,7 +1167,6 @@ mod tests {
         let features = BTreeSet::from([
             FeatureName::nested_invoke_v1(),
             FeatureName::model_stream_v1(),
-            FeatureName::custom_event_v1(),
             FeatureName::config_api_v1(),
         ]);
         let mut init = HostInitialization::new("init-1", "full-ext");
@@ -1428,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn command_and_custom_event_wire_inputs_are_strict_and_accept_durable_flag() {
+    fn command_wire_inputs_are_strict() {
         let cmd: CommandWireEvent = serde_json::from_value(json!({
             "on": "command",
             "input": {

@@ -15,7 +15,7 @@ AstrCode 是用 Rust 原生构建的个人 Agent 平台，基于统一的事件�
 **核心特性：**
 - **多用户持久化记忆（`astrcode.memory`）** — 单文件 SQLite（`memory.db`）权威存储，统一承载 `Soul`、`Profile`（安全域隔离与版本快照回滚）、`Semantic` 槽位事实、`Episodic` 时间线（带 Index-to-Raw 原文指针）、`Reflective` 行为教训与 `Memo` 跨会话备忘；支持四信号混合召回（BM25 + CJK2 + API/本地 `potion-i8` 向量 + 2-hop 双时态图谱 PPR）、可复用 `memory.*@1` 插件服务与 6 页签 Workbench 控制台。
 - **随时随地触达（`astrcode-channels` 与多端统一内核）** — 通过 Telegram、QQ（OneBot v11）与 QQ 官方机器人直接对话，具备 UMO 会话路由与私聊/群聊记忆隔离，并与全屏终端 TUI（`ratatui`）、无头 `exec`、HTTP/SSE 服务（`Axum`）、Web 界面、Tauri 桌面应用及 ACP v1（stdio + WebSocket `/api/acp`）共用同一套无传输层内核。
-- **纯 SDK 扩展架构** — 13 个第一方内置扩展全部仅依赖 `astrcode-extension-sdk`（记忆、通道、定时任务、网页工具、技能、MCP、子 Agent、目标管理、代码工程、LSP、Code/Plan 模式、结构化提问、Todo）；支持沙箱 Workbench Webview 与基于 S5R 3.0 stdio 协议的 Rust / 零依赖 Python（`sdks/python`）子进程扩展。
+- **纯 SDK 扩展架构** — 12 个第一方内置扩展全部仅依赖 `astrcode-extension-sdk`（记忆、通道、定时任务、网页工具、技能、MCP、子 Agent、目标管理、代码工程、LSP、Code/Plan 模式、Todo）；支持沙箱 Workbench Webview 与基于 S5R 3.0 stdio 协议的 Rust / 零依赖 Python（`sdks/python`）子进程扩展。
 - **事件溯源运行时与物化时间线** — 追加式 JSONL v3 事件日志、`SessionReadModel` 零拷贝快照共享、zstd 冷数据外置存储，以及可随时重建的 SQLite WAL + FTS5 会话索引与对话时间线。
 - **多 Provider LLM 与三层上下文压缩** — 支持 Anthropic Messages、OpenAI Chat Completions 与 OpenAI Responses API，内置跨 chunk UTF-8 安全 SSE 解码、严格工具 Schema 编译、Prompt Cache 断点、无 LLM 微压缩、共享缓存前缀的增量摘要与 `PromptTooLong` 反应式恢复。
 
@@ -49,7 +49,7 @@ AstrCode 是用 Rust 原生构建的个人 Agent 平台，基于统一的事件�
 
 ### 技能、网页检索、MCP 与原生编程能力
 - **日常助理工具链** — 用 `future_task` 与 PrimaryNav 管理面板编排 5 字段 cron 或一次性定时任务（`astrcode-future-tasks`），用 `SKILL.md` 沉淀可复用工作流（`astrcode-skill`），通过常驻连接池接入 `stdio` / `http` MCP 工具生态（`astrcode-mcp`，含 `tool_search_tool` 延迟加载 Schema），使用带 SSRF 防护的 `web-search` / `fetch-url` 联网检索（`astrcode-web-tools`），并将多步任务委派给独立子 Agent（`astrcode-agent-tools`）。
-- **随时切入完整本地开发** — 工作区读写、补丁、持久 Shell（`astrcode-coding`）、stdio LSP 代码导航与诊断（`astrcode-lsp`）、只读 `Plan` 与 `Code` 双模式切换（`astrcode-mode`）、结构化提问（`astrcode-ask-user`）、进度清单（`astrcode-todo-tool`）与 Token 预算目标自动续跑（`astrcode-goal`）——全部以纯 SDK 扩展交付，可按需启停、配置或替换。
+- **随时切入完整本地开发** — 工作区读写、补丁、持久 Shell（`astrcode-coding`）、stdio LSP 代码导航与诊断（`astrcode-lsp`）、只读 `Plan` 与 `Code` 双模式切换（`astrcode-mode`）、进度清单（`astrcode-todo-tool`）与 Token 预算目标自动续跑（`astrcode-goal`）——全部以纯 SDK 扩展交付，可按需启停、配置或替换。
 
 ## 快速开始
 
@@ -216,7 +216,6 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
 | `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 派生（`agent`），支持 `forkContext`、`isolation="worktree"` 自动隔离回收、`outputSchema` 校验修复与 Agent 发现 |
 | `astrcode-goal` | `astrcode-builtin-extensions`（`goal`） | 启用 | 会话目标管理（`/goal`）、非缓存 Token 预算与 `ContinueAfterStop` 自动续跑 |
 | `astrcode-todo-tool` | `astrcode-builtin-extensions`（`todo_tool`） | 启用 | 会话任务进度管理（`todoWrite`），支持压缩前状态保留 |
-| `astrcode-ask-user` | `astrcode-extension-ask-user` | 启用 | 结构化用户提问（`askUser`）与挂起状态恢复 |
 | `astrcode-coding` | `astrcode-extension-coding` | 启用 | `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll` 与会话级持久 `shell_session` |
 | `astrcode-lsp` | `astrcode-extension-lsp` | 启用 | 基于 stdio 的 LSP 代码导航与诊断（`lsp`：定义、引用、悬停、文档/工作区符号、push/pull 诊断） |
 | `astrcode-mode` | `astrcode-extension-mode` | 启用 | `Code` / `Plan` 模式切换（`/mode`、`Shift+Tab`、状态栏项）、只读工具门禁、退出自审门禁与计划文件持久化 |
@@ -265,7 +264,7 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
                    │ channels（Telegram · QQ · QQ 官机）   │
                    │ future-tasks · web-tools · skill · mcp│
                    │ agent-tools · coding · lsp · mode     │
-                   │ ask-user · goal · todo-tool           │
+                   │ goal · todo-tool                      │
                    │ S5R 3.0 子进程（Rust / Python）       │
                    └───────────────────────────────────────┘
         ┌────────────────────────────────────────────┐
@@ -277,7 +276,7 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
 
 ## Workspace 与 Crate
 
-Cargo workspace 包含 [`crates/`](crates/) 下 **27 个 crate** 与桌面壳 [`src-tauri/`](src-tauri/)（共 **28 个成员**），由 [`scripts/check-deps.py`](scripts/check-deps.py) 强制执行 8 层单向依赖检查。仓库同时在 [`sdks/python/`](sdks/python/) 提供零第三方依赖的 Python S5R 3.0 扩展 SDK（`astrcode-s5r`，Python ≥ 3.10）。
+Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`src-tauri/`](src-tauri/)（共 **27 个成员**），由 [`scripts/check-deps.py`](scripts/check-deps.py) 强制执行 8 层单向依赖检查。仓库同时在 [`sdks/python/`](sdks/python/) 提供零第三方依赖的 Python S5R 3.0 扩展 SDK（`astrcode-s5r`，Python ≥ 3.10）。
 
 | 层级 | Crate | 职责边界 |
 |---|---|---|
@@ -294,8 +293,8 @@ Cargo workspace 包含 [`crates/`](crates/) 下 **27 个 crate** 与桌面壳 [`
 | | [`astrcode-extensions`](crates/astrcode-extensions) | 扩展生命周期、Generation 发布、Hook 调度、`HostRouter` 与 S5R 子进程加载 |
 | | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | 承载进程外 Rust 扩展的 S5R 3.0 stdio worker 运行时 |
 | | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 4 个轻量纯 SDK 内置扩展：`agent_tools`、`goal`、`skill`、`todo_tool` |
-| | `astrcode-extension-*` | 9 个独立纯 SDK 扩展 crate：[`memory`](crates/astrcode-extension-memory)、[`channels`](crates/astrcode-extension-channels)、[`future-tasks`](crates/astrcode-extension-future-tasks)、[`web-tools`](crates/astrcode-extension-web-tools)、[`mcp`](crates/astrcode-extension-mcp)、[`coding`](crates/astrcode-extension-coding)、[`lsp`](crates/astrcode-extension-lsp)、[`mode`](crates/astrcode-extension-mode)、[`ask-user`](crates/astrcode-extension-ask-user) |
-| **L5 内置扩展组合** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：按 feature 链接全部 13 个第一方扩展并统一校验配置 |
+| | `astrcode-extension-*` | 8 个独立纯 SDK 扩展 crate：[`memory`](crates/astrcode-extension-memory)、[`channels`](crates/astrcode-extension-channels)、[`future-tasks`](crates/astrcode-extension-future-tasks)、[`web-tools`](crates/astrcode-extension-web-tools)、[`mcp`](crates/astrcode-extension-mcp)、[`coding`](crates/astrcode-extension-coding)、[`lsp`](crates/astrcode-extension-lsp)、[`mode`](crates/astrcode-extension-mode) |
+| **L5 内置扩展组合** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：按 feature 链接全部 12 个第一方扩展并统一校验配置 |
 | **L6 应用内核** | [`astrcode-runtime`](crates/astrcode-runtime) | 无传输层内核：`SessionManager`、`TurnScheduler`、`ConfigManager`、`SessionCommandService`、`RuntimeEventBus`、`WorkspaceService` |
 | **L7 协议网关** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE 服务、SQLite 物化时间线、共享 daemon 协调、WebSocket ACP（`/api/acp`）与 stdio ACP v1 网关 |
 | **L8 入口与评测** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` 主程序：全屏交互式 TUI、`exec`、`server`、`daemon`、`acp`、`version` |

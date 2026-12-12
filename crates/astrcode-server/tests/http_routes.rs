@@ -5,7 +5,7 @@ use astrcode_core::{
         ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings, ProviderAuthScheme,
         ProviderWireFormat,
     },
-    event::{CustomEventData, DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload},
+    event::{DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload},
     llm::{
         LlmContent, LlmEvent, LlmProvider,
         testing::{PendingLlm, ScriptedLlm},
@@ -2100,87 +2100,6 @@ async fn config_reload_emits_extension_registry_changed_on_stream() {
 
     let body = read_sse_until(response.into_body(), "extensionRegistryChanged").await;
     assert!(body.contains("extensionRegistryChanged"));
-}
-
-#[tokio::test]
-async fn stream_preserves_ask_user_events_during_replay_drain() {
-    let rt = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = rt.router_with_event_bus();
-    let session_id = create_session(&app).await;
-    let sid = SessionId::from(session_id.clone());
-
-    append_user_msg(
-        rt.event_store(),
-        &sid,
-        "missed-message",
-        "missed while reconnecting",
-    )
-    .await;
-
-    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
-
-    // 其他会话的 ask-user 问题在 replay 期间降临：跨会话广播经全局通知通道送达，
-    // drain 必须保留而不是丢弃。
-    events.publish_event(Arc::new(
-        LiveEvent::new(
-            SessionId::from("other-session"),
-            None,
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "astrcode-ask-user".into(),
-                event_type: "ask_user.pending".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Global,
-                payload: json!({ "callId": "call-1" }),
-            }),
-        )
-        .into(),
-    ));
-
-    let body = read_sse_until(response.into_body(), "ask_user.pending").await;
-    assert!(body.contains("missed while reconnecting"));
-    assert!(body.contains("ask_user.pending"));
-    assert!(body.contains("call-1"));
-}
-
-#[tokio::test]
-async fn stream_suppresses_current_session_ask_user_global_copy() {
-    let rt = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = rt.router_with_event_bus();
-    let session_id = create_session(&app).await;
-
-    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream")).await;
-    let mut body = response.into_body();
-    tokio::time::timeout(Duration::from_secs(1), body.frame())
-        .await
-        .expect("SSE connection comment should be immediate")
-        .expect("SSE body should stay open")
-        .unwrap();
-
-    events.publish_event(Arc::new(
-        LiveEvent::new(
-            SessionId::from(session_id),
-            None,
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "astrcode-ask-user".into(),
-                event_type: "ask_user.pending".into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Global,
-                payload: json!({ "callId": "current-session-call" }),
-            }),
-        )
-        .into(),
-    ));
-
-    let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
-        .await
-        .expect("current-session event should be delivered")
-        .expect("SSE body should stay open")
-        .unwrap();
-    let first = std::str::from_utf8(first.data_ref().unwrap()).unwrap();
-    assert_eq!(first.matches("current-session-call").count(), 1);
-
-    let duplicate = tokio::time::timeout(Duration::from_millis(250), body.frame()).await;
-    assert!(duplicate.is_err(), "global copy should not be delivered");
 }
 
 #[tokio::test]

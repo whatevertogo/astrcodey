@@ -3,10 +3,8 @@ import type {
   ConversationBlock,
   ConversationControlState,
   ConversationDelta,
-  PendingAskUserQuestion,
 } from '../../services/types'
 import { toolCallIsTerminal } from '../../services/types'
-import { decodeAskUserCustomEvent } from '../../services/protocol'
 import type { AppState } from '../types'
 import { applyAgentSessionUpdate, upsertBlock } from './blockHelpers'
 import {
@@ -66,10 +64,6 @@ export type ConversationRenderState = Pick<
   | 'cursor'
   | 'compactSubmitting'
   | 'agentSessions'
-  | 'pendingAskUserQuestions'
-  | 'resolvedAskUserCallIds'
-  | 'pendingAskUserRefreshInFlight'
-  | 'askUserEventRevision'
   | 'transientHint'
   | 'timelineDetachedFromLatest'
 > & {
@@ -78,44 +72,6 @@ export type ConversationRenderState = Pick<
 }
 
 type ConversationRenderPatch = Partial<ConversationRenderState>
-
-/** 审批与提问属于会话，pending map 用 sessionId+运行时 callId 索引。 */
-export function pendingAskUserKey(sessionId: string, callId: string): string {
-  return `${sessionId}:${callId}`
-}
-
-export function mergePendingAskUserSnapshot(
-  currentPending: Record<string, PendingAskUserQuestion>,
-  resolvedCallIds: Record<string, string>,
-  snapshot: PendingAskUserQuestion[],
-  pendingAtStart: Readonly<Record<string, PendingAskUserQuestion>>,
-  eventsArrivedDuringRequest: boolean
-): Pick<
-  ConversationRenderState,
-  'pendingAskUserQuestions' | 'resolvedAskUserCallIds'
-> {
-  const pending: Record<string, PendingAskUserQuestion> = {}
-  // 全局快照是权威基线；请求期间已 resolved 的条目不能被旧快照复活。
-  for (const question of snapshot) {
-    const key = pendingAskUserKey(question.sessionId, question.callId)
-    if (eventsArrivedDuringRequest && resolvedCallIds[key]) continue
-    pending[key] = question
-  }
-  // 请求期间经 SSE 新到达的 pending 比快照新，不能被旧快照丢弃。
-  if (eventsArrivedDuringRequest) {
-    for (const [key, question] of Object.entries(currentPending)) {
-      // 对象身份区分请求开始时的条目与请求期间新解码的 SSE 条目。
-      if (pendingAtStart[key] !== question && !resolvedCallIds[key]) {
-        pending[key] = question
-      }
-    }
-  }
-
-  return {
-    pendingAskUserQuestions: pending,
-    resolvedAskUserCallIds: {},
-  }
-}
 
 function sameControlState(
   left: ConversationControlState | null,
@@ -179,8 +135,7 @@ function updateToolCall(
 export function reduceConversationDeltas(
   current: ConversationRenderState,
   deltas: ConversationDelta[],
-  cursor?: string | null,
-  nowMs: number = performance.now()
+  cursor?: string | null
 ): ConversationRenderPatch {
   let blocks = current.blocks
   const initialSettledToolCount = current.settledToolCount ?? 0
@@ -198,9 +153,6 @@ export function reduceConversationDeltas(
   let transientBlockOwners = initialTransientBlockOwners
   let control = current.control
   let agentSessions = current.agentSessions
-  let pendingAskUserQuestions = current.pendingAskUserQuestions
-  let resolvedAskUserCallIds = current.resolvedAskUserCallIds
-  let askUserEventRevision = current.askUserEventRevision
   let transientHint = current.transientHint
   let pendingBlockDeltas: BlockDelta[] = []
   const updateVisibleBlocks = !current.timelineDetachedFromLatest
@@ -411,62 +363,6 @@ export function reduceConversationDeltas(
         transientHint = '扩展已更新'
         break
 
-      case 'customEvent': {
-        if (delta.extensionId !== 'astrcode-ask-user') break
-        try {
-          const decoded = decodeAskUserCustomEvent(
-            delta.eventType,
-            delta.payload,
-            nowMs
-          )
-          if (!decoded) break
-          if (decoded.kind === 'pending') {
-            const pending = decoded.question
-            const key = pendingAskUserKey(pending.sessionId, pending.callId)
-            if (pendingAskUserQuestions[key]) {
-              break
-            }
-            if (resolvedAskUserCallIds[key]) {
-              const nextResolved = { ...resolvedAskUserCallIds }
-              delete nextResolved[key]
-              resolvedAskUserCallIds = nextResolved
-            }
-            pendingAskUserQuestions = {
-              ...pendingAskUserQuestions,
-              [key]: pending,
-            }
-            askUserEventRevision += 1
-            break
-          }
-
-          const { sessionId, callId } = decoded
-          const key = pendingAskUserKey(sessionId, callId)
-          const wasPending = pendingAskUserQuestions[key] !== undefined
-          const trackResolution = current.pendingAskUserRefreshInFlight
-          if (
-            !wasPending &&
-            (!trackResolution || resolvedAskUserCallIds[key] === sessionId)
-          ) {
-            break
-          }
-          if (wasPending) {
-            const nextPending = { ...pendingAskUserQuestions }
-            delete nextPending[key]
-            pendingAskUserQuestions = nextPending
-          }
-          if (trackResolution) {
-            resolvedAskUserCallIds = {
-              ...resolvedAskUserCallIds,
-              [key]: sessionId,
-            }
-          }
-          askUserEventRevision += 1
-        } catch (error) {
-          console.warn('Ignoring invalid ask-user event', error)
-        }
-        break
-      }
-
       case 'toolApprovalRequested':
         if (!updateVisibleBlocks) break
         blocks = updateToolCall(blocks, delta.approval.callId, (block) => ({
@@ -513,15 +409,6 @@ export function reduceConversationDeltas(
   if (agentSessions !== current.agentSessions) {
     patch.agentSessions = agentSessions
   }
-  if (pendingAskUserQuestions !== current.pendingAskUserQuestions) {
-    patch.pendingAskUserQuestions = pendingAskUserQuestions
-  }
-  if (resolvedAskUserCallIds !== current.resolvedAskUserCallIds) {
-    patch.resolvedAskUserCallIds = resolvedAskUserCallIds
-  }
-  if (askUserEventRevision !== current.askUserEventRevision) {
-    patch.askUserEventRevision = askUserEventRevision
-  }
   if (transientHint !== current.transientHint) {
     patch.transientHint = transientHint
   }
@@ -537,13 +424,12 @@ export function applyDeltasToState(
   set: (
     partial: Partial<AppState> | ((current: AppState) => Partial<AppState>)
   ) => void,
-  cursor?: string | null,
-  nowMs: number = performance.now()
+  cursor?: string | null
 ): void {
   if (deltas.length === 0 && cursor === undefined) return
 
   set((current) => {
-    const patch = reduceConversationDeltas(current, deltas, cursor, nowMs)
+    const patch = reduceConversationDeltas(current, deltas, cursor)
     return Object.keys(patch).length > 0 ? patch : current
   })
   applyConversationDeltaEffects(deltas, get)

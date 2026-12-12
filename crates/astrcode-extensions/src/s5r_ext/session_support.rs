@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 
 use crate::{
     extension_manifest::ExtensionRegistration,
-    host_router::{HostRouter, InvokeContext, decls_to_map},
+    host_router::{HostRouter, InvokeContext},
 };
 
 pub(super) const MAX_REENTRANCY: u32 = 8;
@@ -114,7 +114,6 @@ pub(super) fn prepare_host_invoke(
     }
     context.extension_id = state.registration.extension_id.clone();
     context.declared_capabilities = state.registration.capabilities.clone();
-    context.event_declarations = decls_to_map(&state.registration.custom_events);
     // 有父调用 ⇒ 调用发生在 handler 上下文,可能持有 admission permit(Sequential handler
     // 占满全部 permit),此时 wait_for_result 等待的 turn 若需回调本扩展会形成互等;
     // 无父调用 ⇒ 来自扩展后台任务,不持有 permit,允许同步等待。
@@ -203,7 +202,6 @@ mod tests {
                 subscriptions: vec![],
                 http_routes: vec![],
                 workbench_views: vec![],
-                custom_events: vec![],
                 has_config_view: false,
                 has_config_update: false,
             },

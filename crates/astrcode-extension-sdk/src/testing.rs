@@ -13,12 +13,12 @@ use crate::{
     config::ModelSelection,
     extension::{
         CommandCompletionContext, CommandContext, ContinueAfterStopContext,
-        ContinueAfterStopPayload, CustomEventEmitter, ExchangeSummary, ExtensionCallContext,
-        ExtensionCapability, ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths, HttpContext,
-        LifecycleContext, LifecyclePayload, PostCompactContext, PostCompactPayload,
-        PostToolUseContext, PostToolUsePayload, PreCompactContext, PreCompactPayload,
-        PreToolUseContext, PreToolUsePayload, PromptBuildContext, PromptBuildPayload,
-        ProviderContext, ProviderPayload, ProviderRequestId, SessionCallContext, ToolContext,
+        ContinueAfterStopPayload, ExchangeSummary, ExtensionCallContext, ExtensionCapability,
+        ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths, HttpContext, LifecycleContext,
+        LifecyclePayload, PostCompactContext, PostCompactPayload, PostToolUseContext,
+        PostToolUsePayload, PreCompactContext, PreCompactPayload, PreToolUseContext,
+        PreToolUsePayload, PromptBuildContext, PromptBuildPayload, ProviderContext,
+        ProviderPayload, ProviderRequestId, SessionCallContext, ToolContext,
         UserMessageEnvelopeContext, UserMessageEnvelopePayload,
         internal::{
             RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
@@ -46,7 +46,6 @@ struct CallContextBuilder {
     session_store_dir: Option<PathBuf>,
     grants: Vec<ExtensionCapability>,
     host: Option<ExtensionHost>,
-    events: Option<CustomEventEmitter>,
     cancellation: CancellationToken,
 }
 
@@ -61,7 +60,6 @@ impl CallContextBuilder {
             session_store_dir: None,
             grants: Vec::new(),
             host: None,
-            events: None,
             cancellation: CancellationToken::new(),
         }
     }
@@ -105,11 +103,6 @@ impl CallContextBuilder {
         self
     }
 
-    fn events(mut self, events: CustomEventEmitter) -> Self {
-        self.events = Some(events);
-        self
-    }
-
     fn cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
         self
@@ -132,13 +125,7 @@ impl CallContextBuilder {
             self.global_store_dir.as_deref(),
             self.session_store_dir.as_deref(),
         );
-        ExtensionCallContext::from_runtime(
-            self.extension_id,
-            paths,
-            host,
-            self.events.unwrap_or_default(),
-            self.cancellation,
-        )
+        ExtensionCallContext::from_runtime(self.extension_id, paths, host, self.cancellation)
     }
 }
 
@@ -192,11 +179,6 @@ impl SessionScopeBuilder {
 
     fn host(mut self, host: ExtensionHost) -> Self {
         self.call = self.call.host(host);
-        self
-    }
-
-    fn events(mut self, events: CustomEventEmitter) -> Self {
-        self.call = self.call.events(events);
         self
     }
 
@@ -258,11 +240,6 @@ macro_rules! call_context_builder_methods {
 
         pub fn host(mut self, host: ExtensionHost) -> Self {
             self.call = self.call.host(host);
-            self
-        }
-
-        pub fn events(mut self, events: CustomEventEmitter) -> Self {
-            self.call = self.call.events(events);
             self
         }
 

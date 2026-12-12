@@ -4,12 +4,10 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::{
     extension::{
-        CommandAvailability, CommandContext, CommandHandler, CustomEventDeclaration,
-        CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
-        DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, ExtensionCapability, ExtensionCommandResult,
-        ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse, ExtensionManifest,
-        ExtensionManifestError, HttpContext, Keybinding, SlashCommand, ToolContext, ToolHandler,
-        ToolPlanContext,
+        CommandAvailability, CommandContext, CommandHandler, ExtensionCapability,
+        ExtensionCommandResult, ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse,
+        ExtensionManifest, ExtensionManifestError, HttpContext, Keybinding, SlashCommand,
+        ToolContext, ToolHandler, ToolPlanContext,
     },
     tool::{
         ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin,
@@ -193,42 +191,6 @@ impl KeybindingBuilder {
 
     pub fn build(self) -> Keybinding {
         self.binding
-    }
-}
-
-pub fn custom_event(event_type: impl Into<String>) -> CustomEventDeclarationBuilder {
-    CustomEventDeclarationBuilder {
-        event: CustomEventDeclaration {
-            event_type: event_type.into(),
-            schema_version: DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION,
-            delivery: CustomEventDelivery::SessionLive,
-            max_payload_bytes: DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
-        },
-    }
-}
-
-pub struct CustomEventDeclarationBuilder {
-    event: CustomEventDeclaration,
-}
-
-impl CustomEventDeclarationBuilder {
-    pub fn schema_version(mut self, schema_version: u32) -> Self {
-        self.event.schema_version = schema_version;
-        self
-    }
-
-    pub fn delivery(mut self, delivery: CustomEventDelivery) -> Self {
-        self.event.delivery = delivery;
-        self
-    }
-
-    pub fn max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
-        self.event.max_payload_bytes = max_payload_bytes;
-        self
-    }
-
-    pub fn build(self) -> CustomEventDeclaration {
-        self.event
     }
 }
 
@@ -543,15 +505,6 @@ mod tests {
         assert!(command.requires_idle);
         assert!(command.argument_completions);
         assert_eq!(command.priority, 7);
-
-        let event = custom_event("review.completed")
-            .schema_version(2)
-            .delivery(CustomEventDelivery::GlobalLive)
-            .max_payload_bytes(2048)
-            .build();
-        assert_eq!(event.schema_version, 2);
-        assert_eq!(event.delivery, CustomEventDelivery::GlobalLive);
-        assert_eq!(event.max_payload_bytes, 2048);
     }
 
     #[tokio::test]

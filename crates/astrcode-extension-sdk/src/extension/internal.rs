@@ -2,11 +2,9 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
-use astrcode_core::event::{EventDeliveryReceipt, EventSendError};
 pub use astrcode_core::{
     hooks::{
         ContinueAfterStopPayload, HookInput, LifecyclePayload, PostCompactPayload,
@@ -20,7 +18,6 @@ pub use astrcode_core::{
     },
     types::{EventId, SessionId},
 };
-use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 pub use super::registration_validation::{
@@ -29,33 +26,13 @@ pub use super::registration_validation::{
     validate_extension_http_route,
 };
 use super::{
-    CommandCompletionContext, CommandContext, CommandDiscoveryContext, CustomEventDeclaration,
-    CustomEventDelivery, CustomEventEmitter, ExtensionCallContext, ExtensionConfig,
-    ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths, ExtensionStartContext,
-    ExtensionStopContext, ExtensionTasks, HookContext, HttpContext, ProviderContributionId,
-    ProviderSettlementPayload, StopReason, ToolContext, ToolDiscoveryContext, ToolPlanContext,
+    CommandCompletionContext, CommandContext, CommandDiscoveryContext, ExtensionCallContext,
+    ExtensionConfig, ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths,
+    ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookContext, HttpContext,
+    ProviderContributionId, ProviderSettlementPayload, StopReason, ToolContext,
+    ToolDiscoveryContext, ToolPlanContext,
 };
 use crate::{config::ModelSelection, host::ExtensionHost, tool::ToolDefinition};
-
-/// Host-bound event ingress. Extension authors emit through [`CustomEventEmitter`].
-#[async_trait]
-pub trait CustomEventSink: Send + Sync {
-    async fn emit(
-        &self,
-        event_type: &str,
-        schema_version: u32,
-        delivery: CustomEventDelivery,
-        payload: serde_json::Value,
-    ) -> Result<EventDeliveryReceipt, EventSendError>;
-
-    fn try_emit(
-        &self,
-        event_type: &str,
-        schema_version: u32,
-        delivery: CustomEventDelivery,
-        payload: serde_json::Value,
-    ) -> Result<(), EventSendError>;
-}
 
 pub fn extension_paths(
     extension_id: &str,
@@ -104,10 +81,9 @@ pub fn extension_call_context(
     extension_id: impl Into<String>,
     paths: ExtensionPaths,
     host: ExtensionHost,
-    events: CustomEventEmitter,
     cancellation: CancellationToken,
 ) -> ExtensionCallContext {
-    ExtensionCallContext::from_runtime(extension_id, paths, host, events, cancellation)
+    ExtensionCallContext::from_runtime(extension_id, paths, host, cancellation)
 }
 
 pub fn retain_call_cancellation(context: ExtensionCallContext) -> ExtensionCallContext {
@@ -121,13 +97,6 @@ pub fn extension_start_context(
     startup_working_dir: Option<PathBuf>,
 ) -> ExtensionStartContext {
     ExtensionStartContext::from_runtime(call, tasks, config, startup_working_dir)
-}
-
-pub fn custom_event_emitter(
-    declarations: impl IntoIterator<Item = CustomEventDeclaration>,
-    sink: Option<Arc<dyn CustomEventSink>>,
-) -> CustomEventEmitter {
-    CustomEventEmitter::from_runtime(declarations, sink)
 }
 
 pub fn http_context(

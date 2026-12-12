@@ -582,7 +582,7 @@ mod tests {
         let mut worker_initialization = WorkerInitialization::new(InitializeManifest::default());
         worker_initialization.supported_features = BTreeSet::from([
             FeatureName::nested_invoke_v1(),
-            FeatureName::custom_event_v1(),
+            FeatureName::config_api_v1(),
         ]);
 
         let (host, worker) = tokio::join!(

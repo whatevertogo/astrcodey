@@ -84,7 +84,6 @@ impl ReplayedSettlements {
                         .get(&event.turn_id)
                         .is_some_and(|calls| calls.contains(call_id))
             },
-            LiveEventPayload::CustomEvent(_) => false,
             _ => ended,
         }
     }

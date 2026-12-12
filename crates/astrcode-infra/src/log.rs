@@ -60,7 +60,6 @@ const DEFAULT_FILE_FILTER: &str = concat!(
     ",astrcode_extension_worker=debug",
     ",astrcode_s5r_runtime=debug",
     ",astrcode_builtin_extensions=debug",
-    ",astrcode_extension_ask_user=debug",
     ",astrcode_extension_future_tasks=debug",
     ",astrcode_extension_coding=debug",
     ",astrcode_extension_lsp=debug",

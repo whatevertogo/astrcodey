@@ -178,15 +178,14 @@ impl S5rV3Session {
             FeatureName::nested_invoke_v1(),
             FeatureName::extension_services_v1(),
             FeatureName::model_stream_v1(),
-            FeatureName::custom_event_v1(),
             FeatureName::config_api_v1(),
             FeatureName::provider_rewrite_v1(),
         ]);
         let mut initialization = HostInitialization::new("initialize-1", extension_id);
         initialization.supported_features = features;
         // 仅 nested_invoke_v1 是所有 worker 的硬依赖（invoke context 经
-        // parent_invoke_id 解析）。model stream 在调用时校验；custom-event
-        // manifest 在握手完成后、发布注册前校验。
+        // parent_invoke_id 解析）。model stream 在调用时校验；扩展 manifest
+        // 特性在握手完成后、发布注册前校验。
         initialization.required_features = BTreeSet::from([FeatureName::nested_invoke_v1()]);
         initialization.host_operations = supported_operation_catalog();
         let (peer, worker_peer, worker_manifest) =

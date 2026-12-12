@@ -154,7 +154,7 @@ impl Extension for NamedExtension {
 #[async_trait::async_trait]
 impl Extension for AuthenticatedHttpExtension {
     fn manifest(&self) -> ExtensionManifest {
-        manifest("astrcode-ask-user")
+        manifest("test-auth-http-probe")
             .version("test")
             .description("Authenticated HTTP admission probe")
             .requires_transport(TransportFeature::AuthenticatedHttp)
@@ -447,12 +447,12 @@ async fn transport_profiles_admit_only_extensions_with_satisfied_requirements() 
 
         assert!(errors.is_empty(), "{transport} load failed: {errors:?}");
         assert_eq!(
-            runner.registered_extension_ids().await == ["astrcode-ask-user"],
+            runner.registered_extension_ids().await == ["test-auth-http-probe"],
             should_load,
             "unexpected {transport} admission result"
         );
         let diagnostics = runner.diagnostics_snapshot();
-        let load = &diagnostics["astrcode-ask-user"].load;
+        let load = &diagnostics["test-auth-http-probe"].load;
         if should_load {
             assert_eq!(load.status, ExtensionStageStatus::Succeeded);
         } else {

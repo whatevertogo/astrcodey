@@ -7,10 +7,7 @@ import {
 import { resolveHostBridge, shouldExpectTauriHost } from '../lib/hostBridge'
 import { errorMessage } from '../lib/utils'
 import type { ConversationDelta, PromptAttachment } from '../services/types'
-import {
-  applyDeltaToState,
-  mergePendingAskUserSnapshot,
-} from './delta/applyDelta'
+import { applyDeltaToState } from './delta/applyDelta'
 import { isRegisteredSlashCommand } from '../lib/keybindings'
 import {
   attachmentToWire,
@@ -24,10 +21,6 @@ import {
 } from './pendingQueue'
 import { startSessionStream } from './stream'
 import { useWorkspaceStore } from './workspace'
-import {
-  PendingAskUserPoller,
-  type PendingAskUserPollScheduler,
-} from './pendingAskUserPoller'
 import {
   canInjectMidTurn,
   effectiveConversationPhase,
@@ -47,8 +40,6 @@ let commandRefreshGeneration = 0
 let sessionSwitchGeneration = 0
 let conversationRefreshGeneration = 0
 let conversationRehydrateGeneration = 0
-let pendingAskRefreshGeneration = 0
-let pendingAskUserPoller: PendingAskUserPoller | null = null
 let pendingQueueFlusher: PendingQueueFlusher | null = null
 let webDaemonLease: ActiveDaemonLease | null = null
 let desktopDaemonEventUnlisten: (() => void) | null = null
@@ -66,14 +57,6 @@ function createPromptSubmitFollowUp(get: () => AppState): PromptSubmitFollowUp {
   }
 }
 
-const PENDING_ASK_USER_REFRESH_TIMEOUT_MS = 10_000
-
-const pendingAskUserPollScheduler: PendingAskUserPollScheduler = {
-  schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
-  cancel: (timer) => window.clearTimeout(timer as number),
-}
-
-// ask-user pending、刷新状态和事件版本均为跨会话状态，不随单会话视图重置。
 const DEFAULT_SESSION_STATE = {
   activeSessionId: null,
   activeSessionTitle: null,
@@ -176,11 +159,6 @@ export const useAppStore = create<AppState>((set, get) => {
     ...DEFAULT_SESSION_STATE,
     modelRefreshKey: 0,
     extensions: [],
-    pendingAskUserQuestions: {},
-    resolvedAskUserCallIds: {},
-    pendingAskUserRefreshInFlight: false,
-    askUserEventRevision: 0,
-    askUserExtensionAvailable: null,
     projectFolderOrder: [],
 
     initServer: async () => {
@@ -217,17 +195,7 @@ export const useAppStore = create<AppState>((set, get) => {
                       connectionStatus: 'connected',
                       connectionError: null,
                     })
-                    if (!pendingAskUserPoller) {
-                      pendingAskUserPoller = new PendingAskUserPoller({
-                        readState: get,
-                        refresh: () =>
-                          void get().refreshPendingAskUserQuestions(),
-                        scheduler: pendingAskUserPollScheduler,
-                      })
-                      pendingAskUserPoller.start()
-                    }
                     void get().refreshExtensionData()
-                    void get().refreshPendingAskUserQuestions()
                     void get().refreshSessions()
                     const activeSessionId = get().activeSessionId
                     if (activeSessionId) {
@@ -274,16 +242,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
         serverInitialized = true
         set({ connectionStatus: 'connected', connectionError: null })
-        pendingAskUserPoller?.stop()
-        pendingAskUserPoller = new PendingAskUserPoller({
-          readState: get,
-          refresh: () => void get().refreshPendingAskUserQuestions(),
-          scheduler: pendingAskUserPollScheduler,
-        })
-        pendingAskUserPoller.start()
         void get().refreshExtensionData()
-        const pendingRefresh = get().refreshPendingAskUserQuestions()
-        await Promise.all([get().refreshSessions(), pendingRefresh])
+        await get().refreshSessions()
       }
 
       initServerPromise = runInit().finally(() => {
@@ -348,10 +308,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (state.activeSessionId === sessionId) {
         teardownActiveSession()
       }
-      await Promise.all([
-        get().refreshSessions(),
-        get().refreshPendingAskUserQuestions(),
-      ])
+      await get().refreshSessions()
     },
 
     forkSession: async (sourceSessionId: string, storageSeq?: number) => {
@@ -398,10 +355,7 @@ export const useAppStore = create<AppState>((set, get) => {
         workspaceStore.disposeSessionWorkspace(state.activeSessionId)
         teardownActiveSession()
       }
-      await Promise.all([
-        get().refreshSessions(),
-        get().refreshPendingAskUserQuestions(),
-      ])
+      await get().refreshSessions()
     },
 
     bumpModelRefreshKey: () => {
@@ -596,67 +550,10 @@ export const useAppStore = create<AppState>((set, get) => {
       )
     },
 
-    refreshPendingAskUserQuestions: async () => {
-      const refreshGeneration = ++pendingAskRefreshGeneration
-      const abortController = new AbortController()
-      const timeout = window.setTimeout(
-        () => abortController.abort(),
-        PENDING_ASK_USER_REFRESH_TIMEOUT_MS
-      )
-      set({ pendingAskUserRefreshInFlight: true })
-      const pendingAtStart = get().pendingAskUserQuestions
-      const revisionAtStart = get().askUserEventRevision
-
-      try {
-        const response = await api.listPendingAskUserQuestions(
-          abortController.signal
-        )
-        if (refreshGeneration !== pendingAskRefreshGeneration) {
-          return
-        }
-        set((current) => ({
-          ...mergePendingAskUserSnapshot(
-            current.pendingAskUserQuestions,
-            current.resolvedAskUserCallIds,
-            response.questions,
-            pendingAtStart,
-            current.askUserEventRevision !== revisionAtStart
-          ),
-          pendingAskUserRefreshInFlight: false,
-        }))
-      } catch (error) {
-        console.debug('Failed to refresh pending ask-user questions:', error)
-        if (refreshGeneration === pendingAskRefreshGeneration) {
-          set({
-            pendingAskUserRefreshInFlight: false,
-            resolvedAskUserCallIds: {},
-          })
-        }
-      } finally {
-        window.clearTimeout(timeout)
-      }
-    },
-
     refreshExtensionData: async (options?: { rethrow?: boolean }) => {
       try {
         const extensions = await api.listExtensions()
-        const askUser = extensions.find(
-          (extension) => extension.extensionId === 'astrcode-ask-user'
-        )
-        const askUserExtensionAvailable =
-          askUser !== undefined && askUser.enabled && askUser.loaded
-        if (!askUserExtensionAvailable) {
-          pendingAskRefreshGeneration += 1
-          set({
-            extensions,
-            askUserExtensionAvailable,
-            pendingAskUserQuestions: {},
-            resolvedAskUserCallIds: {},
-            pendingAskUserRefreshInFlight: false,
-          })
-          return
-        }
-        set({ extensions, askUserExtensionAvailable })
+        set({ extensions })
       } catch (err) {
         console.error('Failed to refresh extensions:', err)
         if (options?.rethrow) {

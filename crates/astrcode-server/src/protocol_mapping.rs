@@ -2,9 +2,9 @@
 
 use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
-    CommandAvailability, CustomEventDeclaration, CustomEventDelivery, DependencyKind,
-    ExtensionCapability, ExtensionHttpAccess, ExtensionHttpMethod, ExtensionHttpRoute, Keybinding,
-    SlashCommand, TransportFeature, WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
+    CommandAvailability, DependencyKind, ExtensionCapability, ExtensionHttpAccess,
+    ExtensionHttpMethod, ExtensionHttpRoute, Keybinding, SlashCommand, TransportFeature,
+    WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
 };
 use astrcode_extensions::runner::{
     ExtensionDeclarationSnapshot, ExtensionDiagnostics, ExtensionStageDiagnostics,
@@ -13,11 +13,10 @@ use astrcode_extensions::runner::{
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
     http::{
-        CustomEventDeclarationDto, CustomEventDeliveryDto, ExtensionDeclarationDto,
-        ExtensionDependencyKindDto, ExtensionDiagnosticsDto, ExtensionHttpRouteDto,
-        ExtensionServiceBlockDto, ExtensionServiceDependencyDto, ExtensionStageDiagnosticsDto,
-        KeybindingDto, SlashCommandInfoDto, TransportFeatureDto, WorkbenchPlacementDto,
-        WorkbenchViewDto, WorkbenchViewSurfaceDto,
+        ExtensionDeclarationDto, ExtensionDependencyKindDto, ExtensionDiagnosticsDto,
+        ExtensionHttpRouteDto, ExtensionServiceBlockDto, ExtensionServiceDependencyDto,
+        ExtensionStageDiagnosticsDto, KeybindingDto, SlashCommandInfoDto, TransportFeatureDto,
+        WorkbenchPlacementDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
     },
     wire::{
         CommandAvailabilityDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
@@ -68,7 +67,7 @@ map_enum!(fn agent_session_status_to_dto(AgentSessionStatus) -> AgentSessionStat
 
 map_enum!(fn extension_capability_to_dto(ExtensionCapability) -> ExtensionCapabilityDto {
     SessionControl, SessionInspect, PublicHttp, AuthenticatedHttp, PublicHttpDispatch,
-    Model, SessionHistory, EmitCustomEvents, WorkspaceRead,
+    Model, SessionHistory, WorkspaceRead,
     WorkspaceWrite, WorkspaceSensitivePaths, ToolResultRead, ProcessSpawn, NetworkClient,
     ProviderRequest, InputDelivery, ToolIntercept, TurnContinuationControl, LiveConversation
 });
@@ -95,10 +94,6 @@ map_enum!(fn extension_stage_status_to_dto(ExtensionStageStatus) -> ExtensionSta
 
 map_enum!(fn workbench_placement_to_dto(WorkbenchPlacement) -> WorkbenchPlacementDto {
     PrimaryNav, Extension, DockTab
-});
-
-map_enum!(fn custom_event_delivery_to_dto(CustomEventDelivery) -> CustomEventDeliveryDto {
-    SessionLive, GlobalLive
 });
 
 pub(crate) fn keybinding_to_dto(binding: Keybinding) -> KeybindingDto {
@@ -232,11 +227,6 @@ pub(crate) fn extension_declaration_to_dto(
             .into_iter()
             .map(keybinding_to_dto)
             .collect(),
-        custom_events: declaration
-            .custom_events
-            .into_iter()
-            .map(custom_event_declaration_to_dto)
-            .collect(),
         http_routes: declaration
             .http_routes
             .into_iter()
@@ -304,14 +294,5 @@ fn service_block_to_dto(reason: ServiceBlockReason) -> ExtensionServiceBlockDto 
         ServiceBlockReason::DependencyBlocked { provider } => {
             ExtensionServiceBlockDto::DependencyBlocked { provider }
         },
-    }
-}
-
-fn custom_event_declaration_to_dto(event: CustomEventDeclaration) -> CustomEventDeclarationDto {
-    CustomEventDeclarationDto {
-        event_type: event.event_type,
-        schema_version: event.schema_version,
-        delivery: custom_event_delivery_to_dto(event.delivery),
-        max_payload_bytes: event.max_payload_bytes,
     }
 }

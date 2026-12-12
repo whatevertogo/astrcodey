@@ -69,7 +69,6 @@ EOF(stdin 关闭)时干净退出。
 | 以上 hook 方法的 keyword-only `priority` | 跨扩展调度优先级(非负整数,缺省 0;宿主降序调度,同级保持注册顺序) |
 | `hook` / `on_tool_input_transform` / `on_pre_tool_use` 的 keyword-only `tools` | 精确工具名过滤(仅 tool hook 可声明,缺省匹配全部工具) |
 | `command(SlashCommand(...), handler)` | slash command(execute + completion) |
-| `custom_event(...)` / `on_custom_event(...)` | custom event 声明与订阅 |
 | `http_route(ExtensionHttpRoute..., handler)` | HTTP route:manifest 声明与 handler 同源(含路径/冲突校验);handler 收 `ExtensionHttpRequest` 字典与 `WorkerCallContext`,返回 `{"status", "body"}` |
 | `capability(...)` / `require_transport(...)` | manifest 能力声明 |
 | `on_activate(handler)` | activate 配置处理 |
@@ -82,7 +81,7 @@ Handler 返回 `HandlerResult`(`HandlerResult.ok()`、`HandlerResult.of(effect, 
 
 ### HostClient(handler 内调用宿主,对标 `HostClient`)
 
-域方法:`events()`、`models()`(unary / `*_events` 流式 / `*_collected` / `list_models`)、
+域方法:`models()`(unary / `*_events` 流式 / `*_collected` / `list_models`)、
 `session_control()`、`session_history()`、`session_state()`、`storage()`、`session_inspect()`、
 `workspace()`、`tool_results()`、`process()`、`network()`、`extension_http()`,
 以及 `HostClient.host_supports(HostOperation.X)` / `ctx.host.supports(...)` 本地预检。

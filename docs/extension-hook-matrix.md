@@ -14,7 +14,6 @@ accessors and use `astrcode_extension_sdk::testing` builders in tests.
 | Manifest identity | `ctx.call().extension_id()` / `ctx.extension_id()` |
 | Extension-namespaced storage | `ctx.call().paths()` / `ctx.paths()` |
 | Scoped typed host clients | `ctx.call().host()` / `ctx.host()` |
-| Declared custom events | `ctx.call().events()` / `ctx.events()` |
 | Call/lifecycle cancellation | `ctx.call().cancellation()` / `ctx.cancellation()` |
 | Session and turn attribution | Inherent methods on session-scoped contexts (`HookContext::session_id()`, `turn_id()`, `ToolContext`, `CommandContext`, `SessionCallContext`) |
 | Normalized workspace | Inherent methods on workspace-scoped contexts (`HookContext::working_dir()`, `ToolContext`, `CommandContext`, `WorkspaceCallContext`) |
@@ -38,8 +37,8 @@ Default session context/API, no manifest capability required:
 | `astrcode.llm.list_models` (`host.models()?.list_models()`) | Lists host-configured models without requiring `model` capability. |
 | `astrcode.service.invoke` (`host.services()?.invoke(...)`) | Authorized via manifest `service_dependencies` / `allow_service`, not `ExtensionCapability`. |
 
-Sensitive capabilities (`ExtensionCapability`, 19 variants) include `input_delivery`, `session_control`,
-`session_history`, `session_inspect`, `model`, `emit_custom_events`,
+Sensitive capabilities (`ExtensionCapability`, 18 variants) include `input_delivery`, `session_control`,
+`session_history`, `session_inspect`, `model`,
 `workspace_read`, `workspace_write`, `workspace_sensitive_paths` (bundled-only), `tool_result_read`,
 `process_spawn`, `network_client`, `public_http`, `authenticated_http`, `public_http_dispatch`,
 `provider_request`, `tool_intercept`, `turn_continuation_control`, and `live_conversation`.
@@ -48,7 +47,6 @@ The runner rejects privileged registrations that omit their capability:
 
 | Registration | Required capability |
 | --- | --- |
-| Custom event declaration (live-only UI push) | `emit_custom_events` |
 | Compact hook | `session_history` |
 | Before/after/error provider hook, provider contribution, or user-message envelope | `provider_request` |
 | Tool input transform, pre-tool admission, or blocking post-tool hook | `tool_intercept` |
@@ -74,16 +72,13 @@ The runner rejects privileged registrations that omit their capability:
 | Tool discovery | `tool_discovery(handler)` | `ToolDiscoveryContext` | `tool_catalog_snapshot_typed` | Contributes complete `DiscoveredTool` aggregates for one workspace/generation pass. |
 | Command discovery | `command_discovery(handler)` | `CommandDiscoveryContext` | `resolve_commands_for_typed` | Contributes complete command/handler aggregates for one workspace/generation pass. |
 
-Lifecycle registration has one name: `on_lifecycle`. Custom-event declaration and emission are a
-separate live-only family (`declare_custom_event` and `ctx.events()`), strictly for pushing
-transient UI/SSE signals without writing to the durable session EventLog.
+Lifecycle registration has one name: `on_lifecycle`.
 
 `Advisory` remains inside the current lifecycle boundary: the host awaits it in priority order but
 records rather than propagates its failure. `NonBlocking` runs in a host-managed extension task.
-Inter-extension data exchange and per-message extension metadata do not use custom-event
-subscriptions; extensions own their domain stores keyed by `(session_id, message_id)`, expose
-versioned Plugin Services (`Registrar::service` / `host.services()`), and clean up session-scoped
-records on `LifecycleEvent::SessionDeleted`.
+Inter-extension data exchange and per-message extension metadata are owned by extensions in their
+own domain stores keyed by `(session_id, message_id)`, exposed via versioned Plugin Services
+(`Registrar::service` / `host.services()`), and cleaned up on `LifecycleEvent::SessionDeleted`.
 
 Session lifecycle events emitted outside an active turn, including `SessionShutdown` compensation,
 first wait for one stable extension generation. The wait uses the same bounded 30-second stability

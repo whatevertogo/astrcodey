@@ -12,7 +12,6 @@ use std::{
 
 use astrcode_core::{
     config::ModelSelection,
-    event::EventSender,
     hooks::MessagesRewrite,
     runtime_ports::{
         ProviderRequestAcknowledgements, RuntimePortError, SessionOperationsProvider,
@@ -31,25 +30,24 @@ use astrcode_extension_sdk::host::{
 };
 use astrcode_extension_sdk::{
     WireErrorCode,
-    builder::{ExtensionToolDefinition, custom_event, manifest},
+    builder::{ExtensionToolDefinition, manifest},
     extension::{
         AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandAvailability,
         CommandCompletionContext, CommandCompletionItem, CommandCompletions, CommandContext,
         CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
-        ContinueAfterStopOptions, ContinueAfterStopResult, CustomEventDelivery, Extension,
-        ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
-        ExtensionHttpDispatchRequest, ExtensionHttpHandler, ExtensionHttpMethod,
-        ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
-        ExtensionStartContext, ExtensionStopContext, HookMode, HookResult, HttpContext,
-        LifecycleContext, LifecycleEvent, LifecycleHandler, LlmErrorSummary, PostCompactContext,
-        PostCompactHandler, PostToolUseContext, PostToolUseHandler, PostToolUseResult,
-        PreCompactContext, PreCompactHandler, PreCompactResult, PreToolUseAdmission,
-        PreToolUseContext, PreToolUseHandler, PreToolUseResult, ProviderContext,
-        ProviderContributionId, ProviderRequestEffect, ProviderRequestErrorContext,
-        ProviderRequestErrorEffect, ProviderRequestErrorHandler, ProviderRequestErrorOptions,
-        ProviderRequestId, Registrar, SlashCommand, StopReason, ToolContext, ToolDiscovery,
-        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookTarget,
-        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        ContinueAfterStopOptions, ContinueAfterStopResult, Extension, ExtensionCall,
+        ExtensionCapability, ExtensionCommandResult, ExtensionError, ExtensionHttpDispatchRequest,
+        ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse,
+        ExtensionHttpRoute, ExtensionManifest, ExtensionStartContext, ExtensionStopContext,
+        HookMode, HookResult, HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler,
+        LlmErrorSummary, PostCompactContext, PostCompactHandler, PostToolUseContext,
+        PostToolUseHandler, PostToolUseResult, PreCompactContext, PreCompactHandler,
+        PreCompactResult, PreToolUseAdmission, PreToolUseContext, PreToolUseHandler,
+        PreToolUseResult, ProviderContext, ProviderContributionId, ProviderRequestEffect,
+        ProviderRequestErrorContext, ProviderRequestErrorEffect, ProviderRequestErrorHandler,
+        ProviderRequestErrorOptions, ProviderRequestId, Registrar, SlashCommand, StopReason,
+        ToolContext, ToolDiscovery, ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler,
+        ToolHookTarget, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
             ContinueAfterStopPayload, HookInput, PostCompactPayload, PreToolUsePayload,
@@ -65,7 +63,7 @@ use astrcode_extension_sdk::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 use super::{
     ExtensionHttpDispatchResult, ExtensionRunner, ExtensionRuntimeState, RegisteredSourceExtension,
@@ -693,10 +691,7 @@ fn command_ctx() -> RuntimeHookCallContext {
 #[tokio::test]
 async fn privileged_registrations_require_their_declared_capabilities() {
     type CapabilityCase = (&'static str, ExtensionCapability, fn(&mut Registrar));
-    let cases: [CapabilityCase; 9] = [
-        ("event", ExtensionCapability::EmitCustomEvents, |reg| {
-            reg.declare_custom_event(custom_event("probe").build());
-        }),
+    let cases: [CapabilityCase; 8] = [
         ("compact", ExtensionCapability::SessionHistory, |reg| {
             reg.on_pre_compact(0, Arc::new(RegistrationProbeHandler));
         }),
@@ -1531,22 +1526,24 @@ async fn register_builds_attributed_startup_context() {
 }
 
 #[tokio::test]
-async fn candidate_start_cannot_emit_host_events_before_publication() {
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    runner.bind_startup_event_channel(event_tx);
+async fn candidate_start_cannot_invoke_host_side_effects_before_publication() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let router = Arc::new(HostRouter::from_backends(HostBackends {
+        global_store_dir: Some(store_dir.path().to_path_buf()),
+        ..Default::default()
+    }));
+    let runner = ExtensionRunner::builder(Duration::from_secs(1))
+        .with_host_router(router)
+        .build();
 
     let error = runner
         .register(
-            TestExtension::new("startup-event", &[ExtensionCapability::EmitCustomEvents])
-                .with_register(|reg| {
-                    reg.declare_custom_event(custom_event("startup_ready").build());
-                })
+            TestExtension::new("startup-storage", &[])
                 .with_start(|ctx| async move {
-                    ctx.events()
-                        .emit("startup_ready", &json!({"ready": true}))
+                    ctx.host()
+                        .storage()?
+                        .set("startup_ready", json!({"ready": true}))
                         .await
-                        .map(|_| ())
                         .map_err(|error| ExtensionError::Internal(error.to_string()))
                 })
                 .arc(),
@@ -1554,7 +1551,6 @@ async fn candidate_start_cannot_emit_host_events_before_publication() {
         .await
         .expect_err("candidate startup must not publish Host side effects");
     assert!(error.to_string().contains("generation is not active"));
-    assert!(event_rx.try_recv().is_err());
     assert!(runner.registered_extension_ids().await.is_empty());
     assert!(runner.shutdown().await.is_empty());
 }
@@ -1621,19 +1617,13 @@ async fn extension_tool_call_context_expires_after_handler_completion() {
     }
 
     let session_store = tempfile::tempdir().unwrap();
-    let events_sent = Arc::new(AtomicUsize::new(0));
     let retained = Arc::new(Mutex::new(None));
     let retained_hook = Arc::clone(&retained);
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
         .register(
-            TestExtension::new("call-scope-probe", &[ExtensionCapability::EmitCustomEvents])
+            TestExtension::new("call-scope-probe", &[])
                 .with_register(move |reg| {
-                    reg.declare_custom_event(
-                        custom_event("call_scope_probe")
-                            .delivery(CustomEventDelivery::SessionLive)
-                            .build(),
-                    );
                     reg.tool(
                         simple_tool_def("callScopeProbe"),
                         tool_handler(ToolPlan::host(HostResource::Session), move |ctx| {
@@ -1659,14 +1649,7 @@ async fn extension_tool_call_context_expires_after_handler_completion() {
         .await
         .unwrap();
     let tool = first_tool(&runner).await;
-    let event_tx = EventSender::new({
-        let events_sent = Arc::clone(&events_sent);
-        move |_| {
-            events_sent.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    });
-    let mut ctx = tool_exec_ctx(
+    let ctx = tool_exec_ctx(
         HostResource::Session,
         ToolCapabilities {
             paths: astrcode_core::tool::ToolSessionPaths {
@@ -1675,7 +1658,6 @@ async fn extension_tool_call_context_expires_after_handler_completion() {
             ..Default::default()
         },
     );
-    ctx.scope.event_tx = Some(event_tx);
 
     for fail in [false, true] {
         tool.execute(json!({"fail": fail}), &ctx).await.unwrap();
@@ -1694,14 +1676,7 @@ async fn extension_tool_call_context_expires_after_handler_completion() {
             .await
             .unwrap_err();
         assert_eq!(host_error.code_enum(), Some(WireErrorCode::Cancelled));
-        let event_error = retained_context
-            .events()
-            .emit("call_scope_probe", &json!({"fail": fail}))
-            .await
-            .unwrap_err();
-        assert!(event_error.to_string().contains("no longer active"));
     }
-    assert_eq!(events_sent.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2847,7 +2822,6 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
     let publisher_token = Arc::new(());
     let publisher_captured = Arc::clone(&publisher_token);
     let session_ops: Arc<dyn SessionOperations> = Arc::new(NoopSessionOps);
-    let (startup_tx, startup_rx) = mpsc::unbounded_channel();
     let custom_router = Arc::new(HostRouter::from_backends(HostBackends::default()));
 
     let runner = ExtensionRunner::builder(Duration::from_secs(1))
@@ -2857,13 +2831,11 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
         let _keep = &publisher_captured;
     });
     runner.bind_session_ops(Arc::clone(&session_ops));
-    runner.bind_startup_event_channel(startup_tx);
 
     assert!(Arc::ptr_eq(&runner.host_router(), &custom_router));
     assert!(runner.session_ops().is_some());
     assert_eq!(Arc::strong_count(&publisher_token), 2);
     assert_eq!(Arc::strong_count(&session_ops), 2);
-    assert!(!startup_rx.is_closed());
 
     let turn_view = TurnExtensionViewProvider::turn_extension_view(&runner);
     let mut bad_acks = ProviderRequestAcknowledgements::default();
@@ -2898,7 +2870,6 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
     assert!(runner.session_ops().is_none());
     assert_eq!(Arc::strong_count(&publisher_token), 1);
     assert_eq!(Arc::strong_count(&session_ops), 1);
-    assert!(startup_rx.is_closed());
 }
 
 #[tokio::test]

@@ -5,7 +5,6 @@
 
 pub mod capability;
 pub mod command;
-pub mod custom_event;
 pub mod error;
 pub mod extension_http;
 pub mod host;
@@ -23,7 +22,6 @@ pub use astrcode_core::{
 };
 pub use capability::ExtensionCapability;
 pub use command::{CommandAvailability, SlashCommand, normalize_slash_command_name};
-pub use custom_event::{CustomEventDeclaration, CustomEventDelivery};
 pub use error::WireErrorCode;
 pub use operation::{
     HOST_OPERATION_SPECS, HostBackendRequirement, HostContextRequirement, HostOp, HostOperation,

@@ -619,7 +619,7 @@ export function processSummaryTitle({
 
 function toolHasAttention(block: ToolBlock): boolean {
   if (toolCallIsTerminal(block.status)) return false
-  return block.approval != null || block.name === 'askUser'
+  return block.approval != null
 }
 
 export function buildAssistantRunModel(

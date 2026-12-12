@@ -49,14 +49,13 @@ required feature 必须同时出现在本方 supported 集合中。协商结果�
 |---|---|
 | `nested_invoke_v1` | handler 内发起的反向调用携带 `parent_invoke_id` |
 | `model_stream_v1` | 增量 model stream 与唯一终态 |
-| `custom_event_v1` | typed live custom-event 声明与发射（`SessionLive`） |
 | `extension_services_v1` | 版本化跨扩展插件服务（`services`、`service_dependencies`、`service_permissions`） |
 | `config_api_v1` | 扩展配置脱敏视图与增量更新（`s5r.config.view` / `s5r.config.update`） |
 | `provider_rewrite_v1` | `BeforeProviderRequest` 扩展改写面（`tools`/`candidate_models`/`max_output_tokens` 及模型/工具/输出上限覆盖）、`AfterProviderResponse` 的 `response_usage`/`response_finish_reason` 与 `ProviderRequestError` 重试决策 |
 
 当前宿主把 `nested_invoke_v1` 设为 required；worker 仅在 manifest 声明了对应能力、服务、配置入口或钩子时把可选
-feature（如 `extension_services_v1`、`custom_event_v1`、`config_api_v1`、`provider_rewrite_v1`）加入
-`required_features`。`model_stream_v1` 在流式调用时校验，缺失时返回 `unsupported_feature`。声明 custom event 的 manifest 必须协商 `custom_event_v1`；声明 `services`/`service_dependencies`/`service_permissions` 的 manifest 必须协商 `extension_services_v1`；声明 `has_config_view`/`has_config_update` 的 manifest 必须协商 `config_api_v1`；声明 `provider_request_error`
+feature（如 `extension_services_v1`、`config_api_v1`、`provider_rewrite_v1`）加入
+`required_features`。`model_stream_v1` 在流式调用时校验，缺失时返回 `unsupported_feature`。声明 `services`/`service_dependencies`/`service_permissions` 的 manifest 必须协商 `extension_services_v1`；声明 `has_config_view`/`has_config_update` 的 manifest 必须协商 `config_api_v1`；声明 `provider_request_error`
 的 manifest 必须协商 `provider_rewrite_v1`（未协商时 `before_provider_request` 仍可按原有
 消息改写语义运行，宿主不发送新增的改写输入字段）。不使用对应能力的 worker 不会因未协商可选
 feature 而初始化失败。
@@ -155,5 +154,5 @@ cargo run -p astrcode-s5r-runtime --features conformance --bin s5r-conformance -
 unary、stream、cancel、nested invoke、未知错误码、clean shutdown，
 以及畸形/超大帧拒绝。Rust 参考 guest 位于
 `crates/astrcode-extensions/tests/s5r-guest/`。注意套件比运行时宿主更严格：它把
-`nested_invoke_v1`、`model_stream_v1`、`custom_event_v1` 设为 required（同时在
+`nested_invoke_v1`、`model_stream_v1` 设为 required（同时在
 `supported` 中协商 `extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`），只声明 `nested_invoke_v1` 的 worker 能跑通真实宿主但过不了 conformance。

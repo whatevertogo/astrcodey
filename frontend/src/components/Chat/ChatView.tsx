@@ -4,7 +4,6 @@ import MessageList from './MessageList'
 import InputBar from './InputBar'
 import TopBar from './TopBar'
 import { ChangedFilesBar } from './ChangedFilesBar'
-import { PendingAskUserBanner } from './PendingAskUserBanner'
 import { useKeybindings } from '../../hooks/useKeybindings'
 import { cn, projectNameFromDir } from '../../lib/utils'
 import { getHostBridge } from '../../lib/hostBridge'
@@ -46,7 +45,6 @@ export default function ChatView({
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
       <TopBar isSidebarOpen={isSidebarOpen} onToggleSidebar={onToggleSidebar} />
-      <PendingAskUserBanner />
       {activeSessionId === null ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-[var(--layout-page-padding-x)] pb-12 pt-6">
           <div className="mx-auto flex w-full max-w-[520px] flex-col items-center text-center">

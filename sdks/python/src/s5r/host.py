@@ -28,7 +28,6 @@ class HostOperation:
 
     SERVICE_INVOKE = "astrcode.service.invoke"
 
-    EVENT_EMIT = "astrcode.event.emit"
     EXTENSION_HTTP_PUBLIC = "astrcode.extension.http.public"
     LLM_CHAT = "astrcode.llm.chat"
     LLM_LIST_MODELS = "astrcode.llm.list_models"
@@ -196,11 +195,6 @@ async def _collect(stream: AsyncIterator[dict[str, Any]]) -> Any:
         if aclose is not None:
             await aclose()
     return output
-
-
-class EventClient:
-    async def emit(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.EVENT_EMIT, request)
 
 
 class ModelClient:
@@ -575,7 +569,6 @@ class BackgroundRootSessionClient(_RootSessionClientBase):
     """Root-session domain of `BackgroundHost` (no session-scoped methods)."""
 
 
-_EVENTS = EventClient()
 _MODELS = ModelClient()
 _SESSION_CONTROL = SessionControlClient()
 _SESSION_HISTORY = SessionHistoryClient()
@@ -591,10 +584,6 @@ _EXTENSION_HTTP = ExtensionHttpClient()
 
 
 class _HostDomainsMixin:
-    @staticmethod
-    def events() -> EventClient:
-        return _EVENTS
-
     @staticmethod
     def models() -> ModelClient:
         return _MODELS

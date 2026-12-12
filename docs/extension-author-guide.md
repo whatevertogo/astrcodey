@@ -256,7 +256,7 @@ let response = ctx.host().extension_http()?.dispatch_public(
 
 `workspace_write`、`process_spawn` 与 `network_client` 都是敏感授权；只在插件确实需要时声明。前者拒绝越界、symlink 和密钥类路径；进程能力只提供 Host-supervised stdin/stdout/stderr pipes，Unix 由 process group、Windows 由 Job Object 管理进程树，不提供 PTY 或 resize，也不是操作系统 sandbox；后者允许访问宿主网络可达的 HTTP(S) 地址。这些能力有并发和 I/O 大小限制，并响应所属调用或会话的生命周期清理。`process.spawn` 和网络请求保留默认总超时；`process.start` 省略 `timeout_ms` 时无总时限，需要固定运行上限的扩展应显式传入。
 
-S5R 同时支持 `public_http` 和按扩展 id 隔离的 `authenticated_http`（兼容保留名称，当前 HTTP 运输不校验 bearer token）；两者都不能注册在 `/api` 下。s5r 工具默认串行；显式声明 `ExecutionMode::Parallel` 时，宿主会在同一 worker 内启用最多 8 个并行调用，并按 request id 隔离 session/working directory 上下文。S5R 3.0 初始化会协商 `nested_invoke_v1`、`model_stream_v1`、`custom_event_v1`、`extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`；宿主只把归因所需的 `nested_invoke_v1` 设为 required。流式调用在实际使用时检查 `model_stream_v1`；声明 custom event、插件服务、配置视图/更新或 `provider_request_error` 的 manifest 必须协商对应 feature，否则宿主在发布注册前拒绝加载。只有双方 feature 约束满足后 peer 才进入 Initialized；宿主完成全局注册校验并发送 Activate 后才进入 Ready，之后 `ExtensionStartContext::tasks()` 上登记的后台任务才被唤醒并可使用 `ctx.host()`。嵌套调用通过 `parent_invoke_id` 关联父请求，并继承父请求的取消与授权上下文。`public_http_dispatch` 仍拒绝同步调用自己的公开路由，因为路由和非并行 handler 需要取得顺序执行通道，重入会形成等待环。
+S5R 同时支持 `public_http` 和按扩展 id 隔离的 `authenticated_http`（兼容保留名称，当前 HTTP 运输不校验 bearer token）；两者都不能注册在 `/api` 下。s5r 工具默认串行；显式声明 `ExecutionMode::Parallel` 时，宿主会在同一 worker 内启用最多 8 个并行调用，并按 request id 隔离 session/working directory 上下文。S5R 3.0 初始化会协商 `nested_invoke_v1`、`model_stream_v1`、`extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`；宿主只把归因所需的 `nested_invoke_v1` 设为 required。流式调用在实际使用时检查 `model_stream_v1`；声明插件服务、配置视图/更新或 `provider_request_error` 的 manifest 必须协商对应 feature，否则宿主在发布注册前拒绝加载。只有双方 feature 约束满足后 peer 才进入 Initialized；宿主完成全局注册校验并发送 Activate 后才进入 Ready，之后 `ExtensionStartContext::tasks()` 上登记的后台任务才被唤醒并可使用 `ctx.host()`。嵌套调用通过 `parent_invoke_id` 关联父请求，并继承父请求的取消与授权上下文。`public_http_dispatch` 仍拒绝同步调用自己的公开路由，因为路由和非并行 handler 需要取得顺序执行通道，重入会形成等待环。
 
 完整 wire 名与能力对照见 [extension-system.md](extension-system.md)。
 
@@ -312,11 +312,9 @@ Ok(ToolResult::success(output).with_presentation(ToolPresentation::Terminal))
 
 可选值：`Generic`（默认，等同不声明）、`Terminal`、`Diff`、`Search`、`Read`。无法识别的 intent 字符串按未声明处理，因此旧版本宿主/前端遇到新 intent 时安全回退到通用渲染。声明 intent 只是选择渲染种类；配套的展示字段（如终端渲染读取的 `command`、`exitCode`）仍按对应内置工具的约定放进 metadata，缺失时渲染组件会降级显示。
 
-## Live custom event 与跨插件状态共享
+## 跨插件状态共享与消息元数据
 
-`ctx.events()` 发射的 custom event 固定为 **live-only**（`SessionLive`），只推送给当前在线的 UI/SSE 观察者（例如交互式卡片提示），**不会**写入会话的 `.jsonl` 持久日志，也不支持跨插件持久订阅。
-
-需要按消息维度持久化扩展数据（例如平台消息 ID 映射、业务标注）或跨插件共享状态时，遵循以下模式：
+插件不再向宿主事件流发射自定义事件。需要按消息维度持久化扩展数据（例如平台消息 ID 映射、业务标注）或跨插件共享状态时，遵循以下模式：
 
 1. **轻量外键锚点**：从 `TurnEnd` 的 `ExchangeSummary`（`user_message_id` / `assistant_message_id`）、`HostSubmitTurnOutput::Completed`、`ProviderSettlementContext::assistant_message_id()`，或 `session_history` / `session_inspect` 读模型获取宿主稳定的 `(session_id, message_id)`。
 2. **插件自有存储**：将领域数据保存在插件私有目录（如 SQLite WAL，建议新建库时启用 `PRAGMA auto_vacuum = INCREMENTAL`），仅保存外键与插件自有字段，不复制会话正文。
@@ -637,16 +635,7 @@ let current = state
     .await?;
 ```
 
-key 只接受 1–128 个 ASCII 字母、数字、`_`、`.`、`-`，且不能是 `.` 或 `..`；缺失值通过 `state.content == None` 表达，state value 以 UTF-8 字节计最多 1 MiB。发射 `Registrar::declare_custom_event` 已声明的实时事件（`SessionLive`，不写入会话 EventLog）统一使用 `ctx.events()`：
-
-```rust
-ctx.events()
-    .emit("my_extension.completed", &serde_json::json!({ "status": "ok" }))
-    .await
-    .map_err(|error| ExtensionError::Internal(error.to_string()))?;
-```
-
-每个事件声明的 `max_payload_bytes` 必须位于 1 byte..=1 MiB，发射时仍按该声明值校验。
+key 只接受 1–128 个 ASCII 字母、数字、`_`、`.`、`-`，且不能是 `.` 或 `..`；缺失值通过 `state.content == None` 表达，state value 以 UTF-8 字节计最多 1 MiB。
 
 ### Agent 定义文件从哪来？
 

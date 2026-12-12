@@ -1,19 +1,14 @@
 use std::{path::PathBuf, sync::Arc};
 
 use astrcode_core::{
-    event::{EventDeliveryReceipt, EventSendError, EventSender},
     llm::LlmProvider,
     tool::{SessionOperations, access::ResourceLease},
     types::SessionId,
 };
 use astrcode_extension_sdk::{
     extension::{
-        CustomEventDeclaration, CustomEventDelivery, ExtensionCallContext, ExtensionCapability,
-        ExtensionError, ExtensionTasks,
-        internal::{
-            CustomEventSink, RuntimeHookCallContext, custom_event_emitter, extension_call_context,
-            extension_paths,
-        },
+        ExtensionCallContext, ExtensionCapability, ExtensionError, ExtensionTasks,
+        internal::{RuntimeHookCallContext, extension_call_context, extension_paths},
     },
     host::{
         ExtensionHost, HostError, HostOperation,
@@ -27,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 use super::{ExtensionRunner, ExtensionView, HandlerIndex};
 use crate::host_router::{
     ExtensionGenerationGate, ExtensionInstanceId, HostRouter, InvokeContext, PublicHttpDispatcher,
-    decls_to_map,
 };
 
 pub(super) struct ExtensionCallContextInput {
@@ -35,7 +29,6 @@ pub(super) struct ExtensionCallContextInput {
     pub(super) tool_call_id: Option<String>,
     pub(super) working_dir: Option<PathBuf>,
     pub(super) session_store_dir: Option<PathBuf>,
-    pub(super) event_tx: Option<EventSender>,
     pub(super) resource_lease: Option<ResourceLease>,
     pub(super) file_observation_store: Option<Arc<dyn astrcode_core::tool::FileObservationStore>>,
     pub(super) tool_result_reader: Option<Arc<dyn astrcode_core::tool::ToolResultArtifactReader>>,
@@ -49,101 +42,6 @@ pub(super) struct ExtensionCallContextInput {
     pub(super) external_transport: bool,
 }
 
-/// Event emitter with the extension identity fixed by the runtime call-context factory.
-struct BoundCustomEventSink {
-    extension_id: String,
-    event_tx: EventSender,
-    resource_lease: Option<ResourceLease>,
-    cancellation: CancellationToken,
-    generation_gate: ExtensionGenerationGate,
-}
-
-fn bind_custom_event_sink(
-    extension_id: &str,
-    declarations: &[CustomEventDeclaration],
-    event_tx: EventSender,
-    resource_lease: Option<ResourceLease>,
-    cancellation: CancellationToken,
-    generation_gate: ExtensionGenerationGate,
-) -> Option<Arc<dyn CustomEventSink>> {
-    if declarations.is_empty() {
-        return None;
-    }
-    Some(Arc::new(BoundCustomEventSink {
-        extension_id: extension_id.to_owned(),
-        event_tx,
-        resource_lease,
-        cancellation,
-        generation_gate,
-    }))
-}
-
-impl BoundCustomEventSink {
-    fn ensure_permitted(&self) -> Result<(), EventSendError> {
-        if !self.generation_gate.is_active() {
-            return Err(EventSendError::PublishFailed(
-                "extension generation is not active".into(),
-            ));
-        }
-        if self.cancellation.is_cancelled() {
-            return Err(EventSendError::PublishFailed(
-                "extension call is no longer active".into(),
-            ));
-        }
-        let permitted = self.resource_lease.as_ref().is_none_or(|lease| {
-            lease.permits(&astrcode_core::tool::access::ResourceAccess::host(
-                astrcode_core::tool::access::HostResource::Event,
-            ))
-        });
-        if permitted {
-            Ok(())
-        } else {
-            Err(EventSendError::PublishFailed(
-                "custom event exceeds the resource lease for this tool call".into(),
-            ))
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl CustomEventSink for BoundCustomEventSink {
-    async fn emit(
-        &self,
-        event_type: &str,
-        schema_version: u32,
-        delivery: CustomEventDelivery,
-        payload: serde_json::Value,
-    ) -> Result<EventDeliveryReceipt, EventSendError> {
-        self.ensure_permitted()?;
-        self.event_tx
-            .send_confirmed(crate::host_router::custom_event_payload(
-                &self.extension_id,
-                event_type,
-                schema_version,
-                delivery,
-                payload,
-            ))
-            .await
-    }
-
-    fn try_emit(
-        &self,
-        event_type: &str,
-        schema_version: u32,
-        delivery: CustomEventDelivery,
-        payload: serde_json::Value,
-    ) -> Result<(), EventSendError> {
-        self.ensure_permitted()?;
-        self.event_tx.send(crate::host_router::custom_event_payload(
-            &self.extension_id,
-            event_type,
-            schema_version,
-            delivery,
-            payload,
-        ))
-    }
-}
-
 impl ExtensionCallContextInput {
     pub(super) fn unscoped(cancellation: CancellationToken) -> Self {
         Self {
@@ -151,7 +49,6 @@ impl ExtensionCallContextInput {
             tool_call_id: None,
             working_dir: None,
             session_store_dir: None,
-            event_tx: None,
             resource_lease: None,
             file_observation_store: None,
             tool_result_reader: None,
@@ -176,7 +73,6 @@ impl ExtensionCallContextInput {
             session_store_dir: runtime
                 .session_store_dir()
                 .map(std::path::Path::to_path_buf),
-            event_tx: runtime.event_tx().cloned(),
             llm_provider: runtime.llm_provider().cloned(),
             model_id: (!runtime.model().model.is_empty()).then(|| runtime.model().model.clone()),
             ..Self::unscoped(cancellation)
@@ -206,7 +102,6 @@ impl ExtensionCallContextFactory {
         extension_id: &str,
         extension_instance_id: ExtensionInstanceId,
         capabilities: &[ExtensionCapability],
-        declarations: &[CustomEventDeclaration],
         tasks: ExtensionTasks,
         input: ExtensionCallContextInput,
     ) -> ExtensionCallContext {
@@ -215,7 +110,6 @@ impl ExtensionCallContextFactory {
             tool_call_id,
             working_dir,
             session_store_dir,
-            event_tx,
             resource_lease,
             file_observation_store,
             tool_result_reader,
@@ -232,25 +126,6 @@ impl ExtensionCallContextFactory {
             cancellation.child_token()
         } else {
             linked_call_cancellation(&tasks, cancellation)
-        };
-        let event_tx = if capabilities.contains(&ExtensionCapability::EmitCustomEvents) {
-            event_tx
-        } else {
-            None
-        };
-        let event_sink = if external_transport {
-            None
-        } else {
-            event_tx.as_ref().and_then(|event_tx| {
-                bind_custom_event_sink(
-                    extension_id,
-                    declarations,
-                    event_tx.clone(),
-                    resource_lease.clone(),
-                    cancellation.clone(),
-                    generation_gate.clone(),
-                )
-            })
         };
         let session_ops = if capabilities.iter().any(|capability| {
             matches!(
@@ -275,7 +150,6 @@ impl ExtensionCallContextFactory {
             tool_result_reader,
             llm_provider,
             model_id,
-            event_tx,
             resource_lease,
             planning: false,
             working_dir: working_dir
@@ -283,7 +157,6 @@ impl ExtensionCallContextFactory {
                 .map(|path| path.to_string_lossy().into_owned()),
             cancel_token: Some(cancellation.clone()),
             tasks: Some(tasks.clone()),
-            event_declarations: decls_to_map(declarations),
             declared_capabilities: capabilities.to_vec(),
             generation_gate,
             public_http_dispatcher,
@@ -314,9 +187,8 @@ impl ExtensionCallContextFactory {
             Some(&global_store_dir),
             session_store_dir.as_deref(),
         );
-        let events = custom_event_emitter(declarations.iter().cloned(), event_sink);
 
-        extension_call_context(extension_id, paths, host, events, cancellation)
+        extension_call_context(extension_id, paths, host, cancellation)
     }
 }
 
@@ -406,7 +278,6 @@ impl ExtensionView {
             extension_id,
             generation.instance_id,
             &generation.capabilities,
-            &generation.custom_event_declarations,
             generation.tasks.clone(),
             input,
         ))
@@ -492,7 +363,6 @@ mod tests {
                 "review-extension",
                 ExtensionInstanceId::new(),
                 &[ExtensionCapability::SessionControl],
-                &[],
                 extension_tasks("review-extension"),
                 ExtensionCallContextInput {
                     session_id: Some(session_id.clone()),

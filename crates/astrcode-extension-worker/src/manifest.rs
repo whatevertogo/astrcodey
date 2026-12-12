@@ -5,12 +5,12 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use astrcode_extension_sdk::{
     extension::{
         AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandHandler,
-        ContinueAfterStopHandler, CustomEventDeclaration, Extension, ExtensionCapability,
-        ExtensionHttpHandler, ExtensionHttpRoute, ExtensionRegistrations, HookMode, LifecycleEvent,
-        LifecycleHandler, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
-        PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
-        ProviderRequestErrorHandler, Registrar, ServiceHandler, ToolHandler, ToolHookTarget,
-        ToolInputTransformHandler, UserMessageEnvelopeHandler,
+        ContinueAfterStopHandler, Extension, ExtensionCapability, ExtensionHttpHandler,
+        ExtensionHttpRoute, ExtensionRegistrations, HookMode, LifecycleEvent, LifecycleHandler,
+        PostCompactHandler, PostToolUseHandler, PreCompactHandler, PreToolUseHandler,
+        PromptBuildHandler, ProviderContributionHandler, ProviderRequestErrorHandler, Registrar,
+        ServiceHandler, ToolHandler, ToolHookTarget, ToolInputTransformHandler,
+        UserMessageEnvelopeHandler,
     },
     tool::ExecutionMode,
     wire::WireErrorCode,
@@ -51,7 +51,6 @@ pub(crate) struct CompiledWorker {
     pub(crate) extension_id: String,
     pub(crate) version: String,
     pub(crate) capabilities: Vec<ExtensionCapability>,
-    pub(crate) custom_event_declarations: Vec<CustomEventDeclaration>,
     pub(crate) manifest: InitializeManifest,
     pub(crate) tools: HashMap<String, Arc<dyn ToolHandler>>,
     pub(crate) hooks: HashMap<String, CompiledHook>,
@@ -74,7 +73,6 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
     let extension_id = ext_manifest.id().to_owned();
     let version = ext_manifest.version().to_owned();
     let capabilities = ext_manifest.capabilities().to_vec();
-    let custom_event_declarations = registrations.custom_event_declarations().to_vec();
 
     let mut manifest = InitializeManifest {
         services: registrations
@@ -90,7 +88,6 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
             .collect(),
         required_transport_features: ext_manifest.required_transport_features().to_vec(),
         capabilities: capabilities.clone(),
-        custom_events: custom_event_declarations.clone(),
         workbench_views: registrations.workbench_views().to_vec(),
         // `Extension::config_view` and `apply_config_update` are default-impl async methods that
         // cannot be detected at compile time; leave `has_config_view`/`has_config_update` false
@@ -116,7 +113,6 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
         extension_id,
         version,
         capabilities,
-        custom_event_declarations,
         manifest,
         tools,
         hooks,

@@ -5,10 +5,9 @@ use std::collections::BTreeSet;
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest as extension_manifest},
     extension::{
-        CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, ExtensionCapability,
-        ExtensionHttpRoute, HookMode, LifecycleEvent, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
-        ProviderRequestErrorOptions, SlashCommand, ToolHookTarget, WorkbenchView,
-        internal::{canonical_registration_name, fixed_hook_mode, hook_mode_is_supported},
+        CompactEvent, ContinueAfterStopOptions, ExtensionCapability, ExtensionHttpRoute, HookMode,
+        LifecycleEvent, ProviderRequestErrorOptions, SlashCommand, ToolHookTarget, WorkbenchView,
+        internal::{fixed_hook_mode, hook_mode_is_supported},
     },
     tool::{ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolOrigin},
 };
@@ -36,7 +35,6 @@ pub(crate) struct ExtensionRegistration {
     pub(crate) subscriptions: Vec<HookSubscription>,
     pub(crate) http_routes: Vec<RegisteredHttpRoute>,
     pub(crate) workbench_views: Vec<WorkbenchView>,
-    pub(crate) custom_events: Vec<CustomEventDeclaration>,
     pub(crate) has_config_view: bool,
     pub(crate) has_config_update: bool,
 }
@@ -133,13 +131,6 @@ pub(crate) fn validate_registration_features(
     {
         return Err("plugin services require extension_services_v1".into());
     }
-    let uses_custom_events = !registration.custom_events.is_empty();
-    if uses_custom_events && !negotiated_features.contains(&FeatureName::custom_event_v1()) {
-        return Err(
-            "initialize manifest declares custom events but custom_event_v1 was not negotiated"
-                .into(),
-        );
-    }
     if (registration.has_config_view || registration.has_config_update)
         && !negotiated_features.contains(&FeatureName::config_api_v1())
     {
@@ -230,7 +221,6 @@ fn registration_from_manifest(
             Ok(view)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let custom_events = normalize_custom_events(manifest.custom_events)?;
 
     let services = manifest
         .services
@@ -260,7 +250,6 @@ fn registration_from_manifest(
         subscriptions,
         http_routes,
         workbench_views,
-        custom_events,
         has_config_view: manifest.has_config_view,
         has_config_update: manifest.has_config_update,
     })
@@ -457,37 +446,6 @@ fn normalize_lifecycle_hook(
     Ok(HookSubscriptionKind::Lifecycle { event, mode })
 }
 
-fn normalize_custom_events(
-    events: Vec<CustomEventDeclaration>,
-) -> Result<Vec<CustomEventDeclaration>, String> {
-    let mut seen_types = BTreeSet::new();
-    let mut normalized = Vec::with_capacity(events.len());
-    for mut event in events {
-        canonical_registration_name(&mut event.event_type);
-        if event.event_type.is_empty() || !seen_types.insert(event.event_type.clone()) {
-            return Err(format!(
-                "invalid or duplicate custom event `{}`",
-                event.event_type
-            ));
-        }
-        if event.schema_version == 0 {
-            return Err(format!(
-                "custom event `{}` requires a non-zero schema version",
-                event.event_type
-            ));
-        }
-        if !(1..=MAX_CUSTOM_EVENT_PAYLOAD_BYTES).contains(&event.max_payload_bytes) {
-            return Err(format!(
-                "custom event `{}` payload limit must be between 1 and \
-                 {MAX_CUSTOM_EVENT_PAYLOAD_BYTES} bytes",
-                event.event_type
-            ));
-        }
-        normalized.push(event);
-    }
-    Ok(normalized)
-}
-
 fn require_blocking(event_name: &str, mode: HookMode) -> Result<(), String> {
     if mode != HookMode::Blocking {
         return Err(format!("{event_name} requires blocking mode"));
@@ -617,13 +575,7 @@ mod tests {
                 "priority": 7,
                 "availability": "all_transports"
             }],
-            "hooks": [{"on": "turn_end", "mode": "non_blocking"}],
-            "custom_events": [{
-                "event_type": "defaulted.event",
-                "schema_version": 1,
-                "delivery": "session_live",
-                "max_payload_bytes": 65536
-            }]
+            "hooks": [{"on": "turn_end", "mode": "non_blocking"}]
         }))
         .unwrap();
         let registration = registration_from_s5r_manifest(
@@ -668,23 +620,6 @@ mod tests {
                 },
             }
         ));
-        assert_eq!(registration.custom_events[0].schema_version, 1);
-        assert_eq!(
-            registration.custom_events[0].delivery,
-            astrcode_extension_sdk::extension::CustomEventDelivery::SessionLive
-        );
-        assert_eq!(registration.custom_events[0].max_payload_bytes, 64 * 1024);
-        assert!(
-            validate_registration_features(&registration, &BTreeSet::new()).is_err(),
-            "custom-event declarations require the negotiated feature"
-        );
-        assert!(
-            validate_registration_features(
-                &registration,
-                &BTreeSet::from([FeatureName::custom_event_v1()])
-            )
-            .is_ok()
-        );
     }
 
     #[test]

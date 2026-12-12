@@ -671,13 +671,6 @@ pub enum ConversationDeltaDto {
         call_id: String,
         decision: ApprovalDecisionDto,
     },
-    /// 扩展发出的实时事件。客户端按 extension/event type 解释 payload。
-    CustomEvent {
-        extension_id: String,
-        event_type: String,
-        schema_version: u32,
-        payload: serde_json::Value,
-    },
 }
 
 /// HTTP 错误响应。
@@ -728,25 +721,6 @@ pub struct ExtensionStateDto {
     pub diagnostics: Option<ExtensionDiagnosticsDto>,
 }
 
-/// 扩展可发射事件的声明（仅实时内存事件）。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomEventDeliveryDto {
-    SessionLive,
-    GlobalLive,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomEventDeclarationDto {
-    pub event_type: String,
-    pub schema_version: u32,
-    pub delivery: CustomEventDeliveryDto,
-    pub max_payload_bytes: usize,
-}
-
 /// 扩展声明的完整描述。
 ///
 /// 定位为开放 API 的自描述契约：除前端外，第三方调用方也可据此
@@ -771,7 +745,6 @@ pub struct ExtensionDeclarationDto {
     pub commands: Vec<SlashCommandInfoDto>,
     pub dynamic_commands: bool,
     pub keybindings: Vec<KeybindingDto>,
-    pub custom_events: Vec<CustomEventDeclarationDto>,
     pub http_routes: Vec<ExtensionHttpRouteDto>,
     #[serde(default)]
     pub workbench_views: Vec<WorkbenchViewDto>,

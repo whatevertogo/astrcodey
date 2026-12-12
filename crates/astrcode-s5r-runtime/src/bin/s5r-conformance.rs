@@ -119,7 +119,6 @@ async fn run_behavior_suite_with_child(
     let required = BTreeSet::from([
         FeatureName::nested_invoke_v1(),
         FeatureName::model_stream_v1(),
-        FeatureName::custom_event_v1(),
     ]);
     let mut supported = required.clone();
     supported.insert(FeatureName::extension_services_v1());

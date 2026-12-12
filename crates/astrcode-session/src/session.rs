@@ -197,22 +197,6 @@ impl Session {
         }
     }
 
-    pub(crate) async fn emit_live_required(
-        &self,
-        turn_id: Option<&TurnId>,
-        payload: LiveEventPayload,
-    ) -> Result<astrcode_core::types::EventId, SessionError> {
-        // 与 `session_runtime.rs` 的 `SessionScopedEventPublisher::send_confirmed`
-        // Live 分支平行：成功只表示事件已进入有序 lane，observer 派发是异步的。
-        let event = LiveEvent::new(self.id().clone(), turn_id.cloned(), payload);
-        let event_id = event.id.clone();
-        self.runtime
-            .event_sink()
-            .publish_live_required(self.runtime.store().clone(), event)
-            .await?;
-        Ok(event_id)
-    }
-
     pub async fn emit_durable(
         &self,
         turn_id: Option<&TurnId>,

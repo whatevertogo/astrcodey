@@ -1,7 +1,7 @@
 //! 实时与历史重放 EventPayload → ConversationDeltaDto 投影 + 控制态推算。
 
 use astrcode_core::event::{
-    AgentSessionOutcome, AssistantDelta, CustomEventData, DurableEventPayload, Event, EventPayload,
+    AgentSessionOutcome, AssistantDelta, DurableEventPayload, Event, EventPayload,
     LiveEventPayload, Phase,
 };
 use astrcode_protocol::{
@@ -276,9 +276,6 @@ fn live_event_to_deltas(
                 control: control_from_event(event, has_messages),
             }]
         },
-        LiveEventPayload::CustomEvent(extension_event) => {
-            vec![custom_event_delta(extension_event)]
-        },
         LiveEventPayload::ToolCallArgumentsDelta { call_id, delta, .. } => {
             vec![ConversationDeltaDto::ToolArgumentsDelta {
                 call_id: call_id.to_string(),
@@ -322,15 +319,6 @@ fn clear_transient_turn(event: &Event) -> Vec<ConversationDeltaDto> {
         })
         .into_iter()
         .collect()
-}
-
-pub(in crate::http) fn custom_event_delta(custom_event: &CustomEventData) -> ConversationDeltaDto {
-    ConversationDeltaDto::CustomEvent {
-        extension_id: custom_event.extension_id.clone(),
-        event_type: custom_event.event_type.clone(),
-        schema_version: custom_event.schema_version,
-        payload: custom_event.payload.clone(),
-    }
 }
 
 fn projected_phase(payload: &EventPayload) -> Phase {
@@ -432,16 +420,13 @@ pub(in crate::http) fn control_from_state(
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::event::{CustomEventData, DurableEvent, LiveEvent, StoredEvent};
+    use astrcode_core::event::{DurableEvent, LiveEvent, StoredEvent};
     use astrcode_protocol::{
         http::{ConversationBlockDto, ConversationBlockStatusDto, ToolCallStatusDto},
         wire::PhaseDto,
     };
 
     use super::*;
-
-    const TEST_EXTENSION_ID: &str = "example-extension";
-    const TEST_EVENT_TYPE: &str = "example.updated";
 
     fn event(payload: EventPayload, turn_id: Option<&str>) -> Event {
         match payload {
@@ -632,32 +617,6 @@ mod tests {
                 }
             }
             ] if cleared_turn == "turn-1" && turn_id == "turn-1"
-        ));
-    }
-
-    #[test]
-    fn extension_event_preserves_namespaced_live_payload() {
-        let event = event(
-            EventPayload::Live(LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: TEST_EXTENSION_ID.into(),
-                event_type: TEST_EVENT_TYPE.into(),
-                schema_version: 1,
-                audience: astrcode_core::event::CustomEventAudience::Global,
-                payload: serde_json::json!({ "callId": "call-1" }),
-            })),
-            None,
-        );
-
-        assert!(matches!(
-            event_to_deltas(&event, true).as_slice(),
-            [ConversationDeltaDto::CustomEvent {
-                extension_id,
-                event_type,
-                schema_version: 1,
-                payload,
-            }] if extension_id == TEST_EXTENSION_ID
-                && event_type == TEST_EVENT_TYPE
-                && payload["callId"] == "call-1"
         ));
     }
 

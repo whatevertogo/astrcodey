@@ -18,7 +18,7 @@ use astrcode_core::{
         DurableEventPayload, EventDeliveryReceipt, EventPayload, EventPublisher, EventSendError,
         LiveEventPayload,
     },
-    types::{EventId, TurnId},
+    types::TurnId,
 };
 use astrcode_session_projection::SessionReadModel;
 use tokio::sync::{mpsc, oneshot};
@@ -111,13 +111,6 @@ impl TurnEvents {
 
     pub(crate) fn live(&self, payload: LiveEventPayload) {
         self.session.emit_live(Some(&self.turn_id), payload);
-    }
-
-    async fn live_required(&self, payload: LiveEventPayload) -> Result<EventId, TurnError> {
-        self.session
-            .emit_live_required(Some(&self.turn_id), payload)
-            .await
-            .map_err(TurnError::from)
     }
 
     /// 持久化错误事件，并标记 `emitted_error`（供 `drive_agent` 避免重复持久化）。
@@ -214,12 +207,6 @@ async fn dispatch_payload(
                 event_id: receipt.id,
                 seq: receipt.seq,
             })
-        },
-        // 自定义实时事件走 required 路径，确保生产扩展能观察到入队失败；
-        // 其余 Live 变体默认 best-effort，丢事件是可接受的降级。
-        EventPayload::Live(payload @ LiveEventPayload::CustomEvent(_)) => {
-            let event_id = publisher.live_required(payload).await?;
-            Ok(EventDeliveryReceipt::LiveAccepted { event_id })
         },
         EventPayload::Live(payload) => {
             publisher.live(payload);
@@ -429,7 +416,7 @@ mod tests {
     use std::sync::Arc;
 
     use astrcode_core::{
-        event::{CustomEventData, DurableEventPayload, EventPayload, LiveEventPayload},
+        event::{DurableEventPayload, EventPayload, LiveEventPayload},
         hooks::{
             HookInput, LifecycleEvent, PreToolUseAdmission, PreToolUsePayload,
             RuntimeLifecycleContext, RuntimePreToolUseContext,
@@ -548,23 +535,12 @@ mod tests {
         let session = test_session().await;
         let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));
         let (sender, ingress) = TurnEventIngress::start_worker(publisher);
-        let event = CustomEventData {
-            extension_id: "receipt-probe".into(),
-            event_type: "receipt.published".into(),
-            schema_version: 1,
-            audience: astrcode_core::event::CustomEventAudience::Session,
-            payload: serde_json::json!({ "status": "ok" }),
-        };
-
         let live_receipt = sender
             .event_tx()
-            .send_confirmed(EventPayload::Live(LiveEventPayload::CustomEvent(event)))
+            .send_confirmed(EventPayload::Live(LiveEventPayload::CompactionStarted))
             .await
             .unwrap();
-        assert!(matches!(
-            live_receipt,
-            EventDeliveryReceipt::LiveAccepted { .. }
-        ));
+        assert!(matches!(live_receipt, EventDeliveryReceipt::Accepted));
 
         let receipt = sender
             .event_tx()
@@ -730,16 +706,8 @@ mod tests {
                 recoverable: true,
             }))
             .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
-            tx.send(EventPayload::Live(LiveEventPayload::CustomEvent(
-                CustomEventData {
-                    extension_id: "emit-probe".into(),
-                    event_type: "emit.live".into(),
-                    schema_version: 1,
-                    audience: astrcode_core::event::CustomEventAudience::Session,
-                    payload: serde_json::json!({ "probe": true }),
-                },
-            )))
-            .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
+            tx.send(EventPayload::Live(LiveEventPayload::CompactionStarted))
+                .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
             Ok(PreToolUseAdmission::Allow)
         }
     }

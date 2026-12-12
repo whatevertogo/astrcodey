@@ -22,8 +22,6 @@ import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
 import { AssistantMessageContent } from './AssistantMessage'
 import { MarkdownContent, StreamingMarkdown } from './MarkdownContent'
 import ToolCallBlock from './ToolCallBlock'
-import { AskUserCard } from './tools/AskUserCard'
-import { toolArgs } from './tools/helpers'
 import { GuardedDetails } from './tools/shared'
 import {
   activityGroupSummary,
@@ -41,7 +39,6 @@ import {
   type ToolActivity,
   processSummaryTitle,
 } from './assistantRunModel'
-import { isPendingAskUser } from './tools/askUser'
 
 interface AssistantRunMessageProps {
   blocks: AssistantLikeBlock[]
@@ -166,7 +163,7 @@ function InlineActionTrigger({
 
 function toolNeedsAttention(block: ToolActivity['block']) {
   if (toolCallIsTerminal(block.status)) return false
-  return block.approval != null || isPendingAskUser(block)
+  return block.approval != null
 }
 
 function ActivitySummaryContent({
@@ -558,40 +555,6 @@ function entriesSummaryMetrics(entries: readonly ProcessEntry[]): {
   return { hasStreamingWork, durationSeconds }
 }
 
-function isPendingAskUserEntry(entry: ProcessEntry): boolean {
-  return entry.type === 'tool' && isPendingAskUser(entry.activity.block)
-}
-
-/// 待回答的 askUser 问题：从 process 折叠中提取出来，直接渲染在消息流里。
-/// 完成后（block 不再 streaming）自然回到 process 折叠中显示结果。
-function PendingAskUserPrompts({
-  entries,
-  sessionId,
-}: {
-  entries: Extract<ProcessEntry, { type: 'tool' }>[]
-  sessionId: string | null
-}) {
-  const askUserEntries = entries.filter(isPendingAskUserEntry)
-  if (askUserEntries.length === 0) return null
-
-  return (
-    <div className="space-y-2">
-      {askUserEntries.map((entry) => (
-        <div
-          key={entry.id}
-          className="rounded-lg border border-accent/30 bg-accent/5 p-3"
-        >
-          <AskUserCard
-            block={entry.activity.block}
-            sessionId={sessionId}
-            args={toolArgs(entry.activity.block)}
-          />
-        </div>
-      ))}
-    </div>
-  )
-}
-
 function AssistantRunMessage({
   blocks,
   actionBlocks,
@@ -619,26 +582,16 @@ function AssistantRunMessage({
             }
 
             const nextSegment = runModel.segments[index + 1]
-            const pendingAskUser = segment.entries.filter(
-              isPendingAskUserEntry
-            ) as Extract<ProcessEntry, { type: 'tool' }>[]
-            const remainingEntries = segment.entries.filter(
-              (entry) => !isPendingAskUserEntry(entry)
-            )
-            const forceOpen = entriesNeedAttention(remainingEntries)
+            const forceOpen = entriesNeedAttention(segment.entries)
 
             return (
               <div key={segment.id} className="space-y-2">
-                <PendingAskUserPrompts
-                  entries={pendingAskUser}
-                  sessionId={sessionId}
-                />
-                {remainingEntries.length > 0 ? (
+                {segment.entries.length > 0 ? (
                   <ProcessSummary
                     title={processSummaryTitle(
-                      entriesSummaryMetrics(remainingEntries)
+                      entriesSummaryMetrics(segment.entries)
                     )}
-                    entries={remainingEntries}
+                    entries={segment.entries}
                     sessionId={sessionId}
                     hasFollowingContent={nextSegment?.type === 'content'}
                     forceOpen={forceOpen}

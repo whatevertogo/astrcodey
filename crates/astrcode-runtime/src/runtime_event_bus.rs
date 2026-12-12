@@ -5,10 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use astrcode_core::{
-    event::{
-        AssistantDelta, CustomEventAudience, DurableEventPayload, Event, EventPayload,
-        LiveEventPayload, Phase,
-    },
+    event::{AssistantDelta, DurableEventPayload, Event, EventPayload, LiveEventPayload, Phase},
     types::{MessageId, SessionId},
 };
 use astrcode_session::SessionEventObserver;
@@ -40,13 +37,6 @@ pub enum RuntimeNotification {
         command_name: String,
         content: String,
         is_error: bool,
-    },
-    GlobalCustomEvent {
-        session_id: SessionId,
-        extension_id: String,
-        event_type: String,
-        schema_version: u32,
-        payload: serde_json::Value,
     },
     ExtensionRegistryChanged,
 }
@@ -89,8 +79,7 @@ impl RuntimeEventBus {
         self.all_notifications.subscribe()
     }
 
-    /// Subscribe only to global notifications (status updates, registry changes, global custom
-    /// events).
+    /// Subscribe only to global notifications (status updates and registry changes).
     pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<Arc<RuntimeNotification>> {
         self.global_notifications.subscribe()
     }
@@ -173,11 +162,6 @@ impl RuntimeEventBus {
             self.send_to_existing_conversation_fanout(&root_session_id, Arc::clone(&event));
         }
 
-        if self.global_notifications.receiver_count() > 0
-            && let Some(global) = extract_global_custom_event(&event)
-        {
-            let _ = self.global_notifications.send(Arc::new(global));
-        }
         if self.all_notifications.receiver_count() > 0 {
             let _ = self
                 .all_notifications
@@ -190,11 +174,6 @@ impl RuntimeEventBus {
             RuntimeNotification::Event(_) => {
                 if self.all_notifications.receiver_count() > 0 {
                     let _ = self.all_notifications.send(notification);
-                }
-            },
-            RuntimeNotification::GlobalCustomEvent { .. } => {
-                if self.global_notifications.receiver_count() > 0 {
-                    let _ = self.global_notifications.send(notification);
                 }
             },
             RuntimeNotification::SessionResumed { .. }
@@ -400,22 +379,6 @@ impl SessionEventObserver for RuntimeEventBus {
     fn publish(&self, event: Arc<Event>) {
         self.publish_event(event);
     }
-}
-
-fn extract_global_custom_event(event: &Event) -> Option<RuntimeNotification> {
-    let LiveEventPayload::CustomEvent(custom_event) = event.payload.as_live()? else {
-        return None;
-    };
-    if custom_event.audience != CustomEventAudience::Global {
-        return None;
-    }
-    Some(RuntimeNotification::GlobalCustomEvent {
-        session_id: event.session_id.clone(),
-        extension_id: custom_event.extension_id.clone(),
-        event_type: custom_event.event_type.clone(),
-        schema_version: custom_event.schema_version,
-        payload: custom_event.payload.clone(),
-    })
 }
 
 pub fn agent_session_progress(payload: &EventPayload) -> Option<AgentSessionProgressView> {
@@ -672,62 +635,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn custom_event_audience_routes_session_and_global_delivery() {
-        use astrcode_core::event::CustomEventData;
-
-        let bus = RuntimeEventBus::new();
-        let session_id = SessionId::new("session-1");
-        let mut conversation_rx = bus.subscribe_conversation_events(&session_id);
-        let mut global_rx = bus.subscribe_global_notifications();
-
-        bus.publish_event(live(
-            session_id.clone(),
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "progress".into(),
-                event_type: "progress.changed".into(),
-                schema_version: 1,
-                audience: CustomEventAudience::Session,
-                payload: serde_json::json!({}),
-            }),
-        ));
-        assert!(matches!(
-            conversation_rx.recv().await,
-            Ok(event) if matches!(&event.payload, EventPayload::Live(
-                LiveEventPayload::CustomEvent(_)
-            ))
-        ));
-        assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
-
-        bus.publish_event(live(
-            session_id.clone(),
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "questions".into(),
-                event_type: "question.pending".into(),
-                schema_version: 1,
-                audience: CustomEventAudience::Global,
-                payload: serde_json::json!({ "callId": "call-1" }),
-            }),
-        ));
-        assert!(conversation_rx.recv().await.is_ok());
-        assert!(matches!(
-            global_rx.recv().await.unwrap().as_ref(),
-            RuntimeNotification::GlobalCustomEvent {
-                session_id: broadcast_session,
-                extension_id,
-                event_type,
-                schema_version: 1,
-                ..
-            } if *broadcast_session == session_id
-                && extension_id == "questions"
-                && event_type == "question.pending"
-        ));
-    }
-
     #[test]
     fn broadcast_channels_route_all_and_global_notifications() {
-        use astrcode_core::event::CustomEventData;
-
         let bus = RuntimeEventBus::new();
         let session_id = SessionId::new("session-1");
         let mut all_rx = bus.subscribe_all_notifications();
@@ -748,33 +657,6 @@ mod tests {
         assert!(matches!(
             global_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::ExtensionRegistryChanged)
-        ));
-
-        bus.publish_event(live(
-            session_id.clone(),
-            LiveEventPayload::CustomEvent(CustomEventData {
-                extension_id: "questions".into(),
-                event_type: "question.pending".into(),
-                schema_version: 1,
-                audience: CustomEventAudience::Global,
-                payload: serde_json::json!({}),
-            }),
-        ));
-        // `all_notifications` receives the raw event; `global_notifications` receives
-        // GlobalCustomEvent.
-        assert!(matches!(
-            all_rx.try_recv().as_deref(),
-            Ok(RuntimeNotification::Event(ev)) if ev.session_id == session_id
-        ));
-        assert!(matches!(all_rx.try_recv(), Err(TryRecvError::Empty)));
-        assert!(matches!(
-            global_rx.try_recv().as_deref(),
-            Ok(RuntimeNotification::GlobalCustomEvent {
-                session_id: sid,
-                extension_id,
-                event_type,
-                ..
-            }) if *sid == session_id && extension_id == "questions" && event_type == "question.pending"
         ));
     }
 

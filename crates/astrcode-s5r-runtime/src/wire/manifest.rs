@@ -11,8 +11,7 @@ pub use astrcode_extension_sdk::wire::{
 };
 use astrcode_extension_sdk::wire::{
     ExtensionCapability, SlashCommand, TransportFeature, WorkbenchView,
-    custom_event::CustomEventDeclaration, extension_http::ExtensionHttpRoute,
-    service::ServiceDependencyDto,
+    extension_http::ExtensionHttpRoute, service::ServiceDependencyDto,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,8 +42,6 @@ pub struct InitializeManifest {
     pub commands: Vec<SlashCommand>,
     #[serde(default)]
     pub http_routes: Vec<ManifestHttpRoute>,
-    #[serde(default)]
-    pub custom_events: Vec<CustomEventDeclaration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workbench_views: Vec<WorkbenchView>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -462,7 +459,6 @@ mod tests {
                 availability: CommandAvailability::InteractiveOnly,
             }],
             http_routes: Vec::new(),
-            custom_events: Vec::new(),
             workbench_views: Vec::new(),
             has_config_view: false,
             has_config_update: false,

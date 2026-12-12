@@ -124,7 +124,6 @@ impl ServiceDispatcher {
             tool_call_id: caller.tool_call_id.clone(),
             working_dir: caller.working_dir.as_ref().map(Into::into),
             session_store_dir: caller.session_store_dir.clone(),
-            event_tx: caller.event_tx.clone(),
             resource_lease: caller.resource_lease.clone(),
             file_observation_store: caller.file_observation_store.clone(),
             tool_result_reader: caller.tool_result_reader.clone(),
@@ -141,7 +140,6 @@ impl ServiceDispatcher {
             &provider.extension_id,
             provider.instance_id,
             &provider.capabilities,
-            &provider.custom_event_declarations,
             provider.tasks.clone(),
             input,
         );

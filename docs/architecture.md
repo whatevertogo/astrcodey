@@ -280,7 +280,7 @@ Mode 扩展通过 `Registrar` 注册 `/mode` 斜杠命令、`Shift+Tab` 快捷�
 
 ### 当前状态
 
-内部插件实现统一依赖 `astrcode-extension-sdk`（4 个轻量纯 SDK 内置扩展 `agent_tools` / `goal` / `skill` / `todo_tool` 合并在 `astrcode-builtin-extensions`，其余 9 个独立 crate `ask-user` / `channels` / `coding` / `future-tasks` / `lsp` / `mcp` / `memory` / `mode` / `web-tools` 统一由 `astrcode-bundled-extensions` 组合注册）；外置扩展通过 S5R 3.0 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
+内部插件实现统一依赖 `astrcode-extension-sdk`（4 个轻量纯 SDK 内置扩展 `agent_tools` / `goal` / `skill` / `todo_tool` 合并在 `astrcode-builtin-extensions`，其余 8 个独立 crate `channels` / `coding` / `future-tasks` / `lsp` / `mcp` / `memory` / `mode` / `web-tools` 统一由 `astrcode-bundled-extensions` 组合注册）；外置扩展通过 S5R 3.0 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
 
 ---
 

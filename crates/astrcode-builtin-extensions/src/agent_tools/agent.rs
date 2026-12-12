@@ -282,7 +282,6 @@ fn canonical_agent_tool_name(name: &str) -> String {
         "webfetch" | "fetch-url" => "fetch-url".into(),
         "websearch" | "web-search" => "web-search".into(),
         "skill" => "Skill".into(),
-        "askuserquestion" | "askuser" => "askUser".into(),
         "todowrite" => "todoWrite".into(),
         _ => name.into(),
     }
