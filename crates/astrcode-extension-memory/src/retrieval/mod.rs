@@ -1,13 +1,15 @@
-//! Hybrid retrieval engine: two-column BM25 (FTS5) + lazy int8 vector cosine + absolute gating
-//! (per-model cosine threshold OR smoothed IDF-weighted coverage with IDF floor) + RRF ranking (§6).
+//! Hybrid retrieval engine: single-column BM25 (FTS5 + `jieba-rs`) + lazy int8 vector cosine +
+//! absolute gating (per-model cosine threshold OR smoothed IDF-weighted coverage with IDF floor)
+//! + RRF ranking (§6).
 
-pub(crate) mod tokenizer;
 pub(crate) mod vector_cache;
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+
+use astrcode_extension_sdk::tokenizer::{QueryTokens, candidate_token_set, tokenize_query};
 
 use crate::{
     config::MemoryConfig,
@@ -18,7 +20,6 @@ use crate::{
     policy::{
         PREMISE_RESISTANCE_WINDOW_DAYS, age_days_since, estimate_tokens, record_timeline_anchor,
     },
-    retrieval::tokenizer::{QueryColumn, QueryTokens, candidate_token_set, tokenize_query},
     store::{
         DbHandle, StoreManager,
         reader::{
@@ -123,7 +124,7 @@ pub(crate) fn compute_lexical_coverage(
     if query.tokens.is_empty() {
         return (0.0, 0.0);
     }
-    let doc_tokens = candidate_token_set(candidate_content, candidate_topic, query.column);
+    let doc_tokens = candidate_token_set(candidate_content, candidate_topic);
     let mut denom = 0.0_f32;
     let mut numer = 0.0_f32;
     let mut max_matched_idf = 0.0_f32;
@@ -271,7 +272,7 @@ pub(crate) async fn recall(
 
                 let corpus_n = fts_doc_count(conn)?;
                 let term_dfs = if !qt.is_empty() && !db_fts_rebuilding {
-                    fts_term_doc_freqs(conn, qt.column, &qt.tokens)?
+                    fts_term_doc_freqs(conn, &qt.tokens)?
                 } else {
                     HashMap::new()
                 };
@@ -680,12 +681,6 @@ fn preview_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Helper used by query builders to confirm whether a column is single-char Han.
-#[allow(dead_code)]
-pub(crate) fn is_uni_query(query: &QueryTokens) -> bool {
-    query.column == QueryColumn::Uni
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -840,7 +835,7 @@ mod tests {
             &cfg,
             &RecallRequest {
                 scopes: vec![Scope::owner()],
-                query: "好的，继续".into(),
+                query: "好的，嗯啊".into(),
                 time_range: TimeRange::default(),
                 topic_filter: None,
                 kind_filter: None,

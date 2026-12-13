@@ -295,7 +295,7 @@ impl SessionReader for InMemoryEventStore {
                 {
                     continue;
                 }
-                let doc_tokens = candidate_token_set(&msg.text_preview, None, q_tokens.column);
+                let doc_tokens = candidate_token_set(&msg.text_preview, None);
                 let matched = q_tokens
                     .tokens
                     .iter()

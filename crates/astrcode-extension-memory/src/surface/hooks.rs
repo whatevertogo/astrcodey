@@ -32,9 +32,9 @@ use crate::{
     },
     policy::{
         L1_TOPIC_INDEX_TOKEN_BUDGET, L2FormatItem, combine_profile_text, format_l1_prompt,
-        format_l2_recalled_memory_with_context, render_topic_index,
+        format_l2_recalled_memory_with_context, is_do_not_remember_intent, render_topic_index,
     },
-    retrieval::{RecallRequest, recall, tokenizer::is_do_not_remember_intent},
+    retrieval::{RecallRequest, recall},
     store::{
         reader::{get_profile, list_active_topic_candidates, list_session_digests},
         writer::WriteCommand,

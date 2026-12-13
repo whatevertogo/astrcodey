@@ -780,13 +780,13 @@ impl ExportEpisode {
 
 #[cfg(test)]
 mod tests {
+    use astrcode_extension_sdk::tokenizer::tokenize_query;
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
         model::{AuditOp, RecordKind, RecordOrigin, RecordStatus},
         policy::DETERMINISTIC_RENDERER_VERSION,
-        retrieval::tokenizer::{QueryColumn, tokenize_query},
         store::{
             reader::{
                 fts_doc_count, fts_term_doc_freqs, get_profile, get_record, list_audit_log,
@@ -857,7 +857,7 @@ mod tests {
         let id_pnpm = add_res.added_ids[0].clone();
         let id_cat = add_res.added_ids[1].clone();
 
-        // Check FTS5 two-column search (bi for "上海", uni for "猫") and fts5vocab('col').
+        // Check FTS5 single-column search ("上海" and "猫") and fts5vocab('row').
         let (hits_bi, hits_uni, n_docs, df_bi) = store
             .read_global(move |conn| {
                 let q_bi = tokenize_query("上海").to_fts5_match().unwrap();
@@ -865,7 +865,7 @@ mod tests {
                 let bi = search_fts_top_k(conn, &q_bi, &[Scope::owner()], 10)?;
                 let uni = search_fts_top_k(conn, &q_uni, &[Scope::owner()], 10)?;
                 let n = fts_doc_count(conn)?;
-                let df = fts_term_doc_freqs(conn, QueryColumn::Bi, &["上海".to_owned()])?;
+                let df = fts_term_doc_freqs(conn, &["上海".to_owned()])?;
                 Ok((bi, uni, n, df))
             })
             .await

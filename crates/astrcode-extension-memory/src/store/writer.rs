@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use astrcode_extension_sdk::tokenizer::{TOKENIZER_VERSION, tokenize_for_index};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,10 +22,7 @@ use crate::{
         new_record_id, now_rfc3339,
     },
     policy::DETERMINISTIC_RENDERER_VERSION,
-    retrieval::{
-        tokenizer::{TOKENIZER_VERSION, tokenize_for_index},
-        vector_cache::{CachedVector, VectorCache},
-    },
+    retrieval::vector_cache::{CachedVector, VectorCache},
     store::{
         reader::{StoreError, StoreResult, get_record, list_records},
         schema::initialize_and_migrate,
@@ -2199,17 +2197,15 @@ fn insert_fts_tx(
     content: &str,
     topic: Option<&str>,
 ) -> StoreResult<()> {
-    let tokenized = tokenize_for_index(content, topic);
-    let bi_text = tokenized.bi_fts_text();
-    let uni_text = tokenized.uni_fts_text();
+    let terms_text = tokenize_for_index(content, topic).join(" ");
     tx.execute(
         "INSERT INTO records_fts_map(record_id) VALUES(?1)",
         params![record_id],
     )?;
     let rowid = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO records_fts(rowid, bi, uni) VALUES(?1, ?2, ?3)",
-        params![rowid, bi_text, uni_text],
+        "INSERT INTO records_fts(rowid, terms) VALUES(?1, ?2)",
+        params![rowid, terms_text],
     )?;
     Ok(())
 }

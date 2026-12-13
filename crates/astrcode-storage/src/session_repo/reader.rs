@@ -662,7 +662,7 @@ fn scan_message_rows_in_memory(
         {
             continue;
         }
-        let doc_tokens = candidate_token_set(&row.text_preview, None, q_tokens.column);
+        let doc_tokens = candidate_token_set(&row.text_preview, None);
         let matched = q_tokens
             .tokens
             .iter()

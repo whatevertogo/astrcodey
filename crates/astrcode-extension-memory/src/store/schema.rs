@@ -1,10 +1,9 @@
 //! SQLite schema, version checks, and forward-only migrations for Memory v2 (§5.1, §5.2).
 
+use astrcode_extension_sdk::tokenizer::TOKENIZER_VERSION;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::retrieval::tokenizer::TOKENIZER_VERSION;
-
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SchemaError {
@@ -74,6 +73,14 @@ pub(crate) fn initialize_and_migrate(
         tx.execute_batch(SCHEMA_V3_MIGRATION)?;
         tx.pragma_update(None, "user_version", 3_i32)?;
         tx.commit()?;
+        version = 3;
+    }
+
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V4_MIGRATION)?;
+        tx.pragma_update(None, "user_version", 4_i32)?;
+        tx.commit()?;
     }
 
     let stored_tok: Option<String> = conn
@@ -136,11 +143,11 @@ CREATE TABLE IF NOT EXISTS record_usage (
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
-  bi, uni,
+  terms,
   content = '', contentless_delete = 1,
   tokenize = 'unicode61 remove_diacritics 2'
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS records_fts_vocab USING fts5vocab(records_fts, 'col');
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts_vocab USING fts5vocab(records_fts, 'row');
 CREATE TABLE IF NOT EXISTS records_fts_map (
   fts_rowid INTEGER PRIMARY KEY,
   record_id TEXT UNIQUE NOT NULL REFERENCES records(id) ON DELETE CASCADE
@@ -296,4 +303,19 @@ SELECT
   scope_kind, scope_id, session_id, 'legacy_digest', 0, 0,
   ended_at, ended_at, title, summary, ended_at
 FROM session_digests;
+"#;
+
+const SCHEMA_V4_MIGRATION: &str = r#"
+-- Replace legacy two-column `(bi, uni)` FTS5 index with single-column `terms` for `jieba-rs`.
+-- Clearing `records_fts_map` + mismatched `meta.tokenizer_version` triggers automatic rebuild.
+DROP TABLE IF EXISTS records_fts_vocab;
+DROP TABLE IF EXISTS records_fts;
+DELETE FROM records_fts_map;
+
+CREATE VIRTUAL TABLE records_fts USING fts5(
+  terms,
+  content = '', contentless_delete = 1,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE VIRTUAL TABLE records_fts_vocab USING fts5vocab(records_fts, 'row');
 "#;

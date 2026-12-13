@@ -223,11 +223,7 @@ impl HostInvoker for EvalHost {
                             continue;
                         }
                         let doc = tokenize_for_index(text, None);
-                        let matched = q
-                            .tokens
-                            .iter()
-                            .filter(|t| doc.bi.contains(t) || doc.uni.contains(t))
-                            .count();
+                        let matched = q.tokens.iter().filter(|t| doc.contains(t)).count();
                         if matched == 0 {
                             continue;
                         }

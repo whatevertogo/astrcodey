@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use astrcode_extension_sdk::tool::ToolDefinition;
+use astrcode_extension_sdk::{tokenizer::tokenize_search_terms, tool::ToolDefinition};
 
 pub(crate) const DEFAULT_MAX_RESULTS: usize = 5;
 pub(crate) const MAX_RESULTS_LIMIT: usize = 10;
@@ -136,13 +136,16 @@ fn keyword_search(
     let mut raw_terms = Vec::new();
     for token in query.split_whitespace() {
         if let Some(req) = token.strip_prefix('+').filter(|req| !req.is_empty()) {
-            required_terms.push((req.to_lowercase(), tokenize(req)));
+            required_terms.push((req.to_lowercase(), tokenize_search_terms(req)));
             raw_terms.push(req);
         } else {
             raw_terms.push(token);
         }
     }
-    let query_tokens: Vec<String> = raw_terms.iter().flat_map(|term| tokenize(term)).collect();
+    let query_tokens: Vec<String> = raw_terms
+        .iter()
+        .flat_map(|term| tokenize_search_terms(term))
+        .collect();
     let query_substrings: Vec<String> = raw_terms.iter().map(|term| term.to_lowercase()).collect();
 
     let indexed: Vec<IndexedCandidate<'_>> = candidates.iter().map(index_candidate).collect();
@@ -204,10 +207,10 @@ fn index_candidate(definition: &ToolDefinition) -> IndexedCandidate<'_> {
         .replace("__", " ")
         .replace('_', " ")
         .to_lowercase();
-    let name_tokens = tokenize(stripped_name);
+    let name_tokens = tokenize_search_terms(stripped_name);
     let clean_desc = strip_mcp_description_prefix(&definition.description);
     let description_lower = clean_desc.to_lowercase();
-    let desc_tokens = tokenize(clean_desc);
+    let desc_tokens = tokenize_search_terms(clean_desc);
     let desc_len = desc_tokens.len();
     let mut desc_tf = HashMap::with_capacity(desc_tokens.len());
     for token in desc_tokens {
@@ -279,65 +282,6 @@ fn candidate_matches_term(
                     .any(|part| part.contains(tok.as_str()))
                     || doc.desc_tf.contains_key(tok.as_str())
             }))
-}
-
-/// 统一分词器：拆分驼峰与字母数字词，同时对 CJK 连续字符生成二元切词（单字保留原字），
-/// 避免 ASCII 切词把中文描述与中文查询过滤为空。
-fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if is_cjk(ch) {
-            let start = i;
-            while i < chars.len() && is_cjk(chars[i]) {
-                i += 1;
-            }
-            let run = &chars[start..i];
-            if run.len() == 1 {
-                tokens.push(run[0].to_string());
-            } else {
-                for pair in run.windows(2) {
-                    let mut bigram = String::with_capacity(6);
-                    bigram.push(pair[0]);
-                    bigram.push(pair[1]);
-                    tokens.push(bigram);
-                }
-            }
-        } else if ch.is_alphanumeric() {
-            let mut word = String::new();
-            while i < chars.len() && chars[i].is_alphanumeric() && !is_cjk(chars[i]) {
-                let cur = chars[i];
-                if !word.is_empty() && cur.is_uppercase() {
-                    let prev_lower = chars[i - 1].is_lowercase() || chars[i - 1].is_numeric();
-                    let next_lower = chars.get(i + 1).is_some_and(|next| next.is_lowercase());
-                    if prev_lower || next_lower {
-                        tokens.push(std::mem::take(&mut word));
-                    }
-                }
-                word.extend(cur.to_lowercase());
-                i += 1;
-            }
-            if !word.is_empty() {
-                tokens.push(word);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    tokens
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{3400}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{9FFF}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{3040}'..='\u{30FF}'
-            | '\u{AC00}'..='\u{D7AF}'
-    )
 }
 
 fn find_by_name<'a>(candidates: &'a [ToolDefinition], name: &str) -> Option<&'a ToolDefinition> {

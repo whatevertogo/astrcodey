@@ -35,7 +35,7 @@ use crate::{
 };
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_MESSAGE_PREVIEW_BYTES: usize = 4 * 1024;
 const MAX_CONTEXT_PREVIEW_BYTES: usize = 512;
@@ -85,8 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_timestamp
     ON session_messages (timestamp DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
-    bi,
-    uni,
+    terms,
     content = '',
     contentless_delete = 1,
     tokenize = 'unicode61 remove_diacritics 2'
@@ -995,7 +994,7 @@ fn append_messages_in_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut insert_fts =
-        tx.prepare_cached("INSERT INTO session_messages_fts (bi, uni) VALUES (?1, ?2)")?;
+        tx.prepare_cached("INSERT INTO session_messages_fts (terms) VALUES (?1)")?;
     let mut insert_map = tx.prepare_cached(
         "INSERT INTO session_messages_fts_map (fts_rowid, message_pk) VALUES (?1, ?2)",
     )?;
@@ -1019,9 +1018,9 @@ fn append_messages_in_tx(
         ])?;
         if inserted == 1 {
             let message_pk = tx.last_insert_rowid();
-            let tokenized = tokenize_for_index(&row.text_preview, None);
-            if !tokenized.bi.is_empty() || !tokenized.uni.is_empty() {
-                insert_fts.execute(params![tokenized.bi_fts_text(), tokenized.uni_fts_text()])?;
+            let tokens = tokenize_for_index(&row.text_preview, None);
+            if !tokens.is_empty() {
+                insert_fts.execute(params![tokens.join(" ")])?;
                 let fts_rowid = tx.last_insert_rowid();
                 insert_map.execute(params![fts_rowid, message_pk])?;
             }

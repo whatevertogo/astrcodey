@@ -14,7 +14,7 @@ use crate::{
         RecordOrigin, RecordStatus, RecordUsage, Scope, ScopeKind, SessionBinding, SessionDigest,
         SurfaceKind, TimeRange,
     },
-    retrieval::{tokenizer::QueryColumn, vector_cache::CachedVector},
+    retrieval::vector_cache::CachedVector,
     store::schema::SchemaError,
 };
 
@@ -323,19 +323,15 @@ pub(crate) fn fts_doc_count(conn: &Connection) -> StoreResult<usize> {
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
-/// Looks up per-term document frequency `df_t` from `records_fts_vocab` (`'col'` mode, §5.1, §6.3).
+/// Looks up per-term document frequency `df_t` from `records_fts_vocab` (`'row'` mode, §5.1, §6.3).
 pub(crate) fn fts_term_doc_freqs(
     conn: &Connection,
-    column: QueryColumn,
     terms: &[String],
 ) -> StoreResult<HashMap<String, usize>> {
     let mut out = HashMap::with_capacity(terms.len());
-    let mut stmt =
-        conn.prepare("SELECT doc FROM records_fts_vocab WHERE col = ?1 AND term = ?2")?;
+    let mut stmt = conn.prepare("SELECT doc FROM records_fts_vocab WHERE term = ?1")?;
     for term in terms {
-        let df: Option<i64> = stmt
-            .query_row(params![column.as_str(), term], |row| row.get(0))
-            .optional()?;
+        let df: Option<i64> = stmt.query_row(params![term], |row| row.get(0)).optional()?;
         if let Some(df) = df {
             out.insert(term.clone(), usize::try_from(df).unwrap_or(0));
         }
