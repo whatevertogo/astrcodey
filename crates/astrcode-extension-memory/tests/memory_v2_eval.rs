@@ -1917,7 +1917,9 @@ async fn eval_v22_extraction_window_lookback_cursor_safety_and_assistant_only_sk
             .as_str()
             .unwrap();
         // Static system prompt has owner vs project rules + off-the-record exclusion, NEVER guidance.
-        assert!(sys_text.contains("## Scope Classification (`owner` vs `project:<key>`)"));
+        assert!(
+            sys_text.contains("## Scope Selection (Strict Boundary & `owner` vs `project:<key>`)")
+        );
         assert!(sys_text.contains("off the record") && sys_text.contains("NOOP"));
         assert!(!sys_text.contains("重点保留架构选型与持久化结论"));
         // Dynamic user prompt carries extractionGuidance, LEADING CONTEXT (ONLY seq 3..4 with

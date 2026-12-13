@@ -17,7 +17,7 @@ use std::{collections::HashSet, sync::OnceLock};
 use jieba_rs::Jieba;
 
 /// Version tag bumped whenever tokenization output changes (triggers FTS rebuilds).
-pub const TOKENIZER_VERSION: &str = "jieba-v1";
+pub const TOKENIZER_VERSION: &str = "jieba-v2";
 
 static JIEBA: OnceLock<Jieba> = OnceLock::new();
 static EN_STOPWORDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -192,7 +192,9 @@ fn tokenize_query_into(text: &str, out: &mut Vec<String>) {
             let run = &text[start..end];
             for tagged in jb.tag(run, true) {
                 let word = tagged.word.trim();
-                if word.is_empty() || is_closed_class_zh_pos(tagged.tag) || zh_stops.contains(word)
+                if word.is_empty()
+                    || is_closed_class_zh_pos(tagged.tag)
+                    || (!is_zh_content_pos(tagged.tag) && zh_stops.contains(word))
                 {
                     continue;
                 }
@@ -245,6 +247,12 @@ fn tokenize_query_into(text: &str, out: &mut Vec<String>) {
 /// pronouns `r`, interjections `e`, onomatopoeia `o`, punctuation/non-morpheme `w`/`x`).
 fn is_closed_class_zh_pos(tag: &str) -> bool {
     tag.starts_with('u') || matches!(tag, "y" | "c" | "p" | "r" | "e" | "o" | "w" | "x" | "zg")
+}
+
+/// Returns true for open-class nominal / temporal POS tags that must not be dropped by broad
+/// Chinese stop-word lists (which otherwise include content words like "今天", "任务", "问题").
+fn is_zh_content_pos(tag: &str) -> bool {
+    tag.starts_with('n') || matches!(tag, "t" | "eng")
 }
 
 fn emit_code_and_latin_tokens(raw: &str, out: &mut Vec<String>, filter_stopwords: bool) {
@@ -403,10 +411,26 @@ mod tests {
         let q_daughter = tokenize_query("我的女儿叫什么");
         assert_eq!(q_daughter.tokens, vec!["女儿"]);
 
-        // Stopword / greeting-only English and Chinese queries skip recall.
-        assert!(tokenize_query("ok thanks").is_empty());
-        assert!(tokenize_query("好的，嗯啊").is_empty());
-        assert!(tokenize_query("是的，怎么了").is_empty());
+        // Chinese nouns and time words must NOT be dropped by broad stop-word lists.
+        let q_task = tokenize_query("今天有什么任务和问题");
+        assert!(q_task.tokens.contains(&"今天".to_owned()));
+        assert!(q_task.tokens.contains(&"任务".to_owned()));
+        assert!(q_task.tokens.contains(&"问题".to_owned()));
+
+        // English coding/domain words must NOT be stripped (NLTK compact list, not ISO-639).
+        let q_code = tokenize_query("why did the system state change after line open run");
+        for keep in ["system", "state", "change", "line", "open", "run"] {
+            assert!(
+                q_code.tokens.contains(&keep.to_owned()),
+                "expected coding/domain word `{keep}` to be kept, got {:?}",
+                q_code.tokens
+            );
+        }
+
+        // Pure grammatical stop-word English and Chinese queries skip recall.
+        assert!(tokenize_query("what is it and how are you").is_empty());
+        assert!(tokenize_query("嗯啊，是的，怎么了").is_empty());
+        assert!(tokenize_query("这个那个什么呢").is_empty());
     }
 
     #[test]

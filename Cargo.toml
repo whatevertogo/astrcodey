@@ -98,7 +98,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
 zstd = { version = "0.13", default-features = false }
 jieba-rs = "0.12.0"
-stop-words = "0.10.1"
+stop-words = { version = "0.10.1", default-features = false, features = ["nltk"] }
 
 # --- Profiles ---
 

@@ -835,7 +835,7 @@ mod tests {
             &cfg,
             &RecallRequest {
                 scopes: vec![Scope::owner()],
-                query: "好的，嗯啊".into(),
+                query: "嗯啊，是的，怎么了".into(),
                 time_range: TimeRange::default(),
                 topic_filter: None,
                 kind_filter: None,
