@@ -451,7 +451,9 @@ impl MemoryState {
             .into_iter()
             .map(|(sid, (pk, updated_at))| (sid, pk, updated_at))
             .collect();
-        ordered.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        // Group by `project_key` (with chronological order inside each group) so adjacent daily
+        // extractions share identical `scopes + guidance + Existing Profiles` KV-cache prefixes.
+        sort_daily_candidates(&mut ordered);
 
         report.sessions_scanned = ordered.len();
         let mut changed_scopes: HashSet<Scope> = HashSet::new();
@@ -502,17 +504,28 @@ impl MemoryState {
             }
         }
 
-        // 3. Run dream consolidation on every modified scope (and deterministic staleness sweep
-        //    when writes accumulated since the last dream).
+        // 3. Always run 0-LLM deterministic expiry/staleness cleanup on modified scopes; only
+        //    invoke LLM profile synthesis when `writes_since_dream >= cfg.dream_min_writes` or
+        //    on an explicit manual trigger (resetting the counter only after LLM dream succeeds).
         if run_dream_on_changed {
             let cfg = self.config_snapshot();
+            let run_llm_dream = should_run_llm_dream_in_daily(
+                trigger,
+                self.writes_since_dream.load(Ordering::Relaxed),
+                cfg.dream_min_writes,
+            );
+            let dream_host = run_llm_dream.then_some(&self.host);
+            let mut llm_dream_succeeded = 0usize;
             let mut dream_targets: Vec<Scope> = changed_scopes.into_iter().collect();
             dream_targets.sort();
             for scope in dream_targets {
                 let _locks = self.acquire_scope_locks(std::slice::from_ref(&scope)).await;
-                match run_dream(&self.store, Some(&self.host), &cfg, Some(&scope)).await {
+                match run_dream(&self.store, dream_host, &cfg, Some(&scope)).await {
                     Ok(_) => {
                         report.dream_scopes_run += 1;
+                        if run_llm_dream {
+                            llm_dream_succeeded += 1;
+                        }
                     },
                     Err(err) => {
                         tracing::warn!(scope = %scope.display_label(), error = %err, "post-daily dream failed for scope");
@@ -522,7 +535,7 @@ impl MemoryState {
                     },
                 }
             }
-            if report.dream_scopes_run > 0 {
+            if llm_dream_succeeded > 0 {
                 self.writes_since_dream.store(0, Ordering::Relaxed);
             }
         }
@@ -947,6 +960,24 @@ async fn backfill_one_db(
     }
 }
 
+/// Groups daily consolidation candidates by `project_key` (no-project first, then each project
+/// contiguously) and orders chronologically `(updated_at, session_id)` within each group.
+fn sort_daily_candidates(ordered: &mut [(String, Option<String>, String)]) {
+    ordered.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+}
+
+fn should_run_llm_dream_in_daily(
+    trigger: &str,
+    writes_since_dream: usize,
+    dream_min_writes: usize,
+) -> bool {
+    matches!(trigger, "manual" | "manual_extract") || writes_since_dream >= dream_min_writes
+}
+
 fn coalesce_jobs(existing: &mut ExtractionJob, incoming: ExtractionJob) {
     for scope in incoming.target_scopes {
         if !existing.target_scopes.contains(&scope) {
@@ -1088,5 +1119,474 @@ mod tests {
             min_idle_secs: 180,
             has_backlog: false,
         }));
+    }
+
+    #[derive(Default)]
+    struct MockDailyHostState {
+        list_items: Vec<astrcode_extension_sdk::wire::session_inspect::SessionInspectListItem>,
+        events: HashMap<String, Vec<astrcode_extension_sdk::wire::session::HostSessionEvent>>,
+        extracted_session_order: Vec<String>,
+        llm_requests: Vec<serde_json::Value>,
+        llm_responses: Vec<String>,
+    }
+
+    struct MockDailyHostInvoker {
+        state: Arc<Mutex<MockDailyHostState>>,
+    }
+
+    #[async_trait::async_trait]
+    impl astrcode_extension_sdk::host::internal::HostInvoker for MockDailyHostInvoker {
+        async fn invoke(
+            &self,
+            operation: astrcode_extension_sdk::host::HostOperation,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value, astrcode_extension_sdk::host::HostError> {
+            use astrcode_extension_sdk::{
+                WireErrorCode,
+                host::{HostError, HostOperation},
+                wire::{
+                    session::{HostSessionEventsPageOutput, HostSessionEventsPageRequest},
+                    session_inspect::SessionInspectListOutput,
+                },
+            };
+            match operation {
+                HostOperation::SessionInspectList => {
+                    let st = self.state.lock();
+                    Ok(serde_json::to_value(SessionInspectListOutput {
+                        sessions: st.list_items.clone(),
+                    })
+                    .unwrap())
+                },
+                HostOperation::SessionInspectEventsPage => {
+                    let req: HostSessionEventsPageRequest = serde_json::from_value(input).unwrap();
+                    let after = req
+                        .cursor
+                        .as_deref()
+                        .and_then(|c| c.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let mut st = self.state.lock();
+                    if after == 0 {
+                        st.extracted_session_order.push(req.session_id.clone());
+                    }
+                    let all = st.events.get(&req.session_id).cloned().unwrap_or_default();
+                    let events: Vec<_> = all
+                        .into_iter()
+                        .filter(|e| e.seq > after)
+                        .take(req.limit)
+                        .collect();
+                    let next_cursor = events
+                        .last()
+                        .map(|e| e.seq.to_string())
+                        .unwrap_or_else(|| after.to_string());
+                    Ok(serde_json::to_value(HostSessionEventsPageOutput {
+                        events,
+                        next_cursor,
+                        has_more: false,
+                    })
+                    .unwrap())
+                },
+                HostOperation::LlmListModels => Ok(serde_json::json!({
+                    "models": [{
+                        "profile_name": "default",
+                        "model_id": "test-model",
+                        "provider_kind": "openai"
+                    }]
+                })),
+                other => Err(HostError::new(
+                    WireErrorCode::InternalError,
+                    format!("unexpected op {}", other.wire_name()),
+                )),
+            }
+        }
+
+        async fn invoke_stream(
+            &self,
+            operation: astrcode_extension_sdk::host::HostOperation,
+            input: serde_json::Value,
+        ) -> Result<
+            astrcode_extension_sdk::model_stream::ModelStream,
+            astrcode_extension_sdk::host::HostError,
+        > {
+            use astrcode_extension_sdk::{
+                WireErrorCode,
+                host::{HostError, HostOperation},
+                model_stream::ModelStream,
+                wire::{
+                    host::llm::{HostLlmChatOutput, HostLlmUsage},
+                    protocol::ModelStreamEvent,
+                },
+            };
+            if operation != HostOperation::LlmChat {
+                return Err(HostError::new(
+                    WireErrorCode::InternalError,
+                    format!("unexpected stream op {}", operation.wire_name()),
+                ));
+            }
+            let mut st = self.state.lock();
+            st.llm_requests.push(input);
+            let text = if st.llm_responses.is_empty() {
+                r#"{"ops":[]}"#.to_owned()
+            } else {
+                st.llm_responses.remove(0)
+            };
+            let output = HostLlmChatOutput {
+                content: text.clone(),
+                model: "test-model".into(),
+                usage: Some(HostLlmUsage {
+                    input_tokens: 100,
+                    output_tokens: 30,
+                    cached_input_tokens: Some(60),
+                    cache_creation_input_tokens: None,
+                }),
+                has_tool_calls: false,
+            };
+            let events = vec![
+                ModelStreamEvent::ContentDelta { content: text },
+                ModelStreamEvent::Completed {
+                    output: serde_json::to_value(output).unwrap(),
+                },
+            ];
+            Ok(ModelStream::from_stream(
+                futures_util::stream::iter(events),
+                tokio_util::sync::CancellationToken::new(),
+            ))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn build_test_daily_state(
+        dir: &std::path::Path,
+        cfg: MemoryConfig,
+        host_state: Arc<Mutex<MockDailyHostState>>,
+    ) -> Arc<MemoryState> {
+        use astrcode_extension_sdk::{
+            extension::{ExtensionCapability, internal::extension_tasks},
+            host::{
+                HostOperation,
+                internal::{HostScope, extension_host},
+            },
+        };
+        let host = extension_host(
+            Arc::new(MockDailyHostInvoker { state: host_state }),
+            HostScope::new(
+                vec![
+                    ExtensionCapability::Model,
+                    ExtensionCapability::SessionInspect,
+                ],
+                vec![
+                    HostOperation::LlmChat,
+                    HostOperation::LlmListModels,
+                    HostOperation::SessionInspectList,
+                    HostOperation::SessionInspectEventsPage,
+                ],
+                false,
+                false,
+            ),
+        );
+        let tasks = extension_tasks(EXTENSION_ID);
+        let runtime = MemoryRuntime::new(Arc::new(RwLock::new(cfg)));
+        runtime
+            .start(dir.to_path_buf(), host, &tasks)
+            .expect("start memory runtime")
+    }
+
+    fn make_user_event(
+        seq: u64,
+        session_id: &str,
+        msg_id: &str,
+        ts: &str,
+        text: &str,
+    ) -> astrcode_extension_sdk::wire::session::HostSessionEvent {
+        astrcode_extension_sdk::wire::session::HostSessionEvent {
+            seq,
+            id: format!("ev-{session_id}-{seq}"),
+            session_id: session_id.to_owned(),
+            turn_id: Some(format!("turn-{seq}")),
+            timestamp: ts.to_owned(),
+            payload: serde_json::json!({
+                "type": "user_message",
+                "message_id": msg_id,
+                "text": text,
+                "attachments": []
+            }),
+        }
+    }
+
+    fn make_list_item(
+        session_id: &str,
+        working_dir: &str,
+        updated_at: &str,
+    ) -> astrcode_extension_sdk::wire::session_inspect::SessionInspectListItem {
+        astrcode_extension_sdk::wire::session_inspect::SessionInspectListItem {
+            session_id: session_id.to_owned(),
+            working_dir: working_dir.to_owned(),
+            model_id: "test-model".to_owned(),
+            first_user_message: None,
+            created_at: updated_at.to_owned(),
+            updated_at: updated_at.to_owned(),
+            phase: astrcode_extension_sdk::wire::session::SessionPhaseDto::Idle,
+            parent_session_id: None,
+            source_extension: None,
+            latest_cursor: "1".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn daily_consolidation_groups_sessions_by_project_and_gates_llm_dream_by_threshold() {
+        use crate::{
+            model::{RecordKind, RecordOrigin, RecordStatus},
+            store::{
+                reader::get_record,
+                writer::{ApplyBatchRequest, BatchWriteOp, NewRecordInput},
+            },
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj_a = tmp.path().join("alpha-repo");
+        let proj_b = tmp.path().join("beta-repo");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let pk_a = project_key_opt(&proj_a).unwrap();
+        let pk_b = project_key_opt(&proj_b).unwrap();
+        assert!(pk_a < pk_b, "expected alpha < beta: {pk_a} vs {pk_b}");
+
+        // 1. Verify grouping helper orders no-project first, then contiguous project groups sorted
+        //    chronologically by `(updated_at, session_id)` inside each group.
+        let mut raw_order = vec![
+            (
+                "s-a2".to_owned(),
+                Some(pk_a.clone()),
+                "2026-12-10T12:00:00Z".to_owned(),
+            ),
+            (
+                "s-b1".to_owned(),
+                Some(pk_b.clone()),
+                "2026-12-10T09:00:00Z".to_owned(),
+            ),
+            ("s-none".to_owned(), None, "2026-12-10T15:00:00Z".to_owned()),
+            (
+                "s-a1".to_owned(),
+                Some(pk_a.clone()),
+                "2026-12-10T08:00:00Z".to_owned(),
+            ),
+        ];
+        sort_daily_candidates(&mut raw_order);
+        let ids: Vec<&str> = raw_order.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(ids, vec!["s-none", "s-a1", "s-a2", "s-b1"]);
+
+        // 2. End-to-end daily consolidation test with `dream_min_writes = 2`:
+        //    - Interleaved project sessions are extracted grouped by project (`s-none`, `s-a1`, `s-a2`, `s-b1`).
+        //    - Run 1 writes 1 record (< 2): deterministic valid_until expiry runs, ZERO LLM dream calls,
+        //      and `writes_since_dream` stays 1.
+        //    - Run 2 writes 1 more record (total 2 >= 2): LLM dream fires and resets `writes_since_dream` to 0.
+        let mut cfg = MemoryConfig::default();
+        cfg.embedding.mode = crate::config::EmbeddingMode::None;
+        cfg.dream_min_writes = 2;
+
+        let host_state = Arc::new(Mutex::new(MockDailyHostState {
+            list_items: vec![
+                make_list_item("s-a2", proj_a.to_str().unwrap(), "2026-12-10T12:00:00Z"),
+                make_list_item("s-b1", proj_b.to_str().unwrap(), "2026-12-10T09:00:00Z"),
+                make_list_item("s-none", "", "2026-12-10T15:00:00Z"),
+                make_list_item("s-a1", proj_a.to_str().unwrap(), "2026-12-10T08:00:00Z"),
+            ],
+            events: HashMap::from([
+                (
+                    "s-none".to_owned(),
+                    vec![make_user_event(
+                        1,
+                        "s-none",
+                        "u-none",
+                        "2026-12-10T15:00:00Z",
+                        "记住我喜欢用中文简洁回复",
+                    )],
+                ),
+                (
+                    "s-a1".to_owned(),
+                    vec![make_user_event(
+                        1,
+                        "s-a1",
+                        "u-a1",
+                        "2026-12-10T08:00:00Z",
+                        "普通排错日志",
+                    )],
+                ),
+                (
+                    "s-a2".to_owned(),
+                    vec![make_user_event(
+                        1,
+                        "s-a2",
+                        "u-a2",
+                        "2026-12-10T12:00:00Z",
+                        "再跑一遍单测",
+                    )],
+                ),
+                (
+                    "s-b1".to_owned(),
+                    vec![make_user_event(
+                        1,
+                        "s-b1",
+                        "u-b1",
+                        "2026-12-10T09:00:00Z",
+                        "看看构建状态",
+                    )],
+                ),
+            ]),
+            extracted_session_order: Vec::new(),
+            llm_requests: Vec::new(),
+            llm_responses: vec![
+                // `s-none` emits 1 owner record (writes_since_dream -> 1 < 2).
+                r#"{"ops":[{"op":"ADD","scope":"owner","kind":"preference","topic":"lang","content":"偏好中文简洁回复","validFrom":"2026-12-10T15:00:00Z","evidenceMessageIds":["u-none"]}]}"#.to_owned(),
+                // `s-a1`, `s-a2`, `s-b1` emit no ops.
+                r#"{"ops":[]}"#.to_owned(),
+                r#"{"ops":[]}"#.to_owned(),
+                r#"{"ops":[]}"#.to_owned(),
+            ],
+        }));
+
+        let state = build_test_daily_state(tmp.path(), cfg, Arc::clone(&host_state));
+
+        // Seed an already-expired `valid_until` record in `owner` to prove deterministic cleanup
+        // still executes even when LLM dream is gated off.
+        let expired_outcome = state
+            .store
+            .global()
+            .writer()
+            .send_and_wait(|reply| WriteCommand::ApplyBatch {
+                req: ApplyBatchRequest {
+                    scope: Scope::owner(),
+                    expected_write_seq: None,
+                    expected_revisions: Vec::new(),
+                    ops: vec![BatchWriteOp::Add(NewRecordInput {
+                        id: None,
+                        kind: RecordKind::Fact,
+                        topic: Some("temp_pass".into()),
+                        content: "临时测试窗口已过期".into(),
+                        origin: RecordOrigin::Inferred,
+                        status: RecordStatus::Active,
+                        sensitive: false,
+                        occurred_at: None,
+                        valid_from: "2020-01-01T00:00:00Z".into(),
+                        valid_until: Some("2020-01-02T00:00:00Z".into()),
+                        evidence: Vec::new(),
+                        code_refs: Vec::new(),
+                        audit_reason: None,
+                    })],
+                    actor: "test".into(),
+                    extractor_version: None,
+                    reason: None,
+                    cursor_advance: None,
+                    profile_budget: 400,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        let expired_id = expired_outcome.added_ids[0].clone();
+
+        // Run 1: auto daily consolidation with 1 write (< dream_min_writes=2).
+        let report1 = state
+            .run_daily_consolidation("daily_consolidation", true)
+            .await
+            .unwrap();
+        assert_eq!(report1.ops_applied, 1);
+        assert_eq!(report1.dream_scopes_run, 1);
+        assert_eq!(
+            state.writes_since_dream.load(Ordering::Relaxed),
+            1,
+            "writes_since_dream must be preserved when LLM dream is skipped below threshold"
+        );
+        {
+            let st = host_state.lock();
+            assert_eq!(
+                st.extracted_session_order,
+                vec!["s-none", "s-a1", "s-a2", "s-b1"],
+                "daily consolidation must group sessions by project_key chronologically"
+            );
+            assert_eq!(
+                st.llm_requests.len(),
+                4,
+                "only 4 extraction LLM calls expected (ZERO LLM dream calls below threshold)"
+            );
+        }
+        // Deterministic expiry MUST still have archived the expired `valid_until` record!
+        let exp_id_c = expired_id.clone();
+        let expired_rec = state
+            .store
+            .read_global(move |conn| get_record(conn, &exp_id_c))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired_rec.status, RecordStatus::Archived);
+
+        // Run 2: add one more session producing 1 write (writes_since_dream -> 2 >= dream_min_writes=2).
+        {
+            let mut st = host_state.lock();
+            st.list_items
+                .push(make_list_item("s-none-2", "", "2026-12-10T16:00:00Z"));
+            st.events.insert(
+                "s-none-2".to_owned(),
+                vec![make_user_event(
+                    1,
+                    "s-none-2",
+                    "u-none-2",
+                    "2026-12-10T16:00:00Z",
+                    "默认使用 pnpm 管理前端依赖",
+                )],
+            );
+            st.llm_responses.push(
+                serde_json::json!({
+                    "ops": [{
+                        "op": "ADD",
+                        "scope": "owner",
+                        "kind": "preference",
+                        "topic": "pkg",
+                        "content": "默认使用 pnpm 管理前端依赖",
+                        "validFrom": "2026-12-10T16:00:00Z",
+                        "evidenceMessageIds": ["u-none-2"]
+                    }]
+                })
+                .to_string(),
+            );
+            // Response for LLM dream synthesis on `owner`.
+            st.llm_responses.push(
+                serde_json::json!({
+                    "archiveIds": [],
+                    "supersedes": [],
+                    "profileMarkdown": "### 偏好\n- 偏好中文简洁回复\n- 默认使用 pnpm 管理前端依赖",
+                    "agentsMdSuggestions": []
+                })
+                .to_string(),
+            );
+        }
+
+        let report2 = state
+            .run_daily_consolidation("daily_consolidation", true)
+            .await
+            .unwrap();
+        assert_eq!(report2.ops_applied, 1);
+        assert_eq!(report2.dream_scopes_run, 1);
+        assert_eq!(
+            state.writes_since_dream.load(Ordering::Relaxed),
+            0,
+            "writes_since_dream must reset to 0 after LLM dream succeeds"
+        );
+        {
+            let st = host_state.lock();
+            // 4 calls from Run 1 + 1 extraction call + 1 LLM dream call = 6 total.
+            assert_eq!(st.llm_requests.len(), 6);
+            let last_sys = st.llm_requests[5]["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(
+                last_sys.contains("performing idle memory consolidation (dream)"),
+                "expected 6th LLM call to be LLM dream consolidation: {last_sys}"
+            );
+        }
+
+        state.store.shutdown().await;
     }
 }

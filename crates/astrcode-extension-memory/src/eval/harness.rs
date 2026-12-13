@@ -15,8 +15,9 @@ use crate::{
         ScopeKind, SurfaceKind, TimeRange, now_rfc3339,
     },
     pipeline::extract::{
-        TranscriptTurn, build_neighbor_query, build_valid_turn_map, format_transcript_for_llm,
-        parse_extraction_json, profile_budget_for_scope, validate_raw_op,
+        EXTRACTION_NEIGHBOR_LIMIT, TranscriptTurn, build_neighbor_query, build_valid_turn_map,
+        format_transcript_for_llm, parse_extraction_json, profile_budget_for_scope,
+        validate_raw_op,
     },
     policy::{
         EXTRACTOR_VERSION, L2FormatItem, build_extraction_prompt, combine_profile_text,
@@ -727,7 +728,7 @@ impl MemoryEvalEngine {
                 kind_filter: None,
                 include_history: false,
                 token_budget: None,
-                max_items: 20,
+                max_items: EXTRACTION_NEIGHBOR_LIMIT,
                 exclude_record_ids: HashSet::new(),
                 apply_gate: false,
                 skip_if_empty_tokens: false,

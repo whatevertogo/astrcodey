@@ -46,7 +46,8 @@ const MAX_BATCHES_PER_JOB: usize = 8;
 const LEADING_CONTEXT_TURNS: usize = 1;
 const TRAILING_CONTEXT_TURNS: usize = 1;
 const USER_TURN_MAX_CHARS: usize = 2000;
-const ASSISTANT_TURN_MAX_CHARS: usize = 1000;
+const ASSISTANT_TURN_MAX_CHARS: usize = 600;
+pub(crate) const EXTRACTION_NEIGHBOR_LIMIT: usize = 12;
 const HISTORICAL_LOOKBACK_EVENTS: u64 = 200;
 const CODE_BLOCK_OMITTED_MARKER: &str = "[code block omitted]";
 const MEMORY_SAVE_DUP_COSINE_THRESHOLD: f32 = 0.78;
@@ -569,7 +570,7 @@ async fn execute_extraction_attempt(
         }
     }
 
-    // 2. Retrieve top-20 reconciliation neighbors (BM25 + Vector, ungated) anchored on main-window user turns.
+    // 2. Retrieve top-12 reconciliation neighbors (BM25 + Vector, ungated) anchored on main-window user turns.
     let neighbor_query = build_neighbor_query(window.main);
     let neighbor_outcome = recall(
         store,
@@ -583,7 +584,7 @@ async fn execute_extraction_attempt(
             kind_filter: None,
             include_history: false,
             token_budget: None,
-            max_items: 20,
+            max_items: EXTRACTION_NEIGHBOR_LIMIT,
             exclude_record_ids: HashSet::new(),
             apply_gate: false,
             skip_if_empty_tokens: false,
@@ -2616,7 +2617,7 @@ fn unclosed_snippet()
             "unclosed fence must not swallow subsequent prose: {folded_unclosed}"
         );
 
-        // Long assistant prose preserves both head and tail within 1000 chars.
+        // Long assistant prose preserves both head and tail within `ASSISTANT_TURN_MAX_CHARS` (600 chars).
         let long_prose = format!("HEAD_MARKER {} TAIL_MARKER", "中".repeat(1500));
         let truncated = format_assistant_context_text(&long_prose);
         assert!(truncated.chars().count() <= ASSISTANT_TURN_MAX_CHARS);

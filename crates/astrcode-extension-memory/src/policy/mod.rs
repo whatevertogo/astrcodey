@@ -580,9 +580,10 @@ You are a memory extractor and reconciler. Do NOT call any tools; respond ONLY w
 4. **Reconciliation Priority & Implicit Conflicts**: Priority is **NOOP > ARCHIVE / SUPERSEDE > UPDATE > ADD**. Watch for implicit conflicts even without negation words (e.g. moving cities, switching default tools). Use `SUPERSEDE` (`targetId` or `targetIds` for atomic 1-to-many replacement) when replacing outdated records, and `ARCHIVE` when a prior fact/plan ended with no replacement.
 5. **Uncertainty Guard (`tentative`)**: Mark hesitant, hypothetical, or unconfirmed statements (\"考虑中\", \"也许\", \"might switch\", \"先试试\") with `\"tentative\": true` — tentative statements must NOT replace or archive confirmed facts.
 6. **Bi-Temporal Dates & Sensitivity**: Convert all relative dates/times into absolute RFC3339 UTC using message timestamps. Set `validFrom` to when the fact became true (else evidence timestamp); set `validUntil` ONLY for explicit deadlines/temporary windows; for `event`, `occurredAt` (RFC3339 UTC) is REQUIRED (resolve relative date or default to evidence timestamp). Mark `\"sensitive\": true` ONLY for medical diagnoses/treatments, sensitive personal financial figures (e.g. exact salary/debt/balance), or explicit non-disclosure/hard-constraint rules that require user approval before activation (never plaintext secrets, and do NOT mark ordinary life events, community activities, hobbies, or general plans as sensitive).
-7. **Repository Code References**: When writing to a `project:<key>` scope about specific repository code, include workspace-relative `codeRefs` (`[{\"path\": \"relative/file.rs\", \"symbol\": \"optional_fn\"}]`); otherwise emit `[]`.
+7. **Repository Code References**: When writing to a `project:<key>` scope about specific repository code, include workspace-relative `codeRefs` (`[{\"path\": \"relative/file.rs\", \"symbol\": \"optional_fn\"}]`); otherwise omit `codeRefs`.
 
 ## Output JSON Schema
+Omit optional fields when `false`, `null`, or empty (`sensitive`, `tentative`, `targetId`, `targetIds`, `occurredAt`, `validUntil`, `codeRefs`, `sessionDigest`).
 ```json
 {
   \"ops\": [
@@ -614,11 +615,11 @@ You are a memory extractor and reconciler. Do NOT call any tools; respond ONLY w
 - **Ex 1 (English — Empty `ops` + `sessionDigest`)**: One-off build error, greeting, user says \"off the record\", or pastes a plaintext API key/token ->
   `{\"ops\":[],\"sessionDigest\":{\"title\":\"Fix build dependency error\",\"summary\":\"Diagnosed and resolved a one-off Cargo dependency error; no durable memory to save.\"}}`
 - **Ex 2 (Chinese — `owner` vs `project` + `feedback` 3-part)**: Allowed `[owner, project:repo-a]`; `u1` (`2026-12-10T08:00:00Z`): \"以后别自动 git push，我要先看 diff；这个仓库改完必须跑 cargo clippy --all-features\" ->
-  `{\"ops\":[{\"op\":\"ADD\",\"scope\":\"owner\",\"kind\":\"feedback\",\"topic\":\"git_push\",\"content\":\"禁止自动执行 git push；原因：用户推送前必须亲自审阅 diff；适用：所有仓库与会话。\",\"sensitive\":false,\"tentative\":false,\"occurredAt\":null,\"validFrom\":\"2026-12-10T08:00:00Z\",\"validUntil\":null,\"evidenceMessageIds\":[\"u1\"],\"codeRefs\":[]},{\"op\":\"ADD\",\"scope\":\"project:repo-a\",\"kind\":\"feedback\",\"topic\":\"ci_check\",\"content\":\"repo-a 修改代码后必须运行 cargo clippy --all-features 验证；适用：repo-a 每次代码改动收尾前。\",\"sensitive\":false,\"tentative\":false,\"occurredAt\":null,\"validFrom\":\"2026-12-10T08:00:00Z\",\"validUntil\":null,\"evidenceMessageIds\":[\"u1\"],\"codeRefs\":[]}],\"sessionDigest\":null}`
+  `{\"ops\":[{\"op\":\"ADD\",\"scope\":\"owner\",\"kind\":\"feedback\",\"topic\":\"git_push\",\"content\":\"禁止自动执行 git push；原因：用户推送前必须亲自审阅 diff；适用：所有仓库与会话。\",\"validFrom\":\"2026-12-10T08:00:00Z\",\"evidenceMessageIds\":[\"u1\"]},{\"op\":\"ADD\",\"scope\":\"project:repo-a\",\"kind\":\"feedback\",\"topic\":\"ci_check\",\"content\":\"repo-a 修改代码后必须运行 cargo clippy --all-features 验证；适用：repo-a 每次代码改动收尾前。\",\"validFrom\":\"2026-12-10T08:00:00Z\",\"evidenceMessageIds\":[\"u1\"]}]}`
 - **Ex 3 (English — Implicit `SUPERSEDE` + absolute date)**: Neighbor `id=r1` (\"Default package manager is npm\"); `u2` (`2026-12-10T09:00:00Z`): \"We switched the whole team to pnpm last week\" ->
-  `{\"ops\":[{\"op\":\"SUPERSEDE\",\"targetId\":\"r1\",\"scope\":\"owner\",\"kind\":\"preference\",\"topic\":\"pkg_manager\",\"content\":\"Team switched default package manager to pnpm.\",\"sensitive\":false,\"tentative\":false,\"occurredAt\":null,\"validFrom\":\"2026-12-03T00:00:00Z\",\"validUntil\":null,\"evidenceMessageIds\":[\"u2\"],\"codeRefs\":[]}],\"sessionDigest\":null}`
+  `{\"ops\":[{\"op\":\"SUPERSEDE\",\"targetId\":\"r1\",\"scope\":\"owner\",\"kind\":\"preference\",\"topic\":\"pkg_manager\",\"content\":\"Team switched default package manager to pnpm.\",\"validFrom\":\"2026-12-03T00:00:00Z\",\"evidenceMessageIds\":[\"u2\"]}]}`
 - **Ex 4 (Chinese — Context-assisted self-contained resolution)**: `assistant (context only)` offers Option A (Redis) / Option B (SQLite WAL); primary `u5` (`2026-12-10T10:00:00Z`): \"就按方案 B 来\" ->
-  `{\"ops\":[{\"op\":\"ADD\",\"scope\":\"project:repo-a\",\"kind\":\"decision\",\"topic\":\"storage\",\"content\":\"repo-a 持久化存储选型确定采用 SQLite WAL（而非 Redis）。\",\"sensitive\":false,\"tentative\":false,\"occurredAt\":null,\"validFrom\":\"2026-12-10T10:00:00Z\",\"validUntil\":null,\"evidenceMessageIds\":[\"u5\"],\"codeRefs\":[]}],\"sessionDigest\":null}`"
+  `{\"ops\":[{\"op\":\"ADD\",\"scope\":\"project:repo-a\",\"kind\":\"decision\",\"topic\":\"storage\",\"content\":\"repo-a 持久化存储选型确定采用 SQLite WAL（而非 Redis）。\",\"validFrom\":\"2026-12-10T10:00:00Z\",\"evidenceMessageIds\":[\"u5\"]}]}`"
         .to_owned();
 
     let scope_list = target_scopes
@@ -632,11 +633,15 @@ You are a memory extractor and reconciler. Do NOT call any tools; respond ONLY w
         format!("[{scope_list}]")
     };
 
+    // Canonical scope ordering (`Owner < Project < Person < Group`) keeps the stable `owner`
+    // profile prefix intact for KV-cache hits even when a project's profile changes.
     let profile_text = if profile_summaries.is_empty() {
         "(empty)".to_owned()
     } else {
-        profile_summaries
-            .iter()
+        let mut sorted_profiles: Vec<&(Scope, String)> = profile_summaries.iter().collect();
+        sorted_profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted_profiles
+            .into_iter()
             .map(|(s, body)| format!("[{}]\n{}", s.display_label(), body))
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -681,12 +686,16 @@ You are a memory extractor and reconciler. Do NOT call any tools; respond ONLY w
         .map(|s| format!("\n## Caller Policy Instructions\n{s}\n"))
         .unwrap_or_default();
 
+    let utc_date = date_prefix(now_rfc3339);
+
+    // Ordered strictly stable -> volatile so daily batch extractions reuse KV cache across
+    // `scopes + guidance + Existing Profiles` before diverging at per-batch date/neighbors/turns.
     let dynamic_input = format!(
-        "Current UTC time: {now_rfc3339}\n\
-         Allowed target scopes: {scope_line}\n\
+        "Allowed target scopes: {scope_line}\n\
          {guidance_section}{extra}\n\
          ## Existing Profiles\n\
          {profile_text}\n\n\
+         Current UTC date: {utc_date}\n\n\
          ## Neighbor Records (for reconciliation)\n\
          {neighbor_text}\n\
          {summary_section}\n\
@@ -971,7 +980,11 @@ mod tests {
         );
         let p2 = build_extraction_prompt(
             &[Scope::owner(), Scope::project("repo-x")],
-            &[],
+            // Intentionally pass `project` BEFORE `owner` to verify canonical profile ordering.
+            &[
+                (Scope::project("repo-x"), "project profile X".into()),
+                (Scope::owner(), "owner profile A".into()),
+            ],
             &[],
             Some("compaction"),
             "turn B",
@@ -1004,6 +1017,9 @@ mod tests {
                     .static_instructions
                     .contains("`ops` vs `sessionDigest` Division")
                 && p1.static_instructions.contains("## Examples")
+                && p1
+                    .static_instructions
+                    .contains("Omit optional fields when `false`, `null`, or empty")
                 && !p1.static_instructions.contains("credentials/IDs")
         );
         assert!(
@@ -1017,16 +1033,89 @@ mod tests {
         );
         assert!(p1.static_instructions.contains("## Output JSON Schema"));
         assert!(
-            p1.dynamic_input
-                .contains("Current UTC time: 2026-12-01T00:00:01Z")
+            !p1.dynamic_input.contains("Current UTC time:"),
+            "volatile per-second timestamp must not break dynamic_input KV cache prefix"
         );
-        assert!(
-            p2.dynamic_input
-                .contains("## User Extraction Guidance\n优先记录架构决策与部署约束")
-                && p2
-                    .dynamic_input
-                    .contains("## Caller Policy Instructions\ncustom rule")
-        );
+        assert!(p1.dynamic_input.contains("Current UTC date: 2026-12-01"));
+
+        // Verify strict stable -> volatile ordering in `dynamic_input` AND `owner` before `project`.
+        let pos_scopes = p2.dynamic_input.find("Allowed target scopes:").unwrap();
+        let pos_guidance = p2
+            .dynamic_input
+            .find("## User Extraction Guidance")
+            .unwrap();
+        let pos_caller = p2
+            .dynamic_input
+            .find("## Caller Policy Instructions")
+            .unwrap();
+        let pos_profiles = p2.dynamic_input.find("## Existing Profiles").unwrap();
+        let pos_owner_prof = p2.dynamic_input.find("[owner]\nowner profile A").unwrap();
+        let pos_proj_prof = p2
+            .dynamic_input
+            .find("[project:repo-x]\nproject profile X")
+            .unwrap();
+        let pos_date = p2
+            .dynamic_input
+            .find("Current UTC date: 2026-12-13")
+            .unwrap();
+        let pos_neighbors = p2
+            .dynamic_input
+            .find("## Neighbor Records (for reconciliation)")
+            .unwrap();
+        let pos_compaction = p2
+            .dynamic_input
+            .find("## Prior Session Compaction Summary")
+            .unwrap();
+        let pos_transcript = p2.dynamic_input.find("## Transcript Segment").unwrap();
+        assert!(pos_scopes < pos_guidance);
+        assert!(pos_guidance < pos_caller);
+        assert!(pos_caller < pos_profiles);
+        assert!(pos_profiles < pos_owner_prof);
+        assert!(pos_owner_prof < pos_proj_prof);
+        assert!(pos_proj_prof < pos_date);
+        assert!(pos_date < pos_neighbors);
+        assert!(pos_neighbors < pos_compaction);
+        assert!(pos_compaction < pos_transcript);
+
+        // Verify all 4 slimmed Few-Shot examples parse cleanly via `parse_extraction_json`
+        // and omit redundant default fields.
+        let examples_block = p1
+            .static_instructions
+            .split("## Examples")
+            .nth(1)
+            .expect("examples section");
+        for redundant in [
+            "\"sensitive\":false",
+            "\"tentative\":false",
+            "\"occurredAt\":null",
+            "\"validUntil\":null",
+            "\"codeRefs\":[]",
+            "\"sessionDigest\":null",
+        ] {
+            assert!(
+                !examples_block.contains(redundant),
+                "slimmed Few-Shot examples should omit redundant default `{redundant}`"
+            );
+        }
+        let example_jsons: Vec<&str> = examples_block
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                trimmed.strip_prefix('`')?.strip_suffix('`')
+            })
+            .filter(|s| s.starts_with('{'))
+            .collect();
+        assert_eq!(example_jsons.len(), 4, "expected 4 Few-Shot JSON examples");
+        for (idx, raw) in example_jsons.iter().enumerate() {
+            let parsed = crate::pipeline::extract::parse_extraction_json(raw)
+                .unwrap_or_else(|e| panic!("Few-Shot example {} failed to parse: {e}", idx + 1));
+            if idx == 0 {
+                assert!(parsed.ops.is_empty());
+                assert!(parsed.session_digest.is_some());
+            } else {
+                assert!(!parsed.ops.is_empty());
+            }
+        }
 
         let d1 = build_dream_prompt(
             &Scope::owner(),
