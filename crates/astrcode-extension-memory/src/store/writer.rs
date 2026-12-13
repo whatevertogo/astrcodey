@@ -232,13 +232,6 @@ pub(crate) enum WriteCommand {
         session_id: String,
         reply: oneshot::Sender<StoreResult<()>>,
     },
-    AddSuppressedRange {
-        session_id: String,
-        seq_from: u64,
-        seq_to: u64,
-        reason: String,
-        reply: oneshot::Sender<StoreResult<()>>,
-    },
     RecordExtractionRun {
         run: ExtractionRun,
         retention_days: u32,
@@ -665,38 +658,10 @@ fn execute_command(
             }
         },
         WriteCommand::DeleteSessionMetadata { session_id, reply } => {
-            let res = (|| -> StoreResult<()> {
-                let tx = conn.transaction()?;
-                tx.execute(
-                    "DELETE FROM session_bindings WHERE session_id = ?1",
-                    params![session_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM suppressed_ranges WHERE session_id = ?1",
-                    params![session_id],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })();
-            let _ = reply.send(res);
-        },
-        WriteCommand::AddSuppressedRange {
-            session_id,
-            seq_from,
-            seq_to,
-            reason,
-            reply,
-        } => {
             let res = conn
                 .execute(
-                    "INSERT INTO suppressed_ranges(session_id, seq_from, seq_to, reason)
-                     VALUES(?1, ?2, ?3, ?4)",
-                    params![
-                        session_id,
-                        i64::try_from(seq_from).unwrap_or(0),
-                        i64::try_from(seq_to).unwrap_or(0),
-                        reason,
-                    ],
+                    "DELETE FROM session_bindings WHERE session_id = ?1",
+                    params![session_id],
                 )
                 .map(|_| ())
                 .map_err(StoreError::from);

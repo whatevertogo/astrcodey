@@ -2,7 +2,7 @@
 //! - `PromptBuild` (fail-closed lineage + L1/L1.5 system prompt injection)
 //! - `BeforeProviderRequest` (provider activity TTL tracking + hiding disallowed memory tools)
 //! - `ProviderContribution` (L2 ephemeral `AppendMessages` + durable `acknowledge` usage bump)
-//! - `TurnEnd` (dirty tracking + deterministic "别记住" `suppressed_ranges` persistence)
+//! - `TurnEnd` (dirty session tracking for auto-extraction)
 //! - `PostCompact` (async compacted-range extraction with H1 `source_seq` prefix anchor)
 //! - `SessionShutdown` (final extraction + volatile state cleanup)
 //! - `SessionDeleted` (metadata cleanup; preserves records)
@@ -19,7 +19,6 @@ use astrcode_extension_sdk::{
         ProviderRequestEffect, ProviderSettlementContext,
     },
     llm::{LlmMessage, LlmRole},
-    wire::session::HostSessionEventsPageRequest,
 };
 
 use crate::{
@@ -32,7 +31,7 @@ use crate::{
     },
     policy::{
         L1_TOPIC_INDEX_TOKEN_BUDGET, L2FormatItem, combine_profile_text, format_l1_prompt,
-        format_l2_recalled_memory_with_context, is_do_not_remember_intent, render_topic_index,
+        format_l2_recalled_memory_with_context, render_topic_index,
     },
     retrieval::{RecallRequest, recall},
     store::{
@@ -349,49 +348,11 @@ impl LifecycleHandler for MemoryTurnEndHandler {
                 Some(ctx.working_dir()),
             )
             .await;
-        let record_suppression = AccessController::should_record_do_not_remember(&binding);
-        let auto_extract = AccessController::should_memory_auto_extract(&binding);
-        if !record_suppression && !auto_extract {
+        if !AccessController::should_memory_auto_extract(&binding) {
             return Ok(HookResult::Allow);
         }
 
-        // Structural "这段别记" suppression (§8.2): unified across coding root sessions AND
-        // channels Owner DM root sessions so `suppressed_ranges` is recorded once in memory.
-        if record_suppression
-            && let Some(exchange) = ctx.last_exchange()
-            && is_do_not_remember_intent(&exchange.user_message)
-            && let Some((seq_from, seq_to)) = resolve_turn_event_range(
-                ctx.host(),
-                ctx.session_id().as_str(),
-                exchange.user_message_id.as_ref().map(|m| m.as_str()),
-                exchange.assistant_message_id.as_ref().map(|m| m.as_str()),
-            )
-            .await
-        {
-            let sid = ctx.session_id().to_string();
-            let _ = state
-                .store
-                .global()
-                .writer()
-                .send_and_wait(|reply| WriteCommand::AddSuppressedRange {
-                    session_id: sid,
-                    seq_from,
-                    seq_to,
-                    reason: "do_not_remember_intent".into(),
-                    reply,
-                })
-                .await;
-            tracing::info!(
-                session_id = %ctx.session_id(),
-                seq_from,
-                seq_to,
-                "recorded suppressed_range for do-not-remember turn"
-            );
-        }
-
-        if auto_extract {
-            state.mark_session_dirty(ctx.session_id().as_str(), binding.project_key);
-        }
+        state.mark_session_dirty(ctx.session_id().as_str(), binding.project_key);
         Ok(HookResult::Allow)
     }
 }
@@ -594,54 +555,4 @@ async fn load_l1_profile_corpus(
         }
     }
     corpus
-}
-
-async fn resolve_turn_event_range(
-    host: &astrcode_extension_sdk::host::ExtensionHost,
-    session_id: &str,
-    user_message_id: Option<&str>,
-    assistant_message_id: Option<&str>,
-) -> Option<(u64, u64)> {
-    let inspect = host.session_inspect().ok()?;
-    let rm = inspect.read_model(session_id).await.ok()?.read_model;
-    let latest_seq = rm.latest_seq.unwrap_or(0);
-    if latest_seq == 0 {
-        return None;
-    }
-
-    let mut min_seq: Option<u64> = None;
-    let mut max_seq: Option<u64> = None;
-
-    for m in &rm.messages {
-        let mid = m.message_id.as_deref();
-        if (user_message_id.is_some() && mid == user_message_id)
-            || (assistant_message_id.is_some() && mid == assistant_message_id)
-        {
-            min_seq = Some(min_seq.map_or(m.updated_seq, |cur| cur.min(m.updated_seq)));
-            max_seq = Some(max_seq.map_or(m.updated_seq, |cur| cur.max(m.updated_seq)));
-        }
-    }
-
-    if let (Some(from), Some(to)) = (min_seq, max_seq) {
-        return Some((from, to.max(latest_seq)));
-    }
-
-    // Fallback: scan the tail of events_page for the user_message_id.
-    let start_cursor = latest_seq.saturating_sub(40);
-    if let Ok(page) = inspect
-        .events_page(HostSessionEventsPageRequest {
-            session_id: session_id.to_owned(),
-            cursor: (start_cursor > 0).then(|| start_cursor.to_string()),
-            limit: 60,
-        })
-        .await
-    {
-        for ev in &page.events {
-            let mid = ev.payload.get("message_id").and_then(|v| v.as_str());
-            if user_message_id.is_some() && mid == user_message_id {
-                return Some((ev.seq, latest_seq));
-            }
-        }
-    }
-    Some((latest_seq.saturating_sub(2), latest_seq))
 }

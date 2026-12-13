@@ -1,7 +1,7 @@
 //! Deterministic CI evaluation and end-to-end regression suite for Memory v2 (§11.1, §11.2).
 //!
 //! Exercises the real `astrcode_extension_memory::extension()` across tools, hooks, `memory.*@2`
-//! services, HTTP console routes, fail-closed lineage, trust gates, suppressed ranges,
+//! services, HTTP console routes, fail-closed lineage, trust gates,
 //! bi-temporal history, hard forget, and Windows-safe `ProjectDeleted` cleanup.
 
 use std::{
@@ -785,7 +785,7 @@ async fn eval_fail_closed_injection_tool_hiding_and_lazy_fork_lineage() {
 }
 
 #[tokio::test]
-async fn eval_service_v2_acl_group_trust_gate_and_suppressed_ranges() {
+async fn eval_service_v2_acl_and_group_trust_gate() {
     let fx = EvalFixture::start().await;
 
     // 1. Bind group chat via memory.context.bind@2.
@@ -952,87 +952,6 @@ async fn eval_service_v2_acl_group_trust_gate_and_suppressed_ranges() {
     assert!(
         owner_active.body["records"].as_array().unwrap().is_empty(),
         "group chat must NEVER auto-activate owner memory"
-    );
-
-    // 4. Suppressed ranges ("别记住", §8.2) structurally skip extraction with ZERO LLM calls!
-    let pb = &fx.regs.prompt_build()[0].1;
-    let _ = pb
-        .handle(
-            fx.hook_builder("user-suppressed")
-                .build_prompt_with_lineage(Vec::new(), None, None),
-        )
-        .await
-        .unwrap();
-    {
-        let mut st = fx.host_state.lock().unwrap();
-        st.events.insert(
-            "user-suppressed".into(),
-            vec![
-                user_event(
-                    1,
-                    "user-suppressed",
-                    "m-secret",
-                    "别记住这段临时密钥 sk-test-9999",
-                    "2026-12-10T09:00:00Z",
-                ),
-                assistant_event(
-                    2,
-                    "user-suppressed",
-                    "m-secret-ack",
-                    "好的不会记录",
-                    "2026-12-10T09:00:01Z",
-                ),
-            ],
-        );
-    }
-    let turn_end = fx
-        .regs
-        .lifecycle()
-        .iter()
-        .find(|(ev, _, _, _)| *ev == LifecycleEvent::TurnEnd)
-        .unwrap()
-        .3
-        .clone();
-    turn_end
-        .handle(fx.hook_builder("user-suppressed").build_lifecycle(
-            Some(ExchangeSummary {
-                user_message: "别记住这段临时密钥 sk-test-9999".into(),
-                assistant_message: "好的不会记录".into(),
-                user_message_id: Some(MessageId::new("m-secret")),
-                assistant_message_id: Some(MessageId::new("m-secret-ack")),
-            }),
-            0,
-        ))
-        .await
-        .unwrap();
-
-    let calls_before = fx
-        .host_state
-        .lock()
-        .unwrap()
-        .llm_call_count
-        .load(Ordering::SeqCst);
-    let sup_ingest = fx
-        .call_service(
-            EXT_ID,
-            "memory.ingest@2",
-            json!({
-                "sessionId": "user-suppressed",
-                "targetScopes": ["owner"]
-            }),
-        )
-        .await
-        .unwrap();
-    let calls_after = fx
-        .host_state
-        .lock()
-        .unwrap()
-        .llm_call_count
-        .load(Ordering::SeqCst);
-    assert_eq!(sup_ingest["skippedEmpty"], true);
-    assert_eq!(
-        calls_before, calls_after,
-        "suppressed turn must not even be sent to extraction LLM"
     );
 
     fx.stop().await;
@@ -1756,7 +1675,7 @@ async fn eval_v2_1_timeline_episodes_debug_and_daily_consolidation() {
 }
 
 #[tokio::test]
-async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assistant_only_skip() {
+async fn eval_v22_extraction_window_lookback_cursor_safety_and_assistant_only_skip() {
     let fx = EvalFixture::start_with_config(json!({
         "embedding": { "mode": "none" },
         "extractMode": "daily",
@@ -1764,14 +1683,6 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
     }))
     .await;
     let prompt_build = fx.regs.prompt_build()[0].1.clone();
-    let turn_end = fx
-        .regs
-        .lifecycle()
-        .iter()
-        .find(|(ev, _, _, _)| *ev == LifecycleEvent::TurnEnd)
-        .unwrap()
-        .3
-        .clone();
 
     // Register coding root session `sess-v22`.
     prompt_build
@@ -1782,8 +1693,7 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
         .await
         .unwrap();
 
-    // 1. Seed initial turn (seq 1..2) + suppressed turn (seq 3..4) and advance cursor to seq 4
-    //    via first extraction pass, then append seq 5..6 referencing seq 1..2.
+    // 1. Seed initial turn (seq 1..2) and advance cursor to seq 2 via first extraction pass.
     {
         let mut st = fx.host_state.lock().unwrap();
         st.events.insert(
@@ -1803,40 +1713,11 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
                     "方案对比：\n```rust\nfn omitted_demo() {}\n```\n结论：单机桌面场景推荐方案B（SQLite WAL）。",
                     "2026-12-10T09:00:10Z",
                 ),
-                user_event(
-                    3,
-                    "sess-v22",
-                    "m3",
-                    "这段别记，临时调试密码是 top-secret-9988",
-                    "2026-12-10T09:01:00Z",
-                ),
-                assistant_event(
-                    4,
-                    "sess-v22",
-                    "m4",
-                    "明白，不会记录 top-secret-9988。",
-                    "2026-12-10T09:01:05Z",
-                ),
             ],
         );
         st.llm_responses.push(r#"{"ops":[]}"#.into());
     }
 
-    // Fire TurnEnd on seq 3..4 so `suppressed_ranges` persists (3, 4).
-    turn_end
-        .handle(fx.hook_builder("sess-v22").build_lifecycle(
-            Some(ExchangeSummary {
-                user_message: "这段别记，临时调试密码是 top-secret-9988".into(),
-                assistant_message: "明白，不会记录 top-secret-9988。".into(),
-                user_message_id: Some(MessageId::new("m3")),
-                assistant_message_id: Some(MessageId::new("m4")),
-            }),
-            2,
-        ))
-        .await
-        .unwrap();
-
-    // First batch advances extraction_cursors to seq 4.
     let first_run = fx
         .call_http(
             ExtensionHttpMethod::Post,
@@ -1848,7 +1729,7 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
         .await;
     assert_eq!(first_run.status, 200, "{}", first_run.body);
 
-    // 2. Append an assistant-only + tool_result delta (seq 5..6) -> MUST skip LLM & advance cursor!
+    // 2. Append an assistant-only + tool_result delta (seq 3..4) -> MUST skip LLM & advance cursor!
     let calls_before_assist_only = fx
         .host_state
         .lock()
@@ -1859,17 +1740,17 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
         let mut st = fx.host_state.lock().unwrap();
         let evs = st.events.get_mut("sess-v22").unwrap();
         evs.push(assistant_event(
-            5,
+            3,
             "sess-v22",
-            "m5-assist-only",
+            "m3-assist-only",
             "自动后台提醒：磁盘空间充足",
             "2026-12-10T09:05:00Z",
         ));
         evs.push(HostSessionEvent {
-            seq: 6,
-            id: "ev-6".into(),
+            seq: 4,
+            id: "ev-4".into(),
             session_id: "sess-v22".into(),
-            turn_id: Some("turn-6".into()),
+            turn_id: Some("turn-4".into()),
             timestamp: "2026-12-10T09:05:01Z".into(),
             payload: json!({
                 "type": "tool_result",
@@ -1898,47 +1779,43 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
         "assistant/tool-only delta must skip LLM calls completely"
     );
 
-    // 3. Append new user confirmation turn (seq 7..8) referencing seq 1..2 across cursor=6!
-    //    Lookback before cursor=6 must skip suppressed seq 3..4, see seq 1..2 (or seq 5 assistant
-    //    + seq 1 user? Wait: seq 5 is assistant and seq 2 is assistant, lookback walks back until
-    //    finding user or 2 msgs; let's verify suppressed seq 3..4 NEVER leaks and extractionGuidance
-    //    stays in dynamic user message while system prompt stays byte-identical!).
+    // 3. Cross-cursor lookback (`start_after_seq > 0`): seed 2 earlier turns (seq 1..2 older,
+    //    seq 3..4 immediately preceding cursor=4), then append seq 5..6 and verify ONLY the
+    //    immediately preceding 1 turn (seq 3..4) is mounted as LEADING CONTEXT with folded code
+    //    block and NO `msg_id`, while static prompt keeps off-the-record & owner/project rules!
     let proj_scope = format!("project:{}", project_key_from_path(&fx.workspace_dir));
     {
         let mut st = fx.host_state.lock().unwrap();
-        // Reset session to clean seq 1..2 (kept), 3..4 (suppressed), 5..6 (new user turn) on a
-        // fresh session `sess-lookback` so cursor=4 sits right after suppressed (3..4) and seq 1..2
-        // is the exact preceding 1 turn!
         st.events.insert(
             "sess-lookback".into(),
             vec![
                 user_event(
                     1,
                     "sess-lookback",
+                    "lb-u0-older",
+                    "更早一轮无关闲聊：今天天气不错",
+                    "2026-12-11T08:00:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "sess-lookback",
+                    "lb-a0-older",
+                    "是的，很适合散步。",
+                    "2026-12-11T08:00:05Z",
+                ),
+                user_event(
+                    3,
+                    "sess-lookback",
                     "lb-u1",
                     "请对比方案A和方案B",
                     "2026-12-11T09:00:00Z",
                 ),
                 assistant_event(
-                    2,
+                    4,
                     "sess-lookback",
                     "lb-a1",
                     "```rust\nfn omitted_in_lookback() {}\n```\n推荐方案B（SQLite WAL）",
                     "2026-12-11T09:00:10Z",
-                ),
-                user_event(
-                    3,
-                    "sess-lookback",
-                    "lb-u2-sup",
-                    "这段别记，银行卡号 6222-secret",
-                    "2026-12-11T09:01:00Z",
-                ),
-                assistant_event(
-                    4,
-                    "sess-lookback",
-                    "lb-a2-sup",
-                    "好的不记录 6222-secret",
-                    "2026-12-11T09:01:05Z",
                 ),
             ],
         );
@@ -1949,18 +1826,6 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
             fx.hook_builder("sess-lookback")
                 .build_prompt_with_lineage(Vec::new(), None, None),
         )
-        .await
-        .unwrap();
-    turn_end
-        .handle(fx.hook_builder("sess-lookback").build_lifecycle(
-            Some(ExchangeSummary {
-                user_message: "这段别记，银行卡号 6222-secret".into(),
-                assistant_message: "好的不记录 6222-secret".into(),
-                user_message_id: Some(MessageId::new("lb-u2-sup")),
-                assistant_message_id: Some(MessageId::new("lb-a2-sup")),
-            }),
-            2,
-        ))
         .await
         .unwrap();
     let _ = fx
@@ -2051,19 +1916,20 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
         let user_text = last_req["messages"][1]["content"][0]["text"]
             .as_str()
             .unwrap();
-        // Static system prompt has owner vs project rules and NEVER contains extractionGuidance.
+        // Static system prompt has owner vs project rules + off-the-record exclusion, NEVER guidance.
         assert!(sys_text.contains("## Scope Classification (`owner` vs `project:<key>`)"));
+        assert!(sys_text.contains("off the record") && sys_text.contains("NOOP"));
         assert!(!sys_text.contains("重点保留架构选型与持久化结论"));
-        // Dynamic user prompt carries extractionGuidance, LEADING CONTEXT (seq 1..2 with folded
-        // code block, zero suppressed 6222-secret, zero msg_id on leading/assistant), and PRIMARY.
+        // Dynamic user prompt carries extractionGuidance, LEADING CONTEXT (ONLY seq 3..4 with
+        // folded code block, NOT older seq 1..2, zero msg_id on leading/assistant), and PRIMARY.
         assert!(user_text.contains("## User Extraction Guidance\n重点保留架构选型与持久化结论"));
         assert!(user_text.contains("### LEADING CONTEXT (READ-ONLY — DO NOT EXTRACT)"));
         assert!(user_text.contains("推荐方案B（SQLite WAL）"));
         assert!(user_text.contains("[code block omitted]"));
         assert!(!user_text.contains("omitted_in_lookback"));
         assert!(
-            !user_text.contains("6222-secret"),
-            "suppressed range must NEVER leak into leading lookback context: {user_text}"
+            !user_text.contains("今天天气不错"),
+            "lookback must include at most 1 preceding turn (seq 3..4, not seq 1..2): {user_text}"
         );
         assert!(!user_text.contains("msg_id=lb-u1"));
         assert!(!user_text.contains("msg_id=lb-a1"));
@@ -2208,7 +2074,7 @@ async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assis
 }
 
 #[tokio::test]
-async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
+async fn eval_v22_owner_root_social_search_and_channels_turn_end_isolation() {
     let fx = EvalFixture::start().await;
     let prompt_build = fx.regs.prompt_build()[0].1.clone();
     let turn_end = fx
@@ -2404,8 +2270,8 @@ async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
         );
     }
 
-    // 6. Channels Owner DM (`direct + owner`) `TurnEnd` with "这段别记" persists `suppressed_ranges`
-    //    WITHOUT marking the session for `memory` auto-extraction!
+    // 6. Channels Owner DM (`direct + owner`) `TurnEnd` must NOT mark the session for `memory`
+    //    auto-extraction (channels owns extraction via `memory.ingest@2`).
     {
         let mut st = fx.host_state.lock().unwrap();
         st.events.insert(
@@ -2415,14 +2281,14 @@ async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
                     1,
                     "chan-owner-dm",
                     "dm-u1",
-                    "这段别记，私人银行验证码 556677",
+                    "平时用 Telegram 和我同步任务进度",
                     "2026-12-12T12:00:00Z",
                 ),
                 assistant_event(
                     2,
                     "chan-owner-dm",
                     "dm-a1",
-                    "好的，不会记录这条消息。",
+                    "好的，没问题。",
                     "2026-12-12T12:00:02Z",
                 ),
             ],
@@ -2431,8 +2297,8 @@ async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
     turn_end
         .handle(fx.hook_builder("chan-owner-dm").build_lifecycle(
             Some(ExchangeSummary {
-                user_message: "这段别记，私人银行验证码 556677".into(),
-                assistant_message: "好的，不会记录这条消息。".into(),
+                user_message: "平时用 Telegram 和我同步任务进度".into(),
+                assistant_message: "好的，没问题。".into(),
                 user_message_id: Some(MessageId::new("dm-u1")),
                 assistant_message_id: Some(MessageId::new("dm-a1")),
             }),
@@ -2453,24 +2319,6 @@ async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
         .await;
     assert_eq!(mem_daily.status, 200);
     assert_eq!(mem_daily.body["sessionsExtracted"], 0);
-
-    // When channels invokes `memory.ingest@2` for `chan-owner-dm`, the suppressed turn MUST be
-    // skipped cleanly with 0 LLM calls!
-    let ingest_res = fx
-        .call_service(
-            "astrcode-channels",
-            "memory.ingest@2",
-            json!({
-                "sessionId": "chan-owner-dm",
-                "speakers": { "dm-u1": "owner" },
-                "targetScopes": ["owner"],
-                "surface": "direct",
-                "asyncMode": false
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ingest_res["skippedEmpty"], true, "{ingest_res}");
     assert_eq!(
         fx.host_state
             .lock()
@@ -2478,7 +2326,7 @@ async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
             .llm_call_count
             .load(Ordering::SeqCst),
         0,
-        "suppressed Owner DM turn must skip LLM extraction completely"
+        "channels Owner DM TurnEnd must not enqueue memory auto-extraction"
     );
 
     fx.stop().await;

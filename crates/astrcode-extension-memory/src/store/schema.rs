@@ -214,14 +214,6 @@ CREATE TABLE IF NOT EXISTS session_bindings (
   updated_at      TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS suppressed_ranges (
-  session_id TEXT NOT NULL,
-  seq_from   INTEGER NOT NULL,
-  seq_to     INTEGER NOT NULL,
-  reason     TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS suppressed_ranges_session ON suppressed_ranges(session_id);
-
 CREATE TABLE IF NOT EXISTS extraction_runs (
   id                INTEGER PRIMARY KEY,
   at                TEXT NOT NULL,

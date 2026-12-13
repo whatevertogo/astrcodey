@@ -266,29 +266,6 @@ impl AccessController {
         binding.owner_kind == OwnerKind::User && binding.session_id == binding.root_session_id
     }
 
-    /// True ONLY for Owner root sessions: direct user-created root sessions (`OwnerKind::User`)
-    /// and `astrcode-channels` root sessions bound as `direct` + `owner` (never subagents,
-    /// group chats, non-owner DMs, or other extensions).
-    pub(crate) fn is_owner_root_session(binding: &SessionBinding) -> bool {
-        if binding.session_id != binding.root_session_id {
-            return false;
-        }
-        match &binding.owner_kind {
-            OwnerKind::User => true,
-            OwnerKind::Extension(ext) if ext == CHANNELS_EXTENSION_ID => {
-                binding.surface == Some(SurfaceKind::Direct)
-                    && binding.counterpart.as_deref() == Some("owner")
-            },
-            OwnerKind::Extension(_) => false,
-        }
-    }
-
-    /// True for sessions where `MemoryTurnEndHandler` should persist "别记住 / off the record"
-    /// turns into `suppressed_ranges` (coding root sessions AND channels Owner DM root sessions).
-    pub(crate) fn should_record_do_not_remember(binding: &SessionBinding) -> bool {
-        Self::is_owner_root_session(binding)
-    }
-
     /// Computes exact per-session tool availability and scope boundaries (§4.5).
     pub(crate) fn tool_policy(
         binding: &SessionBinding,

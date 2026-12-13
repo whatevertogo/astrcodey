@@ -968,26 +968,6 @@ pub(crate) fn list_user_root_session_bindings(
     Ok(out)
 }
 
-pub(crate) fn list_suppressed_ranges(
-    conn: &Connection,
-    session_id: &str,
-) -> StoreResult<Vec<(u64, u64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT seq_from, seq_to FROM suppressed_ranges WHERE session_id = ?1 ORDER BY seq_from ASC",
-    )?;
-    let rows = stmt
-        .query_map(params![session_id], |row| {
-            let from: i64 = row.get(0)?;
-            let to: i64 = row.get(1)?;
-            Ok((
-                u64::try_from(from).unwrap_or(0),
-                u64::try_from(to).unwrap_or(0),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
 pub(crate) fn list_extraction_runs_since(
     conn: &Connection,
     since_rfc3339: &str,

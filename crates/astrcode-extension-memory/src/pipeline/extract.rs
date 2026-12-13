@@ -32,7 +32,6 @@ use crate::{
         StoreManager,
         reader::{
             StoreError, StoreResult, get_extraction_cursor, get_profile, get_scope_write_seq,
-            list_suppressed_ranges,
         },
         writer::{ApplyBatchRequest, BatchWriteOp, NewEpisodeInput, NewRecordInput, WriteCommand},
     },
@@ -211,21 +210,13 @@ pub(crate) async fn run_extraction_job(
             .seq_from
             .is_none_or(|from| from <= stored_cursor.saturating_add(1));
 
-    // 2. Load suppressed ranges ("这段别记") from global DB.
-    let sid_for_sup = job.session_id.clone();
-    let suppressed = store
-        .read_global(move |conn| list_suppressed_ranges(conn, &sid_for_sup))
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // 3. Read durable events via H0b `SessionInspect.events_page`.
+    // 2. Read durable events via H0b `SessionInspect.events_page`.
     let (turns, max_seen_seq) = read_transcript_segment(
         host,
         &job.session_id,
         start_after_seq,
         job.seq_to,
         job.filter_message_ids.as_ref(),
-        &suppressed,
         &job.speakers,
         &job.caller_extension_id,
     )
@@ -245,14 +236,13 @@ pub(crate) async fn run_extraction_job(
     }
 
     // When resuming past an existing cursor, look back a bounded event window before
-    // `start_after_seq` (strictly skipping suppressed ranges) to mount up to 1 read-only leading
-    // turn for cross-cursor reference resolution (e.g. "就按昨天第 2 个方案来").
+    // `start_after_seq` to mount up to 1 read-only leading turn for cross-cursor reference
+    // resolution (e.g. "就按昨天第 2 个方案来").
     let initial_leading = if start_after_seq > 0 {
         read_leading_context_before_seq(
             host,
             &job.session_id,
             start_after_seq,
-            &suppressed,
             &job.speakers,
             &job.caller_extension_id,
         )
@@ -1717,7 +1707,6 @@ async fn read_transcript_segment(
     after_seq: u64,
     seq_to: Option<u64>,
     filter_message_ids: Option<&HashSet<String>>,
-    suppressed_ranges: &[(u64, u64)],
     speakers: &HashMap<String, SpeakerRole>,
     caller_extension_id: &str,
 ) -> Result<(Vec<TranscriptTurn>, u64), String> {
@@ -1748,9 +1737,6 @@ async fn read_transcript_segment(
             if event.seq > max_seen_seq {
                 max_seen_seq = event.seq;
             }
-            if is_seq_suppressed(event.seq, suppressed_ranges) {
-                continue;
-            }
             if let Some(turn) =
                 decode_event_turn(event, filter_message_ids, speakers, caller_extension_id)
             {
@@ -1767,14 +1753,13 @@ async fn read_transcript_segment(
     Ok((turns, max_seen_seq))
 }
 
-/// Reads a bounded lookback window immediately preceding `before_or_eq_seq` via `events_page`,
-/// strictly skipping `suppressed_ranges`, and returns at most `LEADING_CONTEXT_TURNS` (≤ 2 msgs)
-/// as read-only leading context for the first batch of a resumed extraction.
+/// Reads a bounded lookback window immediately preceding `before_or_eq_seq` via `events_page`
+/// and returns at most `LEADING_CONTEXT_TURNS` (≤ 2 msgs) as read-only leading context for the
+/// first batch of a resumed extraction.
 async fn read_leading_context_before_seq(
     host: &ExtensionHost,
     session_id: &str,
     before_or_eq_seq: u64,
-    suppressed_ranges: &[(u64, u64)],
     speakers: &HashMap<String, SpeakerRole>,
     caller_extension_id: &str,
 ) -> Vec<TranscriptTurn> {
@@ -1804,9 +1789,6 @@ async fn read_leading_context_before_seq(
             if event.seq > before_or_eq_seq {
                 passed_boundary = true;
                 break;
-            }
-            if is_seq_suppressed(event.seq, suppressed_ranges) {
-                continue;
             }
             if let Some(turn) = decode_event_turn(event, None, speakers, caller_extension_id) {
                 prior_turns.push(turn);
@@ -1880,10 +1862,6 @@ fn decode_event_turn(
         },
         _ => None,
     }
-}
-
-fn is_seq_suppressed(seq: u64, ranges: &[(u64, u64)]) -> bool {
-    ranges.iter().any(|&(from, to)| seq >= from && seq <= to)
 }
 
 async fn fetch_latest_compaction_summary(host: &ExtensionHost, session_id: &str) -> Option<String> {

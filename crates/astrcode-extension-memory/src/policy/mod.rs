@@ -17,32 +17,6 @@ pub(crate) const EXTRACTOR_VERSION: &str = "v2.7";
 pub(crate) const PREMISE_RESISTANCE_WINDOW_DAYS: f32 = 14.0;
 pub(crate) const L1_TOPIC_INDEX_TOKEN_BUDGET: usize = 150;
 
-/// Detects explicit "do not remember this" intent for same-turn suppression propagation.
-pub(crate) fn is_do_not_remember_intent(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "别记住",
-        "不要记住",
-        "别记这个",
-        "不要记这个",
-        "别存记忆",
-        "不要存进记忆",
-        "这段别记",
-        "这句别记",
-        "这段不用记",
-        "不要记录",
-        "别记录",
-        "don't remember",
-        "do not remember",
-        "don't save this",
-        "do not save this",
-        "off the record",
-    ];
-    PATTERNS
-        .iter()
-        .any(|p| text.contains(p) || lower.contains(p))
-}
-
 /// Returns true for records that must NEVER be auto-archived by deterministic staleness rules or
 /// `dream` cleanup: `manual`, `sensitive = true`, and `explicit` `fact / preference / feedback / decision`.
 pub(crate) fn is_never_auto_evicted(rec: &MemoryRecord) -> bool {
@@ -589,6 +563,7 @@ You are a memory extractor and reconciler. Do NOT call any tools; respond ONLY w
 - Facts directly derivable from the current codebase, file tree, config files, or `git log`.
 - One-off shell commands, temporary debugging steps, transient build/test errors, or ephemeral task progress.
 - Unilateral assistant suggestions, explanations, code snippets, or unconfirmed guesses not explicitly stated or approved by the user.
+- Anything the user indicates should NOT be remembered, should NOT be saved/archived, is only for this one-off conversation, or is off the record (e.g. \"别记住\", \"不要存档\", \"仅限本次\", \"off the record\") — skip extraction (emit `NOOP`) and NEVER write any memory for it.
 
 ## Scope Classification (`owner` vs `project:<key>`)
 - **Default to `owner`** (shared across all coding sessions and owner direct chats): user identity & background, communication style, general technology/tool preferences, cross-project workflow rules (e.g. \"不要自动 git push\"), interpersonal/life/schedule events, and general external references.
@@ -995,6 +970,11 @@ mod tests {
         assert!(!p1.static_instructions.contains("triples"));
         assert!(p1.static_instructions.contains("## What NOT to Record"));
         assert!(
+            p1.static_instructions.contains("off the record")
+                && p1.static_instructions.contains("NOOP"),
+            "extraction static instructions must explicitly instruct LLM to respect do-not-remember / off-the-record intent"
+        );
+        assert!(
             p1.static_instructions
                 .contains("## Scope Classification (`owner` vs `project:<key>`)")
         );
@@ -1032,12 +1012,5 @@ mod tests {
         assert_eq!(d1.static_instructions, d2.static_instructions);
         assert!(!d1.static_instructions.contains("2026-12-01"));
         assert!(!d1.static_instructions.contains("entityMerges"));
-    }
-
-    #[test]
-    fn detects_do_not_remember_intent() {
-        assert!(is_do_not_remember_intent("这段不用记，临时聊聊"));
-        assert!(is_do_not_remember_intent("Please keep this OFF THE RECORD"));
-        assert!(!is_do_not_remember_intent("以后统一使用 pnpm"));
     }
 }
