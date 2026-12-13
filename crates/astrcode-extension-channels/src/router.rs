@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use astrcode_extension_sdk::{
@@ -33,6 +33,9 @@ const MAX_GLOBAL_INFLIGHT_TURNS: usize = 32;
 const MAX_QUEUED_PER_ORIGIN: usize = 8;
 const TYPING_INTERVAL_SECS: u64 = 4;
 const INGEST_BATCH_TURNS: usize = 4;
+const PENDING_INGEST_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const PENDING_INGEST_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const PENDING_INGEST_STOP_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const DISALLOWED_NON_OWNER_MEMORY_TOOLS: &[&str] =
     &["memory_save", "memory_forget", "history_search"];
 
@@ -262,6 +265,7 @@ struct PendingIngestState {
     target_scopes: Vec<String>,
     speakers: HashMap<String, String>,
     turn_count: usize,
+    last_activity: Instant,
 }
 
 /// Ensures staged L2 recall is never leaked if a turn fails, times out, or is cancelled before
@@ -322,11 +326,87 @@ impl ChannelRouter {
     }
 
     /// Builds L1 memory system prompt for an already-known channel session during `PromptBuild`
-    /// (e.g. post-compaction refresh). Returns `None` during initial `create_root` when the
-    /// session ID is not yet mapped, and for non-channel sessions.
+    /// (turn 1 when `prompt_locked == false`, and post-compaction refreshes). Returns `None`
+    /// during initial `create_root` when the new session ID is not yet mapped, and for non-channel
+    /// sessions.
     pub(crate) async fn build_prompt_for_session(&self, session_id: &str) -> Option<String> {
         let ctx = self.session_memory_ctx.lock().get(session_id).cloned()?;
         self.fetch_l1_prompt_for_scopes(&ctx.l1_scopes).await
+    }
+
+    /// Background sweeper attached to `ExtensionTasks` that flushes pending memory ingests whose
+    /// sessions have been idle for `PENDING_INGEST_IDLE_TIMEOUT` (15 minutes).
+    pub(crate) async fn run_pending_ingest_sweeper(self: Arc<Self>, shutdown: CancellationToken) {
+        tracing::debug!(
+            extension_id = EXTENSION_ID,
+            sweep_interval_secs = PENDING_INGEST_SWEEP_INTERVAL.as_secs(),
+            idle_timeout_secs = PENDING_INGEST_IDLE_TIMEOUT.as_secs(),
+            "channels pending ingest idle sweeper started"
+        );
+        while sleep_or_cancel(&shutdown, PENDING_INGEST_SWEEP_INTERVAL).await {
+            let flushed = self
+                .flush_idle_pending_ingests(PENDING_INGEST_IDLE_TIMEOUT)
+                .await;
+            if flushed > 0 {
+                tracing::info!(
+                    extension_id = EXTENSION_ID,
+                    flushed_sessions = flushed,
+                    "flushed idle pending channel memory ingests"
+                );
+            }
+        }
+        tracing::debug!(
+            extension_id = EXTENSION_ID,
+            "channels pending ingest idle sweeper stopped"
+        );
+    }
+
+    /// Flushes every pending ingest entry idle for at least `max_idle` without holding locks
+    /// across `.await`.
+    pub(crate) async fn flush_idle_pending_ingests(&self, max_idle: Duration) -> usize {
+        if self.services.is_none() {
+            return 0;
+        }
+        let expired: Vec<(String, PendingIngestState)> = {
+            let mut guard = self.pending_ingests.lock();
+            let expired_ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, st)| st.last_activity.elapsed() >= max_idle)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(expired_ids.len());
+            for sid in expired_ids {
+                if let Some(st) = guard.remove(&sid) {
+                    removed.push((sid, st));
+                }
+            }
+            removed
+        };
+        let mut flushed = 0usize;
+        for (sid, pending) in expired {
+            if self.invoke_pending_ingest(&sid, pending).await {
+                flushed += 1;
+            }
+        }
+        flushed
+    }
+
+    /// Drains and flushes all buffered pending memory ingests (used during extension shutdown).
+    pub(crate) async fn flush_all_pending_ingests(&self) -> usize {
+        if self.services.is_none() {
+            return 0;
+        }
+        let drained: HashMap<String, PendingIngestState> = {
+            let mut guard = self.pending_ingests.lock();
+            std::mem::take(&mut *guard)
+        };
+        let mut flushed = 0usize;
+        for (sid, pending) in drained {
+            if self.invoke_pending_ingest(&sid, pending).await {
+                flushed += 1;
+            }
+        }
+        flushed
     }
 
     /// Consumes the staged L2 ephemeral recall block once on step 1 of a provider turn.
@@ -697,11 +777,19 @@ impl ChannelRouter {
             })
             .await
             .map_err(|error| ExtensionError::Internal(format!("fork channel session: {error}")))?;
-        self.sessions
-            .set(&envelope.account_scope, umo, forked.session_id.clone());
+        let chat_ctx = self.classify_chat_context(envelope);
+        self.sessions.set_with_owner_dm(
+            &envelope.account_scope,
+            umo,
+            forked.session_id.clone(),
+            chat_ctx.is_owner_dm,
+        );
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
+        self.session_memory_ctx
+            .lock()
+            .insert(forked.session_id.clone(), chat_ctx);
         self.bind_memory_scope_best_effort(&forked.session_id, envelope)
             .await;
         Ok(format!(
@@ -826,10 +914,13 @@ impl ChannelRouter {
             }
         }
 
-        let initial_l1 = self.fetch_l1_prompt_for_scopes(&chat_ctx.l1_scopes).await;
+        // Do NOT pass L1 memory into `HostCreateRootSessionRequest.system_prompt` (which writes
+        // permanent `extra_instructions` and would duplicate `<memory>` on turn 1 & post-compact).
+        // Instead, populate `session_memory_ctx` before `submit_root_turn` so
+        // `ChannelsPromptBuildHandler` injects fresh L1 memory once per unlock cycle.
         let create_req = HostCreateRootSessionRequest {
             working_dir: None,
-            system_prompt: initial_l1,
+            system_prompt: None,
             model_preference: None,
             tool_selection: (!chat_ctx.is_owner_dm).then(|| {
                 SessionToolSelectionDto::all_except(
@@ -1069,6 +1160,7 @@ impl ChannelRouter {
             format!("person:{platform}:{}", envelope.origin.chat_id.trim())
         };
 
+        let now = Instant::now();
         let should_flush = {
             let mut guard = self.pending_ingests.lock();
             let entry = guard
@@ -1078,6 +1170,7 @@ impl ChannelRouter {
                     target_scopes: chat_ctx.l1_scopes.clone(),
                     speakers: HashMap::new(),
                     turn_count: 0,
+                    last_activity: now,
                 });
             entry
                 .speakers
@@ -1090,6 +1183,7 @@ impl ChannelRouter {
                 entry.target_scopes.push(speaker_tag);
             }
             entry.turn_count += 1;
+            entry.last_activity = now;
             entry.turn_count >= INGEST_BATCH_TURNS
         };
 
@@ -1099,17 +1193,21 @@ impl ChannelRouter {
     }
 
     async fn flush_pending_ingest_best_effort(&self, session_id: &str) {
-        let Some(ref services) = self.services else {
-            return;
-        };
         let Some(pending) = self.pending_ingests.lock().remove(session_id) else {
             return;
         };
+        let _ = self.invoke_pending_ingest(session_id, pending).await;
+    }
+
+    async fn invoke_pending_ingest(&self, session_id: &str, pending: PendingIngestState) -> bool {
+        let Some(ref services) = self.services else {
+            return false;
+        };
         if pending.speakers.is_empty() || pending.target_scopes.is_empty() {
-            return;
+            return false;
         }
         let Ok(key) = ServiceKey::new("memory.ingest", 2) else {
-            return;
+            return false;
         };
         let payload = serde_json::json!({
             "sessionId": session_id,
@@ -1120,6 +1218,9 @@ impl ChannelRouter {
         });
         if let Err(error) = services.invoke(&key, payload).await {
             log_optional_memory_error("memory.ingest@2", session_id, &error);
+            false
+        } else {
+            true
         }
     }
 

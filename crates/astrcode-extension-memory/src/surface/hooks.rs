@@ -349,12 +349,16 @@ impl LifecycleHandler for MemoryTurnEndHandler {
                 Some(ctx.working_dir()),
             )
             .await;
-        if !AccessController::should_memory_auto_extract(&binding) {
+        let record_suppression = AccessController::should_record_do_not_remember(&binding);
+        let auto_extract = AccessController::should_memory_auto_extract(&binding);
+        if !record_suppression && !auto_extract {
             return Ok(HookResult::Allow);
         }
 
-        // Structural "这段别记" suppression (§8.2): persist turn event seq range into `suppressed_ranges`.
-        if let Some(exchange) = ctx.last_exchange()
+        // Structural "这段别记" suppression (§8.2): unified across coding root sessions AND
+        // channels Owner DM root sessions so `suppressed_ranges` is recorded once in memory.
+        if record_suppression
+            && let Some(exchange) = ctx.last_exchange()
             && is_do_not_remember_intent(&exchange.user_message)
             && let Some((seq_from, seq_to)) = resolve_turn_event_range(
                 ctx.host(),
@@ -385,7 +389,9 @@ impl LifecycleHandler for MemoryTurnEndHandler {
             );
         }
 
-        state.mark_session_dirty(ctx.session_id().as_str(), binding.project_key);
+        if auto_extract {
+            state.mark_session_dirty(ctx.session_id().as_str(), binding.project_key);
+        }
         Ok(HookResult::Allow)
     }
 }

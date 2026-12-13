@@ -38,13 +38,36 @@ use crate::{
     },
 };
 
-/// Per-batch transcript caps chosen so reasoning models (whose thinking tokens share
-/// `max_output_tokens`) never exhaust output capacity emitting extraction JSON.
+/// Per-batch transcript caps chosen so typical daily sessions summarize in one pass while still
+/// keeping reasoning models (whose thinking tokens share `max_output_tokens`) within safe bounds.
 const MAX_TRANSCRIPT_CHARS: usize = 16_000;
-const MAX_TRANSCRIPT_TURNS: usize = 20;
+const MAX_TRANSCRIPT_TURNS: usize = 48;
 const MAX_BATCHES_PER_JOB: usize = 8;
+/// Read-only context window mounted around each extraction batch (1 turn = up to 2 messages: user + assistant).
+const LEADING_CONTEXT_TURNS: usize = 1;
+const TRAILING_CONTEXT_TURNS: usize = 1;
+const USER_TURN_MAX_CHARS: usize = 2000;
+const ASSISTANT_TURN_MAX_CHARS: usize = 1000;
+const HISTORICAL_LOOKBACK_EVENTS: u64 = 200;
+const CODE_BLOCK_OMITTED_MARKER: &str = "[code block omitted]";
 const MEMORY_SAVE_DUP_COSINE_THRESHOLD: f32 = 0.78;
 const MEMORY_SAVE_DUP_LEX_COVERAGE_THRESHOLD: f32 = 0.75;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchWindow<'a> {
+    pub leading: &'a [TranscriptTurn],
+    pub main: &'a [TranscriptTurn],
+    pub trailing: &'a [TranscriptTurn],
+    pub is_last_batch: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FormattedTranscript {
+    pub text: String,
+    pub included_main_count: usize,
+    pub last_included_seq: Option<u64>,
+    pub truncated: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SpeakerRole {
@@ -208,7 +231,9 @@ pub(crate) async fn run_extraction_job(
     )
     .await?;
 
-    if turns.is_empty() {
+    // Skip empty or assistant-only deltas without invoking the LLM; still advance cursor cleanly.
+    let has_user_turn = turns.iter().any(|t| t.role == EvidenceRole::User);
+    if turns.is_empty() || !has_user_turn {
         if allow_cursor_advance && max_seen_seq > start_after_seq {
             advance_cursors_for_scopes(store, &job.session_id, &job.target_scopes, max_seen_seq)
                 .await;
@@ -219,34 +244,62 @@ pub(crate) async fn run_extraction_job(
         });
     }
 
+    // When resuming past an existing cursor, look back a bounded event window before
+    // `start_after_seq` (strictly skipping suppressed ranges) to mount up to 1 read-only leading
+    // turn for cross-cursor reference resolution (e.g. "就按昨天第 2 个方案来").
+    let initial_leading = if start_after_seq > 0 {
+        read_leading_context_before_seq(
+            host,
+            &job.session_id,
+            start_after_seq,
+            &suppressed,
+            &job.speakers,
+            &job.caller_extension_id,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+
     // Load prior compaction summary (if any) as rolling context for plain-segment calls.
     let compaction_summary = fetch_latest_compaction_summary(host, &job.session_id).await;
 
     // 4. Partition transcript into bounded batches (`<= MAX_TRANSCRIPT_TURNS`, `<= MAX_TRANSCRIPT_CHARS`)
-    //    so reasoning models never truncate extraction JSON on large backlogs. Each batch advances
-    //    `extraction_cursors` only up to its own last turn seq.
-    let batches = split_transcript_batches(&turns);
-    let total_batches = batches.len();
+    //    with ±1 read-only context turns so reasoning models never truncate extraction JSON on large
+    //    backlogs. Each batch advances `extraction_cursors` ONLY up to its own main-window seq.
+    let windows = build_batch_windows(&turns, &initial_leading);
+    let total_batches = windows.len();
     let run_count = total_batches.min(MAX_BATCHES_PER_JOB);
     let mut accumulated = ExtractionSummary {
         has_more_turns: total_batches > MAX_BATCHES_PER_JOB,
         ..ExtractionSummary::default()
     };
 
-    for (batch_idx, batch) in batches.into_iter().take(run_count).enumerate() {
-        let is_very_last = batch_idx + 1 == total_batches;
-        let batch_cursor_seq = if is_very_last {
+    for window in windows.into_iter().take(run_count) {
+        let batch_cursor_seq = if window.is_last_batch {
             max_seen_seq
         } else {
-            batch.last().map(|t| t.seq).unwrap_or(max_seen_seq)
+            window.main.last().map(|t| t.seq).unwrap_or(max_seen_seq)
         };
+        if !window.main.iter().any(|t| t.role == EvidenceRole::User) {
+            if allow_cursor_advance {
+                advance_cursors_for_scopes(
+                    store,
+                    &job.session_id,
+                    &job.target_scopes,
+                    batch_cursor_seq,
+                )
+                .await;
+            }
+            continue;
+        }
         run_batch_with_occ_and_split_recovery(
             store,
             embedding,
             host,
             config,
             job,
-            batch,
+            window,
             batch_cursor_seq,
             allow_cursor_advance,
             compaction_summary.as_deref(),
@@ -265,20 +318,32 @@ async fn run_batch_with_occ_and_split_recovery(
     host: &ExtensionHost,
     config: &MemoryConfig,
     job: &ExtractionJob,
-    batch: &[TranscriptTurn],
+    window: BatchWindow<'_>,
     batch_cursor_seq: u64,
     allow_cursor_advance: bool,
     compaction_summary: Option<&str>,
     accumulated: &mut ExtractionSummary,
     allow_split_on_json_error: bool,
 ) -> Result<(), String> {
+    if !window.main.iter().any(|t| t.role == EvidenceRole::User) {
+        if allow_cursor_advance {
+            advance_cursors_for_scopes(
+                store,
+                &job.session_id,
+                &job.target_scopes,
+                batch_cursor_seq,
+            )
+            .await;
+        }
+        return Ok(());
+    }
     match run_single_batch_with_occ(
         store,
         embedding,
         host,
         config,
         job,
-        batch,
+        window,
         batch_cursor_seq,
         allow_cursor_advance,
         compaction_summary,
@@ -287,13 +352,25 @@ async fn run_batch_with_occ_and_split_recovery(
     .await
     {
         Ok(()) => Ok(()),
-        Err(BatchFailure::JsonParse(msg)) if allow_split_on_json_error && batch.len() > 4 => {
-            let mid = batch.len() / 2;
-            let (left, right) = batch.split_at(mid);
+        Err(BatchFailure::JsonParse(msg)) if allow_split_on_json_error && window.main.len() > 4 => {
+            let mid = window.main.len() / 2;
+            let (left, right) = window.main.split_at(mid);
             let left_cursor = left.last().map(|t| t.seq).unwrap_or(batch_cursor_seq);
+            let left_window = BatchWindow {
+                leading: window.leading,
+                main: left,
+                trailing: take_trailing_context(right, TRAILING_CONTEXT_TURNS),
+                is_last_batch: false,
+            };
+            let right_window = BatchWindow {
+                leading: take_leading_context(left, LEADING_CONTEXT_TURNS),
+                main: right,
+                trailing: window.trailing,
+                is_last_batch: window.is_last_batch,
+            };
             tracing::warn!(
                 session_id = %job.session_id,
-                batch_turns = batch.len(),
+                batch_turns = window.main.len(),
                 error = %msg,
                 "extraction JSON parse/truncation failure; splitting batch in half and retrying"
             );
@@ -303,7 +380,7 @@ async fn run_batch_with_occ_and_split_recovery(
                 host,
                 config,
                 job,
-                left,
+                left_window,
                 left_cursor,
                 allow_cursor_advance,
                 compaction_summary,
@@ -317,7 +394,7 @@ async fn run_batch_with_occ_and_split_recovery(
                 host,
                 config,
                 job,
-                right,
+                right_window,
                 batch_cursor_seq,
                 allow_cursor_advance,
                 compaction_summary,
@@ -342,7 +419,7 @@ async fn run_single_batch_with_occ(
     host: &ExtensionHost,
     config: &MemoryConfig,
     job: &ExtractionJob,
-    turns: &[TranscriptTurn],
+    window: BatchWindow<'_>,
     batch_cursor_seq: u64,
     allow_cursor_advance: bool,
     compaction_summary: Option<&str>,
@@ -363,7 +440,7 @@ async fn run_single_batch_with_occ(
             host,
             config,
             &attempt_job,
-            turns,
+            window,
             batch_cursor_seq,
             allow_cursor_advance,
             compaction_summary,
@@ -468,7 +545,7 @@ async fn execute_extraction_attempt(
     host: &ExtensionHost,
     config: &MemoryConfig,
     job: &ExtractionJob,
-    turns: &[TranscriptTurn],
+    window: BatchWindow<'_>,
     max_seen_seq: u64,
     allow_cursor_advance: bool,
     compaction_summary: Option<&str>,
@@ -502,8 +579,8 @@ async fn execute_extraction_attempt(
         }
     }
 
-    // 2. Retrieve top-20 reconciliation neighbors (BM25 + Vector, ungated).
-    let neighbor_query = build_neighbor_query(turns);
+    // 2. Retrieve top-20 reconciliation neighbors (BM25 + Vector, ungated) anchored on main-window user turns.
+    let neighbor_query = build_neighbor_query(window.main);
     let neighbor_outcome = recall(
         store,
         embedding,
@@ -537,9 +614,12 @@ async fn execute_extraction_attempt(
         .collect();
 
     // 3. Build single-call extraction + reconciliation prompt with static prefix first.
-    let (transcript_block, last_formatted_seq, truncated) = format_transcript_for_llm(turns);
-    let cursor_advance_seq = if truncated {
-        last_formatted_seq.unwrap_or(max_seen_seq)
+    let formatted = format_transcript_window_for_llm(&window);
+    let included_main = &window.main[..formatted.included_main_count];
+    // Cursor advances ONLY within the main extraction window; trailing read-only context never
+    // advances `extraction_cursors` past subsequent unextracted batches.
+    let cursor_advance_seq = if formatted.truncated {
+        formatted.last_included_seq.unwrap_or(max_seen_seq)
     } else {
         max_seen_seq
     };
@@ -549,7 +629,8 @@ async fn execute_extraction_attempt(
         &profile_summaries,
         &neighbors,
         compaction_summary,
-        &transcript_block,
+        &formatted.text,
+        config.extraction_guidance.as_deref(),
         job.custom_instructions.as_deref(),
         &now,
     );
@@ -577,8 +658,9 @@ async fn execute_extraction_attempt(
     };
 
     // 5. Structural validation & trust gate (§8.4).
-    let valid_turn_map: HashMap<&str, &TranscriptTurn> =
-        turns.iter().map(|t| (t.message_id.as_str(), t)).collect();
+    // Only main-window User prompts carry `msg_id`; leading/trailing context and assistant messages
+    // are strictly excluded from `valid_turn_map`.
+    let valid_turn_map = build_valid_turn_map(included_main);
     let allowed_set: HashSet<Scope> = job.target_scopes.iter().cloned().collect();
     let default_scope = (job.target_scopes.len() == 1).then(|| job.target_scopes[0].clone());
 
@@ -762,13 +844,13 @@ async fn execute_extraction_attempt(
         && let Ok(Some(handle)) = store.handle_for_scope(digest_scope, true).await
     {
         if config.enable_episodes {
-            let seq_from = turns.first().map(|t| t.seq).unwrap_or(0);
-            let seq_to = turns.last().map(|t| t.seq).unwrap_or(seq_from);
-            let started_at = turns
+            let seq_from = included_main.first().map(|t| t.seq).unwrap_or(0);
+            let seq_to = included_main.last().map(|t| t.seq).unwrap_or(seq_from);
+            let started_at = included_main
                 .first()
                 .map(|t| t.timestamp.clone())
                 .unwrap_or_else(|| now.clone());
-            let ended_at = turns
+            let ended_at = included_main
                 .last()
                 .map(|t| t.timestamp.clone())
                 .unwrap_or_else(|| now.clone());
@@ -879,7 +961,10 @@ pub(crate) fn validate_raw_op(
         let Some(turn) = valid_turns.get(mid.trim()) else {
             continue;
         };
-        if turn.role == EvidenceRole::User && turn.speaker_is_owner {
+        if turn.role != EvidenceRole::User {
+            continue;
+        }
+        if turn.speaker_is_owner {
             has_owner_user_evidence = true;
         }
         if earliest_evidence_ts.is_none_or(|cur| turn.timestamp.as_str() < cur) {
@@ -1682,6 +1767,60 @@ async fn read_transcript_segment(
     Ok((turns, max_seen_seq))
 }
 
+/// Reads a bounded lookback window immediately preceding `before_or_eq_seq` via `events_page`,
+/// strictly skipping `suppressed_ranges`, and returns at most `LEADING_CONTEXT_TURNS` (≤ 2 msgs)
+/// as read-only leading context for the first batch of a resumed extraction.
+async fn read_leading_context_before_seq(
+    host: &ExtensionHost,
+    session_id: &str,
+    before_or_eq_seq: u64,
+    suppressed_ranges: &[(u64, u64)],
+    speakers: &HashMap<String, SpeakerRole>,
+    caller_extension_id: &str,
+) -> Vec<TranscriptTurn> {
+    if before_or_eq_seq == 0 {
+        return Vec::new();
+    }
+    let Ok(inspect) = host.session_inspect() else {
+        return Vec::new();
+    };
+    let lookback_start = before_or_eq_seq.saturating_sub(HISTORICAL_LOOKBACK_EVENTS);
+    let mut cursor = (lookback_start > 0).then(|| lookback_start.to_string());
+    let mut prior_turns = Vec::new();
+
+    for _ in 0..4 {
+        let Ok(page) = inspect
+            .events_page(HostSessionEventsPageRequest {
+                session_id: session_id.to_owned(),
+                cursor: cursor.clone(),
+                limit: 200,
+            })
+            .await
+        else {
+            break;
+        };
+        let mut passed_boundary = false;
+        for event in &page.events {
+            if event.seq > before_or_eq_seq {
+                passed_boundary = true;
+                break;
+            }
+            if is_seq_suppressed(event.seq, suppressed_ranges) {
+                continue;
+            }
+            if let Some(turn) = decode_event_turn(event, None, speakers, caller_extension_id) {
+                prior_turns.push(turn);
+            }
+        }
+        if passed_boundary || !page.has_more || page.events.is_empty() {
+            break;
+        }
+        cursor = Some(page.next_cursor);
+    }
+
+    take_leading_context(&prior_turns, LEADING_CONTEXT_TURNS).to_vec()
+}
+
 fn decode_event_turn(
     event: &HostSessionEvent,
     filter_message_ids: Option<&HashSet<String>>,
@@ -1763,14 +1902,14 @@ async fn min_cursor_for_scopes(
 ) -> StoreResult<u64> {
     let mut cursors = Vec::new();
     for scope in scopes {
+        // Only consult DBs that already exist on disk; an uncreated project DB has never stored
+        // any records or cursors and must not pin the session cursor at 0 forever.
         if let Some(handle) = store.handle_for_scope(scope, false).await? {
             let sid = session_id.to_owned();
             let c = store
                 .read(&handle, move |conn| get_extraction_cursor(conn, &sid))
                 .await?;
             cursors.push(c);
-        } else {
-            cursors.push(0);
         }
     }
     Ok(cursors.into_iter().min().unwrap_or(0))
@@ -1810,6 +1949,168 @@ pub(crate) fn build_neighbor_query(turns: &[TranscriptTurn]) -> String {
     joined.chars().take(1500).collect()
 }
 
+/// Builds the structural evidence map strictly from main-window `User` prompts (excluding
+/// leading/trailing context and assistant messages).
+pub(crate) fn build_valid_turn_map(
+    main_turns: &[TranscriptTurn],
+) -> HashMap<&str, &TranscriptTurn> {
+    main_turns
+        .iter()
+        .filter(|t| t.role == EvidenceRole::User)
+        .map(|t| (t.message_id.as_str(), t))
+        .collect()
+}
+
+/// Folds matched markdown fenced code blocks (```` ```...``` ```` / `~~~...~~~`) into
+/// `[code block omitted]` so large assistant code listings do not crowd out natural-language
+/// rationale, options, or conclusions.
+///
+/// Unclosed fences without a matching closing fence are left unfolded so subsequent prose in the
+/// same message is never swallowed.
+pub(crate) fn fold_fenced_code_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out_lines: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = parse_fence_open(trimmed) {
+            // Single-line fenced block like ```code``` on its own line.
+            let rest = &trimmed[fence_len * fence_ch.len_utf8()..];
+            let needle: String = std::iter::repeat_n(fence_ch, fence_len).collect();
+            if rest.contains(&needle) {
+                out_lines.push(CODE_BLOCK_OMITTED_MARKER);
+                i += 1;
+                continue;
+            }
+            // Only fold when a matching closing fence exists later in the same message; if the
+            // fence is unclosed, leave it untouched so trailing prose is never swallowed.
+            if let Some(close_idx) = find_matching_fence_close(&lines, i + 1, fence_ch, fence_len) {
+                out_lines.push(CODE_BLOCK_OMITTED_MARKER);
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        out_lines.push(line);
+        i += 1;
+    }
+
+    out_lines.join("\n")
+}
+
+fn find_matching_fence_close(
+    lines: &[&str],
+    start: usize,
+    fence_ch: char,
+    fence_len: usize,
+) -> Option<usize> {
+    for (offset, line) in lines[start..].iter().enumerate() {
+        let closing_trimmed = line.trim();
+        let count = closing_trimmed
+            .chars()
+            .take_while(|&c| c == fence_ch)
+            .count();
+        if count >= fence_len && count == closing_trimmed.chars().count() {
+            return Some(start + offset);
+        }
+    }
+    None
+}
+
+fn parse_fence_open(trimmed_start: &str) -> Option<(char, usize)> {
+    let first = trimmed_start.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed_start.chars().take_while(|&c| c == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, preserving both the head and
+/// tail halves around a short marker when overflowing.
+pub(crate) fn truncate_head_tail_chars(text: &str, max_chars: usize) -> String {
+    const SEP: &str = "\n...[truncated]...\n";
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let sep_len = SEP.chars().count();
+    if max_chars <= sep_len + 2 {
+        return text.chars().take(max_chars).collect();
+    }
+    let avail = max_chars - sep_len;
+    let head_len = avail.div_ceil(2);
+    let tail_len = avail - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    format!("{head}{SEP}{tail}")
+}
+
+/// Prepares assistant text for read-only context: folds fenced code blocks and preserves up to
+/// `ASSISTANT_TURN_MAX_CHARS` of natural language (head + tail).
+pub(crate) fn format_assistant_context_text(text: &str) -> String {
+    let folded = fold_fenced_code_blocks(text);
+    truncate_head_tail_chars(folded.trim(), ASSISTANT_TURN_MAX_CHARS)
+}
+
+/// Takes up to `max_turns` immediately preceding turns (at most `max_turns * 2` messages, e.g.
+/// `user + assistant` for 1 turn) from the end of `before`.
+pub(crate) fn take_leading_context(
+    before: &[TranscriptTurn],
+    max_turns: usize,
+) -> &[TranscriptTurn] {
+    if before.is_empty() || max_turns == 0 {
+        return &[];
+    }
+    let max_msgs = max_turns.saturating_mul(2);
+    let mut start = before.len();
+    let mut msgs_taken = 0usize;
+    let mut user_turns = 0usize;
+    while start > 0 && msgs_taken < max_msgs {
+        start -= 1;
+        msgs_taken += 1;
+        if before[start].role == EvidenceRole::User {
+            user_turns += 1;
+            if user_turns >= max_turns {
+                break;
+            }
+        }
+    }
+    &before[start..]
+}
+
+/// Takes up to `max_turns` immediately following turns (at most `max_turns * 2` messages, e.g.
+/// `user + assistant` for 1 turn) from the start of `after`.
+pub(crate) fn take_trailing_context(
+    after: &[TranscriptTurn],
+    max_turns: usize,
+) -> &[TranscriptTurn] {
+    if after.is_empty() || max_turns == 0 {
+        return &[];
+    }
+    let max_msgs = max_turns.saturating_mul(2);
+    let mut end = 0usize;
+    let mut user_turns = 0usize;
+    while end < after.len() && end < max_msgs {
+        if after[end].role == EvidenceRole::User {
+            if user_turns >= max_turns {
+                break;
+            }
+            user_turns += 1;
+        }
+        end += 1;
+    }
+    &after[..end]
+}
+
+fn estimated_main_turn_chars(turn: &TranscriptTurn) -> usize {
+    match turn.role {
+        EvidenceRole::User => turn.text.chars().take(USER_TURN_MAX_CHARS).count() + 128,
+        EvidenceRole::Assistant => format_assistant_context_text(&turn.text).chars().count() + 96,
+    }
+}
+
 /// Partitions `turns` into contiguous extraction batches bounded by both `MAX_TRANSCRIPT_TURNS`
 /// and `MAX_TRANSCRIPT_CHARS` (always emitting at least one turn per batch).
 fn split_transcript_batches(turns: &[TranscriptTurn]) -> Vec<&[TranscriptTurn]> {
@@ -1819,7 +2120,7 @@ fn split_transcript_batches(turns: &[TranscriptTurn]) -> Vec<&[TranscriptTurn]> 
         let mut end = start;
         let mut total_chars = 0usize;
         while end < turns.len() && (end - start) < MAX_TRANSCRIPT_TURNS {
-            let entry_len = turns[end].text.chars().take(2000).count() + 128;
+            let entry_len = estimated_main_turn_chars(&turns[end]);
             if end > start && total_chars + entry_len > MAX_TRANSCRIPT_CHARS {
                 break;
             }
@@ -1832,38 +2133,164 @@ fn split_transcript_batches(turns: &[TranscriptTurn]) -> Vec<&[TranscriptTurn]> 
     batches
 }
 
-/// Returns `(formatted_text, last_included_seq, was_truncated)` so callers never advance
-/// `extraction_cursors` past turns that were omitted due to `MAX_TRANSCRIPT_CHARS` or
-/// `MAX_TRANSCRIPT_TURNS`.
-pub(crate) fn format_transcript_for_llm(turns: &[TranscriptTurn]) -> (String, Option<u64>, bool) {
-    let mut lines = Vec::with_capacity(turns.len().min(MAX_TRANSCRIPT_TURNS));
-    let mut total_chars = 0usize;
-    let mut last_seq = None;
-    let mut truncated = false;
-    for turn in turns {
-        if lines.len() >= MAX_TRANSCRIPT_TURNS {
-            truncated = true;
-            break;
-        }
-        let header = format!(
-            "[msg_id={} seq={} time={} role={} speaker={}]",
-            turn.message_id,
-            turn.seq,
-            turn.timestamp,
-            turn.role.as_str(),
-            turn.speaker_label
-        );
-        let snippet: String = turn.text.chars().take(2000).collect();
-        let entry = format!("{header}\n{snippet}");
-        if total_chars + entry.len() > MAX_TRANSCRIPT_CHARS && !lines.is_empty() {
-            truncated = true;
-            break;
-        }
-        total_chars += entry.len();
-        last_seq = Some(turn.seq);
-        lines.push(entry);
+/// Builds bounded extraction batches and mounts up to 1 read-only leading turn and up to 1
+/// read-only trailing turn around each batch.
+pub(crate) fn build_batch_windows<'a>(
+    turns: &'a [TranscriptTurn],
+    initial_leading: &'a [TranscriptTurn],
+) -> Vec<BatchWindow<'a>> {
+    let batches = split_transcript_batches(turns);
+    let total = batches.len();
+    let mut windows = Vec::with_capacity(total);
+    let mut offset = 0usize;
+    for (idx, main) in batches.into_iter().enumerate() {
+        let end = offset + main.len();
+        let leading = if idx == 0 {
+            take_leading_context(initial_leading, LEADING_CONTEXT_TURNS)
+        } else {
+            take_leading_context(&turns[..offset], LEADING_CONTEXT_TURNS)
+        };
+        let trailing = take_trailing_context(&turns[end..], TRAILING_CONTEXT_TURNS);
+        windows.push(BatchWindow {
+            leading,
+            main,
+            trailing,
+            is_last_batch: idx + 1 == total,
+        });
+        offset = end;
     }
-    (lines.join("\n\n"), last_seq, truncated)
+    windows
+}
+
+fn format_readonly_context_turn(turn: &TranscriptTurn) -> String {
+    match turn.role {
+        EvidenceRole::User => {
+            let snippet = truncate_head_tail_chars(turn.text.trim(), USER_TURN_MAX_CHARS);
+            format!(
+                "[seq={} time={} role=user speaker={} (context only)]\n{snippet}",
+                turn.seq, turn.timestamp, turn.speaker_label
+            )
+        },
+        EvidenceRole::Assistant => {
+            let snippet = format_assistant_context_text(&turn.text);
+            format!(
+                "[seq={} time={} role=assistant (context only)]\n{snippet}",
+                turn.seq, turn.timestamp
+            )
+        },
+    }
+}
+
+/// Formats a user-prompt-centric extraction window (`LEADING CONTEXT` + `PRIMARY TRANSCRIPT`
+/// + `TRAILING CONTEXT`).
+///
+/// Invariants:
+/// - ONLY `EvidenceRole::User` messages in `window.main` emit `[msg_id=...]` headers.
+/// - Leading context, trailing context, and interleaved assistant messages omit `msg_id` and are
+///   explicitly marked read-only context.
+/// - `last_included_seq` and `included_main_count` track ONLY `window.main` so trailing context
+///   never causes `extraction_cursors` to skip subsequent batches.
+pub(crate) fn format_transcript_window_for_llm(window: &BatchWindow<'_>) -> FormattedTranscript {
+    let mut main_lines = Vec::with_capacity(window.main.len().min(MAX_TRANSCRIPT_TURNS));
+    let mut total_chars = 0usize;
+    let mut included_main_count = 0usize;
+    let mut last_included_seq = None;
+    let mut truncated = false;
+
+    for turn in window.main {
+        if included_main_count >= MAX_TRANSCRIPT_TURNS {
+            truncated = true;
+            break;
+        }
+        let entry = match turn.role {
+            EvidenceRole::User => {
+                let snippet = truncate_head_tail_chars(turn.text.trim(), USER_TURN_MAX_CHARS);
+                format!(
+                    "[msg_id={} seq={} time={} role=user speaker={}]\n{snippet}",
+                    turn.message_id, turn.seq, turn.timestamp, turn.speaker_label
+                )
+            },
+            EvidenceRole::Assistant => {
+                let snippet = format_assistant_context_text(&turn.text);
+                format!(
+                    "[seq={} time={} role=assistant (context only)]\n{snippet}",
+                    turn.seq, turn.timestamp
+                )
+            },
+        };
+        let entry_chars = entry.chars().count();
+        if total_chars + entry_chars > MAX_TRANSCRIPT_CHARS && !main_lines.is_empty() {
+            truncated = true;
+            break;
+        }
+        total_chars += entry_chars;
+        included_main_count += 1;
+        last_included_seq = Some(turn.seq);
+        main_lines.push(entry);
+    }
+
+    let effective_trailing = if truncated {
+        take_trailing_context(&window.main[included_main_count..], TRAILING_CONTEXT_TURNS)
+    } else {
+        window.trailing
+    };
+
+    let mut sections = Vec::new();
+    if !window.leading.is_empty() {
+        let leading_lines: Vec<String> = window
+            .leading
+            .iter()
+            .map(format_readonly_context_turn)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !leading_lines.is_empty() {
+            sections.push(format!(
+                "### LEADING CONTEXT (READ-ONLY — DO NOT EXTRACT)\n{}",
+                leading_lines.join("\n\n")
+            ));
+        }
+    }
+
+    sections.push(format!(
+        "### PRIMARY TRANSCRIPT (EXTRACT ONLY FROM USER MESSAGES BELOW)\n{}",
+        main_lines.join("\n\n")
+    ));
+
+    if !effective_trailing.is_empty() {
+        let trailing_lines: Vec<String> = effective_trailing
+            .iter()
+            .map(format_readonly_context_turn)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !trailing_lines.is_empty() {
+            sections.push(format!(
+                "### TRAILING CONTEXT (READ-ONLY — DO NOT EXTRACT)\n{}",
+                trailing_lines.join("\n\n")
+            ));
+        }
+    }
+
+    FormattedTranscript {
+        text: sections.join("\n\n"),
+        included_main_count,
+        last_included_seq,
+        truncated,
+    }
+}
+
+/// Convenience formatter for single-window callers (e.g. eval harness).
+pub(crate) fn format_transcript_for_llm(turns: &[TranscriptTurn]) -> (String, Option<u64>, bool) {
+    let formatted = format_transcript_window_for_llm(&BatchWindow {
+        leading: &[],
+        main: turns,
+        trailing: &[],
+        is_last_batch: true,
+    });
+    (
+        formatted.text,
+        formatted.last_included_seq,
+        formatted.truncated,
+    )
 }
 
 pub(crate) fn parse_extraction_json(raw: &str) -> Result<RawExtractionPayload, String> {
@@ -2149,7 +2576,7 @@ mod tests {
 
     #[test]
     fn split_transcript_batches_enforces_turn_and_char_caps() {
-        let turns: Vec<TranscriptTurn> = (1..=45)
+        let turns: Vec<TranscriptTurn> = (1..=105)
             .map(|i| TranscriptTurn {
                 seq: i,
                 message_id: format!("m-{i}"),
@@ -2162,9 +2589,238 @@ mod tests {
             .collect();
         let batches = split_transcript_batches(&turns);
         assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].len(), 20);
-        assert_eq!(batches[1].len(), 20);
-        assert_eq!(batches[2].len(), 5);
+        assert_eq!(batches[0].len(), 48);
+        assert_eq!(batches[1].len(), 48);
+        assert_eq!(batches[2].len(), 9);
+    }
+
+    #[test]
+    fn assistant_code_blocks_fold_safely_with_unclosed_fences_and_head_tail_truncation() {
+        let with_closed_blocks = "\
+方案对比如下：
+```rust
+fn heavy_code() {
+    println!(\"should be omitted\");
+}
+```
+中间结论：方案 B 更适合当前单机架构。
+```python
+def also_omitted():
+    return 42
+```
+最终建议：选方案 B。";
+        let folded = fold_fenced_code_blocks(with_closed_blocks);
+        assert_eq!(folded.matches(CODE_BLOCK_OMITTED_MARKER).count(), 2);
+        assert!(!folded.contains("heavy_code"));
+        assert!(!folded.contains("also_omitted"));
+        assert!(folded.contains("方案对比如下："));
+        assert!(folded.contains("中间结论：方案 B 更适合当前单机架构。"));
+        assert!(folded.contains("最终建议：选方案 B。"));
+
+        // Unclosed fence must NOT swallow subsequent prose in the same message.
+        let with_unclosed_fence = "\
+```rust
+let closed = true;
+```
+正常说明段。
+```rust
+fn unclosed_snippet()
+重要后续正文：最终决定保留 PostgreSQL。";
+        let folded_unclosed = fold_fenced_code_blocks(with_unclosed_fence);
+        assert_eq!(
+            folded_unclosed.matches(CODE_BLOCK_OMITTED_MARKER).count(),
+            1
+        );
+        assert!(!folded_unclosed.contains("let closed = true"));
+        assert!(folded_unclosed.contains("正常说明段。"));
+        assert!(
+            folded_unclosed.contains("重要后续正文：最终决定保留 PostgreSQL。"),
+            "unclosed fence must not swallow subsequent prose: {folded_unclosed}"
+        );
+
+        // Long assistant prose preserves both head and tail within 1000 chars.
+        let long_prose = format!("HEAD_MARKER {} TAIL_MARKER", "中".repeat(1500));
+        let truncated = format_assistant_context_text(&long_prose);
+        assert!(truncated.chars().count() <= ASSISTANT_TURN_MAX_CHARS);
+        assert!(truncated.contains("HEAD_MARKER"));
+        assert!(truncated.contains("TAIL_MARKER"));
+        assert!(truncated.contains("...[truncated]..."));
+    }
+
+    #[test]
+    fn batch_windows_mount_one_turn_readonly_context_and_only_primary_users_emit_msg_id() {
+        let initial_leading = vec![
+            TranscriptTurn {
+                seq: 1,
+                message_id: "m-old-u".into(),
+                role: EvidenceRole::User,
+                text: "旧历史问题".into(),
+                timestamp: "2026-12-01T09:00:00Z".into(),
+                speaker_is_owner: true,
+                speaker_label: "owner".into(),
+            },
+            TranscriptTurn {
+                seq: 2,
+                message_id: "m-old-a".into(),
+                role: EvidenceRole::Assistant,
+                text: "旧历史回复\n```rs\nlet hidden = 1;\n```\n旧结论".into(),
+                timestamp: "2026-12-01T09:00:10Z".into(),
+                speaker_is_owner: false,
+                speaker_label: "assistant".into(),
+            },
+            TranscriptTurn {
+                seq: 3,
+                message_id: "m-prev-u".into(),
+                role: EvidenceRole::User,
+                text: "昨天讨论方案A和方案B".into(),
+                timestamp: "2026-12-01T09:59:00Z".into(),
+                speaker_is_owner: true,
+                speaker_label: "owner".into(),
+            },
+            TranscriptTurn {
+                seq: 4,
+                message_id: "m-prev-a".into(),
+                role: EvidenceRole::Assistant,
+                text: "方案B延迟更低\n```rust\nfn omitted() {}\n```\n推荐方案B".into(),
+                timestamp: "2026-12-01T09:59:10Z".into(),
+                speaker_is_owner: false,
+                speaker_label: "assistant".into(),
+            },
+        ];
+
+        // 52 alternating messages (26 user + 26 assistant) -> splits into 2 batches: 48 + 4.
+        let turns: Vec<TranscriptTurn> = (0..52)
+            .map(|i| {
+                let seq = 5 + i as u64;
+                let is_user = i % 2 == 0;
+                TranscriptTurn {
+                    seq,
+                    message_id: format!("m-{seq}"),
+                    role: if is_user {
+                        EvidenceRole::User
+                    } else {
+                        EvidenceRole::Assistant
+                    },
+                    text: if is_user {
+                        format!("用户消息 {seq}")
+                    } else {
+                        format!("助手回复 {seq}\n```rust\nlet x = {seq};\n```\n结论 {seq}")
+                    },
+                    timestamp: "2026-12-01T10:00:00Z".into(),
+                    speaker_is_owner: is_user,
+                    speaker_label: if is_user {
+                        "owner".into()
+                    } else {
+                        "assistant".into()
+                    },
+                }
+            })
+            .collect();
+
+        let windows = build_batch_windows(&turns, &initial_leading);
+        assert_eq!(windows.len(), 2);
+
+        // Batch 0: leading = last 1 turn (seq 3, 4), main = 48 msgs (seq 5..=52), trailing = 1 turn (seq 53, 54).
+        assert_eq!(
+            windows[0].leading.iter().map(|t| t.seq).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(windows[0].main.len(), 48);
+        assert_eq!(
+            windows[0]
+                .trailing
+                .iter()
+                .map(|t| t.seq)
+                .collect::<Vec<_>>(),
+            vec![53, 54]
+        );
+
+        let fmt0 = format_transcript_window_for_llm(&windows[0]);
+        assert!(
+            fmt0.text
+                .contains("### LEADING CONTEXT (READ-ONLY — DO NOT EXTRACT)")
+        );
+        assert!(
+            fmt0.text
+                .contains("### PRIMARY TRANSCRIPT (EXTRACT ONLY FROM USER MESSAGES BELOW)")
+        );
+        assert!(
+            fmt0.text
+                .contains("### TRAILING CONTEXT (READ-ONLY — DO NOT EXTRACT)")
+        );
+        // Leading / trailing / assistant MUST NOT emit `msg_id=`.
+        assert!(!fmt0.text.contains("msg_id=m-prev-u"));
+        assert!(!fmt0.text.contains("msg_id=m-prev-a"));
+        assert!(!fmt0.text.contains("msg_id=m-6 "));
+        assert!(!fmt0.text.contains("msg_id=m-53"));
+        assert!(!fmt0.text.contains("msg_id=m-54"));
+        // Primary user emits exact header format.
+        assert!(
+            fmt0.text
+                .contains("[msg_id=m-5 seq=5 time=2026-12-01T10:00:00Z role=user speaker=owner]")
+        );
+        // Primary assistant omits msg_id and folds code block.
+        assert!(
+            fmt0.text
+                .contains("[seq=6 time=2026-12-01T10:00:00Z role=assistant (context only)]")
+        );
+        assert!(fmt0.text.contains(CODE_BLOCK_OMITTED_MARKER));
+        assert!(!fmt0.text.contains("fn omitted()"));
+        // Last included seq tracks ONLY primary window (seq 52), NEVER trailing (seq 54).
+        assert_eq!(fmt0.last_included_seq, Some(52));
+
+        // Batch 1: leading = last 1 turn of batch 0 (seq 51, 52), main = seq 53..=56, trailing = empty.
+        assert_eq!(
+            windows[1].leading.iter().map(|t| t.seq).collect::<Vec<_>>(),
+            vec![51, 52]
+        );
+        assert_eq!(windows[1].main.len(), 4);
+        assert!(windows[1].trailing.is_empty());
+
+        // `build_valid_turn_map` strictly rejects leading, trailing, and assistant citations for
+        // BOTH trusted (`owner`) and untrusted (`group`) scopes.
+        let valid_map = build_valid_turn_map(windows[0].main);
+        assert!(valid_map.contains_key("m-5"));
+        assert!(!valid_map.contains_key("m-6"));
+        assert!(!valid_map.contains_key("m-prev-u"));
+        assert!(!valid_map.contains_key("m-53"));
+
+        let allowed = HashSet::from([Scope::owner(), Scope::group("telegram", "g1").unwrap()]);
+        let neighbors = HashMap::new();
+        for bad_mid in ["m-prev-u", "m-53", "m-6"] {
+            for target_scope in ["owner", "group:telegram:g1"] {
+                let raw = RawExtractionOp {
+                    op: "ADD".into(),
+                    target_id: None,
+                    target_ids: Vec::new(),
+                    scope: Some(target_scope.into()),
+                    kind: Some("fact".into()),
+                    topic: None,
+                    content: Some("非法引用上下文".into()),
+                    sensitive: false,
+                    tentative: false,
+                    occurred_at: None,
+                    valid_from: None,
+                    valid_until: None,
+                    evidence_message_ids: vec![bad_mid.into()],
+                    code_refs: Vec::new(),
+                };
+                assert!(
+                    validate_raw_op(
+                        raw,
+                        &allowed,
+                        None,
+                        &neighbors,
+                        &valid_map,
+                        "s1",
+                        None,
+                        "2026-12-01T10:10:00Z",
+                    )
+                    .is_none(),
+                    "citation `{bad_mid}` for scope `{target_scope}` must be dropped"
+                );
+            }
+        }
     }
 
     #[test]

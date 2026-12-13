@@ -28,6 +28,7 @@
 
   var DEFAULTS = {
     extractionModel: 'session',
+    extractionGuidance: '',
     autoExtract: true,
     extractMode: 'daily',
     extractIntervalHours: 24,
@@ -67,6 +68,7 @@
     return {
       enabled: Boolean(cfg.enabled),
       extractionModel: cfg.extractionModel || DEFAULTS.extractionModel,
+      extractionGuidance: cfg.extractionGuidance || '',
       autoExtract: cfg.autoExtract !== undefined ? Boolean(cfg.autoExtract) : DEFAULTS.autoExtract,
       extractMode: cfg.extractMode || DEFAULTS.extractMode,
       extractIntervalHours: String(
@@ -417,6 +419,10 @@
       patch = {
         enabled: Boolean(f.enabled),
         extractionModel: (f.extractionModel || 'session').trim() || 'session',
+        extractionGuidance:
+          String(f.extractionGuidance || '').trim() === ''
+            ? null
+            : String(f.extractionGuidance).trim(),
         autoExtract: Boolean(f.autoExtract),
         extractMode: f.extractMode || 'daily',
         extractIntervalHours: parseIntMin(f.extractIntervalHours, '每日整理间隔（小时）', 1),
@@ -1539,6 +1545,18 @@
             '抽取模型 (extractionModel)',
             makeSelect(modelOptions, f.extractionModel, function (e) {
               f.extractionModel = e.target.value;
+            })
+          ),
+          fieldRow(
+            '自定义抽取指导 (extractionGuidance，可选)',
+            el('textarea', {
+              className: 'astr-textarea',
+              rows: 3,
+              placeholder: '可选：补充希望重点保留或忽略的记忆类型（放在动态输入区，不破坏静态前缀缓存）',
+              value: f.extractionGuidance,
+              onInput: function (e) {
+                f.extractionGuidance = e.target.value;
+              },
             })
           ),
           textInputRow('空闲抽取延迟（秒）', f.idleExtractSecs, function (v) {

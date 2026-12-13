@@ -88,10 +88,6 @@ impl SessionStore {
         guard.by_account.get(account_scope)?.get(umo).cloned()
     }
 
-    pub(crate) fn set(&self, account_scope: &str, umo: &str, session_id: String) {
-        self.set_with_owner_dm(account_scope, umo, session_id, false);
-    }
-
     pub(crate) fn set_with_owner_dm(
         &self,
         account_scope: &str,

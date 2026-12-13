@@ -39,6 +39,9 @@ pub(crate) struct SessionToolPolicy {
     pub can_save: bool,
     pub can_forget: bool,
     pub can_history_search: bool,
+    /// One-way read-only opt-in access to untrusted `person` / `group` scopes (`scope="social"` or
+    /// explicit `person:...` / `group:...`). Granted ONLY to Owner root sessions.
+    pub can_read_social: bool,
 }
 
 impl SessionToolPolicy {
@@ -50,6 +53,7 @@ impl SessionToolPolicy {
             can_save: false,
             can_forget: false,
             can_history_search: false,
+            can_read_social: false,
         }
     }
 
@@ -262,6 +266,29 @@ impl AccessController {
         binding.owner_kind == OwnerKind::User && binding.session_id == binding.root_session_id
     }
 
+    /// True ONLY for Owner root sessions: direct user-created root sessions (`OwnerKind::User`)
+    /// and `astrcode-channels` root sessions bound as `direct` + `owner` (never subagents,
+    /// group chats, non-owner DMs, or other extensions).
+    pub(crate) fn is_owner_root_session(binding: &SessionBinding) -> bool {
+        if binding.session_id != binding.root_session_id {
+            return false;
+        }
+        match &binding.owner_kind {
+            OwnerKind::User => true,
+            OwnerKind::Extension(ext) if ext == CHANNELS_EXTENSION_ID => {
+                binding.surface == Some(SurfaceKind::Direct)
+                    && binding.counterpart.as_deref() == Some("owner")
+            },
+            OwnerKind::Extension(_) => false,
+        }
+    }
+
+    /// True for sessions where `MemoryTurnEndHandler` should persist "别记住 / off the record"
+    /// turns into `suppressed_ranges` (coding root sessions AND channels Owner DM root sessions).
+    pub(crate) fn should_record_do_not_remember(binding: &SessionBinding) -> bool {
+        Self::is_owner_root_session(binding)
+    }
+
     /// Computes exact per-session tool availability and scope boundaries (§4.5).
     pub(crate) fn tool_policy(
         binding: &SessionBinding,
@@ -286,6 +313,7 @@ impl AccessController {
                         can_save: false,
                         can_forget: false,
                         can_history_search: true,
+                        can_read_social: false,
                     }
                 } else {
                     SessionToolPolicy {
@@ -295,6 +323,7 @@ impl AccessController {
                         can_save: true,
                         can_forget: true,
                         can_history_search: true,
+                        can_read_social: true,
                     }
                 }
             },
@@ -314,6 +343,7 @@ impl AccessController {
                                 can_save: false,
                                 can_forget: false,
                                 can_history_search: true,
+                                can_read_social: false,
                             }
                         } else {
                             SessionToolPolicy {
@@ -323,6 +353,7 @@ impl AccessController {
                                 can_save: true,
                                 can_forget: true,
                                 can_history_search: true,
+                                can_read_social: true,
                             }
                         }
                     },
@@ -340,6 +371,7 @@ impl AccessController {
                             can_save: false,
                             can_forget: false,
                             can_history_search: false,
+                            can_read_social: false,
                         }
                     },
                     SurfaceKind::Group => {
@@ -356,6 +388,7 @@ impl AccessController {
                             can_save: false,
                             can_forget: false,
                             can_history_search: false,
+                            can_read_social: false,
                         }
                     },
                 }

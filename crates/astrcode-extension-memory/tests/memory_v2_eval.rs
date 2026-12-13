@@ -441,6 +441,20 @@ impl EvalFixture {
         tool_name: &str,
         args: Value,
     ) -> astrcode_extension_sdk::tool::ToolExecutionResult {
+        self.call_tool_raw(session_id, tool_name, args)
+            .await
+            .unwrap()
+    }
+
+    async fn call_tool_raw(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<
+        astrcode_extension_sdk::tool::ToolExecutionResult,
+        astrcode_extension_sdk::extension::ExtensionError,
+    > {
         let reg = self
             .regs
             .tools()
@@ -453,7 +467,7 @@ impl EvalFixture {
             .host(self.host.clone())
             .arguments(args)
             .build();
-        reg.handler().execute(ctx).await.unwrap()
+        reg.handler().execute(ctx).await
     }
 
     async fn call_service(
@@ -1739,4 +1753,733 @@ async fn eval_v2_1_timeline_episodes_debug_and_daily_consolidation() {
 
     fx_restarted.stop().await;
     drop(temp);
+}
+
+#[tokio::test]
+async fn eval_v22_extraction_window_lookback_suppression_cursor_safety_and_assistant_only_skip() {
+    let fx = EvalFixture::start_with_config(json!({
+        "embedding": { "mode": "none" },
+        "extractMode": "daily",
+        "extractionGuidance": "重点保留架构选型与持久化结论"
+    }))
+    .await;
+    let prompt_build = fx.regs.prompt_build()[0].1.clone();
+    let turn_end = fx
+        .regs
+        .lifecycle()
+        .iter()
+        .find(|(ev, _, _, _)| *ev == LifecycleEvent::TurnEnd)
+        .unwrap()
+        .3
+        .clone();
+
+    // Register coding root session `sess-v22`.
+    prompt_build
+        .handle(
+            fx.hook_builder("sess-v22")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+
+    // 1. Seed initial turn (seq 1..2) + suppressed turn (seq 3..4) and advance cursor to seq 4
+    //    via first extraction pass, then append seq 5..6 referencing seq 1..2.
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        st.events.insert(
+            "sess-v22".into(),
+            vec![
+                user_event(
+                    1,
+                    "sess-v22",
+                    "m1",
+                    "请对比一下方案A（Redis）和方案B（SQLite WAL）",
+                    "2026-12-10T09:00:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "sess-v22",
+                    "m2",
+                    "方案对比：\n```rust\nfn omitted_demo() {}\n```\n结论：单机桌面场景推荐方案B（SQLite WAL）。",
+                    "2026-12-10T09:00:10Z",
+                ),
+                user_event(
+                    3,
+                    "sess-v22",
+                    "m3",
+                    "这段别记，临时调试密码是 top-secret-9988",
+                    "2026-12-10T09:01:00Z",
+                ),
+                assistant_event(
+                    4,
+                    "sess-v22",
+                    "m4",
+                    "明白，不会记录 top-secret-9988。",
+                    "2026-12-10T09:01:05Z",
+                ),
+            ],
+        );
+        st.llm_responses.push(r#"{"ops":[]}"#.into());
+    }
+
+    // Fire TurnEnd on seq 3..4 so `suppressed_ranges` persists (3, 4).
+    turn_end
+        .handle(fx.hook_builder("sess-v22").build_lifecycle(
+            Some(ExchangeSummary {
+                user_message: "这段别记，临时调试密码是 top-secret-9988".into(),
+                assistant_message: "明白，不会记录 top-secret-9988。".into(),
+                user_message_id: Some(MessageId::new("m3")),
+                assistant_message_id: Some(MessageId::new("m4")),
+            }),
+            2,
+        ))
+        .await
+        .unwrap();
+
+    // First batch advances extraction_cursors to seq 4.
+    let first_run = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/extract/run",
+            &[],
+            None,
+            json!({ "runDream": false }),
+        )
+        .await;
+    assert_eq!(first_run.status, 200, "{}", first_run.body);
+
+    // 2. Append an assistant-only + tool_result delta (seq 5..6) -> MUST skip LLM & advance cursor!
+    let calls_before_assist_only = fx
+        .host_state
+        .lock()
+        .unwrap()
+        .llm_call_count
+        .load(Ordering::SeqCst);
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        let evs = st.events.get_mut("sess-v22").unwrap();
+        evs.push(assistant_event(
+            5,
+            "sess-v22",
+            "m5-assist-only",
+            "自动后台提醒：磁盘空间充足",
+            "2026-12-10T09:05:00Z",
+        ));
+        evs.push(HostSessionEvent {
+            seq: 6,
+            id: "ev-6".into(),
+            session_id: "sess-v22".into(),
+            turn_id: Some("turn-6".into()),
+            timestamp: "2026-12-10T09:05:01Z".into(),
+            payload: json!({
+                "type": "tool_result",
+                "tool_call_id": "tc-1",
+                "content": "ok"
+            }),
+        });
+    }
+    let assist_only_run = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/extract/run",
+            &[],
+            None,
+            json!({ "runDream": false }),
+        )
+        .await;
+    assert_eq!(assist_only_run.status, 200, "{}", assist_only_run.body);
+    assert_eq!(
+        fx.host_state
+            .lock()
+            .unwrap()
+            .llm_call_count
+            .load(Ordering::SeqCst),
+        calls_before_assist_only,
+        "assistant/tool-only delta must skip LLM calls completely"
+    );
+
+    // 3. Append new user confirmation turn (seq 7..8) referencing seq 1..2 across cursor=6!
+    //    Lookback before cursor=6 must skip suppressed seq 3..4, see seq 1..2 (or seq 5 assistant
+    //    + seq 1 user? Wait: seq 5 is assistant and seq 2 is assistant, lookback walks back until
+    //    finding user or 2 msgs; let's verify suppressed seq 3..4 NEVER leaks and extractionGuidance
+    //    stays in dynamic user message while system prompt stays byte-identical!).
+    let proj_scope = format!("project:{}", project_key_from_path(&fx.workspace_dir));
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        // Reset session to clean seq 1..2 (kept), 3..4 (suppressed), 5..6 (new user turn) on a
+        // fresh session `sess-lookback` so cursor=4 sits right after suppressed (3..4) and seq 1..2
+        // is the exact preceding 1 turn!
+        st.events.insert(
+            "sess-lookback".into(),
+            vec![
+                user_event(
+                    1,
+                    "sess-lookback",
+                    "lb-u1",
+                    "请对比方案A和方案B",
+                    "2026-12-11T09:00:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "sess-lookback",
+                    "lb-a1",
+                    "```rust\nfn omitted_in_lookback() {}\n```\n推荐方案B（SQLite WAL）",
+                    "2026-12-11T09:00:10Z",
+                ),
+                user_event(
+                    3,
+                    "sess-lookback",
+                    "lb-u2-sup",
+                    "这段别记，银行卡号 6222-secret",
+                    "2026-12-11T09:01:00Z",
+                ),
+                assistant_event(
+                    4,
+                    "sess-lookback",
+                    "lb-a2-sup",
+                    "好的不记录 6222-secret",
+                    "2026-12-11T09:01:05Z",
+                ),
+            ],
+        );
+        st.llm_responses.push(r#"{"ops":[]}"#.into());
+    }
+    prompt_build
+        .handle(
+            fx.hook_builder("sess-lookback")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+    turn_end
+        .handle(fx.hook_builder("sess-lookback").build_lifecycle(
+            Some(ExchangeSummary {
+                user_message: "这段别记，银行卡号 6222-secret".into(),
+                assistant_message: "好的不记录 6222-secret".into(),
+                user_message_id: Some(MessageId::new("lb-u2-sup")),
+                assistant_message_id: Some(MessageId::new("lb-a2-sup")),
+            }),
+            2,
+        ))
+        .await
+        .unwrap();
+    let _ = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/extract/run",
+            &[],
+            None,
+            json!({ "runDream": false }),
+        )
+        .await;
+
+    // Now append seq 5..6 ("就按昨天说的方案B来") and have LLM emit:
+    // - one VALID op citing primary user `lb-u3`,
+    // - one INVALID op trying to cite leading context `lb-u1` (must be dropped!),
+    // - one INVALID op trying to cite primary assistant `lb-a3` (must be dropped!).
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        let evs = st.events.get_mut("sess-lookback").unwrap();
+        evs.push(user_event(
+            5,
+            "sess-lookback",
+            "lb-u3",
+            "对，就按昨天说的方案B来",
+            "2026-12-12T10:00:00Z",
+        ));
+        evs.push(assistant_event(
+            6,
+            "sess-lookback",
+            "lb-a3",
+            "好的，已确认采用 SQLite WAL。",
+            "2026-12-12T10:00:05Z",
+        ));
+        st.llm_responses.push(
+            json!({
+                "ops": [
+                    {
+                        "op": "ADD",
+                        "scope": proj_scope,
+                        "kind": "decision",
+                        "topic": "storage",
+                        "content": "决定采用方案B（SQLite WAL）作为持久化存储",
+                        "evidenceMessageIds": ["lb-u3"]
+                    },
+                    {
+                        "op": "ADD",
+                        "scope": "owner",
+                        "kind": "fact",
+                        "content": "试图引用前导只读上下文的非法条目",
+                        "evidenceMessageIds": ["lb-u1"]
+                    },
+                    {
+                        "op": "ADD",
+                        "scope": "owner",
+                        "kind": "fact",
+                        "content": "试图引用主区 assistant 的非法条目",
+                        "evidenceMessageIds": ["lb-a3"]
+                    }
+                ]
+            })
+            .to_string(),
+        );
+    }
+
+    let lookback_run = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/extract/run",
+            &[],
+            None,
+            json!({ "runDream": false }),
+        )
+        .await;
+    assert_eq!(lookback_run.status, 200, "{}", lookback_run.body);
+    assert_eq!(lookback_run.body["opsApplied"], 1, "{}", lookback_run.body);
+    assert_eq!(lookback_run.body["opsDropped"], 2, "{}", lookback_run.body);
+
+    // Inspect captured LLM request for `sess-lookback` resumed extraction.
+    {
+        let st = fx.host_state.lock().unwrap();
+        let last_req = st
+            .llm_requests
+            .last()
+            .expect("captured lookback LLM request");
+        let sys_text = last_req["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let user_text = last_req["messages"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        // Static system prompt has owner vs project rules and NEVER contains extractionGuidance.
+        assert!(sys_text.contains("## Scope Classification (`owner` vs `project:<key>`)"));
+        assert!(!sys_text.contains("重点保留架构选型与持久化结论"));
+        // Dynamic user prompt carries extractionGuidance, LEADING CONTEXT (seq 1..2 with folded
+        // code block, zero suppressed 6222-secret, zero msg_id on leading/assistant), and PRIMARY.
+        assert!(user_text.contains("## User Extraction Guidance\n重点保留架构选型与持久化结论"));
+        assert!(user_text.contains("### LEADING CONTEXT (READ-ONLY — DO NOT EXTRACT)"));
+        assert!(user_text.contains("推荐方案B（SQLite WAL）"));
+        assert!(user_text.contains("[code block omitted]"));
+        assert!(!user_text.contains("omitted_in_lookback"));
+        assert!(
+            !user_text.contains("6222-secret"),
+            "suppressed range must NEVER leak into leading lookback context: {user_text}"
+        );
+        assert!(!user_text.contains("msg_id=lb-u1"));
+        assert!(!user_text.contains("msg_id=lb-a1"));
+        assert!(!user_text.contains("msg_id=lb-a3"));
+        assert!(user_text.contains("[msg_id=lb-u3 seq=5 "));
+    }
+
+    // 4. Multi-batch cursor safety: 52 messages (batches of 48 + 4) where batch 2 fails JSON parse;
+    //    cursor MUST stop at batch 1's last primary seq (48), NOT trailing context seq (50), so
+    //    a subsequent run extracts batch 2 cleanly!
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        let mut big_events = Vec::new();
+        for i in 1..=52u64 {
+            if i % 2 == 1 {
+                big_events.push(user_event(
+                    i,
+                    "sess-cursor-safe",
+                    &format!("cs-m{i}"),
+                    &format!("第 {i} 条用户偏好消息"),
+                    "2026-12-12T11:00:00Z",
+                ));
+            } else {
+                big_events.push(assistant_event(
+                    i,
+                    "sess-cursor-safe",
+                    &format!("cs-m{i}"),
+                    &format!("第 {i} 条助手回复"),
+                    "2026-12-12T11:00:05Z",
+                ));
+            }
+        }
+        st.events.insert("sess-cursor-safe".into(), big_events);
+        // Batch 1 (seq 1..=48) succeeds with 1 ADD; Batch 2 (seq 49..=52, len=4 so no split) fails JSON.
+        st.llm_responses.push(
+            json!({
+                "ops": [{
+                    "op": "ADD",
+                    "scope": "owner",
+                    "kind": "fact",
+                    "content": "批次1提取的持久事实",
+                    "evidenceMessageIds": ["cs-m1"]
+                }]
+            })
+            .to_string(),
+        );
+        st.llm_responses.push("NOT VALID JSON".into());
+    }
+    prompt_build
+        .handle(
+            fx.hook_builder("sess-cursor-safe")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+
+    let partial_err = fx
+        .call_service(
+            EXT_ID,
+            "memory.ingest@2",
+            json!({
+                "sessionId": "sess-cursor-safe",
+                "targetScopes": ["owner"],
+                "asyncMode": false
+            }),
+        )
+        .await;
+    assert!(
+        partial_err.is_err(),
+        "batch 2 parse error should fail the ingest call after batch 1 commits: {partial_err:?}"
+    );
+    let recs_after_partial = fx
+        .call_http(
+            ExtensionHttpMethod::Get,
+            "/records",
+            &[],
+            Some("scope=owner&status=active"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(recs_after_partial.status, 200);
+    assert!(
+        recs_after_partial.body["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["content"] == "批次1提取的持久事实"),
+        "batch 1 record must already be durably committed before batch 2 failed: {}",
+        recs_after_partial.body
+    );
+
+    // Retry: Batch 2 (seq 49..=52) must NOT have been skipped by Batch 1's trailing context!
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        st.llm_responses.push(
+            json!({
+                "ops": [{
+                    "op": "ADD",
+                    "scope": "owner",
+                    "kind": "fact",
+                    "content": "批次2成功补抽的持久事实",
+                    "evidenceMessageIds": ["cs-m49"]
+                }]
+            })
+            .to_string(),
+        );
+    }
+    let retry_run = fx
+        .call_service(
+            EXT_ID,
+            "memory.ingest@2",
+            json!({
+                "sessionId": "sess-cursor-safe",
+                "targetScopes": ["owner"],
+                "asyncMode": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retry_run["opsApplied"], 1,
+        "batch 2 starting at seq 49 must be extracted on retry (not skipped by trailing context): {retry_run}"
+    );
+    {
+        let st = fx.host_state.lock().unwrap();
+        let retry_req = st.llm_requests.last().unwrap();
+        let retry_user = retry_req["messages"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            retry_user.contains("[msg_id=cs-m49 seq=49 "),
+            "retry must start primary transcript at seq 49: {retry_user}"
+        );
+        assert!(
+            retry_user.contains("### LEADING CONTEXT (READ-ONLY — DO NOT EXTRACT)")
+                && retry_user.contains("第 47 条用户偏好消息"),
+            "retry batch 2 must mount seq 47..48 as read-only leading context: {retry_user}"
+        );
+    }
+
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn eval_v22_owner_root_social_search_and_owner_dm_turn_end_suppression() {
+    let fx = EvalFixture::start().await;
+    let prompt_build = fx.regs.prompt_build()[0].1.clone();
+    let turn_end = fx
+        .regs
+        .lifecycle()
+        .iter()
+        .find(|(ev, _, _, _)| *ev == LifecycleEvent::TurnEnd)
+        .unwrap()
+        .3
+        .clone();
+
+    // 1. Seed owner, person, and group records.
+    fx.call_service(
+        "astrcode.memory",
+        "memory.record.upsert@2",
+        json!({
+            "scope": "owner",
+            "kind": "fact",
+            "content": "Owner 的私人偏好：喜欢清晨喝手冲咖啡"
+        }),
+    )
+    .await
+    .unwrap();
+    fx.call_service(
+        "astrcode-channels",
+        "memory.record.upsert@2",
+        json!({
+            "scope": "person:telegram:alice",
+            "kind": "fact",
+            "content": "Alice 住在京都并且喜欢拉面"
+        }),
+    )
+    .await
+    .unwrap();
+    fx.call_service(
+        "astrcode-channels",
+        "memory.record.upsert@2",
+        json!({
+            "scope": "group:telegram:-777",
+            "kind": "decision",
+            "content": "周末爬山群决定周六八点在京都站集合"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Register sessions:
+    // - coding root (`coding-root`)
+    // - coding subagent (`coding-sub`, parent=`coding-root`)
+    // - channels Owner DM root (`chan-owner-dm`)
+    // - channels stranger DM (`chan-bob-dm`)
+    // - channels group chat (`chan-group-777`)
+    prompt_build
+        .handle(
+            fx.hook_builder("coding-root")
+                .build_prompt_with_lineage(Vec::new(), None, None),
+        )
+        .await
+        .unwrap();
+    prompt_build
+        .handle(fx.hook_builder("coding-sub").build_prompt_with_lineage(
+            Vec::new(),
+            None,
+            Some("coding-root".into()),
+        ))
+        .await
+        .unwrap();
+    fx.call_service(
+        "astrcode-channels",
+        "memory.context.bind@2",
+        json!({
+            "sessionId": "chan-owner-dm",
+            "surface": "direct",
+            "counterpart": "owner"
+        }),
+    )
+    .await
+    .unwrap();
+    fx.call_service(
+        "astrcode-channels",
+        "memory.context.bind@2",
+        json!({
+            "sessionId": "chan-bob-dm",
+            "surface": "direct",
+            "counterpart": "person:telegram:bob"
+        }),
+    )
+    .await
+    .unwrap();
+    fx.call_service(
+        "astrcode-channels",
+        "memory.context.bind@2",
+        json!({
+            "sessionId": "chan-group-777",
+            "surface": "group",
+            "counterpart": "group:telegram:-777"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 2. Default `memory_search` in coding root NEVER includes social (`person`/`group`) scopes.
+    let default_search = fx
+        .call_tool("coding-root", "memory_search", json!({ "query": "京都" }))
+        .await;
+    assert!(!default_search.is_error, "{}", default_search.content);
+    let default_json: Value = serde_json::from_str(&default_search.content).unwrap();
+    assert_eq!(default_json["count"], 0);
+
+    // 3. Owner coding root explicit `scope="social"` returns both `person` and `group` hits marked
+    //    `untrustedSource: true`, and explicit `person:telegram:alice` also succeeds.
+    let social_search = fx
+        .call_tool(
+            "coding-root",
+            "memory_search",
+            json!({ "query": "京都", "scope": "social" }),
+        )
+        .await;
+    assert!(!social_search.is_error, "{}", social_search.content);
+    let social_json: Value = serde_json::from_str(&social_search.content).unwrap();
+    let social_recs = social_json["records"].as_array().unwrap();
+    assert_eq!(social_recs.len(), 2, "{social_json}");
+    assert!(social_recs.iter().all(|r| r["untrustedSource"] == true));
+
+    let alice_search = fx
+        .call_tool(
+            "coding-root",
+            "memory_search",
+            json!({ "query": "拉面", "scope": "person:telegram:alice" }),
+        )
+        .await;
+    assert!(!alice_search.is_error, "{}", alice_search.content);
+    let alice_json: Value = serde_json::from_str(&alice_search.content).unwrap();
+    assert_eq!(alice_json["count"], 1, "{alice_json}");
+    assert_eq!(alice_json["records"][0]["untrustedSource"], true);
+
+    // 4. Channels Owner DM root session ALSO supports `scope="social"` with `untrustedSource: true`.
+    let dm_social = fx
+        .call_tool(
+            "chan-owner-dm",
+            "memory_search",
+            json!({ "query": "京都", "scope": "social" }),
+        )
+        .await;
+    assert!(!dm_social.is_error, "{}", dm_social.content);
+    let dm_social_json: Value = serde_json::from_str(&dm_social.content).unwrap();
+    assert_eq!(dm_social_json["count"], 2, "{dm_social_json}");
+    assert!(
+        dm_social_json["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["untrustedSource"] == true)
+    );
+
+    // 5. Subagent, stranger DM, and group chat MUST be denied `scope="social"` and foreign social scopes!
+    for sid in ["coding-sub", "chan-bob-dm", "chan-group-777"] {
+        assert!(
+            fx.call_tool_raw(
+                sid,
+                "memory_search",
+                json!({ "query": "京都", "scope": "social" }),
+            )
+            .await
+            .is_err(),
+            "{sid} must be denied scope=social"
+        );
+        assert!(
+            fx.call_tool_raw(
+                sid,
+                "memory_search",
+                json!({ "query": "拉面", "scope": "person:telegram:alice" }),
+            )
+            .await
+            .is_err(),
+            "{sid} must be denied foreign person scope"
+        );
+    }
+    // Group chat & stranger DM can NEVER read owner scope.
+    for sid in ["chan-bob-dm", "chan-group-777"] {
+        let owner_attempt = fx
+            .call_tool(
+                sid,
+                "memory_search",
+                json!({ "query": "手冲咖啡", "scope": "owner" }),
+            )
+            .await;
+        assert!(!owner_attempt.is_error, "{}", owner_attempt.content);
+        let owner_json: Value = serde_json::from_str(&owner_attempt.content).unwrap();
+        assert_eq!(
+            owner_json["count"], 0,
+            "{sid} must never read owner scope: {owner_json}"
+        );
+    }
+
+    // 6. Channels Owner DM (`direct + owner`) `TurnEnd` with "这段别记" persists `suppressed_ranges`
+    //    WITHOUT marking the session for `memory` auto-extraction!
+    {
+        let mut st = fx.host_state.lock().unwrap();
+        st.events.insert(
+            "chan-owner-dm".into(),
+            vec![
+                user_event(
+                    1,
+                    "chan-owner-dm",
+                    "dm-u1",
+                    "这段别记，私人银行验证码 556677",
+                    "2026-12-12T12:00:00Z",
+                ),
+                assistant_event(
+                    2,
+                    "chan-owner-dm",
+                    "dm-a1",
+                    "好的，不会记录这条消息。",
+                    "2026-12-12T12:00:02Z",
+                ),
+            ],
+        );
+    }
+    turn_end
+        .handle(fx.hook_builder("chan-owner-dm").build_lifecycle(
+            Some(ExchangeSummary {
+                user_message: "这段别记，私人银行验证码 556677".into(),
+                assistant_message: "好的，不会记录这条消息。".into(),
+                user_message_id: Some(MessageId::new("dm-u1")),
+                assistant_message_id: Some(MessageId::new("dm-a1")),
+            }),
+            1,
+        ))
+        .await
+        .unwrap();
+
+    // `memory`'s own `/extract/run` must NOT auto-extract the channels session.
+    let mem_daily = fx
+        .call_http(
+            ExtensionHttpMethod::Post,
+            "/extract/run",
+            &[],
+            None,
+            json!({ "runDream": false }),
+        )
+        .await;
+    assert_eq!(mem_daily.status, 200);
+    assert_eq!(mem_daily.body["sessionsExtracted"], 0);
+
+    // When channels invokes `memory.ingest@2` for `chan-owner-dm`, the suppressed turn MUST be
+    // skipped cleanly with 0 LLM calls!
+    let ingest_res = fx
+        .call_service(
+            "astrcode-channels",
+            "memory.ingest@2",
+            json!({
+                "sessionId": "chan-owner-dm",
+                "speakers": { "dm-u1": "owner" },
+                "targetScopes": ["owner"],
+                "surface": "direct",
+                "asyncMode": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest_res["skippedEmpty"], true, "{ingest_res}");
+    assert_eq!(
+        fx.host_state
+            .lock()
+            .unwrap()
+            .llm_call_count
+            .load(Ordering::SeqCst),
+        0,
+        "suppressed Owner DM turn must skip LLM extraction completely"
+    );
+
+    fx.stop().await;
 }

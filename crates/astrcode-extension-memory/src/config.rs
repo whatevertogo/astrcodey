@@ -112,6 +112,9 @@ pub(crate) enum ExtractMode {
 pub(crate) struct MemoryConfig {
     /// `"session"` (default, enables H1 prompt cache prefix reuse) or explicit `"profile/model"` / `"model_id"`.
     pub extraction_model: String,
+    /// Optional user-defined extraction guidance injected into the dynamic extraction prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_guidance: Option<String>,
     pub auto_extract: bool,
     pub extract_mode: ExtractMode,
     pub extract_interval_hours: u32,
@@ -146,6 +149,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             extraction_model: "session".to_owned(),
+            extraction_guidance: None,
             auto_extract: true,
             extract_mode: ExtractMode::Daily,
             extract_interval_hours: 24,
@@ -182,11 +186,24 @@ impl MemoryConfig {
         if parsed.extraction_model.is_empty() {
             parsed.extraction_model = "session".to_owned();
         }
+        parsed.extraction_guidance = parsed
+            .extraction_guidance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         parsed.validate()?;
         Ok(parsed)
     }
 
     pub(crate) fn validate(&self) -> Result<(), ExtensionError> {
+        if let Some(guidance) = self.extraction_guidance.as_deref()
+            && guidance.chars().count() > 4000
+        {
+            return Err(invalid_memory_config(
+                "extractionGuidance must be at most 4000 characters",
+            ));
+        }
         if !(1..=168).contains(&self.extract_interval_hours) {
             return Err(invalid_memory_config(
                 "extractIntervalHours must be between 1 and 168",
@@ -254,6 +271,7 @@ pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
     serde_json::json!({
         "enabled": enabled,
         "extractionModel": parsed.extraction_model,
+        "extractionGuidance": parsed.extraction_guidance,
         "autoExtract": parsed.auto_extract,
         "extractMode": parsed.extract_mode,
         "extractIntervalHours": parsed.extract_interval_hours,
@@ -320,6 +338,12 @@ struct ConfigPatch {
     enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extraction_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_string",
+        skip_serializing
+    )]
+    extraction_guidance: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_extract: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +409,23 @@ pub(crate) fn apply_config_update(
     if let Some(None) = parsed_patch.extract_preferred_hour_local {
         map.remove("extractPreferredHourLocal");
     }
+    match parsed_patch.extraction_guidance {
+        Some(None) => {
+            map.remove("extractionGuidance");
+        },
+        Some(Some(ref raw_guidance)) => {
+            let trimmed = raw_guidance.trim();
+            if trimmed.is_empty() {
+                map.remove("extractionGuidance");
+            } else {
+                map.insert(
+                    "extractionGuidance".to_owned(),
+                    Value::String(trimmed.to_owned()),
+                );
+            }
+        },
+        None => {},
+    }
     if let Some(emb) = parsed_patch.embedding {
         mutate_object_section(&mut map, "embedding", |section| {
             if let Some(mode) = emb.mode
@@ -442,6 +483,72 @@ fn validate_optional_http_url(raw: Option<&str>, field_name: &str) -> Result<(),
     Ok(())
 }
 
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 fn invalid_memory_config(message: impl Into<String>) -> ExtensionError {
     ExtensionError::invalid_input(message, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extraction_guidance_config_patch_round_trips_clears_and_validates_limit() {
+        let mut raw = serde_json::json!({});
+
+        // Set trimmed guidance.
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": "  优先保留部署与架构约束  " }),
+            true,
+        )
+        .unwrap();
+        let view = config_view(&raw, true);
+        assert_eq!(view["extractionGuidance"], "优先保留部署与架构约束");
+
+        // Omitting extractionGuidance preserves existing value.
+        apply_config_update(&mut raw, &serde_json::json!({ "l2AutoRecall": true }), true).unwrap();
+        assert_eq!(
+            config_view(&raw, true)["extractionGuidance"],
+            "优先保留部署与架构约束"
+        );
+
+        // Blank string or null clears extractionGuidance.
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": "   " }),
+            true,
+        )
+        .unwrap();
+        assert!(config_view(&raw, true)["extractionGuidance"].is_null());
+
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": "第二条指导" }),
+            true,
+        )
+        .unwrap();
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": null }),
+            true,
+        )
+        .unwrap();
+        assert!(config_view(&raw, true)["extractionGuidance"].is_null());
+
+        // Excessively long guidance (> 4000 chars) is rejected.
+        let too_long = "a".repeat(4001);
+        let err = apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": too_long }),
+            true,
+        );
+        assert!(err.is_err());
+    }
 }

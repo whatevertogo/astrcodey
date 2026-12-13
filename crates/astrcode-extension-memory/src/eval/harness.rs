@@ -15,8 +15,8 @@ use crate::{
         ScopeKind, SurfaceKind, TimeRange, now_rfc3339,
     },
     pipeline::extract::{
-        TranscriptTurn, build_neighbor_query, format_transcript_for_llm, parse_extraction_json,
-        profile_budget_for_scope, validate_raw_op,
+        TranscriptTurn, build_neighbor_query, build_valid_turn_map, format_transcript_for_llm,
+        parse_extraction_json, profile_budget_for_scope, validate_raw_op,
     },
     policy::{
         EXTRACTOR_VERSION, L2FormatItem, build_extraction_prompt, combine_profile_text,
@@ -754,6 +754,7 @@ impl MemoryEvalEngine {
             &neighbors,
             None,
             &transcript_block,
+            self.config.extraction_guidance.as_deref(),
             custom_instructions,
             now,
         );
@@ -778,11 +779,7 @@ impl MemoryEvalEngine {
         now: &str,
     ) -> Result<EvalExtractionApplySummary, String> {
         let parsed = parse_extraction_json(raw_llm_output)?;
-        let valid_turn_map: HashMap<&str, &TranscriptTurn> = prepared
-            .turns
-            .iter()
-            .map(|t| (t.message_id.as_str(), t))
-            .collect();
+        let valid_turn_map = build_valid_turn_map(&prepared.turns);
         let allowed_set: HashSet<Scope> = prepared.target_scopes.iter().cloned().collect();
         let default_scope =
             (prepared.target_scopes.len() == 1).then(|| prepared.target_scopes[0].clone());

@@ -268,6 +268,9 @@ pub(crate) fn load_supersede_history(
 }
 
 /// Returns BM25-ordered `(record_id, bm25_score)` for active records in `allowed_scopes`.
+///
+/// Groups scopes by `scope_kind` using `IN (...)` rather than nested `OR` trees so wide social
+/// queries (`scope="social"`) never exceed `SQLITE_MAX_EXPR_DEPTH`.
 pub(crate) fn search_fts_top_k(
     conn: &Connection,
     fts_match: &str,
@@ -277,14 +280,40 @@ pub(crate) fn search_fts_top_k(
     if allowed_scopes.is_empty() || k == 0 {
         return Ok(Vec::new());
     }
-    let scope_clauses: Vec<String> = (0..allowed_scopes.len())
-        .map(|i| {
-            let p1 = 2 + i * 2;
-            let p2 = 3 + i * 2;
-            format!("(r.scope_kind = ?{p1} AND r.scope_id = ?{p2})")
-        })
-        .collect();
-    let limit_param = 2 + allowed_scopes.len() * 2;
+    let mut by_kind: std::collections::BTreeMap<&'static str, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for scope in allowed_scopes {
+        let ids = by_kind.entry(scope.kind.as_str()).or_default();
+        if !ids.contains(&scope.id.as_str()) {
+            ids.push(scope.id.as_str());
+        }
+    }
+
+    let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
+    param_values.push(rusqlite::types::Value::Text(fts_match.to_owned()));
+    let mut scope_clauses: Vec<String> = Vec::with_capacity(by_kind.len());
+    let mut next_param = 2usize;
+
+    for (kind, ids) in by_kind {
+        let kind_idx = next_param;
+        next_param += 1;
+        param_values.push(rusqlite::types::Value::Text(kind.to_owned()));
+        let mut placeholders = Vec::with_capacity(ids.len());
+        for id in ids {
+            placeholders.push(format!("?{next_param}"));
+            next_param += 1;
+            param_values.push(rusqlite::types::Value::Text(id.to_owned()));
+        }
+        scope_clauses.push(format!(
+            "(r.scope_kind = ?{kind_idx} AND r.scope_id IN ({}))",
+            placeholders.join(", ")
+        ));
+    }
+    let limit_param = next_param;
+    param_values.push(rusqlite::types::Value::Integer(
+        i64::try_from(k).unwrap_or(30),
+    ));
+
     let sql = format!(
         "SELECT m.record_id, bm25(records_fts) AS rank_score
          FROM records_fts
@@ -297,15 +326,6 @@ pub(crate) fn search_fts_top_k(
          LIMIT ?{limit_param}",
         scope_clauses.join(" OR ")
     );
-    let mut param_values: Vec<rusqlite::types::Value> = Vec::with_capacity(limit_param);
-    param_values.push(rusqlite::types::Value::Text(fts_match.to_owned()));
-    for scope in allowed_scopes {
-        param_values.push(rusqlite::types::Value::Text(scope.kind.as_str().to_owned()));
-        param_values.push(rusqlite::types::Value::Text(scope.id.clone()));
-    }
-    param_values.push(rusqlite::types::Value::Integer(
-        i64::try_from(k).unwrap_or(30),
-    ));
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -314,6 +334,31 @@ pub(crate) fn search_fts_top_k(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// Lists distinct `person` and `group` scopes stored in the global DB for Owner root sessions'
+/// opt-in read-only `memory_search(scope="social")`.
+pub(crate) fn list_social_scopes(conn: &Connection) -> StoreResult<Vec<Scope>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT scope_kind, scope_id
+         FROM records
+         WHERE scope_kind IN ('person', 'group')
+         ORDER BY scope_kind ASC, scope_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (sk, sid) = item?;
+        if let Some(kind) = ScopeKind::parse(&sk)
+            && matches!(kind, ScopeKind::Person | ScopeKind::Group)
+            && let Ok(scope) = Scope::from_parts(kind, sid)
+        {
+            out.push(scope);
+        }
+    }
+    Ok(out)
 }
 
 /// Returns total active indexed document count `N` from `records_fts_map` (§6.3).
