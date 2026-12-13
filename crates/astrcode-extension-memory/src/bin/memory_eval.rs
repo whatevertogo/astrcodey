@@ -105,7 +105,7 @@ enum Command {
         /// Local `potion-multilingual-128M` cache directory.
         #[arg(long)]
         potion_dir: Option<PathBuf>,
-        /// Optional cap on evaluated items per suite.
+        /// Optional cap on evaluated items per suite (`0` = full dataset, including all 10 LoCoMo conversations).
         #[arg(long)]
         limit: Option<usize>,
         /// Maximum concurrent LLM calls / groups / instances.

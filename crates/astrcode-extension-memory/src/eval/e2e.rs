@@ -908,8 +908,17 @@ async fn run_groupassist_e2e(
 
     // Stratified selection across D1 / D2 / D3, packing items from multi-item compact groups so
     // window extraction is shared across items in the same group (fast + faithful causal replay).
-    let limit = config.limit.unwrap_or(18);
-    let selected = select_stratified_groupassist(&all_items, &contexts, limit);
+    // `limit == Some(0)` runs the full dataset across all groups without the `cut_idx <= 120` cap.
+    let selected = match config.limit {
+        Some(0) => all_items
+            .into_iter()
+            .filter(|item| contexts.contains_key(&item.group))
+            .collect(),
+        other => {
+            let limit = other.unwrap_or(18);
+            select_stratified_groupassist(&all_items, &contexts, limit)
+        },
+    };
 
     let mut by_group: BTreeMap<String, Vec<GroupAssistItem>> = BTreeMap::new();
     for item in selected {
@@ -921,15 +930,30 @@ async fn run_groupassist_e2e(
         .into_iter()
         .filter_map(|(gid, items)| contexts.get(&gid).cloned().map(|turns| (gid, turns, items)))
         .collect();
+    let total_groups = group_tasks.len();
+    let done_groups = Arc::new(AtomicU64::new(0));
 
     let group_results: Vec<Result<GroupAssistGroupOutcome, EvalError>> = stream::iter(group_tasks)
         .map(|(group_id, turns, group_items)| {
             let eval_cfg = eval_cfg.clone();
             let embedder = embedder.clone();
             let client = Arc::clone(client);
+            let done_groups = Arc::clone(&done_groups);
             async move {
-                eval_one_groupassist_group(group_id, turns, group_items, eval_cfg, embedder, client)
-                    .await
+                let res = eval_one_groupassist_group(
+                    group_id.clone(),
+                    turns,
+                    group_items,
+                    eval_cfg,
+                    embedder,
+                    client,
+                )
+                .await;
+                let done = done_groups.fetch_add(1, Ordering::Relaxed) + 1;
+                if total_groups > 5 {
+                    eprintln!("[memory-e2e][groupassist] finished group `{group_id}` ({done}/{total_groups})");
+                }
+                res
             }
         })
         .buffer_unordered(config.concurrency.max(1))
@@ -1343,8 +1367,19 @@ async fn run_longmemeval_e2e(
     let started = Instant::now();
     let usage_before = client.stats.snapshot();
 
-    let limit = config.limit.unwrap_or(32);
-    let selected = select_stratified_longmemeval(&all, limit);
+    let selected = match config.limit {
+        Some(0) => all,
+        other => {
+            let limit = other.unwrap_or(32);
+            if limit >= all.len() {
+                all
+            } else {
+                select_stratified_longmemeval(&all, limit)
+            }
+        },
+    };
+    let total_selected = selected.len();
+    let done_count = Arc::new(AtomicU64::new(0));
 
     let eval_cfg = config.to_eval_config();
     let outcomes: Vec<Result<LongMemEvalCaseOutcome, EvalError>> = stream::iter(selected)
@@ -1352,7 +1387,17 @@ async fn run_longmemeval_e2e(
             let eval_cfg = eval_cfg.clone();
             let embedder = embedder.clone();
             let client = Arc::clone(client);
-            async move { eval_one_longmemeval_e2e(inst, eval_cfg, embedder, client).await }
+            let done_count = Arc::clone(&done_count);
+            async move {
+                let res = eval_one_longmemeval_e2e(inst, eval_cfg, embedder, client).await;
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if total_selected > 50
+                    && (done.is_multiple_of(50) || done as usize == total_selected)
+                {
+                    eprintln!("[memory-e2e][longmemeval-s] progress {done}/{total_selected}");
+                }
+                res
+            }
         })
         .buffer_unordered(config.concurrency.max(1))
         .collect()
@@ -1738,8 +1783,17 @@ async fn run_timlmembench_e2e(
         ledger_by_sample.entry(sample).or_default().push(st);
     }
 
-    let limit = config.limit.unwrap_or(30);
-    let selected = select_stratified_timl(&gov_cases, limit);
+    let selected = match config.limit {
+        Some(0) => gov_cases,
+        other => {
+            let limit = other.unwrap_or(30);
+            if limit >= gov_cases.len() {
+                gov_cases
+            } else {
+                select_stratified_timl(&gov_cases, limit)
+            }
+        },
+    };
 
     let mut cases_by_sample: BTreeMap<String, Vec<TimlGovernanceCase>> = BTreeMap::new();
     for c in selected {
@@ -2325,29 +2379,31 @@ async fn extract_owner_window_with_split(
 
 // ─── Suite 4: LoCoMo Full-Conversation Extraction + Multi-Hop / Temporal E2E ─
 
-async fn run_locomo_e2e(
-    config: &MemoryE2eConfig,
-    samples: Vec<LocomoSample>,
-    embedder: &SharedEvalEmbedder,
-    client: &Arc<EvalLlmClient>,
-) -> Result<E2eSuiteReport, EvalError> {
-    let started = Instant::now();
-    let usage_before = client.stats.snapshot();
+struct LocomoConvOutcome {
+    sample_id: String,
+    cat_counts: BTreeMap<String, (usize, usize)>,
+    ans_total: usize,
+    ans_correct: usize,
+    abs_total: usize,
+    abs_correct: usize,
+    ops_applied: usize,
+    ops_dropped: usize,
+    superseded: usize,
+    ctx_lens: Vec<usize>,
+    failures: Vec<String>,
+}
 
-    let limit = config.limit.unwrap_or(24);
-    let sample = samples
-        .into_iter()
-        .next()
-        .ok_or_else(|| EvalError::CaseLoad("LoCoMo samples empty".into()))?;
-    let selected_qas = select_stratified_locomo(&sample.qa, limit);
-
+async fn eval_one_locomo_conversation(
+    sample: LocomoSample,
+    selected_qas: Vec<LocomoQa>,
+    eval_cfg: MemoryEvalConfig,
+    embedder: SharedEvalEmbedder,
+    client: Arc<EvalLlmClient>,
+    qa_concurrency: usize,
+) -> Result<LocomoConvOutcome, EvalError> {
     let dir = tempfile::tempdir()?;
-    let engine = MemoryEvalEngine::open_with_embedder(
-        dir.path().to_path_buf(),
-        config.to_eval_config(),
-        embedder.clone(),
-    )
-    .map_err(EvalError::Setup)?;
+    let engine = MemoryEvalEngine::open_with_embedder(dir.path().to_path_buf(), eval_cfg, embedder)
+        .map_err(EvalError::Setup)?;
 
     let mut session_nums: Vec<usize> = sample
         .conversation
@@ -2405,7 +2461,7 @@ async fn run_locomo_e2e(
         let sid = format!("{}-s{num}", sample.sample_id);
         for window in ext_turns.chunks(GROUP_EXTRACTION_WINDOW_TURNS) {
             let (a, d, s) =
-                extract_owner_window_with_split(&engine, client, &sid, &scopes, window, &ts, true)
+                extract_owner_window_with_split(&engine, &client, &sid, &scopes, window, &ts, true)
                     .await?;
             ops_applied += a;
             ops_dropped += d;
@@ -2419,6 +2475,86 @@ async fn run_locomo_e2e(
                     or asks about something not supported by the memories, explicitly clarify / state it is not supported \
                     rather than fabricating an answer.";
 
+    struct LocomoQaOutcome {
+        cat_name: String,
+        is_adv: bool,
+        correct: bool,
+        ctx_len: usize,
+        failure: Option<String>,
+    }
+
+    let engine = Arc::new(engine);
+    let sample_id = sample.sample_id.clone();
+    let qa_results: Vec<Result<LocomoQaOutcome, EvalError>> = stream::iter(selected_qas)
+        .map(|qa| {
+            let engine = Arc::clone(&engine);
+            let client = Arc::clone(&client);
+            let scopes = scopes.clone();
+            let sample_id = sample_id.clone();
+            async move {
+                let is_adv = qa.category == 5;
+                let cat_name = locomo_e2e_category_name(qa.category).to_owned();
+                let (l2_block, rec) = engine
+                    .recall_formatted_l2(&scopes, &qa.question, 10, true, false, None, None)
+                    .await
+                    .map_err(EvalError::Other)?;
+                let memory_section = l2_block.unwrap_or_else(|| {
+                    "<recalled-memory>\n(No relevant memories found.)\n</recalled-memory>"
+                        .to_owned()
+                });
+                let ctx_len = memory_section.chars().count();
+
+                let answer = client
+                    .chat(
+                        qa_sys,
+                        &format!("{memory_section}\n\nQuestion: {}", qa.question),
+                        DEFAULT_QA_MAX_TOKENS,
+                    )
+                    .await
+                    .unwrap_or_default();
+
+                let gold = if is_adv {
+                    qa.adversarial_answer
+                        .as_ref()
+                        .map(value_to_answer_string)
+                        .unwrap_or_default()
+                } else {
+                    qa.answer
+                        .as_ref()
+                        .map(value_to_answer_string)
+                        .unwrap_or_default()
+                };
+                let (correct, reason) =
+                    judge_locomo(&client, is_adv, &qa.question, &gold, &answer).await;
+                let failure = (!correct).then(|| {
+                    format!(
+                        "[{}|{}] hits={} q=`{}` gold=`{}` ans=`{}` reason={}",
+                        sample_id,
+                        cat_name,
+                        rec.hits.len(),
+                        truncate_chars(&qa.question, 55),
+                        truncate_chars(&gold, 45),
+                        truncate_chars(&answer, 75),
+                        reason
+                    )
+                });
+                Ok(LocomoQaOutcome {
+                    cat_name,
+                    is_adv,
+                    correct,
+                    ctx_len,
+                    failure,
+                })
+            }
+        })
+        .buffer_unordered(qa_concurrency.max(1))
+        .collect()
+        .await;
+
+    if let Ok(eng) = Arc::try_unwrap(engine) {
+        eng.shutdown().await;
+    }
+
     let mut cat_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut ans_total = 0usize;
     let mut ans_correct = 0usize;
@@ -2427,41 +2563,16 @@ async fn run_locomo_e2e(
     let mut ctx_lens = Vec::new();
     let mut failures = Vec::new();
 
-    for qa in selected_qas {
-        let is_adv = qa.category == 5;
-        let cat_name = locomo_e2e_category_name(qa.category).to_owned();
-        let (l2_block, rec) = engine
-            .recall_formatted_l2(&scopes, &qa.question, 10, true, false, None, None)
-            .await
-            .map_err(EvalError::Other)?;
-        let memory_section = l2_block.unwrap_or_else(|| {
-            "<recalled-memory>\n(No relevant memories found.)\n</recalled-memory>".to_owned()
-        });
-        ctx_lens.push(memory_section.chars().count());
-
-        let answer = client
-            .chat(
-                qa_sys,
-                &format!("{memory_section}\n\nQuestion: {}", qa.question),
-                DEFAULT_QA_MAX_TOKENS,
-            )
-            .await
-            .unwrap_or_default();
-
-        let gold = if is_adv {
-            qa.adversarial_answer
-                .as_ref()
-                .map(value_to_answer_string)
-                .unwrap_or_default()
-        } else {
-            qa.answer
-                .as_ref()
-                .map(value_to_answer_string)
-                .unwrap_or_default()
-        };
-        let (correct, reason) = judge_locomo(client, is_adv, &qa.question, &gold, &answer).await;
-
-        let entry = cat_counts.entry(cat_name.clone()).or_insert((0, 0));
+    for res in qa_results {
+        let LocomoQaOutcome {
+            cat_name,
+            is_adv,
+            correct,
+            ctx_len,
+            failure,
+        } = res?;
+        ctx_lens.push(ctx_len);
+        let entry = cat_counts.entry(cat_name).or_insert((0, 0));
         entry.1 += 1;
         if correct {
             entry.0 += 1;
@@ -2477,21 +2588,162 @@ async fn run_locomo_e2e(
                 ans_correct += 1;
             }
         }
-        if !correct && failures.len() < 5 {
-            failures.push(format!(
-                "[{}|{}] hits={} q=`{}` gold=`{}` ans=`{}` reason={}",
-                sample.sample_id,
-                cat_name,
-                rec.hits.len(),
-                truncate_chars(&qa.question, 55),
-                truncate_chars(&gold, 45),
-                truncate_chars(&answer, 75),
-                reason
-            ));
+        if let Some(f) = failure
+            && failures.len() < 5
+        {
+            failures.push(f);
         }
     }
 
-    engine.shutdown().await;
+    Ok(LocomoConvOutcome {
+        sample_id: sample.sample_id,
+        cat_counts,
+        ans_total,
+        ans_correct,
+        abs_total,
+        abs_correct,
+        ops_applied,
+        ops_dropped,
+        superseded,
+        ctx_lens,
+        failures,
+    })
+}
+
+async fn run_locomo_e2e(
+    config: &MemoryE2eConfig,
+    samples: Vec<LocomoSample>,
+    embedder: &SharedEvalEmbedder,
+    client: &Arc<EvalLlmClient>,
+) -> Result<E2eSuiteReport, EvalError> {
+    let started = Instant::now();
+    let usage_before = client.stats.snapshot();
+
+    if samples.is_empty() {
+        return Err(EvalError::CaseLoad("LoCoMo samples empty".into()));
+    }
+
+    // `limit == Some(0)` runs ALL 10 conversations and ALL QA pairs.
+    // Small positive limits (`<= first_sample.qa.len()`, e.g. default 24) preserve exact Run B
+    // single-conversation stratified sampling on `conv-26`.
+    let conv_tasks: Vec<(LocomoSample, Vec<LocomoQa>)> = match config.limit {
+        Some(0) => samples
+            .into_iter()
+            .map(|s| {
+                let qas = s.qa.clone();
+                (s, qas)
+            })
+            .collect(),
+        other => {
+            let limit = other.unwrap_or(24);
+            let first_len = samples[0].qa.len();
+            if limit <= first_len {
+                let Some(sample) = samples.into_iter().next() else {
+                    return Err(EvalError::CaseLoad("LoCoMo samples empty".into()));
+                };
+                let selected = select_stratified_locomo(&sample.qa, limit);
+                vec![(sample, selected)]
+            } else {
+                let mut remaining = limit;
+                let mut tasks = Vec::new();
+                let n_convs = samples.len();
+                for (idx, s) in samples.into_iter().enumerate() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let qas = if remaining >= s.qa.len() && idx + 1 < n_convs {
+                        s.qa.clone()
+                    } else {
+                        select_stratified_locomo(&s.qa, remaining.min(s.qa.len()))
+                    };
+                    remaining = remaining.saturating_sub(qas.len());
+                    tasks.push((s, qas));
+                }
+                tasks
+            }
+        },
+    };
+
+    let total_convs = conv_tasks.len();
+    let eval_cfg = config.to_eval_config();
+    let qa_concurrency = config.concurrency.max(1);
+    let done_convs = Arc::new(AtomicU64::new(0));
+
+    let conv_results: Vec<Result<LocomoConvOutcome, EvalError>> = stream::iter(conv_tasks)
+        .map(|(sample, qas)| {
+            let eval_cfg = eval_cfg.clone();
+            let embedder = embedder.clone();
+            let client = Arc::clone(client);
+            let done_convs = Arc::clone(&done_convs);
+            async move {
+                let res = eval_one_locomo_conversation(
+                    sample,
+                    qas,
+                    eval_cfg,
+                    embedder,
+                    client,
+                    qa_concurrency,
+                )
+                .await;
+                if let Ok(ref out) = res {
+                    let done = done_convs.fetch_add(1, Ordering::Relaxed) + 1;
+                    if total_convs > 1 {
+                        eprintln!(
+                            "[memory-e2e][locomo] finished `{}` ({done}/{total_convs}): ans={}/{} ({:.1}%), adv={}/{}, ops={}/{}/{}",
+                            out.sample_id,
+                            out.ans_correct,
+                            out.ans_total,
+                            ratio(out.ans_correct, out.ans_total) * 100.0,
+                            out.abs_correct,
+                            out.abs_total,
+                            out.ops_applied,
+                            out.ops_dropped,
+                            out.superseded
+                        );
+                    }
+                }
+                res
+            }
+        })
+        .buffer_unordered(config.concurrency.max(1))
+        .collect()
+        .await;
+
+    let mut cat_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut ans_total = 0usize;
+    let mut ans_correct = 0usize;
+    let mut abs_total = 0usize;
+    let mut abs_correct = 0usize;
+    let mut ops_applied = 0usize;
+    let mut ops_dropped = 0usize;
+    let mut superseded = 0usize;
+    let mut ctx_lens = Vec::new();
+    let mut failures = Vec::new();
+    let mut conv_ids = Vec::new();
+    let max_failures = if total_convs > 1 { 10 } else { 5 };
+
+    for res in conv_results {
+        let out = res?;
+        conv_ids.push(out.sample_id);
+        ans_total += out.ans_total;
+        ans_correct += out.ans_correct;
+        abs_total += out.abs_total;
+        abs_correct += out.abs_correct;
+        ops_applied += out.ops_applied;
+        ops_dropped += out.ops_dropped;
+        superseded += out.superseded;
+        ctx_lens.extend(out.ctx_lens);
+        for (cat, (c, t)) in out.cat_counts {
+            let entry = cat_counts.entry(cat).or_insert((0, 0));
+            entry.0 += c;
+            entry.1 += t;
+        }
+        for f in out.failures {
+            if failures.len() < max_failures {
+                failures.push(f);
+            }
+        }
+    }
 
     let categories: BTreeMap<String, E2eCategoryScore> = cat_counts
         .into_iter()
@@ -2509,6 +2761,16 @@ async fn run_locomo_e2e(
         })
         .collect();
 
+    let scope_desc = if conv_ids.len() == 1 {
+        format!("all sessions of `{}`", conv_ids[0])
+    } else {
+        format!(
+            "all {} conversations ({})",
+            conv_ids.len(),
+            conv_ids.join(", ")
+        )
+    };
+
     Ok(E2eSuiteReport {
         suite: "locomo".to_owned(),
         evaluated: ans_total + abs_total,
@@ -2525,8 +2787,7 @@ async fn run_locomo_e2e(
         elapsed_ms: started.elapsed().as_millis() as u64,
         categories,
         notes: vec![format!(
-            "Full chronological single-call extraction over all sessions of `{}` + stratified QA across multi-hop, temporal, open-domain, single-hop, and adversarial categories.",
-            sample.sample_id
+            "Full chronological single-call extraction over {scope_desc} + QA across multi-hop, temporal, open-domain, single-hop, and adversarial categories."
         )],
         sample_failures: failures,
     })
