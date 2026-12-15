@@ -5,6 +5,18 @@ All notable changes to AstrCode are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/) (while on `0.x.y`, breaking changes
 bump `minor` and backward-compatible changes bump `patch`).
+## [0.5.2] - 2026-12-15
+
+### ✨ Features
+
+- **config,server,frontend**: 支持无项目对话与默认工作区设置 ([723f5b99](https://github.com/whatevertogo/astrcodey/commit/723f5b99d25cee036cae2dee2775c27b9b70ab3f))
+- **desktop,frontend**: 支持桌面端外部浏览器打开链接与外链交互浮层 (#94) ([d3ce1474](https://github.com/whatevertogo/astrcodey/commit/d3ce1474ddda31e7b3f165f4496d0828f598b0c1))
+
+### 🐛 Bug Fixes
+
+- **context,session**: 系统提示词不再携带日期 ([0c58b885](https://github.com/whatevertogo/astrcodey/commit/0c58b885f786c27135bb452e7c8f89f8d61d7379))
+- **shell,ai,session,frontend**: 优化 shell 等待预算策略、schema 约束保留与错误展示 ([9f0810e7](https://github.com/whatevertogo/astrcodey/commit/9f0810e7dfa7c4718e33f372505d44d157fa41c9))
+
 ## [0.5.1] - 2026-12-12
 
 ### 🐛 Bug Fixes
