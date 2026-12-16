@@ -374,7 +374,7 @@ Feature：
 
 路径：`crates/astrcode-extension-future-tasks`
 
-职责：第一方定时与一次性任务调度扩展（扩展 ID：`astrcode-future-tasks`，默认启用）。基于单文件 SQLite WAL 数据库（`~/.astrcode/extension_data/astrcode-future-tasks/future_tasks.db`）管理 5 字段 cron（支持 IANA 时区）与一次性 `runAt` 任务，到点后通过宿主 `SessionControl` 创建独立 root session 并提交 turn，同时提供 Workbench 主导航管理面板。
+职责：第一方定时与一次性任务调度扩展（扩展 ID：`astrcode-future-tasks`，默认启用）。基于单文件 SQLite WAL 数据库（`~/.astrcode/extension_data/astrcode-future-tasks/future_tasks.db`）管理 5 字段 cron（支持 IANA 时区）与一次性 `runAt` 任务，到点后通过宿主 `InputDelivery`（`ExtensionHost::session_control()` root session 域）创建独立 root session 并提交 turn，同时提供 Workbench 主导航管理面板。
 
 主要模块：
 
@@ -384,7 +384,7 @@ Feature：
 - `tool`：`future_task` 统一工具（`create` / `edit` / `delete` / `list`）。
 - `http_api` 与 `ui/`：7 条鉴权管理路由（`/overview`、`/tasks`、`/tasks/{id}`、`/tasks/{id}/run`、`/runs`）与内置 PrimaryNav Workbench Webview（`future-tasks`）。
 
-能力声明：`SessionControl`、`AuthenticatedHttp`。
+能力声明：`InputDelivery`、`AuthenticatedHttp`。
 
 依赖边界：workspace 内只依赖 `astrcode-extension-sdk`；拒绝非空配置段。
 

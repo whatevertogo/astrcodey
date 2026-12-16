@@ -363,7 +363,33 @@ impl FutureTaskRuntime {
             let permit = tokio::select! {
                 biased;
                 _ = cancel_handle.token.cancelled() => {
-                    let reason = cancel_handle.reason().unwrap_or(CancelReason::Shutdown);
+                    Err(cancel_handle.reason().unwrap_or(CancelReason::Shutdown))
+                }
+                permit = semaphore.acquire_owned() => permit.map_err(|_| CancelReason::Shutdown),
+            }
+            .and_then(|permit| {
+                let cancelled = cancel_handle
+                    .reason()
+                    .or_else(|| {
+                        cancel_handle
+                            .token
+                            .is_cancelled()
+                            .then_some(CancelReason::Shutdown)
+                    })
+                    .or_else(|| {
+                        deleting
+                            .lock()
+                            .contains(&task.id)
+                            .then_some(CancelReason::TaskDeleted)
+                    });
+                match cancelled {
+                    Some(reason) => Err(reason),
+                    None => Ok(permit),
+                }
+            });
+            let _permit = match permit {
+                Ok(permit) => permit,
+                Err(reason) => {
                     let _ = finish_run_async(
                         &db,
                         &run.id,
@@ -373,57 +399,8 @@ impl FutureTaskRuntime {
                     )
                     .await;
                     return;
-                }
-                permit = semaphore.acquire_owned() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        let _ = finish_run_async(
-                            &db,
-                            &run.id,
-                            &task.id,
-                            RUN_STATUS_CANCELLED,
-                            Some(CancelReason::Shutdown.message()),
-                        )
-                        .await;
-                        return;
-                    }
-                }
+                },
             };
-            let _permit = permit;
-
-            if let Some(reason) = cancel_handle.reason() {
-                let _ = finish_run_async(
-                    &db,
-                    &run.id,
-                    &task.id,
-                    RUN_STATUS_CANCELLED,
-                    Some(reason.message()),
-                )
-                .await;
-                return;
-            }
-            if cancel_handle.token.is_cancelled() {
-                let _ = finish_run_async(
-                    &db,
-                    &run.id,
-                    &task.id,
-                    RUN_STATUS_CANCELLED,
-                    Some(CancelReason::Shutdown.message()),
-                )
-                .await;
-                return;
-            }
-            if deleting.lock().contains(&task.id) {
-                let _ = finish_run_async(
-                    &db,
-                    &run.id,
-                    &task.id,
-                    RUN_STATUS_CANCELLED,
-                    Some(CancelReason::TaskDeleted.message()),
-                )
-                .await;
-                return;
-            }
 
             // The submitted turn cannot be aborted through the session wire, so an in-flight run
             // is always tracked to its real completion; only pre-execution cancellation is
@@ -514,16 +491,15 @@ async fn finish_run_async(
     task_id: &str,
     status: &str,
     error: Option<&str>,
-) -> Result<(), String> {
-    let db = Arc::clone(db);
+) -> Result<(), ExtensionError> {
     let run_id = run_id.to_owned();
     let task_id = task_id.to_owned();
     let status = status.to_owned();
     let error = error.map(ToOwned::to_owned);
-    tokio::task::spawn_blocking(move || db.finish_run(&run_id, &task_id, &status, error.as_deref()))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())
+    run_with_db(db, move |db| {
+        db.finish_run(&run_id, &task_id, &status, error.as_deref())
+    })
+    .await
 }
 
 fn format_task_turn_prompt(task: &FutureTask, trigger: &str) -> String {
@@ -559,13 +535,13 @@ async fn execute_task_session(
         .await
         .map_err(|error| format!("create root session failed: {error}"))?;
 
-    let db_attach = Arc::clone(db);
     let run_id = run.id.clone();
     let session_id_for_db = created.session_id.clone();
-    tokio::task::spawn_blocking(move || db_attach.attach_run_session(&run_id, &session_id_for_db))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())?;
+    run_with_db(db, move |db| {
+        db.attach_run_session(&run_id, &session_id_for_db)
+    })
+    .await
+    .map_err(|err| err.to_string())?;
 
     let turn_prompt = format_task_turn_prompt(task, &run.trigger);
     session_client
@@ -584,7 +560,7 @@ mod tests {
 
     use astrcode_extension_sdk::{
         WireErrorCode,
-        extension::{ExtensionCapability, internal::extension_tasks},
+        extension::internal::extension_tasks,
         host::{
             HostError, HostOperation,
             internal::{HostInvoker, HostScope, extension_host},
@@ -666,16 +642,17 @@ mod tests {
     }
 
     fn make_host(invoker: Arc<GatedSessionHost>) -> ExtensionHost {
+        let manifest = crate::extension().manifest();
         extension_host(
             invoker,
             HostScope::new(
-                [ExtensionCapability::InputDelivery],
+                manifest.capabilities().iter().copied(),
                 [
                     HostOperation::SessionRootCreate,
                     HostOperation::SessionRootSubmitTurn,
                 ],
                 false,
-                true,
+                false,
             ),
         )
     }

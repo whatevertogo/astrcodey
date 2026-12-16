@@ -282,12 +282,7 @@ fn lease_permits_canonical(
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
-        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(local) = raw.strip_prefix(r"\\?\") {
-            return PathBuf::from(local);
-        }
+        return PathBuf::from(astrcode_core::config::defaults::strip_windows_verbatim_prefix(raw));
     }
     path.to_path_buf()
 }
