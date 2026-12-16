@@ -2577,11 +2577,16 @@ mod tests {
         assert_eq!(created["session_id"], "root");
         {
             let root_creates = ops.root_creates.lock().expect("root creates lock");
-            assert_eq!(
-                root_creates[0].working_dir,
-                std::fs::canonicalize(explicit.path())
+            let expected = astrcode_core::config::defaults::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(explicit.path())
                     .expect("canonicalize explicit working_dir")
-                    .to_string_lossy()
+                    .to_string_lossy(),
+            );
+            assert_eq!(root_creates[0].working_dir, expected);
+            assert!(
+                !root_creates[0].working_dir.starts_with(r"\\?\"),
+                "explicit working_dir must not retain Windows verbatim prefix: {}",
+                root_creates[0].working_dir
             );
         }
 

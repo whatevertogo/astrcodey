@@ -163,8 +163,7 @@ impl FutureTaskDb {
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
             .map_err(|err| format!("set future tasks db busy_timeout: {err}"))?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;
+            "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS future_tasks (
                  id TEXT PRIMARY KEY,

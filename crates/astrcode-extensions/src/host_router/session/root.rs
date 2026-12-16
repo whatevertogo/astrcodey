@@ -216,7 +216,11 @@ fn canonicalize_existing_dir(dir: &str) -> Result<String, ErrorPayload> {
             format!("working_dir {dir} is not a directory"),
         ));
     }
-    Ok(canonicalized.to_string_lossy().into_owned())
+    Ok(
+        astrcode_core::config::defaults::strip_windows_verbatim_prefix(
+            &canonicalized.to_string_lossy(),
+        ),
+    )
 }
 
 async fn authorize_owned_root(
