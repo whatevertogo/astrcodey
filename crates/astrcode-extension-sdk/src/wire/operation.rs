@@ -503,6 +503,26 @@ host_operations! {
         response: crate::wire::session_inspect::SessionInspectSnapshotOutput,
         description: "Read any host-visible session snapshot (global privileged access)",
     }
+    SessionInspectEventsPage {
+        name: "astrcode.session.inspect.events_page",
+        required: Some(ExtensionCapability::SessionInspect),
+        context: None,
+        group: Session,
+        backend: SessionEventReader,
+        request: crate::wire::session::HostSessionEventsPageRequest,
+        response: crate::wire::session::HostSessionEventsPageOutput,
+        description: "Read a cursor page from any active or recycled session's durable event log",
+    }
+    SessionInspectSearchMessages {
+        name: "astrcode.session.inspect.search_messages",
+        required: Some(ExtensionCapability::SessionInspect),
+        context: None,
+        group: Session,
+        backend: SessionReader,
+        request: crate::wire::session_inspect::HostSessionSearchMessagesRequest,
+        response: crate::wire::session_inspect::HostSessionSearchMessagesOutput,
+        description: "Search historical user/assistant messages across sessions using native FTS5",
+    }
     SessionReadEvents {
         name: "astrcode.session.read_events",
         required: Some(ExtensionCapability::SessionHistory),

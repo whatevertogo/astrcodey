@@ -832,6 +832,22 @@ impl SessionCommandService {
                 ),
             }
         }
+        let project_key =
+            astrcode_core::types::project_key_from_path(std::path::Path::new(working_dir));
+        if let Err(error) = astrcode_session::emit_project_deleted(
+            self.runtime.runtime_services(),
+            working_dir,
+            &project_key,
+        )
+        .await
+        {
+            tracing::warn!(
+                working_dir,
+                project_key,
+                %error,
+                "failed to emit ProjectDeleted lifecycle hook"
+            );
+        }
         Ok(deleted_count)
     }
 

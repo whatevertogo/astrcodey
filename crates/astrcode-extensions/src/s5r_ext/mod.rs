@@ -917,11 +917,21 @@ s5r_hook_impl!(
     handle,
     PromptBuildContext,
     PromptContributions,
-    |ctx| PromptBuildHookInput {
-        session_id: ctx.session_id().to_string(),
-        working_dir: ctx.working_dir().display().to_string(),
-        model: ctx.model().clone(),
-    }
+    |this, ctx| {
+        let include_lineage = this.session.supports_session_context();
+        PromptBuildHookInput {
+            session_id: ctx.session_id().to_string(),
+            working_dir: ctx.working_dir().display().to_string(),
+            model: ctx.model().clone(),
+            source_extension: include_lineage
+                .then(|| ctx.source_extension().map(str::to_owned))
+                .flatten(),
+            parent_session_id: include_lineage
+                .then(|| ctx.parent_session_id().map(ToString::to_string))
+                .flatten(),
+        }
+    },
+    |_this, resp| PromptContributions::try_from(resp)
 );
 
 s5r_hook_impl!(

@@ -7,9 +7,28 @@ license.workspace = true
 publish.workspace = true
 description = "Multi-user reusable long-term memory infrastructure for Personal & Coding Agents"
 
+[features]
+default = []
+# Self-contained benchmark & live E2E evaluation suite owned by the memory extension.
+eval = [
+    "dep:clap",
+    "dep:futures-util",
+    "dep:tempfile",
+    "dep:toml",
+    "dep:tracing-subscriber",
+    "tokio/rt-multi-thread",
+]
+
+[[bin]]
+name = "astrcode-memory-eval"
+path = "src/bin/memory_eval.rs"
+required-features = ["eval"]
+
 [dependencies]
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 async-trait = { workspace = true }
+clap = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 jiff = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
@@ -17,9 +36,13 @@ rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "rt", "macros", "time"] }
+tokio-util = { workspace = true }
+toml = { workspace = true, optional = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
 url = { workspace = true }
 uuid = { workspace = true }
 

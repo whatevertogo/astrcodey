@@ -108,7 +108,8 @@ impl Session {
             &runtime_view,
             hook_call,
             resolved_extra.as_deref(),
-            parent_session_id.is_some(),
+            source_extension,
+            parent_session_id,
             tool_selection,
             ToolCatalogMode::RegisteredOnly,
         )
@@ -130,7 +131,6 @@ impl Session {
         extra_system_prompt: Option<&str>,
         hook_call: RuntimeHookCallContext,
     ) -> Result<PreparedRuntimeSnapshot, SessionError> {
-        let is_subagent = identity.parent.is_some();
         let tool_selection =
             resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), identity)
                 .await?;
@@ -138,7 +138,8 @@ impl Session {
             runtime_view,
             hook_call,
             extra_system_prompt,
-            is_subagent,
+            identity.source_extension.as_deref(),
+            identity.parent.as_ref().map(|parent| &parent.session_id),
             tool_selection.as_ref(),
             ToolCatalogMode::WithDiscovery,
         )
@@ -200,12 +201,62 @@ async fn resolve_tool_registry_snapshot(
     }
 }
 
+/// 解析指定会话用于 provider 请求的 `(eager_tools, deferred_tools)`，与 turn 执行路径完全对齐。
+pub async fn resolve_session_tools_for_provider(
+    store: &dyn astrcode_storage::SessionStore,
+    runtime_services: &crate::SessionRuntimeServices,
+    identity: &SessionIdentity,
+    activated_deferred_tools: &[String],
+    messages: &[Arc<astrcode_core::llm::LlmMessage>],
+    supports_native_deferred: bool,
+) -> Result<
+    (
+        Arc<[astrcode_core::tool::ToolDefinition]>,
+        Arc<[astrcode_core::tool::ToolDefinition]>,
+    ),
+    SessionError,
+> {
+    let runtime_view = runtime_services.pin_extension_view().await?;
+    let tool_selection =
+        resolve_effective_tool_selection(store, &identity.session_id, identity).await?;
+    let mut stability = RuntimeStabilityBudget::new();
+    let scope = ToolCatalogScope {
+        working_dir: identity.working_dir.clone(),
+        mode: ToolCatalogMode::WithDiscovery,
+    };
+    let snapshot = resolve_tool_registry_snapshot(
+        &runtime_view,
+        scope,
+        tool_selection.as_ref(),
+        &mut stability,
+    )
+    .await?;
+    let all_tools = snapshot.registry.list_tool_snapshots();
+    let visible: Arc<[astrcode_core::tool::ToolDefinition]> =
+        crate::deferred_tools::ToolSnapshot::definitions(
+            &crate::deferred_tools::provider_visible_tools(&all_tools, activated_deferred_tools),
+        )
+        .into();
+    let deferred_catalog: Arc<[astrcode_core::tool::ToolDefinition]> =
+        crate::deferred_tools::deferred_tool_definitions(&all_tools).into();
+    if supports_native_deferred {
+        Ok(crate::deferred_tools::split_native_deferred_tools(
+            &visible,
+            &deferred_catalog,
+            messages,
+        ))
+    } else {
+        Ok((visible, Arc::from([])))
+    }
+}
+
 /// 在 runtime 稳定窗口内解析工具表快照并构建 system prompt；runtime 变更时重试。
 async fn build_stable_system_prompt(
     runtime_view: &TurnExtensionView,
     hook_call: RuntimeHookCallContext,
     resolved_extra: Option<&str>,
-    is_subagent: bool,
+    source_extension: Option<&str>,
+    parent_session_id: Option<&SessionId>,
     tool_selection: Option<&SessionToolSelection>,
     catalog_mode: ToolCatalogMode,
 ) -> Result<(PreparedSystemPrompt, ResolvedToolRegistrySnapshot), SessionError> {
@@ -226,7 +277,8 @@ async fn build_stable_system_prompt(
             runtime_view.prompt_contributor(),
             hook_call.clone(),
             resolved_extra,
-            is_subagent,
+            source_extension,
+            parent_session_id,
             tool_snapshot.registry.as_ref(),
         )
         .await?;
@@ -271,9 +323,11 @@ async fn build_system_prompt(
     prompt_contributor: &dyn PromptContributor,
     hook_call: RuntimeHookCallContext,
     resolved_extra: Option<&str>,
-    is_subagent: bool,
+    source_extension: Option<&str>,
+    parent_session_id: Option<&SessionId>,
     tool_registry: &ToolRegistry,
 ) -> Result<(String, String, Vec<PathBuf>), SessionError> {
+    let is_subagent = parent_session_id.is_some();
     let working_dir = hook_call.working_dir().to_string_lossy().into_owned();
     let snapshots = tool_registry.list_tool_snapshots();
     let mut tools = Vec::with_capacity(snapshots.len());
@@ -285,7 +339,12 @@ async fn build_system_prompt(
         tools.push(snapshot.definition);
     }
 
-    let prompt_ctx = HookInput::new(hook_call, PromptBuildPayload::new(tools.clone()));
+    let prompt_ctx = HookInput::new(
+        hook_call,
+        PromptBuildPayload::new(tools.clone())
+            .with_source_extension(source_extension.map(str::to_owned))
+            .with_parent_session_id(parent_session_id.cloned()),
+    );
     let contributions = prompt_contributor
         .collect_prompt_contributions(prompt_ctx)
         .await?;

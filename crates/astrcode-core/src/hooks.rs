@@ -53,6 +53,7 @@ pub enum LifecycleEvent {
     SessionResume,
     SessionShutdown,
     SessionDeleted,
+    ProjectDeleted,
     TurnStart,
     TurnEnd,
     TurnAborted,
@@ -85,6 +86,7 @@ impl LifecycleEvent {
             Self::SessionResume => "session_resume",
             Self::SessionShutdown => "session_shutdown",
             Self::SessionDeleted => "session_deleted",
+            Self::ProjectDeleted => "project_deleted",
             Self::TurnStart => "turn_start",
             Self::TurnEnd => "turn_end",
             Self::TurnAborted => "turn_aborted",
@@ -1158,17 +1160,39 @@ impl RuntimeProviderSettlementContext {
 #[derive(Clone, Debug)]
 pub struct PromptBuildPayload {
     tools: Arc<[ToolDefinition]>,
+    source_extension: Option<String>,
+    parent_session_id: Option<SessionId>,
 }
 
 impl PromptBuildPayload {
     pub fn new(tools: Vec<ToolDefinition>) -> Self {
         Self {
             tools: tools.into(),
+            source_extension: None,
+            parent_session_id: None,
         }
+    }
+
+    pub fn with_source_extension(mut self, source_extension: Option<String>) -> Self {
+        self.source_extension = source_extension;
+        self
+    }
+
+    pub fn with_parent_session_id(mut self, parent_session_id: Option<SessionId>) -> Self {
+        self.parent_session_id = parent_session_id;
+        self
     }
 
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
+    }
+
+    pub fn source_extension(&self) -> Option<&str> {
+        self.source_extension.as_deref()
+    }
+
+    pub fn parent_session_id(&self) -> Option<&SessionId> {
+        self.parent_session_id.as_ref()
     }
 }
 

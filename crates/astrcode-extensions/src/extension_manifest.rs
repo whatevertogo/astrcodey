@@ -388,6 +388,9 @@ fn normalize_hook(hook: ManifestHook) -> Result<HookSubscription, String> {
         ManifestHook::SessionDeleted(_) => {
             normalize_lifecycle_hook(LifecycleEvent::SessionDeleted, event_name, mode)?
         },
+        ManifestHook::ProjectDeleted(_) => {
+            normalize_lifecycle_hook(LifecycleEvent::ProjectDeleted, event_name, mode)?
+        },
         ManifestHook::TurnStart(_) => {
             normalize_lifecycle_hook(LifecycleEvent::TurnStart, event_name, mode)?
         },

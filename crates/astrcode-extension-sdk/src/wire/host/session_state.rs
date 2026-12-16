@@ -1,11 +1,9 @@
 //! Session-state wire contracts and boundary constants.
 
-
 use serde::{Deserialize, Serialize};
 
 pub const HOST_SESSION_STATE_KEY_MAX_LENGTH: usize = 128;
 pub const HOST_SESSION_STATE_VALUE_MAX_BYTES: usize = 1024 * 1024;
-
 
 use super::{deserialize_bounded_utf8, serialize_bounded_utf8, validate_bounded_utf8};
 use crate::wire::operation::ValidateHostRequest;

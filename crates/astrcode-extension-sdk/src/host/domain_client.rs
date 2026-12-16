@@ -35,9 +35,10 @@ use crate::{
             HostSubmitTurnRequest,
         },
         session_inspect::{
-            HostSessionInspectRequest, SessionHistorySnapshotOutput, SessionInspectListOutput,
-            SessionInspectProviderMessagesOutput, SessionInspectReadModelOutput,
-            SessionInspectSnapshotOutput,
+            HostSessionInspectRequest, HostSessionSearchMessagesOutput,
+            HostSessionSearchMessagesRequest, SessionHistorySnapshotOutput,
+            SessionInspectListOutput, SessionInspectProviderMessagesOutput,
+            SessionInspectReadModelOutput, SessionInspectSnapshotOutput,
         },
     },
 };
@@ -246,6 +247,8 @@ impl StorageClient {
 
 host_op_methods!(SessionInspectClient {
     list() -> SessionInspectListOutput => operations::SessionInspectList,
+    events_page(HostSessionEventsPageRequest) -> HostSessionEventsPageOutput => operations::SessionInspectEventsPage,
+    search_messages(HostSessionSearchMessagesRequest) -> HostSessionSearchMessagesOutput => operations::SessionInspectSearchMessages,
 });
 
 impl SessionInspectClient {

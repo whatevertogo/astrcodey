@@ -15,8 +15,10 @@ use std::{
 use astrcode_core::{
     blob::{MAX_SESSION_BLOB_BYTES, SessionBlobRef, validate_blob_id},
     event::{DurableEvent, DurableEventPayload, StoredEvent},
+    time::format_rfc3339,
+    tokenizer::{candidate_token_set, tokenize_query},
     tool::ToolResultArtifactSlice,
-    types::{Cursor, SessionId},
+    types::{Cursor, SessionId, utf8_prefix},
 };
 use astrcode_session_projection::{
     PreparedProjectionBatch, SessionReadModel, SessionReadModelProjection, SessionSummary,
@@ -24,7 +26,8 @@ use astrcode_session_projection::{
 use parking_lot::Mutex;
 
 use crate::{
-    EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader,
+    EventReader, SessionBlobStore, SessionEventJournal, SessionMessageContextEntry,
+    SessionMessageHit, SessionMessageQuery, SessionMessageRole, SessionPathResolver, SessionReader,
     SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
     ToolResultArtifactStore,
     session_blobs::blob_id_for_bytes,
@@ -204,6 +207,148 @@ impl SessionReader for InMemoryEventStore {
             .collect::<Vec<_>>();
         summaries.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         Ok(summaries)
+    }
+
+    async fn search_messages(
+        &self,
+        query: &SessionMessageQuery,
+    ) -> Result<Vec<SessionMessageHit>, StorageError> {
+        let q_tokens = tokenize_query(&query.query);
+        if q_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = query.effective_limit();
+        let ctx_win = query.effective_context_window();
+        let session_filter: Option<std::collections::HashSet<&SessionId>> =
+            query.session_ids.as_ref().map(|ids| ids.iter().collect());
+        let role_filter: Option<std::collections::HashSet<SessionMessageRole>> = query
+            .roles
+            .as_ref()
+            .map(|roles| roles.iter().copied().collect());
+
+        let map = self.sessions.lock();
+        let mut hits = Vec::new();
+        for (sid, session) in map.iter() {
+            if let Some(ref allowed) = session_filter
+                && !allowed.contains(sid)
+            {
+                continue;
+            }
+            let summary = session.projection.to_summary();
+            if !query
+                .source_extension
+                .matches(summary.source_extension.as_deref())
+            {
+                continue;
+            }
+            if let Some(ref wd) = query.working_dir
+                && summary.working_dir != *wd
+            {
+                continue;
+            }
+
+            let mut indexed_msgs: Vec<SessionMessageContextEntry> = Vec::new();
+            for ev in &session.events {
+                let (role, msg_id, text) = match &ev.event.payload {
+                    DurableEventPayload::UserMessage {
+                        message_id, text, ..
+                    } => (
+                        SessionMessageRole::User,
+                        Some(message_id.as_str()),
+                        text.as_str(),
+                    ),
+                    DurableEventPayload::AssistantMessage {
+                        message_id, text, ..
+                    } => (
+                        SessionMessageRole::Assistant,
+                        Some(message_id.as_str()),
+                        text.as_str(),
+                    ),
+                    _ => continue,
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                indexed_msgs.push(SessionMessageContextEntry {
+                    seq: ev.seq,
+                    message_id: msg_id.map(str::to_owned),
+                    role,
+                    timestamp: format_rfc3339(ev.event.timestamp),
+                    text_preview: utf8_prefix(trimmed, 4096).to_owned(),
+                });
+            }
+
+            for (idx, msg) in indexed_msgs.iter().enumerate() {
+                if let Some(ref roles) = role_filter
+                    && !roles.contains(&msg.role)
+                {
+                    continue;
+                }
+                if let Some(ref from) = query.time_from
+                    && msg.timestamp.as_str() < from.as_str()
+                {
+                    continue;
+                }
+                if let Some(ref to) = query.time_to
+                    && msg.timestamp.as_str() > to.as_str()
+                {
+                    continue;
+                }
+                let doc_tokens = candidate_token_set(&msg.text_preview, None);
+                let matched = q_tokens
+                    .tokens
+                    .iter()
+                    .filter(|t| doc_tokens.contains(*t))
+                    .count();
+                if matched == 0 {
+                    continue;
+                }
+                let score = matched as f64 / q_tokens.tokens.len().max(1) as f64;
+                let mut context = Vec::new();
+                if ctx_win > 0 {
+                    if let Some(prev) = idx.checked_sub(1).and_then(|i| indexed_msgs.get(i)) {
+                        context.push(SessionMessageContextEntry {
+                            seq: prev.seq,
+                            message_id: prev.message_id.clone(),
+                            role: prev.role,
+                            timestamp: prev.timestamp.clone(),
+                            text_preview: utf8_prefix(&prev.text_preview, 512).to_owned(),
+                        });
+                    }
+                    if let Some(next) = indexed_msgs.get(idx + 1) {
+                        context.push(SessionMessageContextEntry {
+                            seq: next.seq,
+                            message_id: next.message_id.clone(),
+                            role: next.role,
+                            timestamp: next.timestamp.clone(),
+                            text_preview: utf8_prefix(&next.text_preview, 512).to_owned(),
+                        });
+                    }
+                }
+                hits.push(SessionMessageHit {
+                    session_id: sid.clone(),
+                    working_dir: summary.working_dir.clone(),
+                    source_extension: summary.source_extension.clone(),
+                    seq: msg.seq,
+                    message_id: msg.message_id.clone(),
+                    role: msg.role,
+                    timestamp: msg.timestamp.clone(),
+                    snippet: utf8_prefix(&msg.text_preview, 512).to_owned(),
+                    score,
+                    context,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+                .then_with(|| b.seq.cmp(&a.seq))
+        });
+        hits.truncate(limit);
+        Ok(hits)
     }
 }
 

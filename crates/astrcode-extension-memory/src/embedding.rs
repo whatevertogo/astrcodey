@@ -109,6 +109,7 @@ impl DownloadControl {
         self.cancel_notify.notify_waiters();
     }
 
+    #[allow(dead_code)] // Used by cancellation-aware download paths in tests/future backends.
     pub(crate) async fn cancelled(&self) {
         loop {
             let notified = self.cancel_notify.notified();
@@ -174,7 +175,7 @@ pub(crate) struct EmbeddingHub {
 
 impl EmbeddingHub {
     pub(crate) fn new(data_root: &Path, cfg: &EmbeddingConfig) -> Self {
-        let default_local_dir = data_root.join("models").join("potion-multilingual-128m");
+        let default_local_dir = data_root.join("embedding");
         let hub = Self {
             default_local_dir: default_local_dir.clone(),
             active: RwLock::new(None),
@@ -1943,6 +1944,7 @@ pub(crate) fn l2_normalize(mut v: Vec<f32>) -> Vec<f32> {
     v
 }
 
+#[cfg(test)]
 pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -2045,6 +2047,66 @@ fn sampled_sha256_slice(payload: &[u8]) -> [u8; 32] {
     let mut out = [0_u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Symmetric int8 quantization for compact vector storage (`record_vectors.vec` + `scale`).
+pub(crate) fn quantize_i8(vec: &[f32]) -> (f32, Vec<u8>) {
+    let max_abs = vec.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    if max_abs <= f32::EPSILON || !max_abs.is_finite() {
+        return (1.0, vec![0_u8; vec.len()]);
+    }
+    let scale = max_abs / 127.0;
+    let inv = 1.0 / scale;
+    let bytes: Vec<u8> = vec
+        .iter()
+        .map(|&v| {
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            q as u8
+        })
+        .collect();
+    (scale, bytes)
+}
+
+/// Cosine similarity between an f32 query vector and a stored int8 quantized vector.
+pub(crate) fn cosine_i8(query: &[f32], q_norm: f32, stored_bytes: &[u8], scale: f32) -> f32 {
+    if query.len() != stored_bytes.len() || query.is_empty() || q_norm <= f32::EPSILON {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut v_sq = 0.0_f32;
+    for (&q, &raw) in query.iter().zip(stored_bytes.iter()) {
+        let v = (raw as i8) as f32;
+        dot += q * v;
+        v_sq += v * v;
+    }
+    let denom = q_norm * (v_sq.sqrt() * scale.abs());
+    if denom <= f32::EPSILON {
+        0.0
+    } else {
+        (dot * scale) / denom
+    }
+}
+
+/// L2 norm helper for precomputing query norm once across all candidate vectors.
+pub(crate) fn l2_norm(vec: &[f32]) -> f32 {
+    vec.iter().map(|&v| v * v).sum::<f32>().sqrt()
+}
+
+/// Per-model default cosine gating threshold `τ_vec[model_id]` (§6.3).
+/// Static embeddings (potion) and dense neural models have noticeably different cosine baselines.
+pub(crate) fn default_vec_threshold(model_id: &str) -> f32 {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("potion") {
+        0.58
+    } else if lower.contains("bge") {
+        0.55
+    } else if lower.contains("text-embedding-3") {
+        0.45
+    } else if lower.contains("nomic") {
+        0.58
+    } else {
+        0.52
+    }
 }
 
 #[cfg(test)]

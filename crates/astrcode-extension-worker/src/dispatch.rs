@@ -78,6 +78,7 @@ where
         FeatureName::model_stream_v1(),
         FeatureName::config_api_v1(),
         FeatureName::provider_rewrite_v1(),
+        FeatureName::session_context_v1(),
     ]);
     let mut initialization = WorkerInitialization::new(compiled.manifest.clone());
     initialization.supported_features = supported_features;
@@ -629,7 +630,11 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
             CompiledHook::PromptBuild(handler) => {
                 let contributions = run_hook!(
                     handler,
-                    PromptBuildHookInput => |_input| PromptBuildPayload::new(Vec::new())
+                    PromptBuildHookInput => |input| PromptBuildPayload::new(Vec::new())
+                        .with_source_extension(input.source_extension)
+                        .with_parent_session_id(
+                            input.parent_session_id.map(astrcode_extension_sdk::types::SessionId::from)
+                        )
                 );
                 prompt_contributions_to_wire(contributions)
             },

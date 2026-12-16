@@ -19,6 +19,7 @@ FEATURE_NESTED_INVOKE_V1 = "nested_invoke_v1"
 FEATURE_MODEL_STREAM_V1 = "model_stream_v1"
 FEATURE_EXTENSION_SERVICES_V1 = "extension_services_v1"
 FEATURE_PROVIDER_REWRITE_V1 = "provider_rewrite_v1"
+FEATURE_SESSION_CONTEXT_V1 = "session_context_v1"
 
 CAP_HANDLER_INVOKE = "handler.invoke"
 CAP_RUNTIME_PING = "s5r.runtime.ping"
@@ -63,9 +64,21 @@ _STREAM_EVENT_FIELDS: dict[str, frozenset[str]] = {
     "tool_call_start": frozenset({"type", "tool_call_id", "name", "arguments"}),
     "tool_call_delta": frozenset({"type", "tool_call_id", "delta"}),
     "tool_call_completed": frozenset({"type", "tool_call_id"}),
-    "usage": frozenset({"type", "input_tokens", "output_tokens"}),
+    "usage": frozenset(
+        {
+            "type",
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+        }
+    ),
     "completed": frozenset({"type", "output"}),
     "failed": frozenset({"type", "error"}),
+}
+
+_OPTIONAL_STREAM_EVENT_FIELDS: dict[str, frozenset[str]] = {
+    "usage": frozenset({"cached_input_tokens", "cache_creation_input_tokens"}),
 }
 
 TERMINAL_STREAM_EVENTS = frozenset({"completed", "failed"})
@@ -224,7 +237,8 @@ def validate_stream_event(event: Any) -> None:
         raise ProtocolError(
             f"{event_type} stream event has unknown fields: {sorted(unknown)}"
         )
-    missing = allowed - {"type"} - set(event)
+    optional = _OPTIONAL_STREAM_EVENT_FIELDS.get(event_type, frozenset())
+    missing = allowed - {"type"} - optional - set(event)
     if missing:
         raise ProtocolError(
             f"{event_type} stream event is missing fields: {sorted(missing)}"
@@ -248,6 +262,9 @@ def validate_stream_event(event: Any) -> None:
     elif event_type == "usage":
         _require_uint(event, "input_tokens", event_type, max_value=0xFFFF_FFFF_FFFF_FFFF)
         _require_uint(event, "output_tokens", event_type, max_value=0xFFFF_FFFF_FFFF_FFFF)
+        for opt_key in ("cached_input_tokens", "cache_creation_input_tokens"):
+            if opt_key in event and event[opt_key] is not None:
+                _require_uint(event, opt_key, event_type, max_value=0xFFFF_FFFF_FFFF_FFFF)
     elif event_type == "failed":
         ErrorPayload.from_json(event["error"])
 

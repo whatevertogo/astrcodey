@@ -22,6 +22,9 @@ const DEFAULT_QQ_OFFICIAL_WEBHOOK_PATH: &str = "/qq/webhook";
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ChannelsConfig {
+    /// Platform-qualified identities recognized as the agent's owner (e.g. `"telegram:12345"`,
+    /// `"qq:67890"`). Only direct chats matching `ownerIdentities` gain `owner` memory access.
+    pub(crate) owner_identities: Vec<String>,
     pub(crate) telegram: TelegramChannelConfig,
     pub(crate) qq: QqChannelConfig,
     pub(crate) qq_official: QqOfficialChannelConfig,
@@ -527,6 +530,7 @@ fn configured_secret_env<'a>(inline: Option<&'a str>, env_var: Option<&'a str>) 
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateChannelsConfigPatch {
     enabled: Option<bool>,
+    owner_identities: Option<Vec<String>>,
     telegram: Option<UpdateTelegramChannelPatch>,
     qq: Option<UpdateQqChannelPatch>,
     qq_official: Option<UpdateQqOfficialChannelPatch>,
@@ -695,6 +699,11 @@ fn recover_channels_config_for_view(raw: &Value) -> (ChannelsConfig, Option<Stri
             );
             let mut recovered = ChannelsConfig::default();
             if let Some(obj) = raw.as_object() {
+                if let Some(owners) = obj.get("ownerIdentities")
+                    && let Ok(list) = Vec::<String>::deserialize(owners)
+                {
+                    recovered.owner_identities = list;
+                }
                 if let Some(section) = obj.get("telegram") {
                     match TelegramChannelConfig::deserialize(section) {
                         Ok(cfg) => recovered.telegram = cfg,
@@ -794,10 +803,19 @@ pub(crate) fn apply_config_update(
     let request = UpdateChannelsConfigPatch::deserialize(patch)
         .map_err(|error| invalid_channel_config(error.to_string()))?;
 
-    if request.telegram.is_some() || request.qq.is_some() || request.qq_official.is_some() {
+    if request.owner_identities.is_some()
+        || request.telegram.is_some()
+        || request.qq.is_some()
+        || request.qq_official.is_some()
+    {
         let mut candidate = current.clone();
         let mut channels_obj = take_object_map(&mut candidate);
 
+        apply_string_list_field(
+            &mut channels_obj,
+            "ownerIdentities",
+            request.owner_identities,
+        );
         if let Some(telegram) = request.telegram {
             mutate_object_section(&mut channels_obj, "telegram", |section| {
                 apply_telegram_patch(section, telegram)

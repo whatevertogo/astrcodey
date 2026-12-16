@@ -11,8 +11,7 @@ use crate::CompactSummaryRenderOptions;
 const COMPACT_CONTINUATION_PREAMBLE: &str = "This session is being continued from a previous \
                                              conversation that ran out of context. The summary \
                                              below covers the earlier portion of the conversation.";
-const COMPACT_CONTINUATION_INSTRUCTIONS: &str =
-    "Continue the conversation from where it left off without asking the user any further \
+const COMPACT_CONTINUATION_INSTRUCTIONS: &str = "Continue the conversation from where it left off without asking the user any further \
      questions. Resume directly: do not acknowledge this summary, do not recap it, and do not \
      preface your response with \"I'll continue\" or similar. Pick up the last task as if the \
      context break never happened.";

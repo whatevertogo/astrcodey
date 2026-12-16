@@ -15,6 +15,7 @@ class LifecycleEvent:
     SESSION_RESUME = "session_resume"
     SESSION_SHUTDOWN = "session_shutdown"
     SESSION_DELETED = "session_deleted"
+    PROJECT_DELETED = "project_deleted"
     TURN_START = "turn_start"
     TURN_END = "turn_end"
     TURN_ABORTED = "turn_aborted"

@@ -174,6 +174,121 @@ pub struct SessionInspectProviderMessagesOutput {
     pub messages: Vec<SessionInspectMessage>,
 }
 
+/// Wire filter over `source_extension` for `astrcode.session.inspect.search_messages`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SessionSearchSourceFilterDto {
+    #[default]
+    UserOnly,
+    #[serde(rename_all = "camelCase")]
+    Extension {
+        extension_id: String,
+    },
+    Any,
+}
+
+/// Wire role tag for indexed session messages.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionMessageRoleDto {
+    User,
+    Assistant,
+}
+
+const fn default_search_messages_limit() -> usize {
+    10
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSessionSearchMessagesRequest {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub source_extension: SessionSearchSourceFilterDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<SessionMessageRoleDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to: Option<String>,
+    #[serde(default = "default_search_messages_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub context_window: usize,
+}
+
+impl HostSessionSearchMessagesRequest {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            working_dir: None,
+            source_extension: SessionSearchSourceFilterDto::UserOnly,
+            session_ids: None,
+            roles: None,
+            time_from: None,
+            time_to: None,
+            limit: default_search_messages_limit(),
+            context_window: 0,
+        }
+    }
+}
+
+impl ValidateHostRequest for HostSessionSearchMessagesRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_non_empty_string(&self.query, "query")?;
+        if !(1..=30).contains(&self.limit) {
+            return Err("limit must be between 1 and 30".into());
+        }
+        if self.context_window > 1 {
+            return Err("contextWindow must be 0 or 1".into());
+        }
+        if let SessionSearchSourceFilterDto::Extension { ref extension_id } = self.source_extension
+        {
+            validate_non_empty_string(extension_id, "sourceExtension.extensionId")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionMessageContextEntryDto {
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub role: SessionMessageRoleDto,
+    pub timestamp: String,
+    pub text_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionMessageHitDto {
+    pub session_id: String,
+    pub working_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_extension: Option<String>,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub role: SessionMessageRoleDto,
+    pub timestamp: String,
+    pub snippet: String,
+    pub score: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<SessionMessageContextEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSessionSearchMessagesOutput {
+    pub hits: Vec<SessionMessageHitDto>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde::de::DeserializeOwned;
@@ -361,6 +476,49 @@ mod tests {
         assert_unknown_fields_rejected::<SessionInspectProviderMessagesOutput>(
             &provider_messages,
             &[""],
+        );
+
+        let search_req = json!({
+            "query": "上海 重构",
+            "workingDir": "/workspace",
+            "sourceExtension": { "kind": "extension", "extensionId": "astrcode-channels" },
+            "sessionIds": ["s-1"],
+            "roles": ["user", "assistant"],
+            "timeFrom": "2026-01-01T00:00:00Z",
+            "timeTo": "2026-12-31T23:59:59Z",
+            "limit": 10,
+            "contextWindow": 1
+        });
+        assert_unknown_fields_rejected::<HostSessionSearchMessagesRequest>(
+            &search_req,
+            &["", "/sourceExtension"],
+        );
+        let parsed_req: HostSessionSearchMessagesRequest =
+            serde_json::from_value(search_req).unwrap();
+        assert!(parsed_req.validate().is_ok());
+
+        let search_out = json!({
+            "hits": [{
+                "sessionId": "s-1",
+                "workingDir": "/workspace",
+                "seq": 3,
+                "messageId": "m-1",
+                "role": "user",
+                "timestamp": "2026-12-01T00:00:00Z",
+                "snippet": "准备启动上海重构",
+                "score": 1.25,
+                "context": [{
+                    "seq": 4,
+                    "messageId": "m-2",
+                    "role": "assistant",
+                    "timestamp": "2026-12-01T00:01:00Z",
+                    "textPreview": "好的"
+                }]
+            }]
+        });
+        assert_unknown_fields_rejected::<HostSessionSearchMessagesOutput>(
+            &search_out,
+            &["", "/hits/0", "/hits/0/context/0"],
         );
     }
 }

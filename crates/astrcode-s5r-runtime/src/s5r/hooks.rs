@@ -178,6 +178,10 @@ pub struct PromptBuildHookInput {
     pub session_id: String,
     pub working_dir: String,
     pub model: ModelSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_extension: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 /// Wire input for the `pre_compact` hook.

@@ -186,3 +186,109 @@ pub struct ToolResultArtifactRef {
     pub bytes: usize,
     pub artifact_id: String,
 }
+
+/// Hard upper bound for `SessionReader::search_messages` hits.
+pub const MAX_SEARCH_MESSAGES_LIMIT: usize = 30;
+/// Hard upper bound for adjacent context messages returned on each side of a hit.
+pub const MAX_SEARCH_MESSAGES_CONTEXT_WINDOW: usize = 1;
+
+/// Filter policy over `SessionSummary::source_extension` when searching historical messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SessionSourceFilter {
+    /// Only direct user-created sessions (`source_extension IS NULL`).
+    #[default]
+    UserOnly,
+    /// Only sessions owned by a specific extension (`source_extension = id`).
+    Extension(String),
+    /// Any session regardless of `source_extension`.
+    Any,
+}
+
+impl SessionSourceFilter {
+    pub fn matches(&self, source_extension: Option<&str>) -> bool {
+        match self {
+            Self::UserOnly => source_extension.is_none(),
+            Self::Extension(expected) => source_extension == Some(expected.as_str()),
+            Self::Any => true,
+        }
+    }
+}
+
+/// Indexed message speaker role for message-level full-text search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionMessageRole {
+    User,
+    Assistant,
+}
+
+impl SessionMessageRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            _ => None,
+        }
+    }
+}
+
+/// Parameters for native message-level FTS5 search (`SessionReader::search_messages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessageQuery {
+    pub query: String,
+    pub working_dir: Option<String>,
+    pub source_extension: SessionSourceFilter,
+    pub session_ids: Option<Vec<SessionId>>,
+    pub roles: Option<Vec<SessionMessageRole>>,
+    pub time_from: Option<String>,
+    pub time_to: Option<String>,
+    /// Maximum hits returned (clamped to `1..=MAX_SEARCH_MESSAGES_LIMIT`).
+    pub limit: usize,
+    /// Number of adjacent indexed messages before/after each hit (`0` or `1`).
+    pub context_window: usize,
+}
+
+impl SessionMessageQuery {
+    pub fn effective_limit(&self) -> usize {
+        if self.limit == 0 {
+            10
+        } else {
+            self.limit.min(MAX_SEARCH_MESSAGES_LIMIT)
+        }
+    }
+
+    pub fn effective_context_window(&self) -> usize {
+        self.context_window.min(MAX_SEARCH_MESSAGES_CONTEXT_WINDOW)
+    }
+}
+
+/// Short preview of an adjacent message within the same session (`context_window`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessageContextEntry {
+    pub seq: u64,
+    pub message_id: Option<String>,
+    pub role: SessionMessageRole,
+    pub timestamp: String,
+    pub text_preview: String,
+}
+
+/// One ranked hit returned by `SessionReader::search_messages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionMessageHit {
+    pub session_id: SessionId,
+    pub working_dir: String,
+    pub source_extension: Option<String>,
+    pub seq: u64,
+    pub message_id: Option<String>,
+    pub role: SessionMessageRole,
+    pub timestamp: String,
+    pub snippet: String,
+    pub score: f64,
+    pub context: Vec<SessionMessageContextEntry>,
+}

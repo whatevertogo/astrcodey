@@ -217,6 +217,7 @@ manifest_hooks!(
         SessionResume,
         SessionShutdown,
         SessionDeleted,
+        ProjectDeleted,
         TurnStart,
         TurnEnd,
         TurnAborted,

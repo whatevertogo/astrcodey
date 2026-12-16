@@ -14,8 +14,10 @@ use std::{
 
 use astrcode_core::{
     config::SessionModelOverride,
-    event::{DurableEventPayload, EVENT_FORMAT_VERSION, Phase},
+    event::{DurableEventPayload, EVENT_FORMAT_VERSION, Phase, StoredEvent},
     llm::{LlmMessage, LlmRole},
+    time::format_rfc3339,
+    tokenizer::{tokenize_for_index, tokenize_query},
     types::{SessionId, utf8_prefix},
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
@@ -24,7 +26,8 @@ use rusqlite::{Connection, OptionalExtension, params, types::Value};
 
 use super::{dir_scan::is_subagent_dir, log_stamp::LogStamp};
 use crate::{
-    SessionQuery,
+    SessionMessageContextEntry, SessionMessageHit, SessionMessageQuery, SessionMessageRole,
+    SessionQuery, SessionSourceFilter,
     sqlite_wal::{
         WalInitOptions, incremental_vacuum, is_recoverable_sqlite_error, open_or_recreate_wal,
         remove_db_files,
@@ -32,8 +35,11 @@ use crate::{
 };
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 4;
 const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_MESSAGE_PREVIEW_BYTES: usize = 4 * 1024;
+const MAX_CONTEXT_PREVIEW_BYTES: usize = 512;
+const MAX_HIT_SNIPPET_BYTES: usize = 512;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const INCREMENTAL_VACUUM_PAGES: usize = 64;
 
@@ -57,7 +63,37 @@ CREATE TABLE IF NOT EXISTS sessions (
     latest_cursor          INTEGER NOT NULL,
     first_user_message     TEXT,
     source_extension       TEXT,
-    search_text            TEXT NOT NULL DEFAULT ''
+    search_text            TEXT NOT NULL DEFAULT '',
+    indexed_msg_seq        INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_messages (
+    id           INTEGER PRIMARY KEY,
+    session_id   TEXT NOT NULL,
+    seq          INTEGER NOT NULL,
+    message_id   TEXT,
+    role         TEXT NOT NULL,
+    timestamp    TEXT NOT NULL,
+    text_preview TEXT NOT NULL,
+    UNIQUE(session_id, seq)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_messages_session_seq
+    ON session_messages (session_id, seq ASC);
+
+CREATE INDEX IF NOT EXISTS idx_session_messages_timestamp
+    ON session_messages (timestamp DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
+    terms,
+    content = '',
+    contentless_delete = 1,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS session_messages_fts_map (
+    fts_rowid  INTEGER PRIMARY KEY,
+    message_pk INTEGER UNIQUE NOT NULL
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_sessions_active_root_updated
@@ -180,6 +216,68 @@ ON CONFLICT(session_id) DO UPDATE SET
     search_text = excluded.search_text
 "#;
 
+/// 单条待写入 `session_messages` 的用户或助手消息摘录。
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedMessageRow {
+    pub(crate) seq: u64,
+    pub(crate) message_id: Option<String>,
+    pub(crate) role: SessionMessageRole,
+    pub(crate) timestamp: String,
+    pub(crate) text_preview: String,
+}
+
+/// 从持久事件中提取可索引的 `user_message` / `assistant_message`，跳过大块工具输出与内部事件。
+pub(crate) fn extract_indexed_message(event: &StoredEvent) -> Option<IndexedMessageRow> {
+    let (role, message_id, text) = match &event.event.payload {
+        DurableEventPayload::UserMessage {
+            message_id, text, ..
+        } => (
+            SessionMessageRole::User,
+            Some(message_id.as_str()),
+            text.as_str(),
+        ),
+        DurableEventPayload::AssistantMessage {
+            message_id, text, ..
+        } => (
+            SessionMessageRole::Assistant,
+            Some(message_id.as_str()),
+            text.as_str(),
+        ),
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(IndexedMessageRow {
+        seq: event.seq,
+        message_id: message_id.map(str::to_owned),
+        role,
+        timestamp: format_rfc3339(event.event.timestamp),
+        text_preview: utf8_prefix(trimmed, MAX_MESSAGE_PREVIEW_BYTES).to_owned(),
+    })
+}
+
+/// 在单次冷日志扫描中与 `SearchTextCollector` 并行收集消息级索引行。
+#[derive(Default)]
+pub(crate) struct MessageRowCollector {
+    rows: Vec<IndexedMessageRow>,
+    max_seq: u64,
+}
+
+impl MessageRowCollector {
+    pub(crate) fn observe(&mut self, event: &StoredEvent) {
+        self.max_seq = self.max_seq.max(event.seq);
+        if let Some(row) = extract_indexed_message(event) {
+            self.rows.push(row);
+        }
+    }
+
+    pub(crate) fn finish(self) -> (u64, Vec<IndexedMessageRow>) {
+        (self.max_seq, self.rows)
+    }
+}
+
 /// 从单个会话读出、用于写入索引的一条完整记录。
 pub(super) struct IndexedSessionUpsert {
     pub(super) session_dir: PathBuf,
@@ -187,6 +285,8 @@ pub(super) struct IndexedSessionUpsert {
     pub(super) stamp: LogStamp,
     pub(super) summary: SessionSummary,
     pub(super) search_text: String,
+    /// 可选增量消息批次 `(through_seq, rows)`；仅追加 `seq > sessions.indexed_msg_seq` 的行。
+    pub(super) messages: Option<(u64, Vec<IndexedMessageRow>)>,
 }
 
 /// 从 SQLite 索引表读出的一条已缓存会话记录。
@@ -358,7 +458,7 @@ impl SessionIndex {
         }
     }
 
-    fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
@@ -372,24 +472,101 @@ impl SessionIndex {
         *self.conn.lock() = None;
     }
 
+    /// 返回指定活跃会话已增量索引到的最大消息序号（未入库时返回 `None`）。
+    pub(super) fn indexed_msg_seq(&self, session_id: &SessionId) -> Option<u64> {
+        self.with_conn("query indexed_msg_seq", |conn| {
+            let seq: Option<i64> = conn
+                .query_row(
+                    "SELECT indexed_msg_seq FROM sessions
+                     WHERE session_id = ?1 AND is_recycled = 0",
+                    params![session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(seq.and_then(|v| u64::try_from(v).ok()))
+        })
+        .flatten()
+    }
+
+    /// 增量追加某会话 `seq > indexed_msg_seq` 的消息级 FTS5 索引行。
+    pub(super) fn append_session_messages(
+        &self,
+        session_id: &SessionId,
+        through_seq: u64,
+        rows: &[IndexedMessageRow],
+    ) -> bool {
+        self.with_conn("append session messages", |conn| {
+            let tx = conn.transaction()?;
+            append_messages_in_tx(&tx, session_id.as_str(), through_seq, rows)?;
+            tx.commit()
+        })
+        .is_some()
+    }
+
+    /// 列举活跃索引中消息水位仍落后于 `latest_cursor` 的会话，供检索前惰性增量补齐。
+    pub(super) fn sessions_needing_message_backfill(
+        &self,
+    ) -> Option<Vec<(SessionId, PathBuf, u64)>> {
+        self.with_conn("list sessions needing message backfill", |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT session_id, session_dir, indexed_msg_seq
+                 FROM sessions
+                 WHERE is_recycled = 0
+                   AND event_format_version = ?1
+                   AND indexed_msg_seq < latest_cursor",
+            )?;
+            let mut rows = stmt.query(params![i64::from(EVENT_FORMAT_VERSION)])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sid = SessionId::new(row.get::<_, String>(0)?);
+                let dir = PathBuf::from(row.get::<_, String>(1)?);
+                let seq = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+                out.push((sid, dir, seq));
+            }
+            Ok(out)
+        })
+    }
+
+    /// 原生消息级 FTS5 BM25 检索；若 SQLite 不可用则返回 `None` 供调用方降级回受限 JSONL 扫描。
+    pub(super) fn search_messages(
+        &self,
+        query: &SessionMessageQuery,
+        exclude_session_ids: &HashSet<SessionId>,
+    ) -> Option<Vec<SessionMessageHit>> {
+        let q_tokens = tokenize_query(&query.query);
+        let Some(fts_expr) = q_tokens.to_fts5_match() else {
+            return Some(Vec::new());
+        };
+        self.with_conn("search session messages", |conn| {
+            run_message_fts_query(conn, query, &fts_expr, exclude_session_ids)
+        })
+    }
+
     /// 写入或更新单条会话索引记录；仅在索引写入成功时返回 `true`。
     pub(super) fn upsert_session(&self, entry: &IndexedSessionUpsert) -> bool {
         let projects_base = self.projects_base.as_path();
         self.with_conn("upsert session", |conn| {
-            upsert_row(conn, projects_base, entry)
+            let tx = conn.transaction()?;
+            upsert_row(&tx, projects_base, entry)?;
+            if let Some((through_seq, ref rows)) = entry.messages {
+                append_messages_in_tx(&tx, entry.summary.session_id.as_str(), through_seq, rows)?;
+            }
+            tx.commit()
         })
         .is_some()
     }
 
     /// 仅当索引中尚无完全一致（目录、印记、settled 状态）的记录时才构建并写入，
     /// 命中时跳过摘要与搜索文本提取以避免冷打开路径的无谓分配。
+    /// `build` 收到该会话当前已落库的 `indexed_msg_seq`（若尚无记录则为 `None`），
+    /// 避免回调再重入 `self.conn` 锁。
     pub(super) fn upsert_if_stale_with(
         &self,
         session_id: &SessionId,
         session_dir: &Path,
         settled: bool,
         stamp: &LogStamp,
-        build: impl FnOnce() -> IndexedSessionUpsert,
+        build: impl FnOnce(Option<u64>) -> IndexedSessionUpsert,
     ) -> bool {
         let Ok(encoded_stamp) = serde_json::to_string(stamp) else {
             return false;
@@ -397,16 +574,25 @@ impl SessionIndex {
         let projects_base = self.projects_base.as_path();
         let mut build = Some(build);
         self.with_conn("upsert session if stale", |conn| {
-            let existing: Option<(String, String, i64, i64)> = conn
+            let existing: Option<(String, String, i64, i64, i64)> = conn
                 .query_row(
-                    "SELECT session_dir, log_stamp, settled, event_format_version
+                    "SELECT session_dir, log_stamp, settled, event_format_version, indexed_msg_seq
                      FROM sessions
                      WHERE session_id = ?1 AND is_recycled = 0",
                     params![session_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            if let Some((dir, existing_stamp, existing_settled, format_version)) = existing
+            let existing_msg_seq = existing.as_ref().and_then(|row| u64::try_from(row.4).ok());
+            if let Some((dir, existing_stamp, existing_settled, format_version, _)) = existing
                 && dir == session_dir.to_string_lossy()
                 && existing_stamp == encoded_stamp
                 && format_version == i64::from(EVENT_FORMAT_VERSION)
@@ -415,8 +601,18 @@ impl SessionIndex {
                 return Ok(true);
             }
             if let Some(builder) = build.take() {
-                let entry = builder();
-                upsert_row(conn, projects_base, &entry)?;
+                let entry = builder(existing_msg_seq);
+                let tx = conn.transaction()?;
+                upsert_row(&tx, projects_base, &entry)?;
+                if let Some((through_seq, ref rows)) = entry.messages {
+                    append_messages_in_tx(
+                        &tx,
+                        entry.summary.session_id.as_str(),
+                        through_seq,
+                        rows,
+                    )?;
+                }
+                tx.commit()?;
             }
             Ok(true)
         })
@@ -744,12 +940,289 @@ fn delete_session_ids<'a>(
     tx: &rusqlite::Transaction<'_>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> rusqlite::Result<usize> {
-    let mut stmt = tx.prepare_cached("DELETE FROM sessions WHERE session_id = ?1")?;
+    let mut find_fts_stmt = tx.prepare_cached(
+        "SELECT map.fts_rowid
+         FROM session_messages_fts_map map
+         JOIN session_messages m ON m.id = map.message_pk
+         WHERE m.session_id = ?1",
+    )?;
+    let mut del_fts_stmt =
+        tx.prepare_cached("DELETE FROM session_messages_fts WHERE rowid = ?1")?;
+    let mut del_map_stmt = tx.prepare_cached(
+        "DELETE FROM session_messages_fts_map
+         WHERE message_pk IN (SELECT id FROM session_messages WHERE session_id = ?1)",
+    )?;
+    let mut del_msgs_stmt =
+        tx.prepare_cached("DELETE FROM session_messages WHERE session_id = ?1")?;
+    let mut del_sess_stmt = tx.prepare_cached("DELETE FROM sessions WHERE session_id = ?1")?;
     let mut deleted = 0usize;
     for id in ids {
-        deleted = deleted.saturating_add(stmt.execute(params![id])?);
+        let fts_rowids: Vec<i64> = find_fts_stmt
+            .query_map(params![id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for rowid in fts_rowids {
+            del_fts_stmt.execute(params![rowid])?;
+        }
+        del_map_stmt.execute(params![id])?;
+        del_msgs_stmt.execute(params![id])?;
+        deleted = deleted.saturating_add(del_sess_stmt.execute(params![id])?);
     }
     Ok(deleted)
+}
+
+fn append_messages_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    through_seq: u64,
+    rows: &[IndexedMessageRow],
+) -> rusqlite::Result<()> {
+    let current_seq: Option<i64> = tx
+        .query_row(
+            "SELECT indexed_msg_seq FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(current_raw) = current_seq else {
+        return Ok(());
+    };
+    let current = u64::try_from(current_raw).unwrap_or(0);
+
+    let mut insert_msg = tx.prepare_cached(
+        "INSERT OR IGNORE INTO session_messages
+            (session_id, seq, message_id, role, timestamp, text_preview)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut insert_fts =
+        tx.prepare_cached("INSERT INTO session_messages_fts (terms) VALUES (?1)")?;
+    let mut insert_map = tx.prepare_cached(
+        "INSERT INTO session_messages_fts_map (fts_rowid, message_pk) VALUES (?1, ?2)",
+    )?;
+
+    let mut max_seen = current;
+    for row in rows {
+        if row.seq <= current {
+            continue;
+        }
+        max_seen = max_seen.max(row.seq);
+        let Ok(seq_i64) = i64::try_from(row.seq) else {
+            continue;
+        };
+        let inserted = insert_msg.execute(params![
+            session_id,
+            seq_i64,
+            row.message_id.as_deref(),
+            row.role.as_str(),
+            row.timestamp.as_str(),
+            row.text_preview.as_str(),
+        ])?;
+        if inserted == 1 {
+            let message_pk = tx.last_insert_rowid();
+            let tokens = tokenize_for_index(&row.text_preview, None);
+            if !tokens.is_empty() {
+                insert_fts.execute(params![tokens.join(" ")])?;
+                let fts_rowid = tx.last_insert_rowid();
+                insert_map.execute(params![fts_rowid, message_pk])?;
+            }
+        }
+    }
+
+    let next_indexed = max_seen.max(through_seq);
+    if next_indexed > current
+        && let Ok(next_i64) = i64::try_from(next_indexed)
+    {
+        tx.execute(
+            "UPDATE sessions SET indexed_msg_seq = ?2 WHERE session_id = ?1",
+            params![session_id, next_i64],
+        )?;
+    }
+    Ok(())
+}
+
+fn run_message_fts_query(
+    conn: &Connection,
+    query: &SessionMessageQuery,
+    fts_expr: &str,
+    exclude_session_ids: &HashSet<SessionId>,
+) -> rusqlite::Result<Vec<SessionMessageHit>> {
+    let limit = query.effective_limit();
+    let ctx_win = query.effective_context_window();
+
+    let mut conditions = vec![
+        "session_messages_fts MATCH ?".to_owned(),
+        "s.is_recycled = 0".to_owned(),
+        "s.event_format_version = ?".to_owned(),
+    ];
+    let mut bind_values = vec![
+        Value::Text(fts_expr.to_owned()),
+        Value::Integer(i64::from(EVENT_FORMAT_VERSION)),
+    ];
+
+    if let Some(ref wd) = query.working_dir {
+        conditions.push("s.working_dir = ?".to_owned());
+        bind_values.push(Value::Text(wd.clone()));
+    }
+    match &query.source_extension {
+        SessionSourceFilter::UserOnly => {
+            conditions.push("s.source_extension IS NULL".to_owned());
+        },
+        SessionSourceFilter::Extension(ext) => {
+            conditions.push("s.source_extension = ?".to_owned());
+            bind_values.push(Value::Text(ext.clone()));
+        },
+        SessionSourceFilter::Any => {},
+    }
+    if let Some(ref session_ids) = query.session_ids {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; session_ids.len()].join(", ");
+        conditions.push(format!("m.session_id IN ({placeholders})"));
+        for sid in session_ids {
+            bind_values.push(Value::Text(sid.as_str().to_owned()));
+        }
+    }
+    if !exclude_session_ids.is_empty() {
+        let placeholders = vec!["?"; exclude_session_ids.len()].join(", ");
+        conditions.push(format!("m.session_id NOT IN ({placeholders})"));
+        for sid in exclude_session_ids {
+            bind_values.push(Value::Text(sid.as_str().to_owned()));
+        }
+    }
+    if let Some(ref roles) = query.roles {
+        if roles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; roles.len()].join(", ");
+        conditions.push(format!("m.role IN ({placeholders})"));
+        for role in roles {
+            bind_values.push(Value::Text(role.as_str().to_owned()));
+        }
+    }
+    if let Some(ref from) = query.time_from {
+        conditions.push("m.timestamp >= ?".to_owned());
+        bind_values.push(Value::Text(from.clone()));
+    }
+    if let Some(ref to) = query.time_to {
+        conditions.push("m.timestamp <= ?".to_owned());
+        bind_values.push(Value::Text(to.clone()));
+    }
+
+    let sql = format!(
+        "SELECT m.session_id, s.working_dir, s.source_extension,
+                m.seq, m.message_id, m.role, m.timestamp, m.text_preview,
+                (-bm25(session_messages_fts)) AS score
+         FROM session_messages_fts
+         JOIN session_messages_fts_map map ON map.fts_rowid = session_messages_fts.rowid
+         JOIN session_messages m ON m.id = map.message_pk
+         JOIN sessions s ON s.session_id = m.session_id
+         WHERE {}
+         ORDER BY bm25(session_messages_fts) ASC, m.timestamp DESC, m.seq DESC
+         LIMIT ?",
+        conditions.join(" AND ")
+    );
+    bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(30)));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(bind_values.iter()))?;
+    let mut hits = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session_id = SessionId::new(row.get::<_, String>(0)?);
+        let working_dir: String = row.get(1)?;
+        let source_extension: Option<String> = row.get(2)?;
+        let seq = u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
+        let message_id: Option<String> = row.get(4)?;
+        let role_str: String = row.get(5)?;
+        let Some(role) = SessionMessageRole::parse(&role_str) else {
+            continue;
+        };
+        let timestamp: String = row.get(6)?;
+        let preview: String = row.get(7)?;
+        let raw_score: f64 = row.get(8)?;
+        let score = if raw_score.is_finite() {
+            raw_score.max(0.0)
+        } else {
+            0.0
+        };
+        hits.push(SessionMessageHit {
+            session_id,
+            working_dir,
+            source_extension,
+            seq,
+            message_id,
+            role,
+            timestamp,
+            snippet: utf8_prefix(&preview, MAX_HIT_SNIPPET_BYTES).to_owned(),
+            score,
+            context: Vec::new(),
+        });
+    }
+    drop(rows);
+    drop(stmt);
+
+    if ctx_win > 0 && !hits.is_empty() {
+        let mut prev_stmt = conn.prepare_cached(
+            "SELECT seq, message_id, role, timestamp, text_preview
+             FROM session_messages
+             WHERE session_id = ?1 AND seq < ?2
+             ORDER BY seq DESC
+             LIMIT ?3",
+        )?;
+        let mut next_stmt = conn.prepare_cached(
+            "SELECT seq, message_id, role, timestamp, text_preview
+             FROM session_messages
+             WHERE session_id = ?1 AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
+        )?;
+        let win_i64 = i64::try_from(ctx_win).unwrap_or(1);
+        for hit in &mut hits {
+            let Ok(seq_i64) = i64::try_from(hit.seq) else {
+                continue;
+            };
+            let mut prev_entries: Vec<SessionMessageContextEntry> = prev_stmt
+                .query_map(
+                    params![hit.session_id.as_str(), seq_i64, win_i64],
+                    decode_context_row,
+                )?
+                .filter_map(Result::ok)
+                .flatten()
+                .collect();
+            prev_entries.reverse();
+            let next_entries: Vec<SessionMessageContextEntry> = next_stmt
+                .query_map(
+                    params![hit.session_id.as_str(), seq_i64, win_i64],
+                    decode_context_row,
+                )?
+                .filter_map(Result::ok)
+                .flatten()
+                .collect();
+            hit.context.extend(prev_entries);
+            hit.context.extend(next_entries);
+        }
+    }
+
+    Ok(hits)
+}
+
+fn decode_context_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Option<SessionMessageContextEntry>> {
+    let seq = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+    let message_id: Option<String> = row.get(1)?;
+    let role_str: String = row.get(2)?;
+    let Some(role) = SessionMessageRole::parse(&role_str) else {
+        return Ok(None);
+    };
+    let timestamp: String = row.get(3)?;
+    let text_preview: String = row.get(4)?;
+    Ok(Some(SessionMessageContextEntry {
+        seq,
+        message_id,
+        role,
+        timestamp,
+        text_preview: utf8_prefix(&text_preview, MAX_CONTEXT_PREVIEW_BYTES).to_owned(),
+    }))
 }
 
 fn run_cold_query(
@@ -902,6 +1375,16 @@ fn open_or_recreate(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
             let _: Option<i64> = conn
                 .query_row("SELECT 1 FROM sessions_fts LIMIT 1", [], |row| row.get(0))
                 .optional()?;
+            let _: Option<i64> = conn
+                .query_row("SELECT 1 FROM session_messages LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let _: Option<i64> = conn
+                .query_row("SELECT 1 FROM session_messages_fts LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
             Ok(())
         },
     )
@@ -913,21 +1396,30 @@ fn upsert_batch_in_tx(
     entries: &[IndexedSessionUpsert],
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    {
-        let mut stmt = tx.prepare_cached(UPSERT_SQL)?;
-        for entry in entries {
-            if let Err(error) = execute_upsert(&mut stmt, projects_base, entry) {
-                match error {
-                    rusqlite::Error::ToSqlConversionFailure(_) => {
-                        tracing::warn!(
-                            session_id = %entry.summary.session_id,
-                            error = %error,
-                            "skipping invalid session index entry during batch upsert"
-                        );
-                    },
-                    other => return Err(other),
+    for entry in entries {
+        let upserted = {
+            let mut stmt = tx.prepare_cached(UPSERT_SQL)?;
+            execute_upsert(&mut stmt, projects_base, entry)
+        };
+        match upserted {
+            Ok(()) => {
+                if let Some((through_seq, ref rows)) = entry.messages {
+                    append_messages_in_tx(
+                        &tx,
+                        entry.summary.session_id.as_str(),
+                        through_seq,
+                        rows,
+                    )?;
                 }
-            }
+            },
+            Err(rusqlite::Error::ToSqlConversionFailure(error)) => {
+                tracing::warn!(
+                    session_id = %entry.summary.session_id,
+                    error = %error,
+                    "skipping invalid session index entry during batch upsert"
+                );
+            },
+            Err(other) => return Err(other),
         }
     }
     tx.commit()?;

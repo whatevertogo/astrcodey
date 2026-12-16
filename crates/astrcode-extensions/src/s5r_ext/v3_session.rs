@@ -15,7 +15,7 @@ use astrcode_extension_sdk::{
     extension::{ExtensionConfigUpdate, ExtensionError},
     host::HostError,
     tool::ExecutionMode,
-    wire::WireErrorCode,
+    wire::{WireErrorCode, protocol::ModelStreamEvent},
 };
 use astrcode_s5r_runtime::{
     HostInitialization, HostInitialized, InboundInvoke, InvocationResponse, InvokeError, Peer,
@@ -28,6 +28,7 @@ use astrcode_s5r_runtime::{
         },
     },
 };
+use futures_util::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::{process::Command, task::JoinHandle};
@@ -74,6 +75,7 @@ impl Drop for InvokeContextGuard<'_> {
 
 struct V3HostInvokeHandler {
     state: Arc<HostInvokeState>,
+    supports_session_context: bool,
 }
 
 #[async_trait::async_trait]
@@ -94,15 +96,40 @@ impl PeerInvokeHandler for V3HostInvokeHandler {
                     .invoke_event_stream(&request.operation, request.input, &context),
             )
             .await?;
+            if !self.supports_session_context {
+                // Omit extended cache token fields for S5R 3.0 peers that enforce strict schemas
+                // without negotiating `session_context_v1`.
+                let filtered = stream.map(|event| match event {
+                    ModelStreamEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        ..
+                    } => ModelStreamEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    },
+                    other => other,
+                });
+                return Ok(InvocationResponse::Stream(Box::pin(filtered)));
+            }
             return Ok(InvocationResponse::Stream(stream));
         }
-        let output = with_call_chain_depth(
+        let mut output = with_call_chain_depth(
             call_depth,
             self.state
                 .router
                 .invoke(&request.operation, request.input, &context),
         )
         .await?;
+        if !self.supports_session_context
+            && request.operation == "astrcode.llm.chat"
+            && let Some(obj) = output.as_object_mut()
+        {
+            obj.remove("usage");
+            obj.remove("hasToolCalls");
+        }
         Ok(InvocationResponse::Unary(output))
     }
 }
@@ -180,6 +207,7 @@ impl S5rV3Session {
             FeatureName::model_stream_v1(),
             FeatureName::config_api_v1(),
             FeatureName::provider_rewrite_v1(),
+            FeatureName::session_context_v1(),
         ]);
         let mut initialization = HostInitialization::new("initialize-1", extension_id);
         initialization.supported_features = features;
@@ -269,6 +297,11 @@ impl S5rV3Session {
             .contains(&FeatureName::provider_rewrite_v1())
     }
 
+    pub(crate) fn supports_session_context(&self) -> bool {
+        self.negotiated_features
+            .contains(&FeatureName::session_context_v1())
+    }
+
     pub(crate) fn registration(&self) -> &crate::extension_manifest::ExtensionRegistration {
         &self.host_invoke.registration
     }
@@ -324,12 +357,16 @@ impl S5rV3Session {
         };
         let (handle, driver) = active_peer.into_runtime();
         let host_state = Arc::clone(&self.host_invoke);
+        let supports_session_context = self.supports_session_context();
         let shutdown = self.driver_shutdown.clone();
         let failure = self.failure.clone();
         let driver_task = tokio::spawn(async move {
             let result = driver
                 .run_until(
-                    Arc::new(V3HostInvokeHandler { state: host_state }),
+                    Arc::new(V3HostInvokeHandler {
+                        state: host_state,
+                        supports_session_context,
+                    }),
                     shutdown.clone(),
                 )
                 .await;

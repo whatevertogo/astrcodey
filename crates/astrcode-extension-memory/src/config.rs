@@ -1,4 +1,4 @@
-//! Memory extension configuration from `extensions.astrcode.memory`.
+//! Memory v2 extension configuration (`extensions.astrcode.memory`).
 
 use astrcode_extension_sdk::{
     config::{
@@ -16,42 +16,6 @@ pub(crate) const CHANNELS_EXTENSION_ID: &str = "astrcode-channels";
 pub(crate) const DEFAULT_LOCAL_POTION_DOWNLOAD_BASE_URL: &str =
     "https://huggingface.co/minishlab/potion-multilingual-128M/resolve/main";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub(crate) struct ModelOverrideConfig {
-    /// Optional provider profile name (empty = reuse current session/default model).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_name: Option<String>,
-    /// Optional model identifier (empty = reuse current session/default model).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    /// Fall back to current session model if the override is unavailable.
-    pub fallback_to_session_model: bool,
-}
-
-impl Default for ModelOverrideConfig {
-    fn default() -> Self {
-        Self {
-            profile_name: None,
-            model_id: None,
-            fallback_to_session_model: true,
-        }
-    }
-}
-
-impl ModelOverrideConfig {
-    pub(crate) fn normalized(mut self) -> Self {
-        self.profile_name = non_empty_trimmed(self.profile_name.as_deref());
-        self.model_id = non_empty_trimmed(self.model_id.as_deref());
-        self
-    }
-
-    pub(crate) fn is_configured(&self) -> bool {
-        non_empty_trimmed(self.profile_name.as_deref()).is_some()
-            || non_empty_trimmed(self.model_id.as_deref()).is_some()
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EmbeddingMode {
@@ -62,7 +26,7 @@ pub(crate) enum EmbeddingMode {
     Api,
     /// Use pure-Rust local quantized `potion-multilingual-128M` static vectors.
     Local,
-    /// Lexical BM25 + u32 CJK2 + graph only (zero embedding overhead).
+    /// Lexical BM25 + IDF gating only (zero embedding overhead).
     None,
 }
 
@@ -70,24 +34,17 @@ pub(crate) enum EmbeddingMode {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct EmbeddingConfig {
     pub mode: EmbeddingMode,
-    /// OpenAI-compatible / Ollama API base URL (e.g. `https://api.siliconflow.cn/v1` or `http://127.0.0.1:11434/v1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base_url: Option<String>,
-    /// Optional literal API key (redacted in config_view; prefer `apiKeyEnv`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Optional environment variable name holding the embedding API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    /// Embedding model identifier (e.g. `BAAI/bge-m3`, `nomic-embed-text`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_model: Option<String>,
-    /// Maximum characters per chunk when chunking long texts for API embeddings.
     pub api_chunk_chars: usize,
-    /// Optional custom directory for local `potion-multilingual-128M` cache files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_model_dir: Option<String>,
-    /// Download mirror base URL when downloading `potion-multilingual-128M` via Workbench UI.
     pub local_download_base_url: String,
 }
 
@@ -136,6 +93,382 @@ impl EmbeddingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExtractMode {
+    /// Accumulate dirty sessions during the day and run one batch extraction + dream consolidation
+    /// every `extract_interval_hours` (optionally near `extract_preferred_hour_local`) when idle.
+    #[default]
+    Daily,
+    /// Legacy immediate idle-sweep extraction after `idle_extract_secs` / `PostCompact` / `SessionShutdown`.
+    Idle,
+    /// Disable automatic background extraction; writes happen via `memory_save`, `POST /extract/run`,
+    /// or explicit `memory.ingest@2` service calls.
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(crate) struct MemoryConfig {
+    /// `"session"` (default, enables H1 prompt cache prefix reuse) or explicit `"profile/model"` / `"model_id"`.
+    pub extraction_model: String,
+    /// Optional user-defined extraction guidance injected into the dynamic extraction prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_guidance: Option<String>,
+    pub auto_extract: bool,
+    pub extract_mode: ExtractMode,
+    pub extract_interval_hours: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_preferred_hour_local: Option<u8>,
+    pub idle_extract_secs: u64,
+    pub prefix_cache_ttl_secs: u64,
+    pub l2_auto_recall: bool,
+    pub l2_token_budget: usize,
+    pub l1_owner_token_budget: usize,
+    pub l1_project_token_budget: usize,
+    pub l1_entity_token_budget: usize,
+    pub l15_project_token_budget: usize,
+    pub l15_entity_token_budget: usize,
+    pub dream_idle_secs: u64,
+    pub dream_min_writes: usize,
+    pub project_stale_days: u32,
+    /// Soft-archive unused `inferred` records of kind `event` or scope `person`/`group` after N days (0 disables).
+    pub ephemeral_stale_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vec_threshold_override: Option<f32>,
+    pub cov_threshold: f32,
+    pub idf_floor: f32,
+    /// Prepend `[YYYY-MM-DD]` anchor and sort L2 recalled items chronologically ascending.
+    pub enable_timeline_ordering: bool,
+    /// Write multi-segment `episodes` narratives and expand ±1 adjacent episodes in L2 recall.
+    pub enable_episodes: bool,
+    pub embedding: EmbeddingConfig,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            extraction_model: "session".to_owned(),
+            extraction_guidance: None,
+            auto_extract: true,
+            extract_mode: ExtractMode::Daily,
+            extract_interval_hours: 24,
+            extract_preferred_hour_local: None,
+            idle_extract_secs: 180,
+            prefix_cache_ttl_secs: 240,
+            l2_auto_recall: false,
+            l2_token_budget: 400,
+            l1_owner_token_budget: 1500,
+            l1_project_token_budget: 1000,
+            l1_entity_token_budget: 300,
+            l15_project_token_budget: 400,
+            l15_entity_token_budget: 200,
+            dream_idle_secs: 600,
+            dream_min_writes: 10,
+            project_stale_days: 28,
+            ephemeral_stale_days: 30,
+            vec_threshold_override: None,
+            cov_threshold: 0.28,
+            idf_floor: 1.1,
+            enable_timeline_ordering: true,
+            enable_episodes: true,
+            embedding: EmbeddingConfig::default(),
+        }
+    }
+}
+
+impl MemoryConfig {
+    pub(crate) fn from_extension_config(config: &ExtensionConfig) -> Result<Self, ExtensionError> {
+        let mut parsed: Self = config
+            .deserialize_or_default()
+            .map_err(|error| invalid_memory_config(format!("invalid memory config: {error}")))?;
+        parsed.extraction_model = parsed.extraction_model.trim().to_owned();
+        if parsed.extraction_model.is_empty() {
+            parsed.extraction_model = "session".to_owned();
+        }
+        parsed.extraction_guidance = parsed
+            .extraction_guidance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ExtensionError> {
+        if let Some(guidance) = self.extraction_guidance.as_deref()
+            && guidance.chars().count() > 4000
+        {
+            return Err(invalid_memory_config(
+                "extractionGuidance must be at most 4000 characters",
+            ));
+        }
+        if !(1..=168).contains(&self.extract_interval_hours) {
+            return Err(invalid_memory_config(
+                "extractIntervalHours must be between 1 and 168",
+            ));
+        }
+        if let Some(hour) = self.extract_preferred_hour_local
+            && hour > 23
+        {
+            return Err(invalid_memory_config(
+                "extractPreferredHourLocal must be between 0 and 23",
+            ));
+        }
+        if self.idle_extract_secs < 5 {
+            return Err(invalid_memory_config(
+                "idleExtractSecs must be at least 5 seconds",
+            ));
+        }
+        if self.l2_token_budget < 64 || self.l2_token_budget > 8192 {
+            return Err(invalid_memory_config(
+                "l2TokenBudget must be between 64 and 8192",
+            ));
+        }
+        if self.l1_owner_token_budget < 100 || self.l1_project_token_budget < 100 {
+            return Err(invalid_memory_config(
+                "L1 token budgets must be at least 100",
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.cov_threshold) {
+            return Err(invalid_memory_config(
+                "covThreshold must be between 0.0 and 1.0",
+            ));
+        }
+        if self.idf_floor < 0.0 || !self.idf_floor.is_finite() {
+            return Err(invalid_memory_config("idfFloor must be non-negative"));
+        }
+        if let Some(v) = self.vec_threshold_override
+            && (!(0.0..=1.0).contains(&v) || !v.is_finite())
+        {
+            return Err(invalid_memory_config(
+                "vecThresholdOverride must be between 0.0 and 1.0",
+            ));
+        }
+        self.embedding.validate()?;
+        Ok(())
+    }
+
+    pub(crate) fn uses_session_extraction_model(&self) -> bool {
+        self.extraction_model.eq_ignore_ascii_case("session")
+    }
+}
+
+pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
+    let parsed: MemoryConfig = if raw.is_null() {
+        MemoryConfig::default()
+    } else {
+        serde_json::from_value(raw.clone()).unwrap_or_default()
+    };
+    let api_key_configured = parsed.embedding.resolved_api_key().is_some();
+    let api_key_preview = parsed
+        .embedding
+        .api_key
+        .as_deref()
+        .map(redact_secret_preview);
+
+    serde_json::json!({
+        "enabled": enabled,
+        "extractionModel": parsed.extraction_model,
+        "extractionGuidance": parsed.extraction_guidance,
+        "autoExtract": parsed.auto_extract,
+        "extractMode": parsed.extract_mode,
+        "extractIntervalHours": parsed.extract_interval_hours,
+        "extractPreferredHourLocal": parsed.extract_preferred_hour_local,
+        "idleExtractSecs": parsed.idle_extract_secs,
+        "prefixCacheTtlSecs": parsed.prefix_cache_ttl_secs,
+        "l2AutoRecall": parsed.l2_auto_recall,
+        "l2TokenBudget": parsed.l2_token_budget,
+        "l1OwnerTokenBudget": parsed.l1_owner_token_budget,
+        "l1ProjectTokenBudget": parsed.l1_project_token_budget,
+        "l1EntityTokenBudget": parsed.l1_entity_token_budget,
+        "l15ProjectTokenBudget": parsed.l15_project_token_budget,
+        "l15EntityTokenBudget": parsed.l15_entity_token_budget,
+        "dreamIdleSecs": parsed.dream_idle_secs,
+        "dreamMinWrites": parsed.dream_min_writes,
+        "projectStaleDays": parsed.project_stale_days,
+        "ephemeralStaleDays": parsed.ephemeral_stale_days,
+        "vecThresholdOverride": parsed.vec_threshold_override,
+        "covThreshold": parsed.cov_threshold,
+        "idfFloor": parsed.idf_floor,
+        "enableTimelineOrdering": parsed.enable_timeline_ordering,
+        "enableEpisodes": parsed.enable_episodes,
+        "embedding": {
+            "mode": parsed.embedding.mode,
+            "apiBaseUrl": parsed.embedding.api_base_url,
+            "apiKeyEnv": parsed.embedding.api_key_env,
+            "apiKeyConfigured": api_key_configured,
+            "apiKeyPreview": api_key_preview,
+            "apiModel": parsed.embedding.api_model,
+            "apiChunkChars": parsed.embedding.api_chunk_chars,
+            "localModelDir": parsed.embedding.local_model_dir,
+            "localDownloadBaseUrl": parsed.embedding.local_download_base_url,
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EmbeddingPatch {
+    #[serde(default)]
+    mode: Option<EmbeddingMode>,
+    #[serde(default)]
+    api_base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_model: Option<String>,
+    #[serde(default)]
+    api_chunk_chars: Option<usize>,
+    #[serde(default)]
+    local_model_dir: Option<String>,
+    #[serde(default)]
+    local_download_base_url: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfigPatch {
+    #[serde(default, skip_serializing)]
+    enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extraction_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_string",
+        skip_serializing
+    )]
+    extraction_guidance: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_extract: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract_mode: Option<ExtractMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract_interval_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract_preferred_hour_local: Option<Option<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_extract_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_cache_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l2_auto_recall: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l2_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l1_owner_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l1_project_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l1_entity_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l15_project_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l15_entity_token_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dream_idle_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dream_min_writes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_stale_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ephemeral_stale_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vec_threshold_override: Option<Option<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cov_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idf_floor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enable_timeline_ordering: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enable_episodes: Option<bool>,
+    #[serde(default, skip_serializing)]
+    embedding: Option<EmbeddingPatch>,
+}
+
+pub(crate) fn apply_config_update(
+    current: &mut Value,
+    patch: &Value,
+    currently_enabled: bool,
+) -> Result<ExtensionConfigUpdate, ExtensionError> {
+    let parsed_patch: ConfigPatch = serde_json::from_value(patch.clone())
+        .map_err(|error| invalid_memory_config(format!("invalid memory config patch: {error}")))?;
+    let mut map: Map<String, Value> = astrcode_extension_sdk::config::take_object_map(current);
+
+    merge_serializable_patch(&mut map, &parsed_patch)
+        .map_err(|error| invalid_memory_config(format!("failed to merge config patch: {error}")))?;
+    if let Some(None) = parsed_patch.vec_threshold_override {
+        map.remove("vecThresholdOverride");
+    }
+    if let Some(None) = parsed_patch.extract_preferred_hour_local {
+        map.remove("extractPreferredHourLocal");
+    }
+    match parsed_patch.extraction_guidance {
+        Some(None) => {
+            map.remove("extractionGuidance");
+        },
+        Some(Some(ref raw_guidance)) => {
+            let trimmed = raw_guidance.trim();
+            if trimmed.is_empty() {
+                map.remove("extractionGuidance");
+            } else {
+                map.insert(
+                    "extractionGuidance".to_owned(),
+                    Value::String(trimmed.to_owned()),
+                );
+            }
+        },
+        None => {},
+    }
+    if let Some(emb) = parsed_patch.embedding {
+        mutate_object_section(&mut map, "embedding", |section| {
+            if let Some(mode) = emb.mode
+                && let Ok(val) = serde_json::to_value(mode)
+            {
+                section.insert("mode".to_owned(), val);
+            }
+            apply_optional_string_field(section, "apiBaseUrl", emb.api_base_url.as_deref());
+            apply_secret_pair(
+                section,
+                "apiKey",
+                "apiKeyEnv",
+                emb.api_key.as_deref(),
+                emb.clear_api_key,
+                emb.api_key_env.as_deref(),
+            );
+            apply_optional_string_field(section, "apiModel", emb.api_model.as_deref());
+            if let Some(chunk) = emb.api_chunk_chars {
+                section.insert("apiChunkChars".to_owned(), Value::from(chunk));
+            }
+            apply_optional_string_field(section, "localModelDir", emb.local_model_dir.as_deref());
+            if let Some(url) = non_empty_trimmed(emb.local_download_base_url.as_deref()) {
+                section.insert("localDownloadBaseUrl".to_owned(), Value::String(url));
+            }
+        });
+    }
+
+    *current = Value::Object(map);
+    let candidate: MemoryConfig = serde_json::from_value(current.clone())
+        .map_err(|error| invalid_memory_config(format!("invalid memory config: {error}")))?;
+    candidate.validate()?;
+
+    let next_enabled = parsed_patch.enabled.unwrap_or(currently_enabled);
+    let warning = (!next_enabled).then(|| {
+        "astrcode.memory extension is currently disabled; enable it to activate memory v2."
+            .to_owned()
+    });
+    Ok(ExtensionConfigUpdate {
+        enabled: parsed_patch.enabled,
+        warning,
+    })
+}
+
 fn validate_optional_http_url(raw: Option<&str>, field_name: &str) -> Result<(), ExtensionError> {
     let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
@@ -150,504 +483,72 @@ fn validate_optional_http_url(raw: Option<&str>, field_name: &str) -> Result<(),
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ServiceNamespaceRule {
-    /// Calling extension ID (exact match, e.g. `astrcode.memory.group` or `astrcode-channels`).
-    pub extension_id: String,
-    /// Namespace prefix/pattern: exact match (`owner`), wildcard suffix (`group:*`), or `*`.
-    pub namespace_pattern: String,
-    #[serde(default)]
-    pub allow_read: bool,
-    #[serde(default)]
-    pub allow_write: bool,
-}
-
-impl ServiceNamespaceRule {
-    pub(crate) fn matches(&self, caller_extension: &str, namespace: &str) -> bool {
-        if self.extension_id != caller_extension {
-            return false;
-        }
-        if self.namespace_pattern == "*" {
-            return true;
-        }
-        if let Some(prefix) = self.namespace_pattern.strip_suffix('*') {
-            return namespace.starts_with(prefix);
-        }
-        self.namespace_pattern == namespace
-    }
-}
-
-pub(crate) fn default_service_access_policy() -> Vec<ServiceNamespaceRule> {
-    vec![
-        ServiceNamespaceRule {
-            extension_id: CHANNELS_EXTENSION_ID.to_owned(),
-            namespace_pattern: "owner".to_owned(),
-            allow_read: false,
-            allow_write: true,
-        },
-        ServiceNamespaceRule {
-            extension_id: CHANNELS_EXTENSION_ID.to_owned(),
-            namespace_pattern: "group:*".to_owned(),
-            allow_read: true,
-            allow_write: true,
-        },
-        ServiceNamespaceRule {
-            extension_id: CHANNELS_EXTENSION_ID.to_owned(),
-            namespace_pattern: "person:*".to_owned(),
-            allow_read: true,
-            allow_write: true,
-        },
-    ]
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub(crate) struct MemoryConfig {
-    /// Whether SessionStart / incremental auto-extraction runs.
-    pub auto_extract: bool,
-    /// Whether `memory_save` triggers a background sync of changed sessions.
-    pub auto_extract_after_save: bool,
-    /// Max changed sessions to process per pipeline sweep.
-    pub max_changed_sessions: usize,
-    /// Skip sessions whose incremental conversation is shorter than this (characters).
-    pub min_conversation_chars: usize,
-    /// Archive episodic contexts older than this many days when inactive.
-    pub max_context_age_days: u64,
-    /// Enable per-turn automatic memory recall and injection.
-    pub inject_project_memories_per_turn: bool,
-    /// Minimum relevance score (0–1) for automatic recall admission.
-    pub min_project_memory_score: f64,
-    /// Skip auto recall when the user query text is shorter than this (characters).
-    pub min_recall_query_chars: usize,
-
-    // ─── Personal Agent & Reusable Infrastructure Settings ──────────
-    /// Optional lightweight helper model for background extraction/consolidation.
-    pub consolidation_model: ModelOverrideConfig,
-    /// Optional helper model for periodic deep profile rebuilds (defaults to consolidation_model).
-    pub profile_model: ModelOverrideConfig,
-    /// Pluggable embedding backend settings (API / Local potion / Auto / None).
-    pub embedding: EmbeddingConfig,
-    /// Character budget for the frozen resident System Prompt block (Soul + Safety + Profile +
-    /// Memo + Catalog).
-    pub profile_budget_chars: usize,
-    /// Max items injected per turn by the 6-gate auto-recall engine (strict restraint).
-    pub auto_recall_max_items: usize,
-    /// Max total characters injected per turn by auto-recall.
-    pub auto_recall_max_chars: usize,
-    /// Number of unconsolidated turns in an active session before triggering incremental
-    /// extraction.
-    pub consolidation_turn_threshold: usize,
-    /// Idle seconds before background incremental consolidation sweeps active sessions.
-    pub consolidation_idle_secs: u64,
-    /// Include sessions created by channel extensions (QQ / Telegram) in incremental
-    /// consolidation.
-    pub include_channel_sessions: bool,
-    /// Optionally export a read-only `MEMORY.md` view alongside SQLite commits.
-    pub export_markdown_view: bool,
-    /// Explicit cross-plugin namespace access rules for `memory.*@1` Plugin Services.
-    pub service_access_policy: Vec<ServiceNamespaceRule>,
-}
-
-impl Default for MemoryConfig {
-    fn default() -> Self {
-        Self {
-            auto_extract: true,
-            auto_extract_after_save: true,
-            max_changed_sessions: 5,
-            min_conversation_chars: 200,
-            max_context_age_days: 90,
-            inject_project_memories_per_turn: true,
-            min_project_memory_score: 0.35,
-            min_recall_query_chars: 12,
-            consolidation_model: ModelOverrideConfig::default(),
-            profile_model: ModelOverrideConfig::default(),
-            embedding: EmbeddingConfig::default(),
-            profile_budget_chars: 2000,
-            auto_recall_max_items: 3,
-            auto_recall_max_chars: 500,
-            consolidation_turn_threshold: 6,
-            consolidation_idle_secs: 60,
-            include_channel_sessions: true,
-            export_markdown_view: false,
-            service_access_policy: default_service_access_policy(),
-        }
-    }
-}
-
-impl MemoryConfig {
-    pub(crate) fn from_extension_config(config: &ExtensionConfig) -> Result<Self, ExtensionError> {
-        let mut parsed: Self = config.deserialize_or_default()?;
-        parsed.consolidation_model = parsed.consolidation_model.normalized();
-        parsed.profile_model = parsed.profile_model.normalized();
-        parsed.validate()?;
-        Ok(parsed)
-    }
-
-    pub(crate) fn effective_profile_model(&self) -> &ModelOverrideConfig {
-        if self.profile_model.is_configured() {
-            &self.profile_model
-        } else {
-            &self.consolidation_model
-        }
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), ExtensionError> {
-        if self.max_changed_sessions == 0 {
-            return Err(invalid_memory_config(
-                "maxChangedSessions must be at least 1",
-            ));
-        }
-        if self.max_context_age_days == 0 {
-            return Err(invalid_memory_config(
-                "maxContextAgeDays must be at least 1",
-            ));
-        }
-        if !self.min_project_memory_score.is_finite()
-            || !(0.0..=1.0).contains(&self.min_project_memory_score)
-        {
-            return Err(invalid_memory_config(
-                "minProjectMemoryScore must be a finite number between 0.0 and 1.0",
-            ));
-        }
-        if self.profile_budget_chars < 200 {
-            return Err(invalid_memory_config(
-                "profileBudgetChars must be at least 200",
-            ));
-        }
-        if self.auto_recall_max_items == 0 {
-            return Err(invalid_memory_config(
-                "autoRecallMaxItems must be at least 1",
-            ));
-        }
-        if self.auto_recall_max_chars < 80 {
-            return Err(invalid_memory_config(
-                "autoRecallMaxChars must be at least 80",
-            ));
-        }
-        if self.consolidation_turn_threshold == 0 {
-            return Err(invalid_memory_config(
-                "consolidationTurnThreshold must be at least 1",
-            ));
-        }
-        self.embedding.validate()?;
-        for rule in &self.service_access_policy {
-            if rule.extension_id.trim().is_empty() || rule.namespace_pattern.trim().is_empty() {
-                return Err(invalid_memory_config(
-                    "serviceAccessPolicy entries require non-empty extensionId and \
-                     namespacePattern",
-                ));
-            }
-        }
-        Ok(())
-    }
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn invalid_memory_config(message: impl Into<String>) -> ExtensionError {
-    ExtensionError::invalid_input(
-        message,
-        Some(format!(
-            "check [extensions.\"{EXTENSION_ID}\"] in config.toml"
-        )),
-    )
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateModelOverridePatch {
-    #[serde(skip_serializing)]
-    profile_name: Option<String>,
-    #[serde(skip_serializing)]
-    model_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fallback_to_session_model: Option<bool>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateEmbeddingPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mode: Option<EmbeddingMode>,
-    #[serde(skip_serializing)]
-    api_base_url: Option<String>,
-    #[serde(skip_serializing)]
-    api_key: Option<String>,
-    #[serde(skip_serializing)]
-    clear_api_key: Option<bool>,
-    #[serde(skip_serializing)]
-    api_key_env: Option<String>,
-    #[serde(skip_serializing)]
-    api_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_chunk_chars: Option<usize>,
-    #[serde(skip_serializing)]
-    local_model_dir: Option<String>,
-    #[serde(skip_serializing)]
-    local_download_base_url: Option<String>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateMemoryConfigPatch {
-    #[serde(skip_serializing)]
-    enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_extract: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_extract_after_save: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_changed_sessions: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    min_conversation_chars: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_context_age_days: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inject_project_memories_per_turn: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    min_project_memory_score: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    min_recall_query_chars: Option<usize>,
-    #[serde(skip_serializing)]
-    consolidation_model: Option<UpdateModelOverridePatch>,
-    #[serde(skip_serializing)]
-    profile_model: Option<UpdateModelOverridePatch>,
-    #[serde(skip_serializing)]
-    embedding: Option<UpdateEmbeddingPatch>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    profile_budget_chars: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_recall_max_items: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_recall_max_chars: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    consolidation_turn_threshold: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    consolidation_idle_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    include_channel_sessions: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    export_markdown_view: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_access_policy: Option<Vec<ServiceNamespaceRule>>,
-}
-
-pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
-    let settings = if raw.is_null() {
-        MemoryConfig::default()
-    } else {
-        match MemoryConfig::deserialize(raw) {
-            Ok(cfg) => cfg,
-            Err(error) => {
-                tracing::warn!(%error, "memory config_view failed to deserialize stored config; using defaults");
-                MemoryConfig::default()
-            },
-        }
-    };
-    let mut map = match serde_json::to_value(&settings) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
-    map.insert("enabled".to_owned(), Value::Bool(enabled));
-    if let Some(Value::Object(embedding)) = map.get_mut("embedding") {
-        let preview = embedding
-            .remove("apiKey")
-            .and_then(|value| non_empty_trimmed(value.as_str()))
-            .map(|secret| redact_secret_preview(&secret));
-        embedding.insert(
-            "apiKeyConfigured".to_owned(),
-            Value::Bool(settings.embedding.resolved_api_key().is_some()),
-        );
-        if let Some(preview) = preview {
-            embedding.insert("apiKeyPreview".to_owned(), Value::String(preview));
-        }
-    }
-    Value::Object(map)
-}
-
-fn apply_model_override_patch(
-    section: &mut Map<String, Value>,
-    patch: UpdateModelOverridePatch,
-) -> Result<(), ExtensionError> {
-    apply_optional_string_field(section, "profileName", patch.profile_name.as_deref());
-    apply_optional_string_field(section, "modelId", patch.model_id.as_deref());
-    merge_serializable_patch(section, &patch)
-        .map_err(|error| invalid_memory_config(error.to_string()))
-}
-
-fn apply_embedding_patch(
-    section: &mut Map<String, Value>,
-    patch: UpdateEmbeddingPatch,
-) -> Result<(), ExtensionError> {
-    merge_serializable_patch(section, &patch)
-        .map_err(|error| invalid_memory_config(error.to_string()))?;
-    apply_optional_string_field(section, "apiBaseUrl", patch.api_base_url.as_deref());
-    apply_secret_pair(
-        section,
-        "apiKey",
-        "apiKeyEnv",
-        patch.api_key.as_deref(),
-        patch.clear_api_key == Some(true),
-        patch.api_key_env.as_deref(),
-    );
-    apply_optional_string_field(section, "apiModel", patch.api_model.as_deref());
-    apply_optional_string_field(section, "localModelDir", patch.local_model_dir.as_deref());
-    if let Some(trimmed) = non_empty_trimmed(patch.local_download_base_url.as_deref()) {
-        section.insert("localDownloadBaseUrl".to_owned(), Value::String(trimmed));
-    }
-    Ok(())
-}
-
-pub(crate) fn apply_config_update(
-    current: &mut Value,
-    patch: &Value,
-    currently_enabled: bool,
-) -> Result<ExtensionConfigUpdate, ExtensionError> {
-    let request = UpdateMemoryConfigPatch::deserialize(patch)
-        .map_err(|error| invalid_memory_config(error.to_string()))?;
-
-    let mut root = current.as_object().cloned().unwrap_or_default();
-    merge_serializable_patch(&mut root, &request)
-        .map_err(|error| invalid_memory_config(error.to_string()))?;
-
-    if let Some(model_patch) = request.consolidation_model {
-        mutate_object_section(&mut root, "consolidationModel", |section| {
-            apply_model_override_patch(section, model_patch)
-        })?;
-    }
-    if let Some(model_patch) = request.profile_model {
-        mutate_object_section(&mut root, "profileModel", |section| {
-            apply_model_override_patch(section, model_patch)
-        })?;
-    }
-    if let Some(embed_patch) = request.embedding {
-        mutate_object_section(&mut root, "embedding", |section| {
-            apply_embedding_patch(section, embed_patch)
-        })?;
-    }
-
-    let next_value = Value::Object(root);
-    let mut candidate = MemoryConfig::deserialize(&next_value)
-        .map_err(|error| invalid_memory_config(error.to_string()))?;
-    candidate.consolidation_model = candidate.consolidation_model.normalized();
-    candidate.profile_model = candidate.profile_model.normalized();
-    candidate.validate()?;
-    *current = next_value;
-
-    let final_enabled = request.enabled.unwrap_or(currently_enabled);
-    let warning = (!final_enabled).then(|| {
-        "astrcode.memory extension is currently disabled; enable it here or in Plugins to activate \
-         persistent memory"
-            .to_owned()
-    });
-    Ok(ExtensionConfigUpdate {
-        enabled: request.enabled,
-        warning,
-    })
+    ExtensionError::invalid_input(message, None)
 }
 
 #[cfg(test)]
 mod tests {
-    use astrcode_extension_sdk::extension::{ExtensionError, internal::extension_config};
-    use serde_json::{Value, json};
-
-    use super::{EXTENSION_ID, MemoryConfig, apply_config_update, config_view};
+    use super::*;
 
     #[test]
-    fn memory_config_rejects_unknown_fields_and_invalid_ranges() {
-        let config = extension_config(EXTENSION_ID, json!({ "unknownOption": true }));
-        assert!(MemoryConfig::from_extension_config(&config).is_err());
+    fn extraction_guidance_config_patch_round_trips_clears_and_validates_limit() {
+        let mut raw = serde_json::json!({});
 
-        for invalid in [
-            json!({ "maxChangedSessions": 0 }),
-            json!({ "maxContextAgeDays": 0 }),
-            json!({ "minProjectMemoryScore": -0.1 }),
-            json!({ "minProjectMemoryScore": 1.1 }),
-            json!({ "profileBudgetChars": 100 }),
-            json!({ "autoRecallMaxItems": 0 }),
-            json!({ "autoRecallMaxChars": 79 }),
-            json!({ "embedding": { "apiBaseUrl": "ftp://invalid.local" } }),
-        ] {
-            let cfg = extension_config(EXTENSION_ID, invalid.clone());
-            let err = MemoryConfig::from_extension_config(&cfg).unwrap_err();
-            assert!(
-                matches!(err, ExtensionError::InvalidInput { .. }),
-                "expected InvalidInput for {invalid}, got {err:?}"
-            );
-        }
-
-        let zero_mins = extension_config(
-            EXTENSION_ID,
-            json!({ "minConversationChars": 0, "minRecallQueryChars": 0 }),
-        );
-        let parsed = MemoryConfig::from_extension_config(&zero_mins).unwrap();
-        assert_eq!(parsed.min_conversation_chars, 0);
-        assert_eq!(parsed.min_recall_query_chars, 0);
-    }
-
-    #[test]
-    fn config_view_and_update_merge_partially_redact_keys_and_toggle_enabled() {
-        let mut raw = Value::Null;
-        let defaults = config_view(&raw, false);
-        assert_eq!(defaults["enabled"], false);
-        assert_eq!(defaults["autoRecallMaxItems"], 3);
-        assert_eq!(defaults["autoRecallMaxChars"], 500);
-        assert_eq!(defaults["maxContextAgeDays"], 90);
-        assert_eq!(defaults["minProjectMemoryScore"], 0.35);
-        assert_eq!(defaults["embedding"]["mode"], "auto");
-
-        let update = apply_config_update(
-            &mut raw,
-            &json!({
-                "autoRecallMaxItems": 5,
-                "autoRecallMaxChars": 800,
-                "maxContextAgeDays": 120,
-                "minProjectMemoryScore": 0.5,
-                "autoExtract": false,
-                "consolidationModel": { "profileName": "fast", "modelId": "gemini-flash" },
-                "embedding": {
-                    "mode": "api",
-                    "apiBaseUrl": "https://api.siliconflow.cn/v1",
-                    "apiModel": "BAAI/bge-m3",
-                    "apiKey": "sk-secret-123456789"
-                }
-            }),
-            false,
-        )
-        .unwrap();
-        assert_eq!(update.enabled, None);
-        assert!(
-            update
-                .warning
-                .as_deref()
-                .is_some_and(|w| w.contains("disabled"))
-        );
-
-        let view = config_view(&raw, true);
-        assert_eq!(view["autoRecallMaxItems"], 5);
-        assert_eq!(view["autoRecallMaxChars"], 800);
-        assert_eq!(view["maxContextAgeDays"], 120);
-        assert_eq!(view["embedding"]["apiKeyConfigured"], true);
-        assert_eq!(view["embedding"]["apiKeyPreview"], "sk-***789");
-        assert!(view["embedding"].get("apiKey").is_none());
-        assert_eq!(view["consolidationModel"]["profileName"], "fast");
-
-        // Subsequent partial patch preserves existing API key when omitted.
+        // Set trimmed guidance.
         apply_config_update(
             &mut raw,
-            &json!({ "enabled": true, "embedding": { "apiModel": "text-embedding-3-small" } }),
-            false,
-        )
-        .unwrap();
-        assert_eq!(raw["embedding"]["apiKey"], "sk-secret-123456789");
-        assert_eq!(raw["embedding"]["apiModel"], "text-embedding-3-small");
-
-        // Explicit clear removes the stored API key.
-        apply_config_update(
-            &mut raw,
-            &json!({ "embedding": { "clearApiKey": true } }),
+            &serde_json::json!({ "extractionGuidance": "  优先保留部署与架构约束  " }),
             true,
         )
         .unwrap();
-        assert!(raw["embedding"].get("apiKey").is_none());
+        let view = config_view(&raw, true);
+        assert_eq!(view["extractionGuidance"], "优先保留部署与架构约束");
+
+        // Omitting extractionGuidance preserves existing value.
+        apply_config_update(&mut raw, &serde_json::json!({ "l2AutoRecall": true }), true).unwrap();
+        assert_eq!(
+            config_view(&raw, true)["extractionGuidance"],
+            "优先保留部署与架构约束"
+        );
+
+        // Blank string or null clears extractionGuidance.
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": "   " }),
+            true,
+        )
+        .unwrap();
+        assert!(config_view(&raw, true)["extractionGuidance"].is_null());
+
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": "第二条指导" }),
+            true,
+        )
+        .unwrap();
+        apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": null }),
+            true,
+        )
+        .unwrap();
+        assert!(config_view(&raw, true)["extractionGuidance"].is_null());
+
+        // Excessively long guidance (> 4000 chars) is rejected.
+        let too_long = "a".repeat(4001);
+        let err = apply_config_update(
+            &mut raw,
+            &serde_json::json!({ "extractionGuidance": too_long }),
+            true,
+        );
+        assert!(err.is_err());
     }
 }

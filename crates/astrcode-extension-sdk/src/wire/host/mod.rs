@@ -218,7 +218,7 @@ pub mod workspace;
 
 pub use llm::{
     HostAvailableModel, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
-    HostLlmContent, HostLlmMessage, HostLlmRole,
+    HostLlmContent, HostLlmMessage, HostLlmRole, HostLlmSessionPrefix, HostLlmUsage,
 };
 pub use network::{
     HOST_NETWORK_DEFAULT_TIMEOUT_MS, HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_REQUEST_BODY_BYTES,
@@ -358,10 +358,19 @@ mod tests {
             HostStorageListOutput {
                 keys: vec!["prefs".into()],
             },
-            HostLlmChatRequest::new(vec![user_message()]).with_max_output_tokens(512),
+            HostLlmChatRequest::new(vec![user_message()])
+                .with_max_output_tokens(512)
+                .with_session_prefix("session-1", Some("42".into())),
             HostLlmChatOutput {
                 content: "hello".into(),
                 model: "main".into(),
+                usage: Some(HostLlmUsage {
+                    input_tokens: 120,
+                    output_tokens: 30,
+                    cached_input_tokens: Some(100),
+                    cache_creation_input_tokens: Some(20),
+                }),
+                has_tool_calls: false,
             },
             HostSessionSummariesOutput {
                 sessions: vec![HostSessionSummary {

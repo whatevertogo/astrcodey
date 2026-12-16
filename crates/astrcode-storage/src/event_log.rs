@@ -27,7 +27,12 @@ use serde::Deserialize;
 use crate::{
     StorageError,
     durable_write::spawn_blocking_storage,
-    session_repo::{log_stamp::LogStamp, session_index::SearchTextCollector},
+    session_repo::{
+        log_stamp::LogStamp,
+        session_index::{
+            IndexedMessageRow, MessageRowCollector, SearchTextCollector, extract_indexed_message,
+        },
+    },
 };
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -959,11 +964,13 @@ fn read_summary_and_search_text_from_file(
     path: &Path,
     session_id: SessionId,
     max_bytes: Option<u64>,
-) -> Result<(SessionSummary, String), StorageError> {
+) -> Result<(SessionSummary, String, u64, Vec<IndexedMessageRow>), StorageError> {
     let mut projection = SessionSummaryProjection::new(session_id);
     let mut search_text = SearchTextCollector::default();
+    let mut messages = MessageRowCollector::default();
     scan_events_from_file(file, path, max_bytes, |event| {
         search_text.observe(&event.payload);
+        messages.observe(&event);
         projection
             .apply(&event)
             .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))?;
@@ -972,7 +979,8 @@ fn read_summary_and_search_text_from_file(
     let summary = projection
         .into_summary()
         .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))?;
-    Ok((summary, search_text.finish()))
+    let (max_seq, msg_rows) = messages.finish();
+    Ok((summary, search_text.finish(), max_seq, msg_rows))
 }
 
 // ── Write-side state & SWMR coordination ──────────────────────────────────────
@@ -1977,24 +1985,60 @@ impl EventLog {
             .insert(path);
     }
 
-    /// 直接从事件日志同步生成会话摘要、可搜索摘录及其同步后的文件印记。
+    /// 直接从事件日志同步生成会话摘要、可搜索摘录、消息级索引行及其同步后的文件印记。
+    #[allow(clippy::type_complexity)]
     pub(crate) fn read_summary_with_stamp(
         path: &Path,
         session_id: SessionId,
-    ) -> Result<Option<(Option<LogStamp>, SessionSummary, String)>, StorageError> {
+    ) -> Result<
+        Option<(
+            Option<LogStamp>,
+            SessionSummary,
+            String,
+            u64,
+            Vec<IndexedMessageRow>,
+        )>,
+        StorageError,
+    > {
         let (mut file, confirmed_len) = match open_and_sync_existing_log(path) {
             Ok(opened) => opened,
             Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         let stamp = LogStamp::from_file(&file, Some(confirmed_len));
-        let (summary, search_text) = read_summary_and_search_text_from_file(
+        let (summary, search_text, max_seq, messages) = read_summary_and_search_text_from_file(
             &mut file,
             path,
             session_id,
             Some(confirmed_len),
         )?;
-        Ok(Some((stamp, summary, search_text)))
+        Ok(Some((stamp, summary, search_text, max_seq, messages)))
+    }
+
+    /// 增量读取 `seq > after_seq` 的可索引用户/助手消息（只读打开已刷盘日志前缀）。
+    pub(crate) fn read_messages_after_blocking(
+        path: &Path,
+        after_seq: u64,
+    ) -> Result<(u64, Vec<IndexedMessageRow>), StorageError> {
+        let mut file = match open_file_read(path) {
+            Ok(f) => f,
+            Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                return Ok((after_seq, Vec::new()));
+            },
+            Err(error) => return Err(error),
+        };
+        let mut max_seq = after_seq;
+        let mut rows = Vec::new();
+        scan_events_from_file(&mut file, path, None, |event| {
+            if event.seq > after_seq {
+                max_seq = max_seq.max(event.seq);
+                if let Some(row) = extract_indexed_message(&event) {
+                    rows.push(row);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok((max_seq, rows))
     }
 }
 

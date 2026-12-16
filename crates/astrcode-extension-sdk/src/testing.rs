@@ -431,20 +431,41 @@ impl HookContextBuilder {
     }
 
     pub fn build_provider(self, messages: Vec<LlmMessage>) -> ProviderContext {
+        self.build_provider_with_tools(messages, Vec::new())
+    }
+
+    pub fn build_provider_with_tools(
+        self,
+        messages: Vec<LlmMessage>,
+        tools: Vec<ToolDefinition>,
+    ) -> ProviderContext {
         let (call, runtime_call) = self.into_parts();
         let input = RuntimeProviderContext::new(
             runtime_call,
             ProviderPayload::new(
                 ProviderRequestId::new("test-provider-request"),
                 messages.into_iter().map(std::sync::Arc::new).collect(),
-            ),
+            )
+            .with_tools(tools),
         );
         ProviderContext::from_runtime(call, &input)
     }
 
     pub fn build_prompt(self, tools: Vec<ToolDefinition>) -> PromptBuildContext {
+        self.build_prompt_with_lineage(tools, None, None)
+    }
+
+    pub fn build_prompt_with_lineage(
+        self,
+        tools: Vec<ToolDefinition>,
+        source_extension: Option<String>,
+        parent_session_id: Option<SessionId>,
+    ) -> PromptBuildContext {
         let (call, runtime_call) = self.into_parts();
-        let input = RuntimePromptBuildContext::new(runtime_call, PromptBuildPayload::new(tools));
+        let payload = PromptBuildPayload::new(tools)
+            .with_source_extension(source_extension)
+            .with_parent_session_id(parent_session_id);
+        let input = RuntimePromptBuildContext::new(runtime_call, payload);
         PromptBuildContext::from_runtime(call, &input)
     }
 
@@ -493,6 +514,15 @@ impl HookContextBuilder {
         let input = RuntimeLifecycleContext::new(
             runtime_call,
             LifecyclePayload::new(last_exchange).for_step_start(mid_turn_user_messages_synced),
+        );
+        LifecycleContext::from_runtime(call, &input)
+    }
+
+    pub fn build_lifecycle_with_metadata(self, metadata: Value) -> LifecycleContext {
+        let (call, runtime_call) = self.into_parts();
+        let input = RuntimeLifecycleContext::new(
+            runtime_call,
+            LifecyclePayload::new(None).with_metadata(metadata),
         );
         LifecycleContext::from_runtime(call, &input)
     }

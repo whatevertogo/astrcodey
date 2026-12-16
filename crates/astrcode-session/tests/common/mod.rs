@@ -71,6 +71,7 @@ pub struct TestSessionBuilder {
     working_dir: Option<String>,
     model_override: Option<SessionModelOverride>,
     parent_session_id: Option<SessionId>,
+    source_extension: Option<String>,
     tool_selection: Option<SessionToolSelection>,
     extra_system_prompt: Option<String>,
     initial_system_prompt: Option<PersistedSystemPrompt>,
@@ -91,6 +92,7 @@ impl TestSessionBuilder {
             working_dir: None,
             model_override: None,
             parent_session_id: None,
+            source_extension: None,
             tool_selection: None,
             extra_system_prompt: None,
             initial_system_prompt: None,
@@ -149,6 +151,11 @@ impl TestSessionBuilder {
 
     pub fn parent_session_id(mut self, parent_session_id: SessionId) -> Self {
         self.parent_session_id = Some(parent_session_id);
+        self
+    }
+
+    pub fn source_extension(mut self, source_extension: impl Into<String>) -> Self {
+        self.source_extension = Some(source_extension.into());
         self
     }
 
@@ -234,7 +241,7 @@ impl TestSessionBuilder {
             model_override: self.model_override,
             parent_session_id: self.parent_session_id,
             tool_selection: self.tool_selection,
-            source_extension: None,
+            source_extension: self.source_extension,
             extra_system_prompt: self.extra_system_prompt,
             initial_system_prompt: self.initial_system_prompt,
             runtime,

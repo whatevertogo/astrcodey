@@ -19,6 +19,10 @@ struct ChannelSessionsState {
     version: u32,
     #[serde(default)]
     by_account: HashMap<String, HashMap<String, String>>,
+    /// Tracks whether each persisted channel session was created with owner-DM privileges so
+    /// edits to `ownerIdentities` rotate sessions safely across reloads and restarts.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    owner_dm_sessions: HashMap<String, bool>,
 }
 
 impl Default for ChannelSessionsState {
@@ -26,6 +30,7 @@ impl Default for ChannelSessionsState {
         Self {
             version: CURRENT_STORE_VERSION,
             by_account: HashMap::new(),
+            owner_dm_sessions: HashMap::new(),
         }
     }
 }
@@ -83,22 +88,42 @@ impl SessionStore {
         guard.by_account.get(account_scope)?.get(umo).cloned()
     }
 
-    pub(crate) fn set(&self, account_scope: &str, umo: &str, session_id: String) {
+    pub(crate) fn set_with_owner_dm(
+        &self,
+        account_scope: &str,
+        umo: &str,
+        session_id: String,
+        is_owner_dm: bool,
+    ) {
         let mut guard = self.state.lock();
-        guard
+        if let Some(old_id) = guard
             .by_account
             .entry(account_scope.to_owned())
             .or_default()
-            .insert(umo.to_owned(), session_id);
+            .insert(umo.to_owned(), session_id.clone())
+            && old_id != session_id
+        {
+            guard.owner_dm_sessions.remove(&old_id);
+        }
+        guard.owner_dm_sessions.insert(session_id, is_owner_dm);
+    }
+
+    pub(crate) fn owner_dm_flag(&self, session_id: &str) -> Option<bool> {
+        self.state.lock().owner_dm_sessions.get(session_id).copied()
     }
 
     pub(crate) fn remove(&self, account_scope: &str, umo: &str) -> Option<String> {
         let mut guard = self.state.lock();
-        guard.by_account.get_mut(account_scope)?.remove(umo)
+        let removed = guard.by_account.get_mut(account_scope)?.remove(umo);
+        if let Some(ref sid) = removed {
+            guard.owner_dm_sessions.remove(sid);
+        }
+        removed
     }
 
     pub(crate) fn remove_by_session_id(&self, session_id: &str) -> Vec<String> {
         let mut guard = self.state.lock();
+        guard.owner_dm_sessions.remove(session_id);
         let mut affected = Vec::new();
         for (account_scope, entries) in &mut guard.by_account {
             let before = entries.len();
@@ -153,22 +178,40 @@ impl SessionStore {
         };
         let path = path.clone();
         let _persist_guard = self.persist_lock.lock().await;
-        let sessions = self
-            .state
-            .lock()
-            .by_account
-            .get(&account_scope)
-            .cloned()
-            .unwrap_or_default();
+        let (sessions, owner_flags) = {
+            let guard = self.state.lock();
+            let sessions = guard
+                .by_account
+                .get(&account_scope)
+                .cloned()
+                .unwrap_or_default();
+            let flags: HashMap<String, bool> = sessions
+                .values()
+                .filter_map(|sid| {
+                    guard
+                        .owner_dm_sessions
+                        .get(sid)
+                        .copied()
+                        .map(|v| (sid.clone(), v))
+                })
+                .collect();
+            (sessions, flags)
+        };
         astrcode_extension_sdk::hostpaths::update_json_state_async(
             path,
             move |state: Option<ChannelSessionsState>| {
                 let mut state = state.unwrap_or_default();
                 state.version = CURRENT_STORE_VERSION;
+                if let Some(previous) = state.by_account.get(&account_scope) {
+                    for sid in previous.values() {
+                        state.owner_dm_sessions.remove(sid);
+                    }
+                }
                 if sessions.is_empty() {
                     state.by_account.remove(&account_scope);
                 } else {
                     state.by_account.insert(account_scope, sessions);
+                    state.owner_dm_sessions.extend(owner_flags);
                 }
                 Ok((Some(state), ()))
             },

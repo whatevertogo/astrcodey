@@ -24,9 +24,12 @@ use astrcode_extension_sdk::{
         DependencyKind, Extension, ExtensionCall, ExtensionCapability, ExtensionConfig,
         ExtensionConfigUpdate, ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute,
         ExtensionManifest, ExtensionStartContext, ExtensionStopContext, HookMode, HookResult,
-        LifecycleContext, LifecycleEvent, LifecycleHandler, Registrar, ServiceKey, WorkbenchAsset,
-        WorkbenchView,
+        LifecycleContext, LifecycleEvent, LifecycleHandler, PreparedProviderContribution,
+        PreparedProviderEffect, PromptBuildContext, PromptBuildHandler, PromptContributions,
+        ProviderContext, ProviderContributionHandler, ProviderContributionId,
+        ProviderSettlementContext, Registrar, ServiceKey, WorkbenchAsset, WorkbenchView,
     },
+    llm::LlmMessage,
 };
 use http_api::{ChannelsHttpHandler, ChannelsRuntime};
 use message_store::ChannelMessageStore;
@@ -77,6 +80,58 @@ impl LifecycleHandler for ChannelsSessionDeletedHandler {
     }
 }
 
+struct ChannelsPromptBuildHandler {
+    runtime: Arc<ParkingMutex<Option<Arc<ChannelsRuntime>>>>,
+}
+
+#[async_trait::async_trait]
+impl PromptBuildHandler for ChannelsPromptBuildHandler {
+    async fn handle(&self, ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
+        let runtime = self.runtime.lock().as_ref().map(Arc::clone);
+        let Some(rt) = runtime else {
+            return Ok(PromptContributions::default());
+        };
+        let mut contributions = PromptContributions::default();
+        if let Some(prompt) = rt
+            .router
+            .build_prompt_for_session(ctx.session_id().as_str())
+            .await
+        {
+            contributions.system_prompts.push(prompt);
+        }
+        Ok(contributions)
+    }
+}
+
+struct ChannelsProviderContributionHandler {
+    runtime: Arc<ParkingMutex<Option<Arc<ChannelsRuntime>>>>,
+}
+
+#[async_trait::async_trait]
+impl ProviderContributionHandler for ChannelsProviderContributionHandler {
+    async fn prepare(
+        &self,
+        ctx: ProviderContext,
+    ) -> Result<Option<PreparedProviderContribution>, ExtensionError> {
+        let runtime = self.runtime.lock().as_ref().map(Arc::clone);
+        let Some(rt) = runtime else {
+            return Ok(None);
+        };
+        let Some(recalled) = rt.router.take_staged_recall(ctx.session_id().as_str()) else {
+            return Ok(None);
+        };
+        // Use `AppendMessages` (NEVER `ReplaceMessages`) to preserve ConversationPrefix cache.
+        Ok(Some(PreparedProviderContribution::new(
+            ProviderContributionId::new(format!("channels-l2-{}", ctx.request_id().as_str())),
+            PreparedProviderEffect::AppendMessages(vec![LlmMessage::user(recalled)]),
+        )))
+    }
+
+    async fn acknowledge(&self, _ctx: ProviderSettlementContext) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl Extension for ChannelsExtension {
     fn manifest(&self) -> ExtensionManifest {
@@ -84,10 +139,18 @@ impl Extension for ChannelsExtension {
             .version(env!("CARGO_PKG_VERSION"))
             .description(env!("CARGO_PKG_DESCRIPTION"))
             .capability(ExtensionCapability::InputDelivery)
+            .capability(ExtensionCapability::ProviderRequest)
             .capability(ExtensionCapability::NetworkClient)
             .capability(ExtensionCapability::AuthenticatedHttp);
-        if let Ok(key) = ServiceKey::new("memory.session.bind", 1) {
-            builder = builder.dependency(key, DependencyKind::Optional);
+        for svc in [
+            "memory.context.bind",
+            "memory.recall",
+            "memory.profile.get",
+            "memory.ingest",
+        ] {
+            if let Ok(key) = ServiceKey::new(svc, 2) {
+                builder = builder.dependency(key, DependencyKind::Optional);
+            }
         }
         builder.build()
     }
@@ -102,6 +165,18 @@ impl Extension for ChannelsExtension {
                 }),
             );
         }
+        registrar.on_prompt_build(
+            0,
+            Arc::new(ChannelsPromptBuildHandler {
+                runtime: Arc::clone(&self.runtime),
+            }),
+        );
+        registrar.on_provider_contribution(
+            40,
+            Arc::new(ChannelsProviderContributionHandler {
+                runtime: Arc::clone(&self.runtime),
+            }),
+        );
         registrar.on_lifecycle(
             LifecycleEvent::SessionDeleted,
             HookMode::NonBlocking,
@@ -198,7 +273,8 @@ impl Extension for ChannelsExtension {
                 session_control,
                 Arc::clone(&status),
             )
-            .with_services(ctx.host().services().ok()),
+            .with_services(ctx.host().services().ok())
+            .with_owner_identities(config.owner_identities.clone()),
         );
 
         if config.telegram.enabled {
@@ -243,6 +319,11 @@ impl Extension for ChannelsExtension {
             );
         }
 
+        ctx.tasks().spawn(
+            "channels-pending-ingest-sweeper",
+            Arc::clone(&router).run_pending_ingest_sweeper(ctx.cancellation().clone()),
+        );
+
         *self.runtime.lock() = Some(Arc::new(ChannelsRuntime {
             config: config.clone(),
             router,
@@ -260,7 +341,31 @@ impl Extension for ChannelsExtension {
     }
 
     async fn stop(&self, _: ExtensionStopContext) -> Result<(), ExtensionError> {
-        self.runtime.lock().take();
+        let runtime = self.runtime.lock().take();
+        if let Some(rt) = runtime {
+            match tokio::time::timeout(
+                router::PENDING_INGEST_STOP_FLUSH_TIMEOUT,
+                rt.router.flush_all_pending_ingests(),
+            )
+            .await
+            {
+                Ok(flushed) if flushed > 0 => {
+                    tracing::info!(
+                        extension_id = EXTENSION_ID,
+                        flushed_sessions = flushed,
+                        "flushed pending channel memory ingests during stop"
+                    );
+                },
+                Ok(_) => {},
+                Err(_) => {
+                    tracing::warn!(
+                        extension_id = EXTENSION_ID,
+                        timeout_secs = router::PENDING_INGEST_STOP_FLUSH_TIMEOUT.as_secs(),
+                        "timed out flushing pending channel memory ingests during stop"
+                    );
+                },
+            }
+        }
         Ok(())
     }
 }
@@ -285,9 +390,9 @@ mod tests {
             internal::{HostInvoker, HostScope, extension_host},
         },
         wire::session::{
-            HostForkRootSessionRequest, HostRootSubmitTurnRequest, HostSessionStateOutput,
-            HostSessionTargetRequest, HostSubmitTurnOutput, SessionLifecycleStateDto,
-            SessionPhaseDto,
+            HostCreateRootSessionRequest, HostForkRootSessionRequest, HostRootSubmitTurnRequest,
+            HostSessionStateOutput, HostSessionTargetRequest, HostSubmitTurnOutput,
+            SessionLifecycleStateDto, SessionPhaseDto,
         },
     };
     use futures_util::{SinkExt, StreamExt};
@@ -411,7 +516,7 @@ mod tests {
         async fn invoke(&self, operation: HostOperation, input: Value) -> Result<Value, HostError> {
             match operation {
                 HostOperation::SessionRootCreate => {
-                    assert_eq!(input, json!({}));
+                    let _req: HostCreateRootSessionRequest = serde_json::from_value(input).unwrap();
                     let mut creates = self.root_creates.lock().unwrap();
                     *creates += 1;
                     Ok(json!({ "session_id": format!("session-{creates}") }))
@@ -2162,6 +2267,7 @@ mod tests {
         let session_control = host.session_control().unwrap();
 
         let cfg = crate::config::ChannelsConfig {
+            owner_identities: Vec::new(),
             telegram: TelegramChannelConfig {
                 enabled: true,
                 bot_token: Some("tg-secret".into()),
@@ -3192,5 +3298,660 @@ mod tests {
                         && *mode == HookMode::NonBlocking
                 )
         );
+        assert_eq!(registrations.prompt_build().len(), 1);
+        assert_eq!(registrations.provider_contributions().len(), 1);
+        let deps: Vec<String> = ext
+            .manifest()
+            .dependencies()
+            .iter()
+            .map(|d| d.service.to_string())
+            .collect();
+        assert!(deps.contains(&"memory.context.bind@2".to_owned()));
+        assert!(deps.contains(&"memory.recall@2".to_owned()));
+        assert!(deps.contains(&"memory.profile.get@2".to_owned()));
+        assert!(deps.contains(&"memory.ingest@2".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn memory_v2_channels_strategy_enforces_owner_identities_tool_selection_and_v2_services()
+    {
+        use astrcode_extension_sdk::wire::service::ServiceInvokeRequest;
+
+        #[derive(Default)]
+        struct MemoryTrackingHost {
+            create_reqs: Mutex<Vec<HostCreateRootSessionRequest>>,
+            service_calls: Mutex<Vec<(String, Value)>>,
+            counter: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl HostInvoker for MemoryTrackingHost {
+            async fn invoke(
+                &self,
+                operation: HostOperation,
+                input: Value,
+            ) -> Result<Value, HostError> {
+                match operation {
+                    HostOperation::SessionRootCreate => {
+                        let req: HostCreateRootSessionRequest =
+                            serde_json::from_value(input).unwrap();
+                        self.create_reqs.lock().unwrap().push(req);
+                        let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(json!({ "session_id": format!("chan-sess-{n}") }))
+                    },
+                    HostOperation::SessionRootSubmitTurn => {
+                        serde_json::to_value(HostSubmitTurnOutput::Completed {
+                            content: "ok".into(),
+                            user_message_id: Some("um-1".into()),
+                            assistant_message_id: Some("am-1".into()),
+                        })
+                        .map_err(|e| HostError::new(WireErrorCode::InternalError, e.to_string()))
+                    },
+                    HostOperation::SessionRootState => {
+                        serde_json::to_value(HostSessionStateOutput {
+                            lifecycle: SessionLifecycleStateDto::Active,
+                            phase: SessionPhaseDto::Idle,
+                            active_turn_id: None,
+                            queued_inputs: 0,
+                            message_count: 1,
+                        })
+                        .map_err(|e| HostError::new(WireErrorCode::InternalError, e.to_string()))
+                    },
+                    HostOperation::ServiceInvoke => {
+                        let req: ServiceInvokeRequest = serde_json::from_value(input).unwrap();
+                        let svc = req.service.clone();
+                        self.service_calls
+                            .lock()
+                            .unwrap()
+                            .push((svc.clone(), req.input));
+                        match svc.as_str() {
+                            "memory.profile.get@2" => Ok(json!({
+                                "scope": "owner",
+                                "combined": "### 偏好\n- 回复简洁",
+                                "digests": []
+                            })),
+                            "memory.recall@2" => Ok(json!({
+                                "records": [{
+                                    "id": "rec-1",
+                                    "scope": "owner",
+                                    "kind": "fact",
+                                    "content": "喜欢喝冰美式"
+                                }]
+                            })),
+                            "memory.context.bind@2" => Ok(json!({ "bound": true })),
+                            "memory.ingest@2" => Ok(json!({ "queued": true })),
+                            _ => Err(HostError::new(WireErrorCode::UnknownHandler, svc)),
+                        }
+                    },
+                    other => Err(HostError::new(
+                        WireErrorCode::InternalError,
+                        other.wire_name().to_owned(),
+                    )),
+                }
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let invoker = Arc::new(MemoryTrackingHost::default());
+        let host = extension_host(
+            invoker.clone(),
+            HostScope::new(
+                [ExtensionCapability::InputDelivery],
+                [
+                    HostOperation::SessionRootCreate,
+                    HostOperation::SessionRootSubmitTurn,
+                    HostOperation::SessionRootState,
+                    HostOperation::ServiceInvoke,
+                ],
+                false,
+                true,
+            ),
+        );
+
+        let router = ChannelRouter::with_status(
+            SessionStore::load(None).unwrap(),
+            Arc::new(ChannelMessageStore::open(None).unwrap()),
+            host.session_control().unwrap(),
+            Arc::new(ChannelStatusTracker::default()),
+        )
+        .with_services(host.services().ok())
+        .with_owner_identities(vec!["telegram:1001".to_owned()]);
+
+        let tg = Arc::new(FakeTelegram::default());
+        let cfg = TelegramChannelConfig {
+            enabled: true,
+            bot_token: Some("tok".into()),
+            allow_all_chats: true,
+            group_require_mention: false,
+            ..Default::default()
+        };
+        let sink = TelegramSink::new(tg, "tok".into(), cfg.clone());
+        let policy = AccessPolicy::from_telegram(&cfg);
+        let shutdown = CancellationToken::new();
+
+        // 1. Owner DM -> no tool exclusion, binds counterpart="owner".
+        router
+            .handle_inbound(
+                &policy,
+                &sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Direct,
+                        "1001",
+                    ),
+                    account_scope: "acc".into(),
+                    sender_id: "1001".into(),
+                    message_id: None,
+                    self_id: None,
+                    mentioned_bot: false,
+                    text: "早上喝什么".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        // 2. Stranger DM -> excludes write tools, binds counterpart="person:telegram:2002".
+        router
+            .handle_inbound(
+                &policy,
+                &sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Direct,
+                        "2002",
+                    ),
+                    account_scope: "acc".into(),
+                    sender_id: "2002".into(),
+                    message_id: None,
+                    self_id: None,
+                    mentioned_bot: false,
+                    text: "你好".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        // 3. Group chat -> excludes write tools, binds counterpart="group:telegram:-900".
+        router
+            .handle_inbound(
+                &policy,
+                &sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Group,
+                        "-900",
+                    ),
+                    account_scope: "acc".into(),
+                    sender_id: "2002".into(),
+                    message_id: None,
+                    self_id: None,
+                    mentioned_bot: true,
+                    text: "大家好".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        // 4. Owner speaking inside group chat MUST NEVER recall private `owner` memories.
+        router
+            .handle_inbound(
+                &policy,
+                &sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Group,
+                        "-900",
+                    ),
+                    account_scope: "acc".into(),
+                    sender_id: "1001".into(),
+                    message_id: None,
+                    self_id: None,
+                    mentioned_bot: true,
+                    text: "我女儿叫什么".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        let creates = invoker.create_reqs.lock().unwrap().clone();
+        assert_eq!(creates.len(), 3);
+        assert!(
+            creates[0].tool_selection.is_none(),
+            "owner DM keeps memory tools"
+        );
+        assert!(
+            creates[0].system_prompt.is_none(),
+            "create_root must not inject L1 into permanent extra_instructions"
+        );
+        let l1_prompt = router
+            .build_prompt_for_session("chan-sess-1")
+            .await
+            .expect("PromptBuild should inject L1 once for mapped owner DM session");
+        assert!(l1_prompt.contains("回复简洁"));
+        assert_eq!(l1_prompt.matches("<memory>").count(), 1);
+        assert!(
+            creates[1].tool_selection.is_some(),
+            "stranger DM hides memory write tools"
+        );
+        assert!(
+            creates[2].tool_selection.is_some(),
+            "group chat hides memory write tools"
+        );
+
+        let calls = invoker.service_calls.lock().unwrap().clone();
+        let binds: Vec<&Value> = calls
+            .iter()
+            .filter(|(svc, _)| svc == "memory.context.bind@2")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(binds.len(), 3);
+        assert_eq!(binds[0]["counterpart"], "owner");
+        assert_eq!(binds[0]["surface"], "direct");
+        assert_eq!(binds[1]["counterpart"], "person:telegram:2002");
+        assert_eq!(binds[1]["surface"], "direct");
+        assert_eq!(binds[2]["counterpart"], "group:telegram:-900");
+        assert_eq!(binds[2]["surface"], "group");
+
+        let recalls: Vec<&Value> = calls
+            .iter()
+            .filter(|(svc, _)| svc == "memory.recall@2")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(recalls.len(), 4);
+        let owner_in_group_scopes = recalls[3]["scopes"].as_array().unwrap();
+        assert!(
+            !owner_in_group_scopes.iter().any(|s| s == "owner"),
+            "owner speaking in group chat must never recall private owner scope: {owner_in_group_scopes:?}"
+        );
+
+        // Staged recall guard cleans up after turn finishes when provider hook wasn't invoked.
+        assert!(router.take_staged_recall("chan-sess-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn channels_v22_owner_dm_fork_preserves_owner_flag_and_single_l1_prompt_injection() {
+        use astrcode_extension_sdk::wire::service::ServiceInvokeRequest;
+
+        #[derive(Default)]
+        struct ForkTrackingHost {
+            create_reqs: Mutex<Vec<HostCreateRootSessionRequest>>,
+            fork_reqs: Mutex<Vec<HostForkRootSessionRequest>>,
+            submitted_sessions: Mutex<Vec<String>>,
+            service_calls: Mutex<Vec<(String, Value)>>,
+            counter: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl HostInvoker for ForkTrackingHost {
+            async fn invoke(
+                &self,
+                operation: HostOperation,
+                input: Value,
+            ) -> Result<Value, HostError> {
+                match operation {
+                    HostOperation::SessionRootCreate => {
+                        let req: HostCreateRootSessionRequest =
+                            serde_json::from_value(input).unwrap();
+                        self.create_reqs.lock().unwrap().push(req);
+                        let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(json!({ "session_id": format!("owner-sess-{n}") }))
+                    },
+                    HostOperation::SessionRootFork => {
+                        let req: HostForkRootSessionRequest =
+                            serde_json::from_value(input).unwrap();
+                        self.fork_reqs.lock().unwrap().push(req);
+                        Ok(json!({ "session_id": "owner-sess-forked-1" }))
+                    },
+                    HostOperation::SessionRootSubmitTurn => {
+                        let req: HostRootSubmitTurnRequest = serde_json::from_value(input).unwrap();
+                        self.submitted_sessions
+                            .lock()
+                            .unwrap()
+                            .push(req.target_session_id);
+                        serde_json::to_value(HostSubmitTurnOutput::Completed {
+                            content: "ok".into(),
+                            user_message_id: Some("um-fork".into()),
+                            assistant_message_id: Some("am-fork".into()),
+                        })
+                        .map_err(|e| HostError::new(WireErrorCode::InternalError, e.to_string()))
+                    },
+                    HostOperation::SessionRootState => {
+                        serde_json::to_value(HostSessionStateOutput {
+                            lifecycle: SessionLifecycleStateDto::Active,
+                            phase: SessionPhaseDto::Idle,
+                            active_turn_id: None,
+                            queued_inputs: 0,
+                            message_count: 2,
+                        })
+                        .map_err(|e| HostError::new(WireErrorCode::InternalError, e.to_string()))
+                    },
+                    HostOperation::ServiceInvoke => {
+                        let req: ServiceInvokeRequest = serde_json::from_value(input).unwrap();
+                        let svc = req.service.clone();
+                        self.service_calls
+                            .lock()
+                            .unwrap()
+                            .push((svc.clone(), req.input));
+                        match svc.as_str() {
+                            "memory.profile.get@2" => Ok(json!({
+                                "scope": "owner",
+                                "combined": "### 偏好\n- 使用中文回复",
+                                "digests": []
+                            })),
+                            "memory.recall@2" => Ok(json!({ "records": [] })),
+                            "memory.context.bind@2" => Ok(json!({ "bound": true })),
+                            "memory.ingest@2" => Ok(json!({ "queued": true })),
+                            _ => Err(HostError::new(WireErrorCode::UnknownHandler, svc)),
+                        }
+                    },
+                    other => Err(HostError::new(
+                        WireErrorCode::InternalError,
+                        other.wire_name().to_owned(),
+                    )),
+                }
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let invoker = Arc::new(ForkTrackingHost::default());
+        let host = extension_host(
+            invoker.clone(),
+            HostScope::new(
+                [ExtensionCapability::InputDelivery],
+                [
+                    HostOperation::SessionRootCreate,
+                    HostOperation::SessionRootFork,
+                    HostOperation::SessionRootSubmitTurn,
+                    HostOperation::SessionRootState,
+                    HostOperation::ServiceInvoke,
+                ],
+                false,
+                true,
+            ),
+        );
+
+        let router = ChannelRouter::with_status(
+            SessionStore::load(None).unwrap(),
+            Arc::new(ChannelMessageStore::open(None).unwrap()),
+            host.session_control().unwrap(),
+            Arc::new(ChannelStatusTracker::default()),
+        )
+        .with_services(host.services().ok())
+        .with_owner_identities(vec!["telegram:1001".to_owned()]);
+
+        let tg = Arc::new(FakeTelegram::default());
+        let cfg = TelegramChannelConfig {
+            enabled: true,
+            bot_token: Some("tok".into()),
+            allow_all_chats: true,
+            ..Default::default()
+        };
+        let sink = TelegramSink::new(tg, "tok".into(), cfg.clone());
+        let policy = AccessPolicy::from_telegram(&cfg);
+        let shutdown = CancellationToken::new();
+
+        let mk_env = |text: &str| InboundEnvelope {
+            origin: ChannelOrigin::new(
+                ChannelPlatform::Telegram,
+                "default",
+                ChatKind::Direct,
+                "1001",
+            ),
+            account_scope: "acc".into(),
+            sender_id: "1001".into(),
+            message_id: None,
+            self_id: None,
+            mentioned_bot: false,
+            text: text.into(),
+        };
+
+        // 1. Initial owner DM turn creates session with `system_prompt: None` (no dual L1).
+        router
+            .handle_inbound(&policy, &sink, mk_env("第一条消息"), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(invoker.create_reqs.lock().unwrap().len(), 1);
+        assert!(
+            invoker.create_reqs.lock().unwrap()[0]
+                .system_prompt
+                .is_none()
+        );
+        let l1 = router
+            .build_prompt_for_session("owner-sess-1")
+            .await
+            .expect("L1 prompt available via PromptBuild handler");
+        assert_eq!(l1.matches("<memory>").count(), 1);
+
+        // 2. Owner runs `/fork` -> persists `is_owner_dm = true` and updates `session_memory_ctx`.
+        router
+            .handle_inbound(&policy, &sink, mk_env("/fork"), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(invoker.fork_reqs.lock().unwrap().len(), 1);
+        let forked_l1 = router
+            .build_prompt_for_session("owner-sess-forked-1")
+            .await
+            .expect("forked owner DM session must immediately have session_memory_ctx populated");
+        assert!(forked_l1.contains("使用中文回复"));
+
+        // 3. Subsequent message continues on `owner-sess-forked-1` WITHOUT false privilege_mismatch!
+        router
+            .handle_inbound(&policy, &sink, mk_env("继续在 fork 分支聊"), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(
+            invoker.create_reqs.lock().unwrap().len(),
+            1,
+            "owner DM /fork must NOT trigger privilege_mismatch recreation"
+        );
+        assert_eq!(
+            invoker.submitted_sessions.lock().unwrap().as_slice(),
+            ["owner-sess-1", "owner-sess-forked-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn channels_v22_pending_ingest_flushes_on_idle_sweep_and_extension_stop() {
+        use astrcode_extension_sdk::{
+            extension::{
+                StopReason,
+                internal::{
+                    extension_call_context, extension_paths, extension_start_context,
+                    extension_stop_context,
+                },
+            },
+            wire::service::ServiceInvokeRequest,
+        };
+
+        #[derive(Default)]
+        struct IngestFlushHost {
+            ingest_payloads: Mutex<Vec<Value>>,
+            turn_seq: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl HostInvoker for IngestFlushHost {
+            async fn invoke(
+                &self,
+                operation: HostOperation,
+                input: Value,
+            ) -> Result<Value, HostError> {
+                match operation {
+                    HostOperation::SessionRootCreate => Ok(json!({ "session_id": "chan-flush-1" })),
+                    HostOperation::SessionRootState => {
+                        serde_json::to_value(HostSessionStateOutput {
+                            lifecycle: SessionLifecycleStateDto::Active,
+                            phase: SessionPhaseDto::Idle,
+                            active_turn_id: None,
+                            queued_inputs: 0,
+                            message_count: 1,
+                        })
+                        .map_err(|e| HostError::new(WireErrorCode::InternalError, e.to_string()))
+                    },
+                    HostOperation::SessionRootSubmitTurn => {
+                        let n = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        serde_json::to_value(HostSubmitTurnOutput::Completed {
+                            content: format!("reply-{n}"),
+                            user_message_id: Some(format!("um-{n}")),
+                            assistant_message_id: Some(format!("am-{n}")),
+                        })
+                        .map_err(|e| HostError::new(WireErrorCode::InternalError, e.to_string()))
+                    },
+                    HostOperation::ServiceInvoke => {
+                        let req: ServiceInvokeRequest = serde_json::from_value(input).unwrap();
+                        match req.service.as_str() {
+                            "memory.context.bind@2" => Ok(json!({ "bound": true })),
+                            "memory.recall@2" => Ok(json!({ "records": [] })),
+                            "memory.profile.get@2" => {
+                                Ok(json!({ "combined": null, "digests": [] }))
+                            },
+                            "memory.ingest@2" => {
+                                self.ingest_payloads.lock().unwrap().push(req.input);
+                                Ok(json!({ "queued": true }))
+                            },
+                            other => Err(HostError::new(WireErrorCode::UnknownHandler, other)),
+                        }
+                    },
+                    other => Err(HostError::new(
+                        WireErrorCode::InternalError,
+                        other.wire_name().to_owned(),
+                    )),
+                }
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let invoker = Arc::new(IngestFlushHost::default());
+        let host = extension_host(
+            invoker.clone(),
+            HostScope::new(
+                [ExtensionCapability::InputDelivery],
+                [
+                    HostOperation::SessionRootCreate,
+                    HostOperation::SessionRootSubmitTurn,
+                    HostOperation::SessionRootState,
+                    HostOperation::ServiceInvoke,
+                ],
+                false,
+                true,
+            ),
+        );
+
+        let ext = ChannelsExtension::new();
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let tasks = extension_tasks(EXTENSION_ID);
+        let paths = extension_paths(EXTENSION_ID, Some(temp.path()), None);
+        let call = extension_call_context(EXTENSION_ID, paths, host.clone(), cancel.clone());
+        let start_ctx = extension_start_context(
+            call,
+            tasks,
+            extension_config(
+                EXTENSION_ID,
+                json!({
+                    "ownerIdentities": ["telegram:1001"]
+                }),
+            ),
+            None,
+        );
+        ext.start(start_ctx).await.unwrap();
+
+        let router = Arc::clone(&ext.runtime.lock().as_ref().unwrap().router);
+        let tg = Arc::new(FakeTelegram::default());
+        let cfg = TelegramChannelConfig {
+            enabled: true,
+            bot_token: Some("tok".into()),
+            allow_all_chats: true,
+            ..Default::default()
+        };
+        let sink = TelegramSink::new(tg, "tok".into(), cfg.clone());
+        let policy = AccessPolicy::from_telegram(&cfg);
+        let shutdown = CancellationToken::new();
+
+        let mk_env = |text: &str| InboundEnvelope {
+            origin: ChannelOrigin::new(
+                ChannelPlatform::Telegram,
+                "default",
+                ChatKind::Direct,
+                "1001",
+            ),
+            account_scope: "acc".into(),
+            sender_id: "1001".into(),
+            message_id: None,
+            self_id: None,
+            mentioned_bot: false,
+            text: text.into(),
+        };
+
+        // 1. Send 2 turns (< INGEST_BATCH_TURNS = 4): buffered, NOT flushed yet.
+        router
+            .handle_inbound(&policy, &sink, mk_env("第一轮"), &shutdown)
+            .await
+            .unwrap();
+        router
+            .handle_inbound(&policy, &sink, mk_env("第二轮"), &shutdown)
+            .await
+            .unwrap();
+        assert!(invoker.ingest_payloads.lock().unwrap().is_empty());
+
+        // Not yet idle for 15 minutes -> idle sweep skips it.
+        assert_eq!(
+            router
+                .flush_idle_pending_ingests(Duration::from_secs(15 * 60))
+                .await,
+            0
+        );
+        assert!(invoker.ingest_payloads.lock().unwrap().is_empty());
+
+        // Once idle threshold elapsed -> idle sweep flushes both turns in one `memory.ingest@2` call!
+        assert_eq!(router.flush_idle_pending_ingests(Duration::ZERO).await, 1);
+        {
+            let payloads = invoker.ingest_payloads.lock().unwrap();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0]["sessionId"], "chan-flush-1");
+            assert_eq!(payloads[0]["speakers"]["um-1"], "owner");
+            assert_eq!(payloads[0]["speakers"]["um-2"], "owner");
+        }
+
+        // 2. Send 1 more turn (< 4) and stop extension -> `stop()` drains it before shutdown!
+        router
+            .handle_inbound(&policy, &sink, mk_env("退出前最后一句"), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(invoker.ingest_payloads.lock().unwrap().len(), 1);
+
+        cancel.cancel();
+        ext.stop(extension_stop_context(StopReason::Shutdown))
+            .await
+            .unwrap();
+
+        let payloads = invoker.ingest_payloads.lock().unwrap();
+        assert_eq!(
+            payloads.len(),
+            2,
+            "stop() must drain remaining sub-batch pending ingests"
+        );
+        assert_eq!(payloads[1]["speakers"]["um-3"], "owner");
     }
 }

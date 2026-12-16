@@ -72,7 +72,6 @@ fn event_lifecycles_have_distinct_envelopes_and_wire_shapes() {
         assert!(serde_json::from_value::<StoredEvent>(invalid).is_err());
     }
 
-
     for event in [
         Event::from(StoredEvent::new(
             1,

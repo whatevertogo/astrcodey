@@ -39,8 +39,7 @@ use crate::{
     web_search::{WebSearchArgs, render_search_results, run_web_search, validate_search_args},
 };
 
-const WEB_SEARCH_DESCRIPTION: &str =
-    "Search the public web for current information.\n\nWhen NOT to use:\n- Questions answerable \
+const WEB_SEARCH_DESCRIPTION: &str = "Search the public web for current information.\n\nWhen NOT to use:\n- Questions answerable \
      from the local workspace\n- Known URLs you can fetch directly with `fetch-url`\n\nTips:\n- \
      Prefer specific queries with product names, versions, or dates\n- Follow up interesting hits \
      with `fetch-url` for full page content\n- Use `allowedDomains` or `blockedDomains` to narrow \
@@ -53,8 +52,7 @@ fn host_timeout_ms(timeout: Duration) -> u64 {
         .clamp(1, u128::from(HOST_NETWORK_MAX_TIMEOUT_MS)) as u64
 }
 
-const FETCH_URL_DESCRIPTION: &str =
-    "Fetch content from a specified URL and process it for the given prompt.\n\nWhen NOT to \
+const FETCH_URL_DESCRIPTION: &str = "Fetch content from a specified URL and process it for the given prompt.\n\nWhen NOT to \
      use:\n- Authenticated or private URLs (Google Docs, Confluence, Jira, internal \
      dashboards)\n- Binary files such as PDFs or images\n- Localhost or private-network \
      addresses\n\nTips:\n- Use after `web-search` when you need the full page body\n- Prefer \

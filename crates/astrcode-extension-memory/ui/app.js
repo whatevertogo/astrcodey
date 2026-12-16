@@ -6,12 +6,13 @@
   var el = ui.el;
 
   var TABS = [
-    { id: 'overview', label: '概览' },
-    { id: 'records', label: '记忆管理' },
-    { id: 'persona', label: '画像 · Soul · Memo' },
+    { id: 'overview', label: '概览与统计' },
+    { id: 'records', label: '记忆与待确认' },
+    { id: 'timeline', label: '时间线' },
+    { id: 'profiles', label: '画像与手写区' },
     { id: 'debug', label: '召回调试台' },
-    { id: 'settings', label: '模型 · Embedding · 配置' },
-    { id: 'export', label: '治理与导出' },
+    { id: 'settings', label: '配置与 Embedding' },
+    { id: 'audit', label: '审计与导入导出' },
   ];
 
   var POTION_MIRRORS = [
@@ -26,27 +27,30 @@
   ];
 
   var DEFAULTS = {
+    extractionModel: 'session',
+    extractionGuidance: '',
     autoExtract: true,
-    autoExtractAfterSave: true,
-    maxChangedSessions: 5,
-    minConversationChars: 200,
-    maxContextAgeDays: 90,
-    injectProjectMemoriesPerTurn: true,
-    minProjectMemoryScore: 0.35,
-    minRecallQueryChars: 12,
-    profileBudgetChars: 2000,
-    autoRecallMaxItems: 3,
-    autoRecallMaxChars: 500,
-    consolidationTurnThreshold: 6,
-    consolidationIdleSecs: 60,
-    includeChannelSessions: true,
-    exportMarkdownView: false,
-    consolidationProfileName: '',
-    consolidationModelId: '',
-    consolidationFallback: true,
-    profileProfileName: '',
-    profileModelId: '',
-    profileFallback: true,
+    extractMode: 'daily',
+    extractIntervalHours: 24,
+    extractPreferredHourLocal: '',
+    idleExtractSecs: 180,
+    prefixCacheTtlSecs: 240,
+    l2AutoRecall: false,
+    l2TokenBudget: 400,
+    l1OwnerTokenBudget: 1500,
+    l1ProjectTokenBudget: 1000,
+    l1EntityTokenBudget: 300,
+    l15ProjectTokenBudget: 400,
+    l15EntityTokenBudget: 200,
+    dreamIdleSecs: 600,
+    dreamMinWrites: 10,
+    projectStaleDays: 28,
+    ephemeralStaleDays: 30,
+    vecThresholdOverride: '',
+    covThreshold: 0.28,
+    idfFloor: 1.1,
+    enableTimelineOrdering: true,
+    enableEpisodes: true,
     embeddingMode: 'auto',
     embeddingApiBaseUrl: '',
     embeddingApiKey: '',
@@ -60,78 +64,70 @@
 
   function formFromConfig(cfg) {
     cfg = cfg && typeof cfg === 'object' ? cfg : {};
-    var cm = cfg.consolidationModel || {};
-    var pm = cfg.profileModel || {};
     var em = cfg.embedding || {};
     return {
       enabled: Boolean(cfg.enabled),
+      extractionModel: cfg.extractionModel || DEFAULTS.extractionModel,
+      extractionGuidance: cfg.extractionGuidance || '',
       autoExtract: cfg.autoExtract !== undefined ? Boolean(cfg.autoExtract) : DEFAULTS.autoExtract,
-      autoExtractAfterSave:
-        cfg.autoExtractAfterSave !== undefined
-          ? Boolean(cfg.autoExtractAfterSave)
-          : DEFAULTS.autoExtractAfterSave,
-      maxChangedSessions: String(
-        cfg.maxChangedSessions != null ? cfg.maxChangedSessions : DEFAULTS.maxChangedSessions
+      extractMode: cfg.extractMode || DEFAULTS.extractMode,
+      extractIntervalHours: String(
+        cfg.extractIntervalHours != null
+          ? cfg.extractIntervalHours
+          : DEFAULTS.extractIntervalHours
       ),
-      minConversationChars: String(
-        cfg.minConversationChars != null ? cfg.minConversationChars : DEFAULTS.minConversationChars
+      extractPreferredHourLocal:
+        cfg.extractPreferredHourLocal != null ? String(cfg.extractPreferredHourLocal) : '',
+      idleExtractSecs: String(
+        cfg.idleExtractSecs != null ? cfg.idleExtractSecs : DEFAULTS.idleExtractSecs
       ),
-      maxContextAgeDays: String(
-        cfg.maxContextAgeDays != null ? cfg.maxContextAgeDays : DEFAULTS.maxContextAgeDays
+      prefixCacheTtlSecs: String(
+        cfg.prefixCacheTtlSecs != null ? cfg.prefixCacheTtlSecs : DEFAULTS.prefixCacheTtlSecs
       ),
-      injectProjectMemoriesPerTurn:
-        cfg.injectProjectMemoriesPerTurn !== undefined
-          ? Boolean(cfg.injectProjectMemoriesPerTurn)
-          : DEFAULTS.injectProjectMemoriesPerTurn,
-      minProjectMemoryScore: String(
-        cfg.minProjectMemoryScore != null
-          ? cfg.minProjectMemoryScore
-          : DEFAULTS.minProjectMemoryScore
+      l2AutoRecall:
+        cfg.l2AutoRecall !== undefined ? Boolean(cfg.l2AutoRecall) : DEFAULTS.l2AutoRecall,
+      l2TokenBudget: String(cfg.l2TokenBudget != null ? cfg.l2TokenBudget : DEFAULTS.l2TokenBudget),
+      l1OwnerTokenBudget: String(
+        cfg.l1OwnerTokenBudget != null ? cfg.l1OwnerTokenBudget : DEFAULTS.l1OwnerTokenBudget
       ),
-      minRecallQueryChars: String(
-        cfg.minRecallQueryChars != null ? cfg.minRecallQueryChars : DEFAULTS.minRecallQueryChars
+      l1ProjectTokenBudget: String(
+        cfg.l1ProjectTokenBudget != null ? cfg.l1ProjectTokenBudget : DEFAULTS.l1ProjectTokenBudget
       ),
-      profileBudgetChars: String(
-        cfg.profileBudgetChars != null ? cfg.profileBudgetChars : DEFAULTS.profileBudgetChars
+      l1EntityTokenBudget: String(
+        cfg.l1EntityTokenBudget != null ? cfg.l1EntityTokenBudget : DEFAULTS.l1EntityTokenBudget
       ),
-      autoRecallMaxItems: String(
-        cfg.autoRecallMaxItems != null ? cfg.autoRecallMaxItems : DEFAULTS.autoRecallMaxItems
+      l15ProjectTokenBudget: String(
+        cfg.l15ProjectTokenBudget != null
+          ? cfg.l15ProjectTokenBudget
+          : DEFAULTS.l15ProjectTokenBudget
       ),
-      autoRecallMaxChars: String(
-        cfg.autoRecallMaxChars != null ? cfg.autoRecallMaxChars : DEFAULTS.autoRecallMaxChars
+      l15EntityTokenBudget: String(
+        cfg.l15EntityTokenBudget != null ? cfg.l15EntityTokenBudget : DEFAULTS.l15EntityTokenBudget
       ),
-      consolidationTurnThreshold: String(
-        cfg.consolidationTurnThreshold != null
-          ? cfg.consolidationTurnThreshold
-          : DEFAULTS.consolidationTurnThreshold
+      dreamIdleSecs: String(cfg.dreamIdleSecs != null ? cfg.dreamIdleSecs : DEFAULTS.dreamIdleSecs),
+      dreamMinWrites: String(
+        cfg.dreamMinWrites != null ? cfg.dreamMinWrites : DEFAULTS.dreamMinWrites
       ),
-      consolidationIdleSecs: String(
-        cfg.consolidationIdleSecs != null
-          ? cfg.consolidationIdleSecs
-          : DEFAULTS.consolidationIdleSecs
+      projectStaleDays: String(
+        cfg.projectStaleDays != null ? cfg.projectStaleDays : DEFAULTS.projectStaleDays
       ),
-      includeChannelSessions:
-        cfg.includeChannelSessions !== undefined
-          ? Boolean(cfg.includeChannelSessions)
-          : DEFAULTS.includeChannelSessions,
-      exportMarkdownView:
-        cfg.exportMarkdownView !== undefined
-          ? Boolean(cfg.exportMarkdownView)
-          : DEFAULTS.exportMarkdownView,
-      consolidationProfileName: cm.profileName || '',
-      consolidationModelId: cm.modelId || '',
-      consolidationFallback:
-        cm.fallbackToSessionModel !== undefined ? Boolean(cm.fallbackToSessionModel) : true,
-      profileProfileName: pm.profileName || '',
-      profileModelId: pm.modelId || '',
-      profileFallback:
-        pm.fallbackToSessionModel !== undefined ? Boolean(pm.fallbackToSessionModel) : true,
+      ephemeralStaleDays: String(
+        cfg.ephemeralStaleDays != null ? cfg.ephemeralStaleDays : DEFAULTS.ephemeralStaleDays
+      ),
+      vecThresholdOverride:
+        cfg.vecThresholdOverride != null ? String(cfg.vecThresholdOverride) : '',
+      covThreshold: String(cfg.covThreshold != null ? cfg.covThreshold : DEFAULTS.covThreshold),
+      idfFloor: String(cfg.idfFloor != null ? cfg.idfFloor : DEFAULTS.idfFloor),
+      enableTimelineOrdering:
+        cfg.enableTimelineOrdering !== undefined
+          ? Boolean(cfg.enableTimelineOrdering)
+          : DEFAULTS.enableTimelineOrdering,
+      enableEpisodes:
+        cfg.enableEpisodes !== undefined ? Boolean(cfg.enableEpisodes) : DEFAULTS.enableEpisodes,
       embeddingMode: em.mode || DEFAULTS.embeddingMode,
       embeddingApiBaseUrl: em.apiBaseUrl || '',
       embeddingApiKey: '',
       clearEmbeddingApiKey: false,
-      embeddingApiKeyConfigured: Boolean(em.apiKeyConfigured),
-      embeddingApiKeyPreview: em.apiKeyPreview || '',
       embeddingApiKeyEnv: em.apiKeyEnv || '',
       embeddingApiModel: em.apiModel || '',
       embeddingApiChunkChars: String(
@@ -152,292 +148,44 @@
     form: formFromConfig(null),
     overview: null,
     models: [],
-    namespaces: [],
-    activeNamespace: 'owner',
+    activeScope: 'owner',
     records: [],
-    recordFilterStatus: 'usable',
-    recordFilterKind: '',
-    newRecordContent: '',
-    newRecordDomain: 'preference',
-    newRecordKind: 'semantic',
-    newRecordKey: '',
-    newRecordImportance: '7',
-    trashBatches: [],
-    soulText: '',
-    soulRevision: 0,
-    profileCompiled: null,
-    profileSnapshots: [],
-    memos: [],
-    newMemoTitle: '',
-    newMemoDue: '',
-    newMemoPriority: '6',
+    promotions: [],
+    recordFilterScope: 'all',
+    recordFilterStatus: 'active',
+    newScope: 'owner',
+    newKind: 'fact',
+    newTopic: '',
+    newContent: '',
+    newSensitive: false,
+    newOccurredAt: '',
+    profileData: null,
+    manualDraft: '',
+    timelineScope: 'owner',
+    timelineFrom: '',
+    timelineTo: '',
+    timelineIncludeHistory: true,
+    timelineData: null,
+    debugScopes: 'owner',
     debugQuery: '',
-    debugMode: 'auto',
+    debugTimeFrom: '',
+    debugTimeTo: '',
+    debugIncludeHistory: false,
     debugResult: null,
-    exportFormat: 'markdown',
+    auditEntries: [],
+    auditScopeFilter: 'all',
+    auditRecordIdFilter: '',
+    exportScope: 'owner',
     exportContent: '',
-    embedTestResult: null,
+    importContent: '',
     embeddingStatus: null,
     downloadPollTimer: null,
     downloadPollInFlight: false,
     tabRequestSeq: 0,
-    localModelBusy: false,
   };
 
   function setFeedback(kind, message) {
     state.feedback = message ? { kind: kind, message: message } : null;
-  }
-
-  async function runAction(fn, errorPrefix) {
-    try {
-      await fn();
-    } catch (err) {
-      setFeedback('error', (errorPrefix ? errorPrefix + '：' : '') + ui.formatError(err));
-      render();
-    }
-  }
-
-  function isUserEditingInput() {
-    var active = document.activeElement;
-    if (!active || !active.tagName) return false;
-    var tag = active.tagName.toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-  }
-
-  function patchFeedbackDom() {
-    var slot = document.getElementById('memory-feedback-slot');
-    if (!slot) return;
-    slot.textContent = '';
-    if (state.feedback) {
-      var alertEl = ui.alert(state.feedback);
-      if (alertEl) slot.appendChild(alertEl);
-    }
-  }
-
-  function renderHeaderEmbedBadges() {
-    var emb = state.embeddingStatus || (state.overview && state.overview.embedding);
-    var cov = state.overview && state.overview.vectorCoverage;
-    return el(
-      'span',
-      { id: 'memory-header-embed-badges', className: 'astr-row astr-wrap', style: { gap: '6px' } },
-      emb
-        ? ui.badge(
-            'Embedding: ' + emb.activeKind + (emb.dims ? ' (' + emb.dims + 'd)' : ''),
-            emb.activeKind === 'none' ? 'neutral' : 'success'
-          )
-        : null,
-      emb && isDownloadRunning(emb.download)
-        ? ui.badge(
-            downloadStatusLabel(emb.download.status) +
-              (emb.download.percent != null ? ' ' + emb.download.percent + '%' : ''),
-            'accent',
-            true,
-            true
-          )
-        : null,
-      cov && emb && emb.activeKind !== 'none'
-        ? ui.badge('向量覆盖: ' + cov.indexed + '/' + cov.total)
-        : null
-    );
-  }
-
-  function renderLocalPotionStatusBadge(embStatus) {
-    var dl = (embStatus && embStatus.download) || { status: 'idle', percent: null };
-    var running = isDownloadRunning(dl);
-    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
-    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
-    var bothReady = weightsReady && tokReady;
-    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
-    var hasLocalFiles = weightsReady || tokReady || totalBytes > 0;
-    var badge = running
-      ? ui.badge(
-          downloadStatusLabel(dl.status) + (dl.percent != null ? ' ' + dl.percent + '%' : ''),
-          'accent',
-          true,
-          true
-        )
-      : bothReady
-        ? ui.badge('已就绪 · ' + formatBytes(totalBytes), 'success', true)
-        : hasLocalFiles
-          ? ui.badge('缓存不完整 · ' + formatBytes(totalBytes), 'warning', true)
-          : ui.badge('未下载', 'neutral');
-    return el('span', { id: 'memory-local-potion-status-badge' }, badge);
-  }
-
-  function renderLocalPotionKv(embStatus) {
-    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
-    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
-    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
-    return el(
-      'div',
-      { id: 'memory-local-potion-kv', className: 'astr-kv-list' },
-      el(
-        'div',
-        { className: 'astr-kv-row' },
-        el('span', { className: 'astr-kv-key', text: '权重缓存 (potion-i8.cache)' }),
-        el('span', {
-          className: 'astr-kv-val astr-mono',
-          text: embStatus
-            ? weightsReady
-              ? '已就绪 · ' + formatBytes(embStatus.localWeightsBytes)
-              : '未下载'
-            : '扩展未启用',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-kv-row' },
-        el('span', { className: 'astr-kv-key', text: '分词缓存 (potion-tok.cache)' }),
-        el('span', {
-          className: 'astr-kv-val astr-mono',
-          text: embStatus
-            ? tokReady
-              ? '已就绪 · ' + formatBytes(embStatus.localTokenizerBytes)
-              : '未下载'
-            : '扩展未启用',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-kv-row' },
-        el('span', { className: 'astr-kv-key', text: '本地缓存总占用' }),
-        el('span', {
-          className: 'astr-kv-val astr-mono',
-          text: embStatus ? formatBytes(totalBytes) : '—',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-kv-row' },
-        el('span', { className: 'astr-kv-key', text: '本地模型目录' }),
-        el('span', {
-          className: 'astr-kv-val astr-mono',
-          title: (embStatus && embStatus.localDir) || '',
-          text:
-            (embStatus && embStatus.localDir) ||
-            state.form.embeddingLocalModelDir ||
-            '默认扩展数据目录/models/potion-multilingual-128m',
-        })
-      )
-    );
-  }
-
-  function renderLocalPotionProgressBox(embStatus) {
-    var dl = (embStatus && embStatus.download) || {
-      status: 'idle',
-      downloadedBytes: 0,
-      totalBytes: null,
-      percent: null,
-      message: '',
-    };
-    var running = isDownloadRunning(dl);
-    var pct = dl.percent != null ? Math.max(0, Math.min(100, Number(dl.percent))) : null;
-    var showProgress =
-      running || dl.status === 'completed' || dl.status === 'failed' || dl.status === 'cancelled';
-    return el(
-      'div',
-      { id: 'memory-local-potion-progress' },
-      showProgress
-        ? el(
-            'div',
-            {
-              className: 'astr-card-soft',
-              style: { display: 'flex', flexDirection: 'column', gap: '8px' },
-            },
-            el(
-              'div',
-              { className: 'astr-between astr-wrap' },
-              el(
-                'div',
-                { className: 'astr-row', style: { gap: '8px' } },
-                ui.badge(
-                  downloadStatusLabel(dl.status),
-                  dl.status === 'completed'
-                    ? 'success'
-                    : dl.status === 'failed'
-                      ? 'danger'
-                      : dl.status === 'cancelled'
-                        ? 'warning'
-                        : 'accent',
-                  running,
-                  running
-                ),
-                el('span', { className: 'astr-muted', text: dl.message || '' })
-              ),
-              pct != null ? el('span', { className: 'astr-mono', text: pct + '%' }) : null
-            ),
-            running || dl.status === 'completed'
-              ? el(
-                  'div',
-                  {
-                    style: {
-                      width: '100%',
-                      height: '8px',
-                      borderRadius: '999px',
-                      background: 'var(--surface-muted)',
-                      overflow: 'hidden',
-                    },
-                  },
-                  el('div', {
-                    style: {
-                      width: (pct != null ? pct : 15) + '%',
-                      height: '100%',
-                      borderRadius: '999px',
-                      background:
-                        dl.status === 'completed' ? 'var(--success)' : 'var(--accent)',
-                      transition: 'width 240ms ease',
-                    },
-                  })
-                )
-              : null
-          )
-        : null
-    );
-  }
-
-  function replaceElementInPlace(id, nextNode) {
-    var existing = document.getElementById(id);
-    if (existing && existing.parentNode) {
-      existing.parentNode.replaceChild(nextNode, existing);
-    }
-  }
-
-  function patchDownloadProgressDom() {
-    var embStatus = state.embeddingStatus || (state.overview && state.overview.embedding);
-    replaceElementInPlace('memory-header-embed-badges', renderHeaderEmbedBadges());
-    replaceElementInPlace(
-      'memory-local-potion-status-badge',
-      renderLocalPotionStatusBadge(embStatus)
-    );
-    replaceElementInPlace('memory-local-potion-kv', renderLocalPotionKv(embStatus));
-    replaceElementInPlace(
-      'memory-local-potion-progress',
-      renderLocalPotionProgressBox(embStatus)
-    );
-
-    var enabled = Boolean(state.config && state.config.enabled);
-    var dl = (embStatus && embStatus.download) || { status: 'idle' };
-    var running = isDownloadRunning(dl);
-    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
-    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
-    var bothReady = weightsReady && tokReady;
-    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
-    var hasLocalFiles = weightsReady || tokReady || totalBytes > 0;
-
-    var dlBtn = document.getElementById('memory-local-potion-download-btn');
-    if (dlBtn) {
-      dlBtn.disabled = !enabled || running || state.localModelBusy || state.busy;
-      dlBtn.textContent = running
-        ? '后台下载构建中...'
-        : bothReady
-          ? '重新下载本地模型'
-          : '下载并构建本地缓存';
-    }
-    var delBtn = document.getElementById('memory-local-potion-delete-btn');
-    if (delBtn) {
-      delBtn.disabled = !enabled || state.localModelBusy || state.busy || (!hasLocalFiles && !running);
-      delBtn.textContent = running ? '取消下载并清理' : '删除本地模型';
-    }
   }
 
   function formatBytes(bytes) {
@@ -458,43 +206,6 @@
     );
   }
 
-  function downloadStatusLabel(status) {
-    if (status === 'downloading_tokenizer') return '下载分词器';
-    if (status === 'downloading_weights') return '下载权重';
-    if (status === 'building_caches') return '流式量化与编译';
-    if (status === 'completed') return '构建完成';
-    if (status === 'failed') return '下载失败';
-    if (status === 'cancelled') return '已取消';
-    return '空闲';
-  }
-
-  function makeSelect(options, currentValue, onChange, extraAttrs) {
-    var attrs = Object.assign({ className: 'astr-select' }, extraAttrs || {});
-    attrs.onChange = onChange;
-    var node = el(
-      'select',
-      attrs,
-      options.map(function (opt) {
-        return el('option', { value: opt.value, text: opt.label });
-      })
-    );
-    node.value = currentValue != null ? String(currentValue) : '';
-    return node;
-  }
-
-  function syncEmbeddingStatus(statusObj) {
-    if (!statusObj) return;
-    state.embeddingStatus = statusObj;
-    if (state.overview) {
-      state.overview.embedding = statusObj;
-    }
-    if (isDownloadRunning(statusObj.download)) {
-      startDownloadPolling();
-    } else {
-      stopDownloadPolling();
-    }
-  }
-
   function stopDownloadPolling() {
     if (state.downloadPollTimer) {
       clearInterval(state.downloadPollTimer);
@@ -502,77 +213,63 @@
     }
   }
 
-  function startDownloadPolling() {
-    if (state.downloadPollTimer) return;
-    state.downloadPollTimer = setInterval(async function () {
-      if (state.downloadPollInFlight) return;
-      if (!state.config || !state.config.enabled) {
-        stopDownloadPolling();
-        return;
-      }
-      state.downloadPollInFlight = true;
-      try {
-        var res = await safeApi('GET', '/embedding/status');
-        var st = res && res.status;
-        if (!st) return;
-        var prevRunning = isDownloadRunning(state.embeddingStatus && state.embeddingStatus.download);
-        state.embeddingStatus = st;
-        if (state.overview) {
-          state.overview.embedding = st;
-          if (typeof res.indexed === 'number' && typeof res.total === 'number') {
-            state.overview.vectorCoverage = { indexed: res.indexed, total: res.total };
-          }
-        }
-        if (!isDownloadRunning(st.download)) {
-          stopDownloadPolling();
-          if (prevRunning && st.download) {
-            if (st.download.status === 'completed') {
-              setFeedback('success', st.download.message || '本地 potion-multilingual-128M 已就绪');
-            } else if (st.download.status === 'failed') {
-              setFeedback('error', st.download.message || '本地模型下载失败');
-            } else if (st.download.status === 'cancelled') {
-              setFeedback('warning', st.download.message || '本地模型下载已取消');
+  function syncEmbeddingStatus(st) {
+    if (!st) return;
+    state.embeddingStatus = st;
+    if (state.overview) state.overview.embedding = st;
+    if (isDownloadRunning(st.download)) {
+      if (!state.downloadPollTimer) {
+        state.downloadPollTimer = setInterval(async function () {
+          if (state.downloadPollInFlight) return;
+          state.downloadPollInFlight = true;
+          try {
+            var next = await astrcode.api('GET', '/embedding/status');
+            if (next) {
+              state.embeddingStatus = next;
+              if (state.overview) state.overview.embedding = next;
+              if (!isDownloadRunning(next.download)) {
+                stopDownloadPolling();
+                setFeedback(
+                  next.download && next.download.status === 'completed' ? 'success' : 'warning',
+                  (next.download && next.download.message) || '本地模型状态已更新'
+                );
+              }
+              render();
             }
+          } catch (_e) {
+            stopDownloadPolling();
+          } finally {
+            state.downloadPollInFlight = false;
           }
-          patchFeedbackDom();
-          patchDownloadProgressDom();
-          await refreshRuntimeData();
-          if (isUserEditingInput()) {
-            patchFeedbackDom();
-            patchDownloadProgressDom();
-          } else {
-            render();
-          }
-        } else {
-          // Patch only the progress/badge subtree so polling never destroys form focus or input.
-          patchDownloadProgressDom();
-        }
-      } catch (_err) {
-        stopDownloadPolling();
-      } finally {
-        state.downloadPollInFlight = false;
+        }, 1500);
       }
-    }, 1500);
-  }
-
-  function parseIntField(val, label, min) {
-    var n = Number(String(val || '').trim());
-    if (!Number.isInteger(n) || n < min) {
-      throw new Error(label + ' 必须是 ≥ ' + min + ' 的整数');
+    } else {
+      stopDownloadPolling();
     }
-    return n;
   }
 
-  function parseScore(val) {
-    var n = Number(String(val || '').trim());
-    if (!Number.isFinite(n) || n < 0 || n > 1) {
-      throw new Error('最低相关性阈值必须在 0 到 1 之间');
+  function knownScopes() {
+    var set = { owner: true };
+    if (state.overview && Array.isArray(state.overview.scopes)) {
+      state.overview.scopes.forEach(function (s) {
+        set[s.scope] = true;
+      });
     }
-    return n;
+    if (state.overview && Array.isArray(state.overview.projects)) {
+      state.overview.projects.forEach(function (p) {
+        set['project:' + p] = true;
+      });
+    }
+    return Object.keys(set);
   }
 
-  async function safeApi(method, path, body) {
-    return astrcode.api(method, path, body);
+  async function runAction(fn, prefix) {
+    try {
+      await fn();
+    } catch (err) {
+      setFeedback('error', (prefix ? prefix + '：' : '') + ui.formatError(err));
+      render();
+    }
   }
 
   async function loadAllInitial() {
@@ -596,28 +293,17 @@
 
   async function refreshRuntimeData() {
     try {
-      var results = await Promise.all([
-        safeApi('GET', '/overview'),
-        safeApi('GET', '/namespaces'),
-        safeApi('GET', '/models'),
+      var res = await Promise.all([
+        astrcode.api('GET', '/overview'),
+        astrcode.api('GET', '/models'),
       ]);
-      state.overview = results[0];
+      state.overview = res[0];
       if (state.overview && state.overview.embedding) {
         syncEmbeddingStatus(state.overview.embedding);
       }
-      state.namespaces = (results[1] && results[1].namespaces) || [];
-      state.models = (results[2] && results[2].models) || [];
-      if (
-        state.namespaces.length > 0 &&
-        !state.namespaces.some(function (n) {
-          return n.namespace === state.activeNamespace;
-        })
-      ) {
-        state.activeNamespace = state.namespaces[0].namespace;
-      }
+      state.models = (res[1] && res[1].models) || [];
       await loadTabData(state.tab);
-    } catch (err) {
-      // Extension may be disabled; keep config tab usable.
+    } catch (_err) {
       state.overview = null;
       state.embeddingStatus = null;
       stopDownloadPolling();
@@ -626,52 +312,65 @@
 
   async function loadTabData(tab, reqSeq) {
     if (!state.config || !state.config.enabled) return;
-    var ns = encodeURIComponent(state.activeNamespace);
     try {
       if (tab === 'overview') {
-        var ov = await safeApi('GET', '/overview');
+        var ov = await astrcode.api('GET', '/overview');
         if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
         state.overview = ov;
-        if (state.overview && state.overview.embedding) {
-          syncEmbeddingStatus(state.overview.embedding);
-        }
-      } else if (tab === 'settings') {
-        var embRes = await safeApi('GET', '/embedding/status');
-        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
-        if (embRes && embRes.status) {
-          syncEmbeddingStatus(embRes.status);
-        }
+        if (ov && ov.embedding) syncEmbeddingStatus(ov.embedding);
       } else if (tab === 'records') {
-        var q = '/records?namespace=' + ns + '&limit=200';
-        if (state.recordFilterStatus) {
-          q += '&status=' + encodeURIComponent(state.recordFilterStatus);
-          if (state.recordFilterStatus === 'rejected' || state.recordFilterStatus === 'deleted') {
-            q += '&includeInvalid=true';
-          }
-        }
-        if (state.recordFilterKind) {
-          q += '&kind=' + encodeURIComponent(state.recordFilterKind);
-        }
-        var recRes = await Promise.all([
-          safeApi('GET', q),
-          safeApi('GET', '/trash?namespace=' + ns),
+        var qs =
+          '/records?scope=' +
+          encodeURIComponent(state.recordFilterScope) +
+          '&status=' +
+          encodeURIComponent(state.recordFilterStatus) +
+          '&limit=200';
+        var pair = await Promise.all([
+          astrcode.api('GET', qs),
+          astrcode.api('GET', '/promotions'),
         ]);
         if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
-        state.records = (recRes[0] && recRes[0].records) || [];
-        state.trashBatches = (recRes[1] && recRes[1].batches) || [];
-      } else if (tab === 'persona') {
-        var pRes = await Promise.all([
-          safeApi('GET', '/soul?namespace=' + ns),
-          safeApi('GET', '/profile?namespace=' + ns),
-          safeApi('GET', '/memos?namespace=' + ns),
-        ]);
+        state.records = (pair[0] && pair[0].records) || [];
+        state.promotions = (pair[1] && pair[1].promotions) || [];
+      } else if (tab === 'timeline') {
+        var tqs =
+          '/timeline?scope=' +
+          encodeURIComponent(state.timelineScope) +
+          '&includeHistory=' +
+          (state.timelineIncludeHistory ? 'true' : 'false') +
+          '&limit=150';
+        if (state.timelineFrom.trim()) {
+          tqs += '&from=' + encodeURIComponent(state.timelineFrom.trim());
+        }
+        if (state.timelineTo.trim()) {
+          tqs += '&to=' + encodeURIComponent(state.timelineTo.trim());
+        }
+        var tl = await astrcode.api('GET', tqs);
         if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
-        var soulObj = pRes[0] && pRes[0].soul;
-        state.soulText = soulObj ? soulObj.content : '';
-        state.soulRevision = soulObj ? soulObj.revision : 0;
-        state.profileCompiled = pRes[1] && pRes[1].compiled;
-        state.profileSnapshots = (pRes[1] && pRes[1].snapshots) || [];
-        state.memos = (pRes[2] && pRes[2].memos) || [];
+        state.timelineData = tl;
+      } else if (tab === 'profiles') {
+        var prof = await astrcode.api(
+          'GET',
+          '/profiles?scope=' + encodeURIComponent(state.activeScope)
+        );
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
+        state.profileData = prof;
+        state.manualDraft = (prof && prof.manual) || '';
+      } else if (tab === 'settings') {
+        var emb = await astrcode.api('GET', '/embedding/status');
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
+        syncEmbeddingStatus(emb);
+      } else if (tab === 'audit') {
+        var aqs = '/audit?limit=100';
+        if (state.auditScopeFilter && state.auditScopeFilter !== 'all') {
+          aqs += '&scope=' + encodeURIComponent(state.auditScopeFilter);
+        }
+        if (state.auditRecordIdFilter && state.auditRecordIdFilter.trim()) {
+          aqs += '&recordId=' + encodeURIComponent(state.auditRecordIdFilter.trim());
+        }
+        var au = await astrcode.api('GET', aqs);
+        if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
+        state.auditEntries = (au && au.entries) || [];
       }
     } catch (err) {
       if (reqSeq != null && reqSeq !== state.tabRequestSeq) return;
@@ -685,9 +384,31 @@
     setFeedback(null, null);
     render();
     await loadTabData(tabId, seq);
-    if (state.tabRequestSeq === seq && state.tab === tabId) {
-      render();
+    if (state.tabRequestSeq === seq && state.tab === tabId) render();
+  }
+
+  function parseIntMin(val, label, min) {
+    var n = Number(String(val || '').trim());
+    if (!Number.isInteger(n) || n < min) {
+      throw new Error(label + ' 必须是不少于 ' + min + ' 的整数');
     }
+    return n;
+  }
+
+  function parseIntRange(val, label, min, max) {
+    var n = Number(String(val || '').trim());
+    if (!Number.isInteger(n) || n < min || n > max) {
+      throw new Error(label + ' 必须是 ' + min + ' 到 ' + max + ' 之间的整数');
+    }
+    return n;
+  }
+
+  function parseFloatRange(val, label, min, max) {
+    var n = Number(String(val || '').trim());
+    if (!Number.isFinite(n) || n < min || n > max) {
+      throw new Error(label + ' 必须在 ' + min + ' 到 ' + max + ' 之间');
+    }
+    return n;
   }
 
   async function handleSaveConfig() {
@@ -697,37 +418,45 @@
     try {
       patch = {
         enabled: Boolean(f.enabled),
+        extractionModel: (f.extractionModel || 'session').trim() || 'session',
+        extractionGuidance:
+          String(f.extractionGuidance || '').trim() === ''
+            ? null
+            : String(f.extractionGuidance).trim(),
         autoExtract: Boolean(f.autoExtract),
-        autoExtractAfterSave: Boolean(f.autoExtractAfterSave),
-        maxChangedSessions: parseIntField(f.maxChangedSessions, '单次最多处理会话数', 1),
-        minConversationChars: parseIntField(f.minConversationChars, '最短提取对话长度', 0),
-        maxContextAgeDays: parseIntField(f.maxContextAgeDays, '归档天数', 1),
-        injectProjectMemoriesPerTurn: Boolean(f.injectProjectMemoriesPerTurn),
-        minProjectMemoryScore: parseScore(f.minProjectMemoryScore),
-        minRecallQueryChars: parseIntField(f.minRecallQueryChars, '最短召回长度', 0),
-        profileBudgetChars: parseIntField(f.profileBudgetChars, '常驻画像预算', 200),
-        autoRecallMaxItems: parseIntField(f.autoRecallMaxItems, '自动召回上限条数', 1),
-        autoRecallMaxChars: parseIntField(f.autoRecallMaxChars, '自动召回字符上限', 80),
-        consolidationTurnThreshold: parseIntField(f.consolidationTurnThreshold, '增量巩固轮次阈值', 1),
-        consolidationIdleSecs: parseIntField(f.consolidationIdleSecs, '空闲巩固秒数', 0),
-        includeChannelSessions: Boolean(f.includeChannelSessions),
-        exportMarkdownView: Boolean(f.exportMarkdownView),
-        consolidationModel: {
-          profileName: f.consolidationProfileName,
-          modelId: f.consolidationModelId,
-          fallbackToSessionModel: Boolean(f.consolidationFallback),
-        },
-        profileModel: {
-          profileName: f.profileProfileName,
-          modelId: f.profileModelId,
-          fallbackToSessionModel: Boolean(f.profileFallback),
-        },
+        extractMode: f.extractMode || 'daily',
+        extractIntervalHours: parseIntMin(f.extractIntervalHours, '每日整理间隔（小时）', 1),
+        extractPreferredHourLocal:
+          String(f.extractPreferredHourLocal || '').trim() === ''
+            ? null
+            : parseIntRange(f.extractPreferredHourLocal, '每日整理优先本地整点', 0, 23),
+        idleExtractSecs: parseIntMin(f.idleExtractSecs, '空闲抽取秒数', 5),
+        prefixCacheTtlSecs: parseIntMin(f.prefixCacheTtlSecs, '前缀缓存有效期', 0),
+        l2AutoRecall: Boolean(f.l2AutoRecall),
+        l2TokenBudget: parseIntMin(f.l2TokenBudget, 'L2 Token 预算', 64),
+        l1OwnerTokenBudget: parseIntMin(f.l1OwnerTokenBudget, 'L1 Owner 预算', 100),
+        l1ProjectTokenBudget: parseIntMin(f.l1ProjectTokenBudget, 'L1 Project 预算', 100),
+        l1EntityTokenBudget: parseIntMin(f.l1EntityTokenBudget, 'L1 Person/Group 预算', 64),
+        l15ProjectTokenBudget: parseIntMin(f.l15ProjectTokenBudget, 'L1.5 Project 预算', 0),
+        l15EntityTokenBudget: parseIntMin(f.l15EntityTokenBudget, 'L1.5 Entity 预算', 0),
+        dreamIdleSecs: parseIntMin(f.dreamIdleSecs, 'Dream 空闲秒数', 30),
+        dreamMinWrites: parseIntMin(f.dreamMinWrites, 'Dream 触发写入次数', 1),
+        projectStaleDays: parseIntMin(f.projectStaleDays, '项目记忆未使用过期天数', 0),
+        ephemeralStaleDays: parseIntMin(f.ephemeralStaleDays, '事件/群聊推断过期天数', 0),
+        vecThresholdOverride:
+          String(f.vecThresholdOverride || '').trim() === ''
+            ? null
+            : parseFloatRange(f.vecThresholdOverride, '向量余弦阈值覆写', 0, 1),
+        covThreshold: parseFloatRange(f.covThreshold, 'IDF 覆盖率阈值', 0, 1),
+        idfFloor: parseFloatRange(f.idfFloor, 'IDF 下限', 0, 20),
+        enableTimelineOrdering: Boolean(f.enableTimelineOrdering),
+        enableEpisodes: Boolean(f.enableEpisodes),
         embedding: {
           mode: f.embeddingMode,
           apiBaseUrl: f.embeddingApiBaseUrl,
           apiKeyEnv: f.embeddingApiKeyEnv,
           apiModel: f.embeddingApiModel,
-          apiChunkChars: parseIntField(f.embeddingApiChunkChars, 'API 分块长度', 64),
+          apiChunkChars: parseIntMin(f.embeddingApiChunkChars, 'API 分块长度', 64),
           localModelDir: f.embeddingLocalModelDir,
           localDownloadBaseUrl: f.embeddingLocalDownloadBaseUrl,
         },
@@ -744,20 +473,17 @@
     }
 
     state.busy = true;
-    setFeedback(null, null);
     render();
     try {
       var res = await astrcode.config.update(patch);
-      var next = res && res.config ? res.config : await astrcode.config.get();
+      var next = (res && res.config) || (await astrcode.config.get());
       state.config = next;
       state.form = formFromConfig(next);
       setFeedback(
         res && res.warning ? 'warning' : 'success',
-        res && res.warning ? '配置已保存；' + res.warning : '持久化记忆配置已保存并生效'
+        res && res.warning ? '配置已保存；' + res.warning : '记忆 v2 配置已保存'
       );
-      if (next && next.enabled) {
-        await refreshRuntimeData();
-      }
+      if (next && next.enabled) await refreshRuntimeData();
     } catch (err) {
       setFeedback('error', '保存配置失败：' + ui.formatError(err));
     } finally {
@@ -766,1560 +492,1424 @@
     }
   }
 
+  function makeSelect(options, value, onChange) {
+    var node = el(
+      'select',
+      { className: 'astr-select', onChange: onChange },
+      options.map(function (o) {
+        return el('option', { value: o.value, text: o.label });
+      })
+    );
+    node.value = value != null ? String(value) : '';
+    return node;
+  }
+
   function renderHeader() {
     var enabled = Boolean(state.config && state.config.enabled);
-
-    var nsOptions = (
-      state.namespaces.length > 0
-        ? state.namespaces
-        : [{ namespace: 'owner', displayName: 'owner' }]
-    ).map(function (ns) {
-      return {
-        value: ns.namespace,
-        label: ns.namespace + (ns.trustLevel === 'untrusted' ? ' (untrusted)' : ''),
-      };
-    });
-    var nsSelect = makeSelect(
-      nsOptions,
-      state.activeNamespace,
-      function (ev) {
-        void runAction(async function () {
-          state.activeNamespace = ev.target.value;
-          await loadTabData(state.tab);
-          render();
-        }, '切换作用域失败');
-      },
-      {
-        disabled: !enabled || state.namespaces.length === 0,
-        style: { width: 'auto', minWidth: '140px' },
-      }
-    );
-
+    var emb = state.embeddingStatus || (state.overview && state.overview.embedding);
     return el(
       'div',
-      { className: 'astr-card' },
+      { className: 'astr-page-header' },
       el(
         'div',
-        { className: 'astr-between astr-wrap' },
+        null,
+        el('h1', { className: 'astr-page-title', text: '持久化记忆 v2' }),
         el(
           'div',
-          null,
-          el(
-            'div',
-            { className: 'astr-row astr-wrap' },
-            el('h1', { className: 'astr-title', text: '持久化记忆控制台' }),
-            ui.badge(enabled ? '运行中' : '已停用', enabled ? 'success' : 'warning', true),
-            renderHeaderEmbedBadges()
-          ),
-          el('p', {
-            className: 'astr-subtitle',
-            text: '多用户可复用 Personal & Coding Agent 记忆底座（SQLite 权威存储 · 百微秒混合召回 · 双路线 Embedding · memory.*@1 服务）',
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-row astr-wrap' },
-          el('span', { className: 'astr-muted', text: '作用域:' }),
-          nsSelect,
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '刷新',
-            onClick: function () {
-              void loadAllInitial();
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '插件管理',
-            onClick: function () {
-              astrcode.host.openPlugins();
-            },
-          })
+          { className: 'astr-row astr-wrap', style: { gap: '8px', marginTop: '6px' } },
+          ui.badge(enabled ? '已启用' : '未启用', enabled ? 'success' : 'neutral', true),
+          emb
+            ? ui.badge(
+                'Embedding: ' + emb.activeKind + (emb.dims ? ' (' + emb.dims + 'd)' : ''),
+                emb.activeKind === 'none' ? 'neutral' : 'success'
+              )
+            : null,
+          state.overview && state.overview.ftsRebuilding
+            ? ui.badge('FTS5 重建中（检索暂走向量）', 'warning', true)
+            : null
         )
       ),
       el(
         'div',
-        { className: 'astr-tabs astr-wrap', style: { marginTop: '14px' } },
-        TABS.map(function (t) {
-          return el('button', {
-            type: 'button',
-            className: 'astr-tab',
-            'data-active': state.tab === t.id ? 'true' : 'false',
-            text: t.label,
-            onClick: function () {
-              void switchTab(t.id);
-            },
-          });
-        })
-      )
-    );
-  }
-
-  function renderDisabledNotice() {
-    return el(
-      'div',
-      { className: 'astr-card' },
-      el(
-        'div',
-        { className: 'astr-between astr-wrap' },
-        el('p', {
-          className: 'astr-muted',
-          style: { margin: '0' },
-          text: 'astrcode.memory 当前处于停用状态。请先切到「模型 · Embedding · 配置」标签启用扩展并保存，即可使用实时记忆管理、本地 potion 模型下载/删除与召回调试功能。',
-        }),
+        { className: 'astr-row', style: { gap: '8px' } },
         el('button', {
-          type: 'button',
-          className: 'astr-btn astr-btn-primary astr-btn-sm',
-          text: '前往模型与配置',
+          className: 'astr-btn astr-btn-secondary',
+          text: '刷新',
           onClick: function () {
-            void switchTab('settings');
-          },
-        })
-      )
-    );
-  }
-
-  function renderOverviewTab() {
-    if (!state.config || !state.config.enabled) return renderDisabledNotice();
-    var ov = state.overview;
-    if (!ov) {
-      return el('div', { className: 'astr-card' }, el('span', { className: 'astr-muted', text: '暂无运行态数据' }));
-    }
-    var stats = ov.stats || {};
-    var nsMap = stats.namespaces || {};
-    var emb = ov.embedding || {};
-    var cov = ov.vectorCoverage || {};
-
-    var nsRows = Object.keys(nsMap).map(function (ns) {
-      var counts = nsMap[ns] || {};
-      return el(
-        'div',
-        { className: 'astr-panel-row' },
-        el(
-          'div',
-          { className: 'astr-panel-meta' },
-          el('div', { className: 'astr-panel-title astr-mono', text: ns }),
-          el('div', {
-            className: 'astr-panel-hint',
-            text:
-              '可用: ' +
-              (counts.usable || 0) +
-              ' · 待审软偏好: ' +
-              (counts.pending || 0) +
-              ' · 暂停: ' +
-              (counts.paused || 0) +
-              ' · 归档: ' +
-              (counts.archived || 0) +
-              ' · 回收站: ' +
-              (counts.deleted || 0),
-          })
-        ),
-        el('button', {
-          type: 'button',
-          className: 'astr-btn astr-btn-sm',
-          text: '管理记录',
-          onClick: function () {
-            state.activeNamespace = ns;
-            void switchTab('records');
-          },
-        })
-      );
-    });
-
-    return el(
-      'div',
-      null,
-      el(
-        'div',
-        { className: 'astr-panel' },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '引擎运行总览' }),
-          el('div', {
-            className: 'astr-panel-head-desc',
-            text:
-              '图谱节点: ' +
-              (stats.graphNodes || 0) +
-              ' · 活跃边: ' +
-              (stats.graphEdges || 0) +
-              ' · 未完成 Memo: ' +
-              (stats.openMemos || 0) +
-              ' · Embedding: ' +
-              (emb.activeModelId || '未启用（词法+CJK2+图谱）') +
-              ' · 向量回填: ' +
-              (cov.indexed || 0) +
-              '/' +
-              (cov.total || 0),
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-panel-row' },
-          el(
-            'div',
-            { className: 'astr-panel-meta' },
-            el('div', { className: 'astr-panel-title', text: '快捷维护操作' }),
-            el('div', {
-              className: 'astr-panel-hint',
-              text: '手动触发增量会话巩固或为缺失向量的活跃记录排队回填',
-            })
-          ),
-          el(
-            'div',
-            { className: 'astr-row' },
-            el('button', {
-              type: 'button',
-              className: 'astr-btn astr-btn-sm',
-              text: '触发增量巩固',
-              onClick: async function () {
-                try {
-                  var r = await safeApi('POST', '/consolidate', {});
-                  setFeedback('success', (r && r.message) || '已排队增量巩固');
-                } catch (e) {
-                  setFeedback('error', ui.formatError(e));
-                }
-                render();
-              },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'astr-btn astr-btn-sm',
-              text: '触发向量回填',
-              onClick: async function () {
-                try {
-                  var r = await safeApi('POST', '/embedding/reindex', {});
-                  setFeedback('success', (r && r.message) || '已排队向量回填');
-                } catch (e) {
-                  setFeedback('error', ui.formatError(e));
-                }
-                render();
-              },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'astr-btn astr-btn-sm',
-              text:
-                emb.localWeightsReady && emb.localTokenizerReady
-                  ? '本地 potion 已就绪 (' + formatBytes(emb.localTotalBytes) + ')'
-                  : '管理本地 potion 模型',
-              onClick: function () {
-                void switchTab('settings');
-              },
-            })
-          )
-        )
-      ),
-      el(
-        'div',
-        { className: 'astr-panel', style: { marginTop: '12px' } },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '多用户与作用域分布' }),
-          el('div', {
-            className: 'astr-panel-head-desc',
-            text: 'owner（个人私域）、project:*（代码项目）、group:*（群聊隔离）、custom:*（第三方插件）',
-          })
-        ),
-        nsRows.length > 0
-          ? nsRows
-          : el('div', { className: 'astr-panel-row' }, el('span', { className: 'astr-muted', text: '尚未写入任何记忆记录' }))
-      )
-    );
-  }
-
-  function renderRecordsTab() {
-    if (!state.config || !state.config.enabled) return renderDisabledNotice();
-
-    var addPanel = el(
-      'div',
-      { className: 'astr-panel' },
-      el(
-        'div',
-        { className: 'astr-panel-head' },
-        el('div', {
-          className: 'astr-panel-head-title',
-          text: '新增记忆至 `' + state.activeNamespace + '`',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-panel-row', style: { flexDirection: 'column', alignItems: 'stretch', gap: '8px' } },
-        el(
-          'div',
-          { className: 'astr-row astr-wrap', style: { gap: '8px' } },
-          makeSelect(
-            ['semantic', 'episodic', 'reflective'].map(function (k) {
-              return { value: k, label: k };
-            }),
-            state.newRecordKind,
-            function (e) {
-              state.newRecordKind = e.target.value;
-            },
-            { style: { width: 'auto', minWidth: '120px' } }
-          ),
-          makeSelect(
-            [
-              'health',
-              'constraint',
-              'identity',
-              'preference',
-              'relationship',
-              'project_ctx',
-              'decision',
-              'general',
-            ].map(function (d) {
-              return { value: d, label: d };
-            }),
-            state.newRecordDomain,
-            function (e) {
-              state.newRecordDomain = e.target.value;
-            },
-            { style: { width: 'auto', minWidth: '130px' } }
-          ),
-          el('input', {
-            className: 'astr-input',
-            style: { flex: '1', minWidth: '180px' },
-            placeholder: '可选槽位键 (如 health.allergy / pref.coffee)',
-            value: state.newRecordKey,
-            onInput: function (e) {
-              state.newRecordKey = e.target.value;
-            },
-          }),
-          el('input', {
-            type: 'number',
-            min: 1,
-            max: 10,
-            className: 'astr-input astr-input-narrow',
-            value: state.newRecordImportance,
-            onInput: function (e) {
-              state.newRecordImportance = e.target.value;
-            },
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-row', style: { gap: '8px' } },
-          el('input', {
-            className: 'astr-input',
-            style: { flex: '1' },
-            placeholder: '输入长期记忆内容...',
-            value: state.newRecordContent,
-            onInput: function (e) {
-              state.newRecordContent = e.target.value;
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-primary astr-btn-sm',
-            text: '保存记忆',
-            onClick: async function () {
-              if (!state.newRecordContent.trim()) return;
-              try {
-                await safeApi('POST', '/records', {
-                  namespace: state.activeNamespace,
-                  kind: state.newRecordKind,
-                  domain: state.newRecordDomain,
-                  memoryKey: state.newRecordKey.trim() || null,
-                  content: state.newRecordContent.trim(),
-                  importance: Number(state.newRecordImportance) || 7,
-                });
-                state.newRecordContent = '';
-                state.newRecordKey = '';
-                setFeedback('success', '已保存记忆');
-                await loadTabData('records');
-              } catch (err) {
-                setFeedback('error', ui.formatError(err));
-              }
+            runAction(async function () {
+              await refreshRuntimeData();
               render();
-            },
-          })
-        )
+            });
+          },
+        })
       )
     );
+  }
 
-    var filterBar = el(
+  function renderTabs() {
+    return el(
       'div',
-      { className: 'astr-row astr-wrap', style: { margin: '12px 0', gap: '8px' } },
-      ['usable', 'pending', 'paused', 'rejected', 'archived', 'deleted'].map(function (st) {
+      { className: 'astr-tabs' },
+      TABS.map(function (t) {
         return el('button', {
-          type: 'button',
-          className:
-            state.recordFilterStatus === st
-              ? 'astr-btn astr-btn-sm astr-btn-primary'
-              : 'astr-btn astr-btn-sm',
-          text:
-            st === 'usable'
-              ? '可用'
-              : st === 'pending'
-                ? '待审软偏好'
-                : st === 'paused'
-                  ? '已暂停'
-                  : st === 'rejected'
-                    ? '已驳回'
-                    : st === 'archived'
-                      ? '已归档'
-                      : '回收站',
+          className: 'astr-tab' + (state.tab === t.id ? ' is-active' : ''),
+          text: t.label,
           onClick: function () {
-            void runAction(async function () {
-              state.recordFilterStatus = st;
-              await loadTabData('records');
-              render();
-            }, '加载记录失败');
+            switchTab(t.id);
           },
         });
       })
     );
+  }
 
-    var listItems = state.records.map(function (r) {
-      var actions = [];
-      if (r.status === 'pending') {
-        actions.push(
+  function renderOverview() {
+    var ov = state.overview;
+    if (!ov) {
+      return el(
+        'div',
+        { className: 'astr-card' },
+        el('p', {
+          className: 'astr-muted',
+          text: '记忆扩展未启用。请切换到「配置与 Embedding」开启扩展。',
+        })
+      );
+    }
+    var ex = ov.extraction7d || {};
+    var hitPct = ((Number(ex.cacheHitRate || 0) * 100).toFixed(1)) + '%';
+
+    return el(
+      'div',
+      { className: 'astr-stack', style: { gap: '12px' } },
+      el(
+        'div',
+        { className: 'astr-grid astr-grid-4', style: { gap: '10px' } },
+        statCard('生效记录 (Active)', String(ov.activeTotal || 0)),
+        statCard('待确认 (Pending)', String(ov.pendingTotal || 0)),
+        statCard('代码引用失效 (Stale)', String(ov.staleTotal || 0)),
+        statCard('升级建议 (Promotions)', String(ov.pendingPromotions || 0))
+      ),
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '近 7 天抽取与缓存统计' }),
+        el(
+          'div',
+          { className: 'astr-kv-list' },
+          kvRow('抽取模式', String(ov.extractMode || 'daily')),
+          kvRow('上次每日整理', ov.lastDailyExtractAt || '尚未执行'),
+          kvRow('待整理会话数', String(ov.pendingDailySessions || 0)),
+          kvRow('抽取次数', String(ex.runCount || 0)),
+          kvRow('输入 Token', String(ex.inputTokens || 0)),
+          kvRow('缓存命中 Token', String(ex.cachedTokens || 0) + ' (' + hitPct + ')'),
+          kvRow('输出 Token', String(ex.outputTokens || 0))
+        ),
+        el(
+          'div',
+          { className: 'astr-row', style: { gap: '8px', marginTop: '12px' } },
           el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm astr-btn-primary',
-            text: '确认升格',
+            className: 'astr-btn astr-btn-primary',
+            text: '立即执行今日整理（批抽 + Dream）',
             onClick: function () {
-              void runAction(async function () {
-                await safeApi('POST', '/records/status', {
-                  namespace: r.namespace,
-                  id: r.id,
-                  status: 'usable',
-                });
-                setFeedback('success', '已确认并升格为可用记忆');
-                await loadTabData('records');
+              runAction(async function () {
+                var r = await astrcode.api('POST', '/extract/run', { runDream: true });
+                setFeedback(
+                  'success',
+                  '今日整理完成：扫描 ' +
+                    (r.sessionsScanned || 0) +
+                    ' 个会话，抽取 ' +
+                    (r.sessionsExtracted || 0) +
+                    ' 个，写入 ' +
+                    (r.opsApplied || 0) +
+                    ' 条，Dream 作用域 ' +
+                    (r.dreamScopesRun || 0) +
+                    ' 个'
+                );
+                await refreshRuntimeData();
                 render();
-              }, '确认升格失败');
+              }, '今日整理失败');
             },
           }),
           el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '驳回防复活',
+            className: 'astr-btn astr-btn-secondary',
+            text: '仅运行 Dream 整理',
             onClick: function () {
-              void runAction(async function () {
-                await safeApi('POST', '/records/status', {
-                  namespace: r.namespace,
-                  id: r.id,
-                  status: 'rejected',
-                });
-                setFeedback('success', '已驳回该条软偏好并写入防复活标记');
-                await loadTabData('records');
-                render();
-              }, '驳回记录失败');
-            },
-          })
-        );
-      } else if (r.status === 'usable') {
-        actions.push(
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '暂停',
-            onClick: function () {
-              void runAction(async function () {
-                await safeApi('POST', '/records/status', {
-                  namespace: r.namespace,
-                  id: r.id,
-                  status: 'paused',
-                });
-                setFeedback('success', '已暂停该条记忆');
-                await loadTabData('records');
-                render();
-              }, '暂停记录失败');
-            },
-          })
-        );
-      } else if (r.status === 'paused' || r.status === 'archived') {
-        actions.push(
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '恢复启用',
-            onClick: function () {
-              void runAction(async function () {
-                await safeApi('POST', '/records/status', {
-                  namespace: r.namespace,
-                  id: r.id,
-                  status: 'usable',
-                });
-                setFeedback('success', '已恢复启用该条记忆');
-                await loadTabData('records');
-                render();
-              }, '恢复启用失败');
-            },
-          })
-        );
-      }
-
-      if (r.rawRef && r.rawRef.sessionId) {
-        actions.push(
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '源会话',
-            onClick: function () {
-              void astrcode.host.openSession(r.rawRef.sessionId);
-            },
-          })
-        );
-      }
-
-      if (r.status !== 'deleted') {
-        actions.push(
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '软删除',
-            onClick: function () {
-              void runAction(async function () {
-                var res = await safeApi('DELETE', '/records', {
-                  namespace: r.namespace,
-                  ids: [r.id],
-                });
+              runAction(async function () {
+                var r = await astrcode.api('POST', '/dream/run', {});
                 setFeedback(
                   'success',
-                  '已移入回收站（批次 ' + ((res && res.batchId) || '') + '，可随时撤销）'
+                  'Dream 完成：处理 ' +
+                    r.scopesProcessed +
+                    ' 个作用域，重建画像 ' +
+                    r.profilesRebuilt +
+                    ' 份，归档过期/闲置 ' +
+                    ((r.expiredArchived || 0) +
+                      (r.unusedProjectArchived || 0) +
+                      (r.ephemeralArchived || 0)) +
+                    ' 条'
                 );
-                await loadTabData('records');
+                await refreshRuntimeData();
                 render();
-              }, '删除记忆失败');
+              }, 'Dream 失败');
             },
           })
-        );
-      }
-
-      return el(
+        )
+      ),
+      el(
         'div',
-        { className: 'astr-panel-row' },
-        el(
-          'div',
-          { className: 'astr-panel-meta' },
-          el(
-            'div',
-            { className: 'astr-row astr-wrap', style: { gap: '6px' } },
-            ui.badge(r.kind),
-            ui.badge(
-              r.domain,
-              r.domain === 'health' || r.domain === 'constraint' ? 'warning' : 'default'
-            ),
-            r.memoryKey ? ui.badge('slot:' + r.memoryKey) : null,
-            ui.badge('imp:' + r.importance + ' · ev:' + r.evidenceCount)
-          ),
-          el('div', { className: 'astr-panel-title', style: { marginTop: '4px' }, text: r.content }),
-          el('div', {
-            className: 'astr-panel-hint astr-mono',
-            text:
-              r.id +
-              ' · source=' +
-              r.source +
-              (r.actorId ? ' · by=' + r.actorId : '') +
-              ' · accesses=' +
-              r.accessCount,
-          })
-        ),
-        el('div', { className: 'astr-row astr-wrap', style: { gap: '4px' } }, actions)
-      );
-    });
-
-    var trashPanel =
-      state.trashBatches.length > 0
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '各作用域记录统计' }),
+        ov.scopes && ov.scopes.length
+          ? el(
+              'table',
+              { className: 'astr-table' },
+              el(
+                'thead',
+                null,
+                el(
+                  'tr',
+                  null,
+                  ['作用域', 'Active', 'Pending', 'Stale', 'Superseded', 'Archived'].map(function (h) {
+                    return el('th', { text: h });
+                  })
+                )
+              ),
+              el(
+                'tbody',
+                null,
+                ov.scopes.map(function (s) {
+                  return el(
+                    'tr',
+                    null,
+                    el('td', { className: 'astr-mono', text: s.scope }),
+                    el('td', { text: String(s.active) }),
+                    el('td', { text: String(s.pending) }),
+                    el('td', { text: String(s.stale) }),
+                    el('td', { text: String(s.superseded) }),
+                    el('td', { text: String(s.archived) })
+                  );
+                })
+              )
+            )
+          : el('p', { className: 'astr-muted', text: '暂无记录' })
+      ),
+      ov.projects && ov.projects.length
         ? el(
             'div',
-            { className: 'astr-panel', style: { marginTop: '12px' } },
+            { className: 'astr-card' },
+            el('h3', { className: 'astr-card-title', text: '项目记忆库管理' }),
             el(
               'div',
-              { className: 'astr-panel-head' },
-              el('div', { className: 'astr-panel-head-title', text: '最近删除批次（支持一键撤销 Undo）' })
-            ),
-            state.trashBatches.map(function (b) {
-              return el(
-                'div',
-                { className: 'astr-panel-row' },
-                el(
+              { className: 'astr-stack', style: { gap: '6px' } },
+              ov.projects.map(function (pk) {
+                return el(
                   'div',
-                  { className: 'astr-panel-meta' },
-                  el('div', { className: 'astr-panel-title', text: b.summary }),
-                  el('div', { className: 'astr-panel-hint astr-mono', text: b.batchId + ' · ' + b.createdAt })
-                ),
-                el('button', {
-                  type: 'button',
-                  className: 'astr-btn astr-btn-sm',
-                  text: '撤销删除',
-                  onClick: function () {
-                    void runAction(async function () {
-                      await safeApi('POST', '/records/restore', {
-                        namespace: b.namespace,
-                        batchId: b.batchId,
-                      });
-                      setFeedback('success', '已恢复删除批次 ' + b.batchId);
-                      await loadTabData('records');
-                      render();
-                    }, '撤销删除失败');
-                  },
-                })
-              );
-            })
+                  { className: 'astr-row astr-between' },
+                  el('span', { className: 'astr-mono', text: 'project:' + pk }),
+                  el('button', {
+                    className: 'astr-btn astr-btn-danger astr-btn-sm',
+                    text: '删除该项目记忆',
+                    onClick: function () {
+                      if (!window.confirm('确定彻底删除项目 ' + pk + ' 的记忆库？此操作不可恢复。')) {
+                        return;
+                      }
+                      runAction(async function () {
+                        await astrcode.api('DELETE', '/projects/' + encodeURIComponent(pk));
+                        setFeedback('success', '已删除项目记忆库：' + pk);
+                        await refreshRuntimeData();
+                        render();
+                      }, '删除项目记忆失败');
+                    },
+                  })
+                );
+              })
+            )
           )
-        : null;
-
-    return el(
-      'div',
-      null,
-      addPanel,
-      filterBar,
-      el(
-        'div',
-        { className: 'astr-panel' },
-        listItems.length > 0
-          ? listItems
-          : el('div', { className: 'astr-panel-row' }, el('span', { className: 'astr-muted', text: '当前筛选下无记录' }))
-      ),
-      trashPanel
+        : null
     );
   }
 
-  function renderPersonaTab() {
-    if (!state.config || !state.config.enabled) return renderDisabledNotice();
-
-    var soulPanel = el(
-      'div',
-      { className: 'astr-panel' },
-      el(
-        'div',
-        { className: 'astr-panel-head' },
-        el('div', {
-          className: 'astr-panel-head-title',
-          text: 'Soul 人格与称呼设定（rev ' + state.soulRevision + '）',
-        }),
-        el('div', {
-          className: 'astr-panel-head-desc',
-          text: '置顶注入 System Prompt 最高优先级，仅手动或显式指令修改，不会被闲聊覆写',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-panel-row', style: { flexDirection: 'column', alignItems: 'stretch', gap: '8px' } },
-        el('textarea', {
-          className: 'astr-input',
-          style: { minHeight: '96px', resize: 'vertical' },
-          placeholder: '例如：你是我的私人技术与生活助理，称呼我为主人，回答先给结论再给细节...',
-          value: state.soulText,
-          onInput: function (e) {
-            state.soulText = e.target.value;
-          },
-        }),
-        el(
-          'div',
-          { className: 'astr-row' },
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-primary astr-btn-sm',
-            text: '保存 Soul',
-            onClick: async function () {
-              try {
-                var r = await safeApi('PUT', '/soul', {
-                  namespace: state.activeNamespace,
-                  content: state.soulText,
-                });
-                state.soulRevision = (r && r.soul && r.soul.revision) || state.soulRevision;
-                setFeedback('success', 'Soul 已保存（下次会话或压缩后生效以保护 Prefix Cache）');
-              } catch (e) {
-                setFeedback('error', ui.formatError(e));
-              }
-              render();
-            },
-          })
-        )
-      )
-    );
-
-    var profilePanel = el(
-      'div',
-      { className: 'astr-panel', style: { marginTop: '12px' } },
-      el(
-        'div',
-        { className: 'astr-panel-head' },
-        el('div', { className: 'astr-panel-head-title', text: '常驻画像编译预览 & 快照回滚' }),
-        el('div', {
-          className: 'astr-panel-head-desc',
-          text:
-            '指纹: ' +
-            ((state.profileCompiled && state.profileCompiled.fingerprint.slice(0, 16)) || '—') +
-            '（排除 last_accessed_at 保 Prefix Cache）',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-panel-row', style: { flexDirection: 'column', alignItems: 'stretch', gap: '8px' } },
-        el('pre', {
-          className: 'astr-mono',
-          style: { whiteSpace: 'pre-wrap', margin: '0', fontSize: '12px' },
-          text:
-            (state.profileCompiled && state.profileCompiled.promptText) ||
-            '（当前作用域暂无常驻画像内容）',
-        }),
-        el(
-          'div',
-          { className: 'astr-row' },
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '用辅助模型深度重建并保存快照',
-            onClick: async function () {
-              try {
-                await safeApi('POST', '/profile/rebuild', {
-                  namespace: state.activeNamespace,
-                  useLlm: true,
-                });
-                setFeedback('success', '已生成新版画像快照');
-                await loadTabData('persona');
-              } catch (e) {
-                setFeedback('error', ui.formatError(e));
-              }
-              render();
-            },
-          })
-        )
-      ),
-      state.profileSnapshots.map(function (s) {
-        return el(
-          'div',
-          { className: 'astr-panel-row' },
-          el(
-            'div',
-            { className: 'astr-panel-meta' },
-            el('div', {
-              className: 'astr-panel-title',
-              text: 'v' + s.version + ' · ' + s.reason + ' (' + s.createdAt + ')',
-            }),
-            el('div', {
-              className: 'astr-panel-hint',
-              text: s.renderedPrompt.slice(0, 140),
-            })
-          ),
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '回滚到此版',
-            onClick: function () {
-              void runAction(async function () {
-                await safeApi('POST', '/profile/rollback', {
-                  namespace: state.activeNamespace,
-                  targetVersion: s.version,
-                });
-                setFeedback('success', '已回滚画像至 v' + s.version);
-                await loadTabData('persona');
-                render();
-              }, '回滚画像失败');
-            },
-          })
-        );
+  function renderRecords() {
+    var scopeOpts = [{ value: 'all', label: '全部作用域' }].concat(
+      knownScopes().map(function (s) {
+        return { value: s, label: s };
       })
     );
-
-    var memoPanel = el(
-      'div',
-      { className: 'astr-panel', style: { marginTop: '12px' } },
-      el(
-        'div',
-        { className: 'astr-panel-head' },
-        el('div', { className: 'astr-panel-head-title', text: '跨会话约定与备忘（Memo）' })
-      ),
-      el(
-        'div',
-        { className: 'astr-panel-row astr-wrap', style: { gap: '8px' } },
-        el('input', {
-          className: 'astr-input',
-          style: { flex: '1' },
-          placeholder: '备忘标题...',
-          value: state.newMemoTitle,
-          onInput: function (e) {
-            state.newMemoTitle = e.target.value;
-          },
-        }),
-        el('input', {
-          className: 'astr-input astr-input-narrow',
-          placeholder: 'YYYY-MM-DD',
-          value: state.newMemoDue,
-          onInput: function (e) {
-            state.newMemoDue = e.target.value;
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'astr-btn astr-btn-primary astr-btn-sm',
-          text: '添加备忘',
-          onClick: function () {
-            if (!state.newMemoTitle.trim()) return;
-            void runAction(async function () {
-              await safeApi('POST', '/memos', {
-                namespace: state.activeNamespace,
-                title: state.newMemoTitle.trim(),
-                dueAt: state.newMemoDue.trim() || null,
-                priority: Number(state.newMemoPriority) || 6,
-              });
-              state.newMemoTitle = '';
-              state.newMemoDue = '';
-              setFeedback('success', '已添加备忘');
-              await loadTabData('persona');
-              render();
-            }, '添加备忘失败');
-          },
-        })
-      ),
-      state.memos.map(function (m) {
-        return el(
-          'div',
-          { className: 'astr-panel-row' },
-          el(
-            'div',
-            { className: 'astr-panel-meta' },
-            el('div', {
-              className: 'astr-panel-title',
-              text: '[p' + m.priority + '] ' + m.title + (m.dueAt ? ' (due ' + m.dueAt + ')' : ''),
-            }),
-            el('div', { className: 'astr-panel-hint', text: '状态: ' + m.status })
-          ),
-          el(
-            'div',
-            { className: 'astr-row', style: { gap: '4px' } },
-            m.status === 'open'
-              ? el('button', {
-                  type: 'button',
-                  className: 'astr-btn astr-btn-sm',
-                  text: '标为完成',
-                  onClick: function () {
-                    void runAction(async function () {
-                      await safeApi('PATCH', '/memos', {
-                        namespace: m.namespace,
-                        id: m.id,
-                        status: 'done',
-                      });
-                      setFeedback('success', '已标记备忘为完成');
-                      await loadTabData('persona');
-                      render();
-                    }, '更新备忘状态失败');
-                  },
-                })
-              : null
-          )
-        );
-      })
-    );
-
-    return el('div', null, soulPanel, profilePanel, memoPanel);
-  }
-
-  function renderDebugTab() {
-    if (!state.config || !state.config.enabled) return renderDisabledNotice();
-    var res = state.debugResult;
+    var statusOpts = [
+      { value: 'active', label: 'Active（生效）' },
+      { value: 'pending', label: 'Pending（待确认）' },
+      { value: 'stale', label: 'Stale（引用失效）' },
+      { value: 'superseded', label: 'Superseded（已替换）' },
+      { value: 'archived', label: 'Archived（已归档）' },
+      { value: 'all', label: '全部状态' },
+    ];
 
     return el(
       'div',
-      { className: 'astr-panel' },
+      { className: 'astr-stack', style: { gap: '12px' } },
       el(
         'div',
-        { className: 'astr-panel-head' },
-        el('div', { className: 'astr-panel-head-title', text: '四信号召回调试台（Recall Debugger）' }),
-        el('div', {
-          className: 'astr-panel-head-desc',
-          text: '模拟用户输入，逐条查看 BM25 / CJK2 / Vector / Graph PPR 得分以及被 6 道防误注入门控拦截的原因',
-        })
-      ),
-      el(
-        'div',
-        { className: 'astr-panel-row astr-wrap', style: { gap: '8px' } },
-        makeSelect(
-          [
-            { value: 'auto', label: 'auto（6道防误注入门控）' },
-            { value: 'explicit', label: 'explicit（四路RRF高召回）' },
-          ],
-          state.debugMode,
-          function (e) {
-            state.debugMode = e.target.value;
-          },
-          { style: { width: 'auto', minWidth: '210px' } }
-        ),
-        el('input', {
-          className: 'astr-input',
-          style: { flex: '1' },
-          placeholder: '输入模拟用户对话，例如：我朋友养的狗叫什么名字？',
-          value: state.debugQuery,
-          onInput: function (e) {
-            state.debugQuery = e.target.value;
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'astr-btn astr-btn-primary astr-btn-sm',
-          text: '运行调试',
-          onClick: async function () {
-            if (!state.debugQuery.trim()) return;
-            try {
-              state.debugResult = await safeApi('POST', '/debug/recall', {
-                namespaces: [state.activeNamespace],
-                query: state.debugQuery,
-                mode: state.debugMode,
-              });
-            } catch (e) {
-              setFeedback('error', ui.formatError(e));
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '手动新增记忆' }),
+        el(
+          'div',
+          { className: 'astr-row astr-wrap', style: { gap: '8px', marginBottom: '8px' } },
+          makeSelect(
+            knownScopes().map(function (s) {
+              return { value: s, label: s };
+            }),
+            state.newScope,
+            function (e) {
+              state.newScope = e.target.value;
             }
-            render();
+          ),
+          makeSelect(
+            ['fact', 'preference', 'feedback', 'decision', 'reference', 'event'].map(function (k) {
+              return { value: k, label: k };
+            }),
+            state.newKind,
+            function (e) {
+              state.newKind = e.target.value;
+              render();
+            }
+          ),
+          el('input', {
+            className: 'astr-input',
+            placeholder: 'topic（可选）',
+            value: state.newTopic,
+            onInput: function (e) {
+              state.newTopic = e.target.value;
+            },
+          }),
+          state.newKind === 'event'
+            ? el('input', {
+                className: 'astr-input',
+                placeholder: 'occurredAt (RFC3339 UTC，必填)',
+                value: state.newOccurredAt,
+                onInput: function (e) {
+                  state.newOccurredAt = e.target.value;
+                },
+              })
+            : null
+        ),
+        el('textarea', {
+          className: 'astr-textarea',
+          rows: 2,
+          placeholder: '输入记忆内容...',
+          value: state.newContent,
+          onInput: function (e) {
+            state.newContent = e.target.value;
           },
-        })
+        }),
+        el(
+          'div',
+          { className: 'astr-row astr-between', style: { marginTop: '8px' } },
+          el(
+            'label',
+            { className: 'astr-row', style: { gap: '6px' } },
+            el('input', {
+              type: 'checkbox',
+              checked: state.newSensitive,
+              onChange: function (e) {
+                state.newSensitive = e.target.checked;
+              },
+            }),
+            el('span', { text: '标记为敏感/硬约束' })
+          ),
+          el('button', {
+            className: 'astr-btn astr-btn-primary',
+            text: '保存记忆',
+            onClick: function () {
+              runAction(async function () {
+                await astrcode.api('POST', '/records', {
+                  scope: state.newScope,
+                  kind: state.newKind,
+                  topic: state.newTopic.trim() || null,
+                  content: state.newContent,
+                  sensitive: state.newSensitive,
+                  occurredAt: state.newKind === 'event' ? state.newOccurredAt.trim() : null,
+                });
+                state.newContent = '';
+                state.newTopic = '';
+                setFeedback('success', '已写入新记忆');
+                await loadTabData('records');
+                render();
+              }, '保存失败');
+            },
+          })
+        )
       ),
-      res
+      state.promotions.length > 0
         ? el(
             'div',
-            { style: { padding: '12px' } },
-            el('div', {
-              className: 'astr-muted astr-mono',
-              text:
-                '模式=' +
-                res.mode +
-                ' · 放行条数=' +
-                (res.items ? res.items.length : 0) +
-                ' · 背景相似度 bg_sim=' +
-                Number(res.backgroundSimilarity || 0).toFixed(3) +
-                (res.skippedReason ? ' · 跳过原因=' + res.skippedReason : ''),
-            }),
-            ((res && res.candidates) || []).map(function (c) {
-              var s = c.signals || {};
-              return el(
-                'div',
-                { className: 'astr-panel-row' },
-                el(
+            { className: 'astr-card' },
+            el('h3', { className: 'astr-card-title', text: '待确认升级建议（跨项目 / AGENTS.md）' }),
+            el(
+              'div',
+              { className: 'astr-stack', style: { gap: '8px' } },
+              state.promotions.map(function (p) {
+                return el(
                   'div',
-                  { className: 'astr-panel-meta' },
+                  { className: 'astr-row astr-between', style: { gap: '8px' } },
                   el(
                     'div',
-                    { className: 'astr-row astr-wrap', style: { gap: '6px' } },
-                    ui.badge(c.admitted ? '放行' : '拦截: ' + (c.rejectedGate || ''), c.admitted ? 'success' : 'warning'),
-                    ui.badge('score=' + Number(c.finalScore).toFixed(3)),
-                    ui.badge(c.kind + '|' + c.domain)
+                    null,
+                    ui.badge(p.target, 'accent'),
+                    ' ',
+                    el('span', { text: p.suggestedText })
                   ),
-                  el('div', { className: 'astr-panel-title', style: { marginTop: '4px' }, text: c.contentPreview }),
-                  el('div', {
-                    className: 'astr-panel-hint astr-mono',
-                    text:
-                      'BM25=' +
-                      Number(s.bm25 || 0).toFixed(2) +
-                      ' · CJK2=' +
-                      Number(s.cjk2 || 0).toFixed(2) +
-                      ' · Vec=' +
-                      Number(s.vector || 0).toFixed(2) +
-                      ' (margin=' +
-                      Number(s.vectorMargin || 0).toFixed(3) +
-                      ') · Graph=' +
-                      Number(s.graph || 0).toFixed(2) +
-                      ' · IDFcov=' +
-                      Number(s.idfCoverage || 0).toFixed(2),
+                  el(
+                    'div',
+                    { className: 'astr-row', style: { gap: '6px' } },
+                    el('button', {
+                      className: 'astr-btn astr-btn-primary astr-btn-sm',
+                      text: '采纳',
+                      onClick: function () {
+                        runAction(async function () {
+                          await astrcode.api(
+                            'POST',
+                            '/promotions/' + encodeURIComponent(p.id) + '/resolve',
+                            { action: 'accept' }
+                          );
+                          setFeedback('success', '已采纳建议');
+                          await loadTabData('records');
+                          render();
+                        });
+                      },
+                    }),
+                    el('button', {
+                      className: 'astr-btn astr-btn-secondary astr-btn-sm',
+                      text: '忽略',
+                      onClick: function () {
+                        runAction(async function () {
+                          await astrcode.api(
+                            'POST',
+                            '/promotions/' + encodeURIComponent(p.id) + '/resolve',
+                            { action: 'dismiss' }
+                          );
+                          await loadTabData('records');
+                          render();
+                        });
+                      },
+                    })
+                  )
+                );
+              })
+            )
+          )
+        : null,
+      el(
+        'div',
+        { className: 'astr-card' },
+        el(
+          'div',
+          { className: 'astr-row astr-wrap', style: { gap: '8px', marginBottom: '10px' } },
+          makeSelect(scopeOpts, state.recordFilterScope, function (e) {
+            state.recordFilterScope = e.target.value;
+            runAction(async function () {
+              await loadTabData('records');
+              render();
+            });
+          }),
+          makeSelect(statusOpts, state.recordFilterStatus, function (e) {
+            state.recordFilterStatus = e.target.value;
+            runAction(async function () {
+              await loadTabData('records');
+              render();
+            });
+          })
+        ),
+        state.records.length
+          ? el(
+              'div',
+              { className: 'astr-stack', style: { gap: '8px' } },
+              state.records.map(renderRecordRow)
+            )
+          : el('p', { className: 'astr-muted', text: '当前筛选条件下无记录' })
+      )
+    );
+  }
+
+  function renderRecordRow(r) {
+    var actions = [];
+    if (r.status === 'pending') {
+      actions.push(
+        el('button', {
+          className: 'astr-btn astr-btn-primary astr-btn-sm',
+          text: '确认生效',
+          onClick: function () {
+            recordPostAction(r.id, 'confirm', '已确认生效');
+          },
+        }),
+        el('button', {
+          className: 'astr-btn astr-btn-secondary astr-btn-sm',
+          text: '拒绝',
+          onClick: function () {
+            recordPostAction(r.id, 'reject', '已拒绝并归档');
+          },
+        })
+      );
+    } else if (r.status === 'active') {
+      actions.push(
+        el('button', {
+          className: 'astr-btn astr-btn-secondary astr-btn-sm',
+          text: '归档',
+          onClick: function () {
+            recordPostAction(r.id, 'archive', '已归档（可撤销）');
+          },
+        })
+      );
+    } else {
+      actions.push(
+        el('button', {
+          className: 'astr-btn astr-btn-secondary astr-btn-sm',
+          text: '恢复',
+          onClick: function () {
+            recordPostAction(r.id, 'restore', '已恢复为生效');
+          },
+        })
+      );
+    }
+    actions.push(
+      el('button', {
+        className: 'astr-btn astr-btn-danger astr-btn-sm',
+        text: '彻底遗忘',
+        onClick: function () {
+          if (!window.confirm('彻底遗忘将物理删除该记录、抹除审计日志原文并重建画像，不可撤销。确认继续？')) {
+            return;
+          }
+          runAction(async function () {
+            await astrcode.api('DELETE', '/records/' + encodeURIComponent(r.id) + '/forget');
+            setFeedback('success', '已彻底遗忘并同步重建画像');
+            await loadTabData('records');
+            render();
+          }, '彻底遗忘失败');
+        },
+      })
+    );
+
+    return el(
+      'div',
+      {
+        className: 'astr-card',
+        style: { padding: '10px', border: '1px solid var(--astr-border)' },
+      },
+      el(
+        'div',
+        { className: 'astr-row astr-between astr-wrap', style: { gap: '6px' } },
+        el(
+          'div',
+          { className: 'astr-row astr-wrap', style: { gap: '6px' } },
+          ui.badge(r.scope, 'neutral'),
+          ui.badge(r.kind, 'accent'),
+          ui.badge(r.status, r.status === 'active' ? 'success' : 'warning'),
+          r.sensitive ? ui.badge('sensitive', 'danger') : null,
+          r.topic ? ui.badge('#' + r.topic, 'neutral') : null
+        ),
+        el('div', { className: 'astr-row', style: { gap: '6px' } }, actions)
+      ),
+      el('p', { style: { margin: '8px 0 4px 0' }, text: r.content }),
+      el('div', {
+        className: 'astr-muted astr-mono',
+        style: { fontSize: '12px' },
+        text: 'id=' + r.id + ' · origin=' + r.origin + ' · rev=' + r.revision + ' · validFrom=' + r.validFrom,
+      })
+    );
+  }
+
+  function recordPostAction(id, action, msg) {
+    runAction(async function () {
+      await astrcode.api('POST', '/records/' + encodeURIComponent(id) + '/' + action, {});
+      setFeedback('success', msg);
+      await loadTabData('records');
+      render();
+    }, '操作失败');
+  }
+
+  function renderProfiles() {
+    var p = state.profileData;
+    return el(
+      'div',
+      { className: 'astr-stack', style: { gap: '12px' } },
+      el(
+        'div',
+        { className: 'astr-card' },
+        el(
+          'div',
+          { className: 'astr-row astr-between', style: { marginBottom: '10px' } },
+          makeSelect(
+            knownScopes().map(function (s) {
+              return { value: s, label: s };
+            }),
+            state.activeScope,
+            function (e) {
+              state.activeScope = e.target.value;
+              runAction(async function () {
+                await loadTabData('profiles');
+                render();
+              });
+            }
+          ),
+          p
+            ? ui.badge(
+                'rev ' + (p.revision || 0) + ' · ' + (p.renderer || 'none'),
+                'neutral'
+              )
+            : null
+        ),
+        el('h3', { className: 'astr-card-title', text: '用户手写区（对模型只读，永不被覆盖）' }),
+        el('textarea', {
+          className: 'astr-textarea',
+          rows: 5,
+          placeholder: '在这里填写硬约束或背景信息，抽取与 Dream 都不会修改此区域...',
+          value: state.manualDraft,
+          onInput: function (e) {
+            state.manualDraft = e.target.value;
+          },
+        }),
+        el(
+          'div',
+          { style: { marginTop: '8px' } },
+          el('button', {
+            className: 'astr-btn astr-btn-primary',
+            text: '保存手写区',
+            onClick: function () {
+              runAction(async function () {
+                await astrcode.api('PUT', '/profiles/manual', {
+                  scope: state.activeScope,
+                  manual: state.manualDraft,
+                });
+                setFeedback('success', '手写区已保存');
+                await loadTabData('profiles');
+                render();
+              }, '保存手写区失败');
+            },
+          })
+        )
+      ),
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '系统生成画像（Generated）' }),
+        el('pre', {
+          className: 'astr-pre',
+          text: (p && p.generated) || '（尚未生成画像）',
+        })
+      ),
+      p && p.digests && p.digests.length
+        ? el(
+            'div',
+            { className: 'astr-card' },
+            el('h3', { className: 'astr-card-title', text: 'L1.5 最近会话摘要' }),
+            el(
+              'ul',
+              null,
+              p.digests.map(function (d) {
+                return el('li', { text: '[' + d.endedAt.slice(0, 10) + '] ' + d.title + '：' + d.summary });
+              })
+            )
+          )
+        : null
+    );
+  }
+
+  function jumpToAudit(recordId, scope) {
+    state.auditRecordIdFilter = recordId || '';
+    state.auditScopeFilter = scope || 'all';
+    switchTab('audit');
+  }
+
+  function renderTimeline() {
+    var tl = state.timelineData;
+    var items = (tl && tl.items) || [];
+    var groups = [];
+    var groupIndex = {};
+    items.forEach(function (item) {
+      var d = item.date || 'unknown';
+      if (groupIndex[d] == null) {
+        groupIndex[d] = groups.length;
+        groups.push({ date: d, entries: [] });
+      }
+      groups[groupIndex[d]].entries.push(item);
+    });
+
+    return el(
+      'div',
+      { className: 'astr-stack', style: { gap: '12px' } },
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '时间线浏览（Episodes + 原子记忆 + 演进链路）' }),
+        el(
+          'div',
+          { className: 'astr-row astr-wrap', style: { gap: '8px' } },
+          makeSelect(
+            knownScopes().map(function (s) {
+              return { value: s, label: s };
+            }),
+            state.timelineScope,
+            function (e) {
+              state.timelineScope = e.target.value;
+              runAction(async function () {
+                await loadTabData('timeline');
+                render();
+              });
+            }
+          ),
+          el('input', {
+            className: 'astr-input',
+            placeholder: 'from (YYYY-MM-DD / RFC3339)',
+            value: state.timelineFrom,
+            onInput: function (e) {
+              state.timelineFrom = e.target.value;
+            },
+          }),
+          el('input', {
+            className: 'astr-input',
+            placeholder: 'to (YYYY-MM-DD / RFC3339)',
+            value: state.timelineTo,
+            onInput: function (e) {
+              state.timelineTo = e.target.value;
+            },
+          }),
+          checkboxRow('包含历史/归档/已替换', state.timelineIncludeHistory, function (v) {
+            state.timelineIncludeHistory = v;
+            runAction(async function () {
+              await loadTabData('timeline');
+              render();
+            });
+          }),
+          el('button', {
+            className: 'astr-btn astr-btn-primary',
+            text: '查询时间线',
+            onClick: function () {
+              runAction(async function () {
+                await loadTabData('timeline');
+                render();
+              });
+            },
+          })
+        )
+      ),
+      groups.length
+        ? el(
+            'div',
+            { className: 'astr-stack', style: { gap: '12px' } },
+            groups.map(function (g) {
+              return el(
+                'div',
+                { className: 'astr-card' },
+                el('h3', { className: 'astr-card-title astr-mono', text: g.date }),
+                el(
+                  'div',
+                  { className: 'astr-stack', style: { gap: '8px' } },
+                  g.entries.map(function (item) {
+                    if (item.itemType === 'episode' && item.episode) {
+                      var ep = item.episode;
+                      return el(
+                        'div',
+                        {
+                          className: 'astr-card',
+                          style: { padding: '10px', border: '1px solid var(--astr-border)' },
+                        },
+                        el(
+                          'div',
+                          { className: 'astr-row astr-wrap', style: { gap: '6px' } },
+                          ui.badge('episode', 'accent'),
+                          ui.badge(ep.trigger, 'neutral'),
+                          el('strong', { text: ep.title || '阶段叙事' }),
+                          el('span', {
+                            className: 'astr-muted astr-mono',
+                            style: { fontSize: '12px' },
+                            text: 'session=' + ep.sessionId + ' · seq ' + ep.seqFrom + '..' + ep.seqTo,
+                          })
+                        ),
+                        el('p', { style: { margin: '6px 0 0 0' }, text: ep.summary })
+                      );
+                    }
+                    var r = item.record;
+                    if (!r) return null;
+                    var hist = item.supersededHistory || [];
+                    return el(
+                      'div',
+                      {
+                        className: 'astr-card',
+                        style: { padding: '10px', border: '1px solid var(--astr-border)' },
+                      },
+                      el(
+                        'div',
+                        { className: 'astr-row astr-between astr-wrap', style: { gap: '6px' } },
+                        el(
+                          'div',
+                          { className: 'astr-row astr-wrap', style: { gap: '6px' } },
+                          ui.badge(r.kind, 'accent'),
+                          ui.badge(r.status, r.status === 'active' ? 'success' : 'warning'),
+                          r.topic ? ui.badge('#' + r.topic, 'neutral') : null,
+                          el('span', {
+                            className: 'astr-muted astr-mono',
+                            style: { fontSize: '12px' },
+                            text: item.timestamp,
+                          })
+                        ),
+                        el('button', {
+                          className: 'astr-btn astr-btn-secondary astr-btn-sm',
+                          text: '查看审计',
+                          onClick: function () {
+                            jumpToAudit(r.id, r.scope);
+                          },
+                        })
+                      ),
+                      el('p', { style: { margin: '6px 0 4px 0' }, text: r.content }),
+                      hist.length
+                        ? el(
+                            'details',
+                            { style: { marginTop: '6px' } },
+                            el('summary', {
+                              className: 'astr-muted',
+                              style: { cursor: 'pointer', fontSize: '12px' },
+                              text: '查看已替换的 ' + hist.length + ' 条旧版本演进',
+                            }),
+                            el(
+                              'div',
+                              { className: 'astr-stack', style: { gap: '4px', marginTop: '6px' } },
+                              hist.map(function (old) {
+                                return el(
+                                  'div',
+                                  {
+                                    className: 'astr-muted',
+                                    style: { fontSize: '12px', paddingLeft: '10px' },
+                                  },
+                                  el('span', {
+                                    className: 'astr-mono',
+                                    text:
+                                      '[' +
+                                      (old.validFrom || '').slice(0, 10) +
+                                      ' → ' +
+                                      (old.validUntil ? old.validUntil.slice(0, 10) : '?') +
+                                      '] ',
+                                  }),
+                                  el('span', { text: old.content })
+                                );
+                              })
+                            )
+                          )
+                        : null
+                    );
                   })
                 )
               );
             })
           )
+        : el(
+            'div',
+            { className: 'astr-card' },
+            el('p', { className: 'astr-muted', text: '当前作用域与时间范围内暂无时间线条目' })
+          )
+    );
+  }
+
+  function renderDebug() {
+    var res = state.debugResult;
+    return el(
+      'div',
+      { className: 'astr-stack', style: { gap: '12px' } },
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '混合检索与把关调试（BM25 + IDF 覆盖 + 向量 + RRF）' }),
+        el(
+          'div',
+          { className: 'astr-stack', style: { gap: '8px' } },
+          el('input', {
+            className: 'astr-input',
+            placeholder: '作用域列表（逗号分隔，如 owner,project:xxx）',
+            value: state.debugScopes,
+            onInput: function (e) {
+              state.debugScopes = e.target.value;
+            },
+          }),
+          el('input', {
+            className: 'astr-input',
+            placeholder: '输入检索查询...',
+            value: state.debugQuery,
+            onInput: function (e) {
+              state.debugQuery = e.target.value;
+            },
+          }),
+          el(
+            'div',
+            { className: 'astr-row astr-wrap', style: { gap: '8px' } },
+            el('input', {
+              className: 'astr-input',
+              placeholder: 'timeFrom (RFC3339 可选)',
+              value: state.debugTimeFrom,
+              onInput: function (e) {
+                state.debugTimeFrom = e.target.value;
+              },
+            }),
+            el('input', {
+              className: 'astr-input',
+              placeholder: 'timeTo (RFC3339 可选)',
+              value: state.debugTimeTo,
+              onInput: function (e) {
+                state.debugTimeTo = e.target.value;
+              },
+            }),
+            el(
+              'label',
+              { className: 'astr-row', style: { gap: '6px' } },
+              el('input', {
+                type: 'checkbox',
+                checked: state.debugIncludeHistory,
+                onChange: function (e) {
+                  state.debugIncludeHistory = e.target.checked;
+                },
+              }),
+              el('span', { text: '包含已替换历史版本 (includeHistory)' })
+            )
+          ),
+          el('button', {
+            className: 'astr-btn astr-btn-primary',
+            text: '运行召回调试',
+            onClick: function () {
+              runAction(async function () {
+                var scopes = state.debugScopes
+                  .split(',')
+                  .map(function (s) {
+                    return s.trim();
+                  })
+                  .filter(Boolean);
+                state.debugResult = await astrcode.api('POST', '/recall/debug', {
+                  scopes: scopes.length ? scopes : ['owner'],
+                  query: state.debugQuery,
+                  timeFrom: state.debugTimeFrom.trim() || null,
+                  timeTo: state.debugTimeTo.trim() || null,
+                  includeHistory: state.debugIncludeHistory,
+                  limit: 10,
+                });
+                render();
+              }, '调试失败');
+            },
+          })
+        )
+      ),
+      res
+        ? el(
+            'div',
+            { className: 'astr-card' },
+            el('h3', {
+              className: 'astr-card-title',
+              text: '候选把关明细（命中 ' + (res.hits ? res.hits.length : 0) + ' 条）',
+            }),
+            res.candidates && res.candidates.length
+              ? el(
+                  'table',
+                  { className: 'astr-table' },
+                  el(
+                    'thead',
+                    null,
+                    el(
+                      'tr',
+                      null,
+                      [
+                        '状态',
+                        '作用域',
+                        '内容预览',
+                        'BM25#',
+                        'Cosine',
+                        'IDF Cov',
+                        'Max IDF',
+                        'RRF',
+                        '原因',
+                      ].map(
+                        function (h) {
+                          return el('th', { text: h });
+                        }
+                      )
+                    )
+                  ),
+                  el(
+                    'tbody',
+                    null,
+                    res.candidates.map(function (c) {
+                      return el(
+                        'tr',
+                        null,
+                        el('td', null, ui.badge(c.selected ? '入选' : '拦截', c.selected ? 'success' : 'neutral')),
+                        el('td', { className: 'astr-mono', text: c.scope }),
+                        el('td', { text: c.contentPreview }),
+                        el('td', { text: c.bm25Rank != null ? String(c.bm25Rank) : '-' }),
+                        el('td', { text: c.vecCosine != null ? c.vecCosine.toFixed(3) : '-' }),
+                        el('td', { text: Number(c.lexicalCoverage || 0).toFixed(2) }),
+                        el('td', { text: Number(c.maxMatchedIdf || 0).toFixed(2) }),
+                        el('td', { text: Number(c.rrfScore || 0).toFixed(4) }),
+                        el('td', { className: 'astr-muted', text: c.dropReason || '-' })
+                      );
+                    })
+                  )
+                )
+              : el('p', { className: 'astr-muted', text: '无候选记录' })
+          )
+        : null,
+      res && res.expandedEpisodes && res.expandedEpisodes.length
+        ? el(
+            'div',
+            { className: 'astr-card' },
+            el('h3', {
+              className: 'astr-card-title',
+              text: '±1 时间邻域扩展 Episodes（' + res.expandedEpisodes.length + ' 段）',
+            }),
+            el(
+              'ul',
+              null,
+              res.expandedEpisodes.map(function (ep) {
+                return el('li', {
+                  text:
+                    '[' +
+                    (ep.endedAt || '').slice(0, 10) +
+                    ' · ' +
+                    ep.scope +
+                    '] ' +
+                    (ep.title || '阶段叙事') +
+                    '：' +
+                    ep.summary,
+                });
+              })
+            )
+          )
         : null
     );
   }
 
-  function renderModelSelectRow(title, hint, profileField, modelField) {
-    var currentVal =
-      state.form[profileField] && state.form[modelField]
-        ? state.form[profileField] + '||' + state.form[modelField]
-        : '';
-
-    var options = [{ value: '', label: '默认：复用当前会话主模型' }];
-    state.models.forEach(function (m) {
-      options.push({
-        value: m.profileName + '||' + m.modelId,
-        label:
-          m.profileName +
-          ' / ' +
-          m.modelId +
-          (m.recommendedLightweight ? ' ★推荐轻量' : ''),
-      });
-    });
+  function renderSettings() {
+    var f = state.form;
+    var emb = state.embeddingStatus;
+    var modelOptions = [{ value: 'session', label: 'session（默认，复用会话模型与前缀缓存）' }].concat(
+      (state.models || []).map(function (m) {
+        var val = m.profile_name + '/' + m.model_id;
+        return { value: val, label: val };
+      })
+    );
+    if (
+      f.extractionModel &&
+      !modelOptions.some(function (o) {
+        return o.value === f.extractionModel;
+      })
+    ) {
+      modelOptions.push({ value: f.extractionModel, label: f.extractionModel });
+    }
 
     return el(
       'div',
-      { className: 'astr-panel-row' },
+      { className: 'astr-stack', style: { gap: '12px' } },
       el(
         'div',
-        { className: 'astr-panel-meta' },
-        el('div', { className: 'astr-panel-title', text: title }),
-        el('div', { className: 'astr-panel-hint', text: hint })
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: '核心运行配置' }),
+        el(
+          'div',
+          { className: 'astr-stack', style: { gap: '10px' } },
+          checkboxRow('启用持久化记忆 v2', f.enabled, function (v) {
+            f.enabled = v;
+          }),
+          checkboxRow('启用后台自动抽取与 Dream 整理', f.autoExtract, function (v) {
+            f.autoExtract = v;
+          }),
+          fieldRow(
+            '抽取节律模式 (extractMode)',
+            makeSelect(
+              [
+                { value: 'daily', label: 'daily（推荐：每日空闲批量整理 + Dream，保护主对话缓存）' },
+                { value: 'idle', label: 'idle（旧模式：会话空闲/压缩/结束立即后台抽取）' },
+                { value: 'manual', label: 'manual（仅显式 memory_save 或手动触发整理）' },
+              ],
+              f.extractMode,
+              function (e) {
+                f.extractMode = e.target.value;
+              }
+            )
+          ),
+          textInputRow('每日整理间隔（小时，1–168）', f.extractIntervalHours, function (v) {
+            f.extractIntervalHours = v;
+          }),
+          textInputRow('优先触发本地整点（0–23，留空为满间隔空闲即触发）', f.extractPreferredHourLocal, function (v) {
+            f.extractPreferredHourLocal = v;
+          }),
+          checkboxRow(
+            '启用 L2 每轮自动临时召回（默认关闭，推荐依赖 L1 + Topic Index + 按需工具保护缓存）',
+            f.l2AutoRecall,
+            function (v) {
+              f.l2AutoRecall = v;
+            }
+          ),
+          fieldRow(
+            '抽取模型 (extractionModel)',
+            makeSelect(modelOptions, f.extractionModel, function (e) {
+              f.extractionModel = e.target.value;
+            })
+          ),
+          fieldRow(
+            '自定义抽取指导 (extractionGuidance，可选)',
+            el('textarea', {
+              className: 'astr-textarea',
+              rows: 3,
+              placeholder: '可选：补充希望重点保留或忽略的记忆类型（放在动态输入区，不破坏静态前缀缓存）',
+              value: f.extractionGuidance,
+              onInput: function (e) {
+                f.extractionGuidance = e.target.value;
+              },
+            })
+          ),
+          textInputRow('空闲抽取延迟（秒）', f.idleExtractSecs, function (v) {
+            f.idleExtractSecs = v;
+          }),
+          textInputRow('H1 前缀缓存窗口（秒）', f.prefixCacheTtlSecs, function (v) {
+            f.prefixCacheTtlSecs = v;
+          }),
+          textInputRow('L1 Owner / Project / Entity Token 预算', f.l1OwnerTokenBudget, function (v) {
+            f.l1OwnerTokenBudget = v;
+          }),
+          textInputRow('L2 每轮召回 Token 预算', f.l2TokenBudget, function (v) {
+            f.l2TokenBudget = v;
+          }),
+          textInputRow('IDF 覆盖阈值 (covThreshold)', f.covThreshold, function (v) {
+            f.covThreshold = v;
+          }),
+          textInputRow('IDF 下限 (idfFloor)', f.idfFloor, function (v) {
+            f.idfFloor = v;
+          }),
+          textInputRow('向量余弦阈值覆写（留空用模型默认）', f.vecThresholdOverride, function (v) {
+            f.vecThresholdOverride = v;
+          }),
+          textInputRow('项目推断记忆未使用过期天数', f.projectStaleDays, function (v) {
+            f.projectStaleDays = v;
+          }),
+          textInputRow('事件/群聊/他人推断记忆未使用软归档天数 (ephemeralStaleDays)', f.ephemeralStaleDays, function (v) {
+            f.ephemeralStaleDays = v;
+          })
+        )
       ),
       el(
         'div',
-        { className: 'astr-row astr-wrap', style: { gap: '6px' } },
-        makeSelect(
-          options,
-          currentVal,
-          function (e) {
-            var raw = e.target.value;
-            if (!raw) {
-              state.form[profileField] = '';
-              state.form[modelField] = '';
-            } else {
-              var parts = raw.split('||');
-              state.form[profileField] = parts[0] || '';
-              state.form[modelField] = parts[1] || '';
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: 'Memory v2.1 时间线与 Episodes 配置' }),
+        el(
+          'div',
+          { className: 'astr-stack', style: { gap: '10px' } },
+          checkboxRow('启用 L2 时间锚点与正序重排 (enableTimelineOrdering)', f.enableTimelineOrdering, function (v) {
+            f.enableTimelineOrdering = v;
+          }),
+          checkboxRow('启用多段 Episodes 与 ±1 时间邻域扩展 (enableEpisodes)', f.enableEpisodes, function (v) {
+            f.enableEpisodes = v;
+          })
+        )
+      ),
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: 'Embedding 后端与本地 Potion 模型' }),
+        el(
+          'div',
+          { className: 'astr-stack', style: { gap: '10px' } },
+          fieldRow(
+            '模式',
+            makeSelect(
+              [
+                { value: 'auto', label: 'auto（优先 API，否则本地 potion）' },
+                { value: 'local', label: 'local（离线 potion-multilingual-128M）' },
+                { value: 'api', label: 'api（OpenAI 兼容 / Ollama）' },
+                { value: 'none', label: 'none（仅 BM25 + IDF）' },
+              ],
+              f.embeddingMode,
+              function (e) {
+                f.embeddingMode = e.target.value;
+              }
+            )
+          ),
+          textInputRow('API Base URL', f.embeddingApiBaseUrl, function (v) {
+            f.embeddingApiBaseUrl = v;
+          }),
+          textInputRow('API Model', f.embeddingApiModel, function (v) {
+            f.embeddingApiModel = v;
+          }),
+          textInputRow('API Key 环境变量名', f.embeddingApiKeyEnv, function (v) {
+            f.embeddingApiKeyEnv = v;
+          }),
+          fieldRow(
+            '本地模型下载源',
+            makeSelect(
+              POTION_MIRRORS.map(function (m) {
+                return { value: m.url, label: m.label };
+              }),
+              f.embeddingLocalDownloadBaseUrl,
+              function (e) {
+                f.embeddingLocalDownloadBaseUrl = e.target.value;
+              }
+            )
+          ),
+          emb
+            ? el(
+                'div',
+                { className: 'astr-kv-list' },
+                kvRow('本地目录', emb.localDir || '-'),
+                kvRow(
+                  '本地缓存状态',
+                  emb.localWeightsReady && emb.localTokenizerReady
+                    ? '已就绪 · ' + formatBytes(emb.localTotalBytes)
+                    : '未就绪'
+                ),
+                kvRow(
+                  '下载状态',
+                  emb.download ? emb.download.status + ' ' + (emb.download.message || '') : 'idle'
+                )
+              )
+            : null,
+          el(
+            'div',
+            { className: 'astr-row astr-wrap', style: { gap: '8px' } },
+            el('button', {
+              className: 'astr-btn astr-btn-primary',
+              text: state.busy ? '保存中...' : '保存配置',
+              disabled: state.busy,
+              onClick: handleSaveConfig,
+            }),
+            el('button', {
+              className: 'astr-btn astr-btn-secondary',
+              text: '下载本地 Potion',
+              onClick: function () {
+                runAction(async function () {
+                  var r = await astrcode.api('POST', '/embedding/download', {});
+                  if (r && r.status) syncEmbeddingStatus(r.status);
+                  setFeedback('success', '已启动本地 potion-multilingual-128M 下载任务');
+                  render();
+                }, '启动下载失败');
+              },
+            }),
+            el('button', {
+              className: 'astr-btn astr-btn-secondary',
+              text: '取消下载',
+              onClick: function () {
+                runAction(async function () {
+                  await astrcode.api('POST', '/embedding/download/cancel', {});
+                  setFeedback('warning', '已发送取消信号');
+                  render();
+                });
+              },
+            }),
+            el('button', {
+              className: 'astr-btn astr-btn-danger',
+              text: '删除本地缓存',
+              onClick: function () {
+                runAction(async function () {
+                  var r = await astrcode.api('DELETE', '/embedding/local');
+                  if (r && r.status) syncEmbeddingStatus(r.status);
+                  setFeedback('success', '已释放 ' + formatBytes(r.freedBytes));
+                  render();
+                }, '删除失败');
+              },
+            }),
+            el('button', {
+              className: 'astr-btn astr-btn-secondary',
+              text: '触发向量回填',
+              onClick: function () {
+                runAction(async function () {
+                  await astrcode.api('POST', '/embedding/reindex', {});
+                  setFeedback('success', '已通知后台向量回填任务');
+                  render();
+                });
+              },
+            })
+          )
+        )
+      )
+    );
+  }
+
+  function renderAudit() {
+    return el(
+      'div',
+      { className: 'astr-stack', style: { gap: '12px' } },
+      el(
+        'div',
+        { className: 'astr-card' },
+        el('h3', { className: 'astr-card-title', text: 'JSONL 导出与幂等导入' }),
+        el(
+          'div',
+          { className: 'astr-row', style: { gap: '8px', marginBottom: '8px' } },
+          makeSelect(
+            knownScopes().map(function (s) {
+              return { value: s, label: s };
+            }),
+            state.exportScope,
+            function (e) {
+              state.exportScope = e.target.value;
             }
-            render();
-          },
-          { style: { width: 'auto', minWidth: '210px' } }
+          ),
+          el('button', {
+            className: 'astr-btn astr-btn-primary',
+            text: '导出 JSONL',
+            onClick: function () {
+              runAction(async function () {
+                var r = await astrcode.api(
+                  'GET',
+                  '/export?scope=' + encodeURIComponent(state.exportScope)
+                );
+                state.exportContent = (r && r.content) || '';
+                render();
+              }, '导出失败');
+            },
+          })
         ),
-        el('input', {
-          className: 'astr-input astr-input-narrow',
-          placeholder: '或手填 modelId',
-          value: state.form[modelField],
+        state.exportContent
+          ? el('textarea', {
+              className: 'astr-textarea astr-mono',
+              rows: 6,
+              readOnly: true,
+              value: state.exportContent,
+            })
+          : null,
+        el('textarea', {
+          className: 'astr-textarea astr-mono',
+          style: { marginTop: '8px' },
+          rows: 4,
+          placeholder: '粘贴导出的 JSONL 内容以幂等导入...',
+          value: state.importContent,
           onInput: function (e) {
-            var nextModel = e.target.value;
-            state.form[modelField] = nextModel;
-            var matchesProfile = state.models.some(function (m) {
-              return m.profileName === state.form[profileField] && m.modelId === nextModel;
-            });
-            if (!matchesProfile) {
-              state.form[profileField] = '';
-            }
+            state.importContent = e.target.value;
           },
-        })
+        }),
+        el(
+          'div',
+          { style: { marginTop: '8px' } },
+          el('button', {
+            className: 'astr-btn astr-btn-secondary',
+            text: '导入 JSONL',
+            onClick: function () {
+              runAction(async function () {
+                var r = await astrcode.api('POST', '/import', { jsonl: state.importContent });
+                setFeedback('success', '成功导入 ' + (r.recordsImported || 0) + ' 条新记录');
+                await refreshRuntimeData();
+                render();
+              }, '导入失败');
+            },
+          })
+        )
+      ),
+      el(
+        'div',
+        { className: 'astr-card' },
+        el(
+          'div',
+          { className: 'astr-row astr-between astr-wrap', style: { gap: '8px', marginBottom: '8px' } },
+          el('h3', { className: 'astr-card-title', text: '追加式审计日志（最近 100 条）' }),
+          state.auditRecordIdFilter
+            ? el(
+                'div',
+                { className: 'astr-row', style: { gap: '6px' } },
+                ui.badge('recordId=' + state.auditRecordIdFilter, 'accent'),
+                el('button', {
+                  className: 'astr-btn astr-btn-secondary astr-btn-sm',
+                  text: '清除筛选',
+                  onClick: function () {
+                    state.auditRecordIdFilter = '';
+                    state.auditScopeFilter = 'all';
+                    runAction(async function () {
+                      await loadTabData('audit');
+                      render();
+                    });
+                  },
+                })
+              )
+            : null
+        ),
+        state.auditEntries.length
+          ? el(
+              'table',
+              { className: 'astr-table' },
+              el(
+                'thead',
+                null,
+                el(
+                  'tr',
+                  null,
+                  ['#', '时间', '操作方', '操作', '记录 ID', '原因'].map(function (h) {
+                    return el('th', { text: h });
+                  })
+                )
+              ),
+              el(
+                'tbody',
+                null,
+                state.auditEntries.map(function (a) {
+                  return el(
+                    'tr',
+                    null,
+                    el('td', { text: String(a.seq) }),
+                    el('td', { className: 'astr-mono', text: a.at }),
+                    el('td', { text: a.actor }),
+                    el('td', null, ui.badge(a.op, a.op === 'forget' ? 'danger' : 'neutral')),
+                    el('td', { className: 'astr-mono', text: a.recordId || '-' }),
+                    el('td', { className: 'astr-muted', text: a.reason || '-' })
+                  );
+                })
+              )
+            )
+          : el('p', { className: 'astr-muted', text: '暂无审计记录' })
       )
     );
   }
 
-  function renderSwitch(title, hint, field) {
+  function statCard(label, value) {
     return el(
       'div',
-      { className: 'astr-panel-row' },
-      el(
-        'div',
-        { className: 'astr-panel-meta' },
-        el('div', { className: 'astr-panel-title', text: title }),
-        el('div', { className: 'astr-panel-hint', text: hint })
-      ),
-      ui.switch(
-        Boolean(state.form[field]),
-        function (next) {
-          state.form[field] = next;
-          render();
-        },
-        state.busy,
-        title
-      )
+      { className: 'astr-card', style: { padding: '12px' } },
+      el('div', { className: 'astr-muted', style: { fontSize: '12px' }, text: label }),
+      el('div', { style: { fontSize: '22px', fontWeight: '600', marginTop: '4px' }, text: value })
     );
   }
 
-  function renderNumber(title, hint, field, opts) {
+  function kvRow(key, val) {
     return el(
       'div',
-      { className: 'astr-panel-row' },
-      el(
-        'div',
-        { className: 'astr-panel-meta' },
-        el('div', { className: 'astr-panel-title', text: title }),
-        el('div', { className: 'astr-panel-hint', text: hint })
-      ),
+      { className: 'astr-kv-row' },
+      el('span', { className: 'astr-kv-key', text: key }),
+      el('span', { className: 'astr-kv-val astr-mono', text: val })
+    );
+  }
+
+  function fieldRow(label, control) {
+    return el(
+      'div',
+      { className: 'astr-field' },
+      el('label', { className: 'astr-label', text: label }),
+      control
+    );
+  }
+
+  function textInputRow(label, value, onInput) {
+    return fieldRow(
+      label,
       el('input', {
-        type: 'number',
-        min: opts.min,
-        max: opts.max,
-        step: opts.step,
-        className: 'astr-input astr-input-narrow',
-        value: state.form[field],
+        className: 'astr-input',
+        value: value || '',
         onInput: function (e) {
-          state.form[field] = e.target.value;
+          onInput(e.target.value);
         },
       })
     );
   }
 
-  function renderLocalPotionCard(embStatus) {
-    var enabled = Boolean(state.config && state.config.enabled);
-    var dl = (embStatus && embStatus.download) || {
-      status: 'idle',
-      downloadedBytes: 0,
-      totalBytes: null,
-      percent: null,
-      message: '',
-    };
-    var running = isDownloadRunning(dl);
-    var weightsReady = Boolean(embStatus && embStatus.localWeightsReady);
-    var tokReady = Boolean(embStatus && embStatus.localTokenizerReady);
-    var bothReady = weightsReady && tokReady;
-    var totalBytes = Number((embStatus && embStatus.localTotalBytes) || 0);
-    var hasLocalFiles = weightsReady || tokReady || totalBytes > 0;
-
+  function checkboxRow(label, checked, onChange) {
     return el(
-      'div',
-      {
-        className: 'astr-panel-row',
-        style: { flexDirection: 'column', alignItems: 'stretch', gap: '12px' },
-      },
-      el(
-        'div',
-        { className: 'astr-between astr-wrap' },
-        el(
-          'div',
-          { className: 'astr-panel-meta' },
-          el(
-            'div',
-            { className: 'astr-row astr-wrap', style: { gap: '8px' } },
-            el('div', {
-              className: 'astr-panel-title',
-              text: '本地静态模型：potion-multilingual-128M (int8 + CSR Radix Trie)',
-            }),
-            renderLocalPotionStatusBadge(embStatus)
-          ),
-          el('div', {
-            className: 'astr-panel-hint',
-            text: '纯 Rust 零外部运行时推理：下载 489 MB 源权重后流式 int8 量化压缩为 ~137 MB 只读缓存，并自动删除源大文件；支持随时一键删除释放磁盘。',
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-row astr-wrap', style: { gap: '8px' } },
-          el('button', {
-            id: 'memory-local-potion-download-btn',
-            type: 'button',
-            className: 'astr-btn astr-btn-primary astr-btn-sm',
-            disabled: !enabled || running || state.localModelBusy || state.busy,
-            text: running
-              ? '后台下载构建中...'
-              : bothReady
-                ? '重新下载本地模型'
-                : '下载并构建本地缓存',
-            onClick: async function () {
-              state.localModelBusy = true;
-              setFeedback('warning', '正在启动 potion-multilingual-128M 后台下载与流式量化任务...');
-              render();
-              try {
-                var r = await safeApi('POST', '/embedding/download', {
-                  baseUrl: state.form.embeddingLocalDownloadBaseUrl,
-                });
-                if (r && r.status) {
-                  syncEmbeddingStatus(r.status);
-                } else {
-                  startDownloadPolling();
-                }
-                setFeedback(
-                  r && r.ok ? 'success' : 'error',
-                  (r && r.message) || '已启动本地模型下载'
-                );
-              } catch (e) {
-                setFeedback('error', '启动下载失败：' + ui.formatError(e));
-              } finally {
-                state.localModelBusy = false;
-                render();
-              }
-            },
-          }),
-          el('button', {
-            id: 'memory-local-potion-delete-btn',
-            type: 'button',
-            className: 'astr-btn astr-btn-danger astr-btn-sm',
-            disabled: !enabled || state.localModelBusy || state.busy || (!hasLocalFiles && !running),
-            title:
-              !enabled
-                ? '请先启用持久化记忆扩展'
-                : running
-                  ? '中止当前下载并清理临时文件'
-                  : hasLocalFiles
-                    ? '删除本地缓存并释放 ' + formatBytes(totalBytes)
-                    : '本地暂无已下载的 potion 模型缓存',
-            text: running ? '取消下载并清理' : '删除本地模型',
-            onClick: async function () {
-              state.localModelBusy = true;
-              setFeedback(
-                'warning',
-                running ? '正在取消下载并清理临时文件...' : '正在释放模型句柄并删除本地缓存...'
-              );
-              render();
-              try {
-                var r = await safeApi('DELETE', '/embedding/local');
-                stopDownloadPolling();
-                if (r && r.status) {
-                  syncEmbeddingStatus(r.status);
-                }
-                setFeedback('success', (r && r.message) || '已删除本地 potion 模型缓存');
-                await refreshRuntimeData();
-              } catch (e) {
-                setFeedback('error', '删除本地模型失败：' + ui.formatError(e));
-              } finally {
-                state.localModelBusy = false;
-                render();
-              }
-            },
-          }),
-          enabled
-            ? el('button', {
-                type: 'button',
-                className: 'astr-btn astr-btn-sm',
-                disabled: state.localModelBusy,
-                text: '刷新状态',
-                onClick: async function () {
-                  try {
-                    var res = await safeApi('GET', '/embedding/status');
-                    if (res && res.status) {
-                      syncEmbeddingStatus(res.status);
-                    }
-                  } catch (e) {
-                    setFeedback('error', ui.formatError(e));
-                  }
-                  render();
-                },
-              })
-            : null
-        )
-      ),
-      renderLocalPotionKv(embStatus),
-      el(
-        'div',
-        { className: 'astr-row astr-wrap', style: { gap: '8px' } },
-        el('input', {
-          className: 'astr-input',
-          style: { flex: '1', minWidth: '260px' },
-          placeholder: '模型下载源 Base URL (支持 HuggingFace / HF-Mirror / 内网镜像)',
-          value: state.form.embeddingLocalDownloadBaseUrl,
-          disabled: running,
-          onInput: function (e) {
-            state.form.embeddingLocalDownloadBaseUrl = e.target.value;
-          },
-        }),
-        POTION_MIRRORS.map(function (mirror) {
-          var active = state.form.embeddingLocalDownloadBaseUrl === mirror.url;
-          return el('button', {
-            type: 'button',
-            className: active ? 'astr-btn astr-btn-sm astr-btn-primary' : 'astr-btn astr-btn-sm',
-            disabled: running,
-            text: mirror.label,
-            onClick: function () {
-              state.form.embeddingLocalDownloadBaseUrl = mirror.url;
-              render();
-            },
-          });
-        })
-      ),
-      renderLocalPotionProgressBox(embStatus),
-      !enabled
-        ? el('div', {
-            className: 'astr-muted',
-            text: '提示：请先开启上方「启用持久化记忆扩展」并点击页面底部「保存设置」，即可在线下载或删除本地模型。',
-          })
-        : null
-    );
-  }
-
-  function renderSettingsTab() {
-    var embStatus = state.embeddingStatus || (state.overview && state.overview.embedding);
-    return el(
-      'div',
-      null,
-      el(
-        'div',
-        { className: 'astr-panel' },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '启停与后台辅助模型路由' }),
-          el('div', {
-            className: 'astr-panel-head-desc',
-            text: '默认复用当前会话主模型；推荐指定轻量快速模型（flash / mini / 本地小模型）负责后台巩固与画像重塑',
-          })
-        ),
-        renderSwitch('启用持久化记忆扩展', '停用后配置仍保留在 config.toml', 'enabled'),
-        renderModelSelectRow(
-          '后台巩固辅助模型',
-          '留空则复用当前会话模型，强烈建议选择轻量快速模型降低成本',
-          'consolidationProfileName',
-          'consolidationModelId'
-        ),
-        renderModelSelectRow(
-          '深度画像模型（可选）',
-          '留空则自动跟随上方巩固模型',
-          'profileProfileName',
-          'profileModelId'
-        ),
-        renderSwitch(
-          '巩固模型失败时回退到会话默认模型',
-          '开启后当巩固辅助模型临时不可用时自动降级，避免漏抽记忆',
-          'consolidationFallback'
-        ),
-        renderSwitch(
-          '画像模型失败时回退到会话默认模型',
-          '开启后当深度画像模型临时不可用时自动降级，避免重建失败',
-          'profileFallback'
-        )
-      ),
-      el(
-        'div',
-        { className: 'astr-panel', style: { marginTop: '12px' } },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '双路线 Embedding 引擎（API + 本地 potion-multilingual-128M）' }),
-          el('div', {
-            className: 'astr-panel-head-desc',
-            text: '支持 OpenAI 兼容 / Ollama API、纯 Rust 本地静态量化模型与零向量无缝降级；向量表按 model_id 隔离',
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-panel-row' },
-          el(
-            'div',
-            { className: 'astr-panel-meta' },
-            el('div', { className: 'astr-panel-title', text: 'Embedding 模式' }),
-            el('div', { className: 'astr-panel-hint', text: 'auto：优先 API -> 本地 potion -> 词法+图谱降级' })
-          ),
-          makeSelect(
-            [
-              { value: 'auto', label: 'auto（优先 API → 本地 potion → 降级）' },
-              { value: 'api', label: 'api（仅 OpenAI / Ollama 兼容 API）' },
-              { value: 'local', label: 'local（仅本地 potion-multilingual-128M）' },
-              { value: 'none', label: 'none（零向量 · 纯词法+CJK2+图谱）' },
-            ],
-            state.form.embeddingMode,
-            function (e) {
-              state.form.embeddingMode = e.target.value;
-              render();
-            },
-            { style: { width: 'auto', minWidth: '240px' } }
-          )
-        ),
-        el(
-          'div',
-          { className: 'astr-panel-row astr-wrap', style: { gap: '8px' } },
-          el('input', {
-            className: 'astr-input',
-            style: { flex: '1', minWidth: '220px' },
-            placeholder: 'API Base URL (如 https://api.siliconflow.cn/v1 或 http://127.0.0.1:11434/v1)',
-            value: state.form.embeddingApiBaseUrl,
-            onInput: function (e) {
-              state.form.embeddingApiBaseUrl = e.target.value;
-            },
-          }),
-          el('input', {
-            className: 'astr-input astr-input-wide',
-            placeholder: 'Model (如 BAAI/bge-m3)',
-            value: state.form.embeddingApiModel,
-            onInput: function (e) {
-              state.form.embeddingApiModel = e.target.value;
-            },
-          })
-        ),
-        el(
-          'div',
-          { className: 'astr-panel-row astr-wrap', style: { gap: '8px' } },
-          el('input', {
-            type: 'password',
-            className: 'astr-input',
-            style: { flex: '1', minWidth: '200px' },
-            placeholder: state.form.clearEmbeddingApiKey
-              ? '将在保存设置后清除已存 Key'
-              : state.form.embeddingApiKeyConfigured
-                ? '已配置 Key (' + (state.form.embeddingApiKeyPreview || 'env') + ')，留空保持不变'
-                : 'API Key（或右侧填环境变量名）',
-            value: state.form.embeddingApiKey,
-            onInput: function (e) {
-              state.form.embeddingApiKey = e.target.value;
-              if (e.target.value.trim()) {
-                state.form.clearEmbeddingApiKey = false;
-              }
-            },
-          }),
-          state.form.embeddingApiKeyConfigured && !state.form.clearEmbeddingApiKey
-            ? el('button', {
-                type: 'button',
-                className: 'astr-btn astr-btn-sm',
-                text: '清除已存 Key',
-                onClick: function () {
-                  state.form.clearEmbeddingApiKey = true;
-                  state.form.embeddingApiKey = '';
-                  setFeedback('warning', '已标记清除 API Key，点击「保存设置」后生效');
-                  render();
-                },
-              })
-            : null,
-          el('input', {
-            className: 'astr-input astr-input-wide',
-            placeholder: 'API Key 环境变量名 (如 SILICONFLOW_API_KEY)',
-            value: state.form.embeddingApiKeyEnv,
-            onInput: function (e) {
-              state.form.embeddingApiKeyEnv = e.target.value;
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            disabled: !state.config || !state.config.enabled,
-            text: '测试 API 连通',
-            onClick: async function () {
-              try {
-                state.embedTestResult = await safeApi('POST', '/embedding/test', {
-                  apiBaseUrl: state.form.embeddingApiBaseUrl,
-                  apiKey: state.form.embeddingApiKey,
-                  apiKeyEnv: state.form.embeddingApiKeyEnv,
-                  apiModel: state.form.embeddingApiModel,
-                });
-                setFeedback(
-                  state.embedTestResult.ok ? 'success' : 'error',
-                  state.embedTestResult.message
-                );
-              } catch (e) {
-                setFeedback('error', ui.formatError(e));
-              }
-              render();
-            },
-          })
-        ),
-        renderLocalPotionCard(embStatus)
-      ),
-      el(
-        'div',
-        { className: 'astr-panel', style: { marginTop: '12px' } },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '巩固、常驻预算与召回门控参数' })
-        ),
-        renderSwitch('启用自动增量巩固', 'SessionStart、轮次阈值与 PreCompact 压缩前自动提取', 'autoExtract'),
-        renderSwitch('纳入渠道（QQ / Telegram）会话', '允许从 channels 产生的长会话按游标增量沉淀记忆', 'includeChannelSessions'),
-        renderSwitch('memory_save 后触发同步', '主动保存记忆后同步巩固本会话增量', 'autoExtractAfterSave'),
-        renderSwitch('每轮实时自动召回注入', '在当前轮请求前执行 6 道防误注入门控并注入', 'injectProjectMemoriesPerTurn'),
-        renderSwitch('同步导出只读 MEMORY.md', '写事务提交后单向渲染人类可读的 Markdown 视图', 'exportMarkdownView'),
-        renderNumber('常驻画像总字符预算', 'Soul + 安全红线 + 画像 + 备忘 + 可查询目录预算（≥200）', 'profileBudgetChars', { min: 200 }),
-        renderNumber('单轮自动召回上限条数', '克制模式推荐 3 条', 'autoRecallMaxItems', { min: 1 }),
-        renderNumber('单轮自动召回字符预算', '克制模式推荐 500 字', 'autoRecallMaxChars', { min: 80 }),
-        renderNumber('最低相关性阈值（0–1）', '低于此阈值将被门控拦截', 'minProjectMemoryScore', { min: 0, max: 1, step: '0.05' }),
-        renderNumber('增量巩固轮次阈值', '活跃会话累计达到该轮数自动增量归档', 'consolidationTurnThreshold', { min: 1 }),
-        renderNumber('最短触发召回长度（字符）', '低于此长度的短句跳过自动召回', 'minRecallQueryChars', { min: 0 }),
-        renderNumber('情景记忆冷归档天数', '超过天数且无访问的低重要度经历自动归档', 'maxContextAgeDays', { min: 1 }),
-        el(
-          'div',
-          { className: 'astr-panel-footer' },
-          el('button', {
-            type: 'button',
-            className: 'astr-btn',
-            text: '恢复默认',
-            onClick: function () {
-              state.form = formFromConfig({ enabled: state.form.enabled });
-              setFeedback('warning', '已填入默认值，点击「保存设置」生效');
-              render();
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-primary',
-            disabled: state.busy,
-            text: state.busy ? '保存中...' : '保存设置',
-            onClick: function () {
-              void handleSaveConfig();
-            },
-          })
-        )
-      )
-    );
-  }
-
-  function renderExportTab() {
-    if (!state.config || !state.config.enabled) return renderDisabledNotice();
-    var policy = (state.config && state.config.serviceAccessPolicy) || [];
-
-    return el(
-      'div',
-      null,
-      el(
-        'div',
-        { className: 'astr-panel' },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '数据导出（Markdown / JSONL）' }),
-          el('div', { className: 'astr-panel-head-desc', text: '导出当前作用域或全库权威数据用于备份、迁移或离线评测' })
-        ),
-        el(
-          'div',
-          { className: 'astr-panel-row astr-wrap', style: { gap: '8px' } },
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '导出当前作用域 Markdown',
-            onClick: function () {
-              void runAction(async function () {
-                var r = await safeApi(
-                  'GET',
-                  '/export?format=markdown&namespace=' + encodeURIComponent(state.activeNamespace)
-                );
-                state.exportContent = (r && r.content) || '';
-                render();
-              }, '导出 Markdown 失败');
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'astr-btn astr-btn-sm',
-            text: '导出全库 JSONL',
-            onClick: function () {
-              void runAction(async function () {
-                var r = await safeApi('GET', '/export?format=jsonl&namespace=all');
-                state.exportContent = (r && r.content) || '';
-                render();
-              }, '导出 JSONL 失败');
-            },
-          }),
-          state.exportContent
-            ? el('button', {
-                type: 'button',
-                className: 'astr-btn astr-btn-sm',
-                text: '复制导出内容',
-                onClick: function () {
-                  void astrcode.host.copyText(state.exportContent);
-                  setFeedback('success', '已复制到剪贴板');
-                  render();
-                },
-              })
-            : null
-        ),
-        state.exportContent
-          ? el('pre', {
-              className: 'astr-mono',
-              style: { padding: '12px', maxHeight: '320px', overflow: 'auto', fontSize: '12px' },
-              text: state.exportContent,
-            })
-          : null
-      ),
-      el(
-        'div',
-        { className: 'astr-panel', style: { marginTop: '12px' } },
-        el(
-          'div',
-          { className: 'astr-panel-head' },
-          el('div', { className: 'astr-panel-head-title', text: '跨插件服务授权策略（memory.*@1）' }),
-          el('div', {
-            className: 'astr-panel-head-desc',
-            text: '任何扩展默认独占 custom:<ext_id>:*；访问 owner / group:* / person:* 需显式匹配下方策略',
-          })
-        ),
-        policy.map(function (rule) {
-          return el(
-            'div',
-            { className: 'astr-panel-row' },
-            el('span', { className: 'astr-mono', text: rule.extensionId + ' → ' + rule.namespacePattern }),
-            el(
-              'div',
-              { className: 'astr-row', style: { gap: '6px' } },
-              ui.badge(rule.allowRead ? '读:允许' : '读:拒绝', rule.allowRead ? 'success' : 'default'),
-              ui.badge(rule.allowWrite ? '写:允许' : '写:拒绝', rule.allowWrite ? 'success' : 'default')
-            )
-          );
-        })
-      )
+      'label',
+      { className: 'astr-row', style: { gap: '8px' } },
+      el('input', {
+        type: 'checkbox',
+        checked: Boolean(checked),
+        onChange: function (e) {
+          onChange(e.target.checked);
+        },
+      }),
+      el('span', { text: label })
     );
   }
 
@@ -2340,27 +1930,31 @@
     }
 
     root.appendChild(renderHeader());
-    var feedbackSlot = el('div', { id: 'memory-feedback-slot' });
     if (state.feedback) {
-      var alertEl = ui.alert(state.feedback);
-      if (alertEl) feedbackSlot.appendChild(alertEl);
+      root.appendChild(
+        el(
+          'div',
+          {
+            className: 'astr-alert astr-alert-' + state.feedback.kind,
+            style: { marginBottom: '12px' },
+            text: state.feedback.message,
+          }
+        )
+      );
     }
-    root.appendChild(feedbackSlot);
+    root.appendChild(renderTabs());
 
-    var body =
-      state.tab === 'overview'
-        ? renderOverviewTab()
-        : state.tab === 'records'
-          ? renderRecordsTab()
-          : state.tab === 'persona'
-            ? renderPersonaTab()
-            : state.tab === 'debug'
-              ? renderDebugTab()
-              : state.tab === 'settings'
-                ? renderSettingsTab()
-                : renderExportTab();
-    if (body) root.appendChild(body);
+    var content;
+    if (state.tab === 'overview') content = renderOverview();
+    else if (state.tab === 'records') content = renderRecords();
+    else if (state.tab === 'timeline') content = renderTimeline();
+    else if (state.tab === 'profiles') content = renderProfiles();
+    else if (state.tab === 'debug') content = renderDebug();
+    else if (state.tab === 'settings') content = renderSettings();
+    else content = renderAudit();
+
+    root.appendChild(content);
   }
 
-  void loadAllInitial();
+  loadAllInitial();
 })();

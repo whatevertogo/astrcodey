@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Session prefix anchor allowing a host LLM call to reuse a session's KV cache prefix.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostLlmSessionPrefix {
+    pub session_id: String,
+    /// Optional decimal event sequence cursor; defaults to the session's latest completed prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
 /// Typed request shared by bundled and worker model clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -17,6 +27,10 @@ pub struct HostLlmChatRequest {
     /// `profile_name` is omitted); defaults to current session/global model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Optional session prefix to prepend verbatim (tools + system prompt + completed history
+    /// up to `cursor`) so the provider KV cache can be reused without mutating the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_prefix: Option<HostLlmSessionPrefix>,
 }
 
 impl HostLlmChatRequest {
@@ -26,6 +40,7 @@ impl HostLlmChatRequest {
             max_output_tokens: None,
             profile_name: None,
             model_id: None,
+            session_prefix: None,
         }
     }
 
@@ -50,6 +65,20 @@ impl HostLlmChatRequest {
     pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
         self.profile_name = None;
         self.model_id = Some(model_id.into());
+        self
+    }
+
+    /// Prepends the given session's completed prefix up to `cursor` (or current head) for cache
+    /// reuse using that session's own model and tool catalog.
+    pub fn with_session_prefix(
+        mut self,
+        session_id: impl Into<String>,
+        cursor: Option<String>,
+    ) -> Self {
+        self.session_prefix = Some(HostLlmSessionPrefix {
+            session_id: session_id.into(),
+            cursor,
+        });
         self
     }
 }
@@ -127,10 +156,30 @@ pub struct HostLlmMessage {
     pub reasoning_content: Option<String>,
 }
 
+/// Token usage reported by a completed host model call.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostLlmUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Completed non-streaming model response.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostLlmChatOutput {
     pub content: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<HostLlmUsage>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_tool_calls: bool,
 }

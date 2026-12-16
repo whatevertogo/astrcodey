@@ -225,11 +225,17 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
     extension_runner.bind_session_ops(Arc::clone(&session_ops));
 
     // 7. 加载扩展。
+    let session_prefix: Arc<dyn astrcode_extensions::SessionPrefixResolver> =
+        Arc::new(crate::session_prefix::RuntimeSessionPrefixResolver::new(
+            Arc::clone(&event_store),
+            Arc::downgrade(&runtime_services),
+        ));
     bind_extension_host_router(
         &extension_runner,
         &runtime_services,
         Arc::clone(&event_store),
         &cwd,
+        Some(session_prefix),
     );
     config_manager
         .initialize_extensions_from_effective()
@@ -318,6 +324,7 @@ pub(crate) fn bind_extension_host_router(
     runtime_services: &SessionRuntimeServices,
     session_store: Arc<dyn SessionStore>,
     cwd: &std::path::Path,
+    session_prefix: Option<Arc<dyn astrcode_extensions::SessionPrefixResolver>>,
 ) {
     let working_dir = cwd.to_string_lossy().into_owned();
     let event_reader: Arc<dyn EventReader> = session_store.clone();
@@ -329,6 +336,7 @@ pub(crate) fn bind_extension_host_router(
         HostBackends {
             default_llm: Some(runtime_services.live_llm()),
             model_resolver: Some(runtime_services.live_model_resolver()),
+            session_prefix,
             event_reader: Some(event_reader),
             session_reader: Some(session_reader),
             default_working_dir: Some(working_dir.clone()),

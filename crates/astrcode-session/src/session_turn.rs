@@ -95,12 +95,13 @@ impl Session {
             .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
 
         // 仅提取启动所需元数据后立刻释放读模型 Arc，避免后续 durable 写入触发整份投影 COW 克隆。
-        let (identity, system_prompt, prompt_locked) = {
+        let (identity, system_prompt, prompt_locked, has_compactions) = {
             let initial_state = self.read_model().await?;
             (
                 initial_state.identity.clone(),
                 Arc::clone(&initial_state.system_prompt),
                 initial_state.model_context.prompt_locked,
+                !initial_state.model_context.compactions.is_empty(),
             )
         };
 
@@ -122,9 +123,11 @@ impl Session {
         }
         // 已形成有效对话上下文后冻结原生 system_prompt，避免中途编辑 AGENTS.md、MCP 缓存抖动或
         // 进程重启改写 token 0 击穿整个会话的 KV cache；compact、换模型或改工具边界后自动解锁刷新。
-        let keep_frozen_prompt = system_prompt.source
+        // Inherited 会话未发生 compact 时保持冻结（共享父会话前缀缓存），compact 后允许随原生逻辑解锁刷新。
+        let inherited_frozen = system_prompt.source
             == astrcode_core::event::SystemPromptSource::Inherited
-            || (!model_changed && prompt_locked);
+            && !has_compactions;
+        let keep_frozen_prompt = inherited_frozen || (!model_changed && prompt_locked);
         let (registry, tool_selection) = if keep_frozen_prompt {
             self.tool_registry_snapshot_for_identity(runtime_view, &identity)
                 .await?

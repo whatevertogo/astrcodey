@@ -11,7 +11,8 @@ use std::{
 
 use astrcode_core::{
     event::StoredEvent,
-    types::{Cursor, SessionId, ToolCallId},
+    tokenizer::{candidate_token_set, tokenize_query},
+    types::{Cursor, SessionId, ToolCallId, utf8_prefix},
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary, replay};
 
@@ -19,16 +20,22 @@ use super::{
     FileSystemSessionRepository, SessionMeta, corrupt_projection,
     dir_scan::{find_session_dir_blocking, is_subagent_dir},
     log_stamp::LogStamp,
-    session_index::{ColdQueryPlan, FastColdQueryOutcome, IndexedSessionUpsert},
+    session_index::{
+        ColdQueryPlan, FastColdQueryOutcome, IndexedMessageRow, IndexedSessionUpsert,
+        extract_indexed_message,
+    },
     validate_storage_session_id,
 };
 use crate::{
-    EventReader, SessionCatalog, SessionQuery, SessionReader, StorageError,
+    EventReader, SessionCatalog, SessionMessageContextEntry, SessionMessageHit,
+    SessionMessageQuery, SessionMessageRole, SessionQuery, SessionReader, StorageError,
     durable_write::spawn_blocking_storage, event_log::EventLog, traits::parse_cursor,
 };
 
 /// 冷会话摘要读取的并发上限:每次读取伴随一次 fsync,并发不能无界。
 const SUMMARY_READ_CONCURRENCY: usize = 8;
+/// SQLite 索引完全不可用时，降级 JSONL 扫描最多检查最近更新的会话数。
+const FALLBACK_MESSAGE_SCAN_SESSIONS: usize = 50;
 
 #[async_trait::async_trait]
 impl EventReader for FileSystemSessionRepository {
@@ -370,13 +377,14 @@ impl SessionReader for FileSystemSessionRepository {
                         let log_path =
                             FileSystemSessionRepository::event_log_path(session_dir, session_id);
                         match EventLog::read_summary_with_stamp(&log_path, session_id.clone()) {
-                            Ok(Some((Some(stamp), summary, search_text))) => {
+                            Ok(Some((Some(stamp), summary, search_text, max_seq, messages))) => {
                                 Ok(Some(IndexedSessionUpsert {
                                     session_dir: session_dir.clone(),
                                     settled: false,
                                     stamp,
                                     summary,
                                     search_text,
+                                    messages: Some((max_seq, messages)),
                                 }))
                             },
                             Ok(_)
@@ -435,6 +443,270 @@ impl SessionReader for FileSystemSessionRepository {
             corrupt_log_count,
         ))
     }
+
+    async fn search_messages(
+        &self,
+        query: &SessionMessageQuery,
+    ) -> Result<Vec<SessionMessageHit>, StorageError> {
+        let q_tokens = tokenize_query(&query.query);
+        if q_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = query.effective_limit();
+
+        // 1. Probe SQLite first so any schema upgrade or on-disk corruption triggers recreation
+        //    and bumps `index.generation()` BEFORE we compare against `catalog_sync`.
+        let index_for_probe = Arc::clone(&self.index);
+        let initial_lagging = spawn_blocking_storage("probe session message index", move || {
+            Ok(index_for_probe.sessions_needing_message_backfill())
+        })
+        .await?;
+
+        // 2. Ensure cold sessions on disk are reconciled into SQLite whenever unsynced or after a
+        //    corruption/schema rebuild bumped `generation`.
+        let needs_reconcile = match self.catalog_sync.read().synced_diagnostics(false) {
+            Some((synced_gen, _, _)) => synced_gen != self.index.generation(),
+            None => true,
+        };
+        if needs_reconcile {
+            let locations = self.list_all_session_locations().await?;
+            let reconciled = self.reconcile_locations(&locations, false).await?;
+            let open_metas: Vec<Arc<SessionMeta>> =
+                self.sessions.read().values().cloned().collect();
+            for meta in open_metas {
+                *meta.last_indexed_state.lock() = None;
+                meta.record_index_if_clean(&self.index, None, None).await;
+            }
+            self.catalog_sync.write().record_synced(
+                false,
+                self.index.generation(),
+                reconciled.unsupported_log_count,
+                reconciled.corrupt_log_count,
+            );
+        }
+
+        // 3. Incrementally top up any indexed active session whose `indexed_msg_seq` lags behind
+        //    its `latest_cursor` (e.g. cold open right after schema rebuild).
+        let lagging = if needs_reconcile {
+            let index_for_check = Arc::clone(&self.index);
+            spawn_blocking_storage("check message backfill", move || {
+                Ok(index_for_check.sessions_needing_message_backfill())
+            })
+            .await?
+        } else {
+            initial_lagging
+        };
+        if let Some(lagging) = lagging
+            && !lagging.is_empty()
+        {
+            let backfills = run_bounded_blocking_workers(
+                lagging,
+                SUMMARY_READ_CONCURRENCY,
+                "session message backfill",
+                |(sid, dir, after_seq)| {
+                    let log_path = FileSystemSessionRepository::event_log_path(dir, sid);
+                    match EventLog::read_messages_after_blocking(&log_path, *after_seq) {
+                        Ok((through_seq, rows)) => Ok(Some((sid.clone(), through_seq, rows))),
+                        Err(_) => Ok(None),
+                    }
+                },
+            )
+            .await?;
+            let index_for_fill = Arc::clone(&self.index);
+            let _ = spawn_blocking_storage("append backfilled messages", move || {
+                for (sid, through_seq, rows) in backfills.into_iter().flatten() {
+                    let _ = index_for_fill.append_session_messages(&sid, through_seq, &rows);
+                }
+                Ok(())
+            })
+            .await;
+        }
+
+        // 3. Identify open hot sessions that may hold unsynced buffered events beyond SQLite.
+        let mut unsynced_hot: Vec<Arc<SessionMeta>> = Vec::new();
+        let mut exclude_hot_ids: HashSet<SessionId> = HashSet::new();
+        {
+            let sessions = self.sessions.read();
+            for (sid, meta) in sessions.iter() {
+                let last_seq = meta.visibility.snapshot().stats.last_seq;
+                let synced_seq = meta.last_indexed_state.lock().map(|(seq, _)| seq);
+                if synced_seq != Some(last_seq) {
+                    exclude_hot_ids.insert(sid.clone());
+                    unsynced_hot.push(Arc::clone(meta));
+                }
+            }
+        }
+
+        // 4. Primary SQLite FTS5 BM25 query.
+        let index_for_query = Arc::clone(&self.index);
+        let query_clone = query.clone();
+        let exclude_clone = exclude_hot_ids.clone();
+        let sqlite_hits = spawn_blocking_storage("session message fts5 search", move || {
+            Ok(index_for_query.search_messages(&query_clone, &exclude_clone))
+        })
+        .await?;
+
+        if let Some(mut hits) = sqlite_hits {
+            // Overlay any unsynced open hot sessions so freshly appended messages are visible.
+            for meta in unsynced_hot {
+                let model = meta.visibility.snapshot();
+                let summary = model.to_summary();
+                if !session_matches_message_filters(&summary, query) {
+                    continue;
+                }
+                let Ok(watermark) = meta.confirmed_watermark(&summary.session_id) else {
+                    continue;
+                };
+                if let Ok(events) = meta.log.replay_all_at(watermark).await {
+                    let rows: Vec<IndexedMessageRow> =
+                        events.iter().filter_map(extract_indexed_message).collect();
+                    hits.extend(scan_message_rows_in_memory(&summary, &rows, query));
+                }
+            }
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.timestamp.cmp(&a.timestamp))
+                    .then_with(|| b.seq.cmp(&a.seq))
+            });
+            hits.truncate(limit);
+            return Ok(hits);
+        }
+
+        // 5. Degraded fallback when SQLite is completely unavailable: bounded JSONL scan over the
+        //    most recently updated matching sessions.
+        let locations = self.list_all_session_locations().await?;
+        let mut catalog = self.catalog_for_locations(&locations, false).await?;
+        catalog
+            .summaries
+            .retain(|s| session_matches_message_filters(s, query));
+        catalog.summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        catalog.summaries.truncate(FALLBACK_MESSAGE_SCAN_SESSIONS);
+
+        let mut fallback_hits = Vec::new();
+        for summary in catalog.summaries {
+            let Some(dir) = locations.get(&summary.session_id) else {
+                continue;
+            };
+            let log_path = Self::event_log_path(dir, &summary.session_id);
+            let rows = spawn_blocking_storage("fallback message scan", move || {
+                match EventLog::read_messages_after_blocking(&log_path, 0) {
+                    Ok((_, rows)) => Ok(rows),
+                    Err(_) => Ok(Vec::new()),
+                }
+            })
+            .await?;
+            fallback_hits.extend(scan_message_rows_in_memory(&summary, &rows, query));
+        }
+        fallback_hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+                .then_with(|| b.seq.cmp(&a.seq))
+        });
+        fallback_hits.truncate(limit);
+        Ok(fallback_hits)
+    }
+}
+
+fn session_matches_message_filters(summary: &SessionSummary, query: &SessionMessageQuery) -> bool {
+    if !query
+        .source_extension
+        .matches(summary.source_extension.as_deref())
+    {
+        return false;
+    }
+    if let Some(ref wd) = query.working_dir
+        && summary.working_dir != *wd
+    {
+        return false;
+    }
+    if let Some(ref ids) = query.session_ids
+        && !ids.iter().any(|id| id == &summary.session_id)
+    {
+        return false;
+    }
+    true
+}
+
+fn scan_message_rows_in_memory(
+    summary: &SessionSummary,
+    rows: &[IndexedMessageRow],
+    query: &SessionMessageQuery,
+) -> Vec<SessionMessageHit> {
+    let q_tokens = tokenize_query(&query.query);
+    if q_tokens.is_empty() {
+        return Vec::new();
+    }
+    let ctx_win = query.effective_context_window();
+    let role_filter: Option<HashSet<SessionMessageRole>> =
+        query.roles.as_ref().map(|r| r.iter().copied().collect());
+    let mut hits = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(ref roles) = role_filter
+            && !roles.contains(&row.role)
+        {
+            continue;
+        }
+        if let Some(ref from) = query.time_from
+            && row.timestamp.as_str() < from.as_str()
+        {
+            continue;
+        }
+        if let Some(ref to) = query.time_to
+            && row.timestamp.as_str() > to.as_str()
+        {
+            continue;
+        }
+        let doc_tokens = candidate_token_set(&row.text_preview, None);
+        let matched = q_tokens
+            .tokens
+            .iter()
+            .filter(|t| doc_tokens.contains(*t))
+            .count();
+        if matched == 0 {
+            continue;
+        }
+        let score = matched as f64 / q_tokens.tokens.len().max(1) as f64;
+        let mut context = Vec::new();
+        if ctx_win > 0 {
+            if let Some(prev) = idx.checked_sub(1).and_then(|i| rows.get(i)) {
+                context.push(SessionMessageContextEntry {
+                    seq: prev.seq,
+                    message_id: prev.message_id.clone(),
+                    role: prev.role,
+                    timestamp: prev.timestamp.clone(),
+                    text_preview: utf8_prefix(&prev.text_preview, 512).to_owned(),
+                });
+            }
+            if let Some(next) = rows.get(idx + 1) {
+                context.push(SessionMessageContextEntry {
+                    seq: next.seq,
+                    message_id: next.message_id.clone(),
+                    role: next.role,
+                    timestamp: next.timestamp.clone(),
+                    text_preview: utf8_prefix(&next.text_preview, 512).to_owned(),
+                });
+            }
+        }
+        hits.push(SessionMessageHit {
+            session_id: summary.session_id.clone(),
+            working_dir: summary.working_dir.clone(),
+            source_extension: summary.source_extension.clone(),
+            seq: row.seq,
+            message_id: row.message_id.clone(),
+            role: row.role,
+            timestamp: row.timestamp.clone(),
+            snippet: utf8_prefix(&row.text_preview, 512).to_owned(),
+            score,
+            context,
+        });
+    }
+    hits
 }
 
 struct ReconciledCatalog {
@@ -476,6 +748,8 @@ enum ColdSummaryOutcome {
         stamp: Option<LogStamp>,
         summary: Arc<SessionSummary>,
         search_text: String,
+        max_seq: u64,
+        messages: Vec<IndexedMessageRow>,
     },
     Missing(SessionId),
     Unsupported(SessionId),
@@ -604,13 +878,15 @@ impl FileSystemSessionRepository {
                     // 单会话失败,不能让一个坏日志拖垮整个枚举;直接打开该会话仍按严格解码失败。
                     // IO/durability 错误必须传播:跳过会把未确认的写入伪装成会话不存在。
                     match EventLog::read_summary_with_stamp(&log_path, session_id.clone()) {
-                        Ok(Some((stamp, summary, search_text))) => {
+                        Ok(Some((stamp, summary, search_text, max_seq, messages))) => {
                             Ok(ColdSummaryOutcome::Scanned {
                                 session_id: session_id.clone(),
                                 dir: session_dir.clone(),
                                 stamp,
                                 summary: Arc::new(summary),
                                 search_text,
+                                max_seq,
+                                messages,
                             })
                         },
                         Ok(None) => Ok(ColdSummaryOutcome::Missing(session_id.clone())),
@@ -667,6 +943,8 @@ impl FileSystemSessionRepository {
                             stamp,
                             summary,
                             search_text,
+                            max_seq,
+                            messages,
                         } => {
                             if let Some(stamp) = stamp {
                                 cache.insert(
@@ -679,6 +957,7 @@ impl FileSystemSessionRepository {
                                     stamp,
                                     summary: (*summary).clone(),
                                     search_text,
+                                    messages: Some((max_seq, messages)),
                                 });
                             } else {
                                 cache.remove(&session_id);
