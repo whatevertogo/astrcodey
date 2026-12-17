@@ -10,7 +10,10 @@ use super::FileSystemSessionRepository;
 use crate::{
     SessionBlobStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
     ToolResultArtifactStore,
-    session_blobs::{SESSION_BLOBS_DIR, read_session_blob_file, write_session_blob_file},
+    session_blobs::{
+        SESSION_BLOBS_DIR, copy_session_blobs_files, read_session_blob_file,
+        write_session_blob_file,
+    },
     tool_artifacts::{
         read_tool_result_file, validate_tool_result_artifact_id, write_tool_result_file,
     },
@@ -32,18 +35,15 @@ impl ToolResultArtifactStore for FileSystemSessionRepository {
         let session_id = session_id.clone();
         let artifact_id = artifact_id.to_owned();
         crate::durable_write::spawn_blocking_storage("tool result artifact reader", move || {
-            let artifact_dir = std::fs::canonicalize(canonical_session_dir.join("tool-results"))?;
-            let path = artifact_dir.join(&artifact_id);
-            let canonical_path = match std::fs::canonicalize(&path) {
+            let expected_dir = canonical_session_dir.join("tool-results");
+            let canonical_path = match std::fs::canonicalize(expected_dir.join(&artifact_id)) {
                 Ok(path) => path,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Err(StorageError::NotFound(session_id));
                 },
                 Err(error) => return Err(StorageError::Io(error)),
             };
-            if !artifact_dir.starts_with(&canonical_session_dir)
-                || !canonical_path.starts_with(&artifact_dir)
-            {
+            if canonical_path.parent() != Some(expected_dir.as_path()) {
                 return Err(StorageError::InvalidId(
                     "tool result artifact resolves outside this session artifact directory".into(),
                 ));
@@ -108,6 +108,41 @@ impl SessionBlobStore for FileSystemSessionRepository {
                 session_dir
             };
             read_session_blob_file(&canonical_session_dir, &blob_id)
+        })
+        .await
+    }
+
+    async fn copy_session_blobs(
+        &self,
+        source_session_id: &SessionId,
+        target_session_id: &SessionId,
+        blob_ids: &[String],
+    ) -> Result<(), StorageError> {
+        if blob_ids.is_empty() {
+            return Ok(());
+        }
+        let (source_dir, source_needs_canonicalize) =
+            match self.get_or_open_meta(source_session_id).await {
+                Ok(meta) => (meta.canonical_dir().to_path_buf(), false),
+                Err(StorageError::NotFound(_)) => {
+                    let recycled_dir = self
+                        .find_recycled_session_dir(source_session_id)
+                        .await
+                        .ok_or_else(|| StorageError::NotFound(source_session_id.clone()))?;
+                    (recycled_dir, true)
+                },
+                Err(error) => return Err(error),
+            };
+        let target_meta = self.get_or_open_meta(target_session_id).await?;
+        let canonical_target_dir = target_meta.canonical_dir().to_path_buf();
+        let blob_ids = blob_ids.to_vec();
+        crate::durable_write::spawn_blocking_storage("session blob copier", move || {
+            let canonical_source_dir = if source_needs_canonicalize {
+                std::fs::canonicalize(&source_dir)?
+            } else {
+                source_dir
+            };
+            copy_session_blobs_files(&canonical_source_dir, &canonical_target_dir, &blob_ids)
         })
         .await
     }

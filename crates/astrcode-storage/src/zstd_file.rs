@@ -6,7 +6,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, BufReader, ErrorKind, Read, Write},
+    io::{self, BufReader, BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -79,7 +79,8 @@ pub(crate) fn open_zstd_reader(
     max_decompressed_bytes: u64,
 ) -> io::Result<BufReader<BoundedReader<zstd::stream::read::Decoder<'static, BufReader<File>>>>> {
     let file = File::open(path)?;
-    let decoder = zstd::stream::read::Decoder::new(file)?;
+    let decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, file))?;
     Ok(BufReader::with_capacity(
         64 * 1024,
         BoundedReader::new(decoder, max_decompressed_bytes),
@@ -117,7 +118,7 @@ pub(crate) fn compress_file_to_zstd_and_remove(
     plain_path: &Path,
     zst_path: &Path,
 ) -> io::Result<()> {
-    let mut source = File::open(plain_path)?;
+    let mut source = BufReader::with_capacity(64 * 1024, File::open(plain_path)?);
     write_zstd_atomic(zst_path, |encoder| {
         io::copy(&mut source, encoder)?;
         encoder.flush()
@@ -143,7 +144,11 @@ pub(crate) fn decompress_zstd_file_to_plain_and_remove(
 
     let mut reader = open_zstd_reader(zst_path, max_decompressed_bytes)?;
     let mut temporary = NamedTempFile::new_in(parent)?;
-    io::copy(&mut reader, temporary.as_file_mut())?;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, temporary.as_file_mut());
+        io::copy(&mut reader, &mut writer)?;
+        writer.flush()?;
+    }
     temporary.as_file().sync_all()?;
     temporary.persist(plain_path).map_err(|error| error.error)?;
     sync_directory(Some(parent))?;
