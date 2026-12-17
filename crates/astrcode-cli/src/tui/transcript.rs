@@ -180,6 +180,10 @@ pub(crate) struct AssistantEntry {
     pub(crate) text: String,
     pub(crate) streaming: bool,
     pub(crate) reasoning_expanded: Option<bool>,
+    /// Incremented whenever `text` is overwritten with non-prefix content (never on append).
+    pub(crate) text_replace_epoch: u64,
+    /// Incremented whenever `reasoning` changes.
+    pub(crate) reasoning_revision: u64,
 }
 
 impl AssistantEntry {
@@ -288,6 +292,8 @@ impl TranscriptStore {
                 text,
                 streaming: false,
                 reasoning_expanded: None,
+                text_replace_epoch: 0,
+                reasoning_revision: 0,
             }));
         self.revisions.push(rev);
         if !message_id.is_empty() {
@@ -309,6 +315,8 @@ impl TranscriptStore {
                         text: String::new(),
                         streaming: true,
                         reasoning_expanded: None,
+                        text_replace_epoch: 0,
+                        reasoning_revision: 0,
                     }));
                 self.revisions.push(rev);
                 self.message_index.insert(message_id.to_string(), i);
@@ -333,13 +341,20 @@ impl TranscriptStore {
             && let Some(TranscriptEntry::Assistant(entry)) = self.entries.get_mut(idx)
         {
             entry.streaming = false;
-            if !text.is_empty() {
-                entry.text = text.to_string();
+            if !text.is_empty() && entry.text != text {
+                if !text.starts_with(&entry.text) {
+                    entry.text_replace_epoch = entry.text_replace_epoch.wrapping_add(1);
+                }
+                entry.text.clear();
+                entry.text.push_str(text);
             }
             if let Some(rc) = reasoning_content
                 && !rc.trim().is_empty()
+                && entry.reasoning != rc
             {
-                entry.reasoning = rc.to_string();
+                entry.reasoning.clear();
+                entry.reasoning.push_str(rc);
+                entry.reasoning_revision = entry.reasoning_revision.wrapping_add(1);
             }
             self.touch_entry(idx);
             return;
