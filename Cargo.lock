@@ -536,6 +536,7 @@ dependencies = [
  "astrcode-storage",
  "async-trait",
  "base64 0.22.1",
+ "criterion",
  "futures-util",
  "globset",
  "ignore",

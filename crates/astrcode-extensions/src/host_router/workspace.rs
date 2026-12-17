@@ -10,6 +10,7 @@ use astrcode_core::{
     hostpaths::{
         WORKSPACE_IGNORED_DIRECTORIES, has_sensitive_path_component, is_sensitive_path_component,
         open_file_no_follow, pattern_explicitly_targets_sensitive_path, read_bounded_file,
+        read_bounded_file_into,
     },
     tool::{
         FileObservation, FileObservationStore,
@@ -485,7 +486,7 @@ fn read_with_access(
             .ok_or_else(|| {
                 ErrorPayload::new(WireErrorCode::FileTooLarge, "image grew while being read")
             })?;
-        remember_observation(observations, &path)?;
+        remember_observation_from_bytes(observations, &path, &data)?;
         return Ok(HostWorkspaceReadOutput::Image {
             media_type: media_type.into(),
             data_base64: BASE64.encode(&data),
@@ -496,14 +497,27 @@ fn read_with_access(
         let output_limit = usize::try_from(max_bytes)
             .unwrap_or(usize::MAX)
             .min(HOST_WORKSPACE_MAX_TEXT_OUTPUT_BYTES);
-        let Some(page) =
-            read_paginated_text(&path, request.line_offset, request.line_limit, output_limit)?
+        let Some(page) = read_paginated_text(
+            &path,
+            request.line_offset,
+            request.line_limit,
+            output_limit,
+            observations.is_some(),
+        )?
         else {
             return Ok(HostWorkspaceReadOutput::Binary {
                 bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
             });
         };
-        remember_observation(observations, &path)?;
+        if let (Some(store), Some(fingerprint)) = (observations, page.content_fingerprint) {
+            let meta = std::fs::metadata(&path).map_err(io_error)?;
+            store.remember(FileObservation {
+                path: path.to_string_lossy().into_owned(),
+                bytes: meta.len(),
+                modified_unix_nanos: metadata_modified_unix_nanos(&meta),
+                content_fingerprint: fingerprint,
+            });
+        }
         return Ok(HostWorkspaceReadOutput::Text {
             content: page.content,
             bytes: page.bytes,
@@ -521,7 +535,7 @@ fn read_with_access(
                 format!("file size exceeds max_bytes {max_bytes}"),
             )
         })?;
-    remember_observation(observations, &path)?;
+    remember_observation_from_bytes(observations, &path, &bytes)?;
     let byte_count = bytes.len();
     Ok(match String::from_utf8(bytes) {
         Ok(content) => {
@@ -551,6 +565,7 @@ struct PaginatedText {
     total_lines: usize,
     returned_lines: usize,
     has_more_lines: bool,
+    content_fingerprint: Option<String>,
 }
 
 fn read_paginated_text(
@@ -558,11 +573,14 @@ fn read_paginated_text(
     requested_offset: usize,
     line_limit: Option<usize>,
     max_output_bytes: usize,
+    compute_fingerprint: bool,
 ) -> Result<Option<PaginatedText>, ErrorPayload> {
     let mut file = open_file_no_follow(path).map_err(io_error)?;
     let mut buffer = [0_u8; 64 * 1024];
     let mut utf8_tail = Vec::new();
+    let mut hasher = compute_fingerprint.then(Sha256::new);
     let mut collector = PaginatedLineCollector::new(requested_offset, line_limit, max_output_bytes);
+    let window_end = requested_offset.saturating_add(line_limit.unwrap_or(usize::MAX));
     let mut total_lines = 0usize;
     let mut bytes = 0usize;
     let mut line_has_bytes = false;
@@ -572,11 +590,28 @@ fn read_paginated_text(
         if read == 0 {
             break;
         }
+        let chunk = &buffer[..read];
         bytes = bytes.saturating_add(read);
-        if !validate_utf8_chunk(&mut utf8_tail, &buffer[..read]) {
+        if !validate_utf8_chunk(&mut utf8_tail, chunk) {
             return Ok(None);
         }
-        for byte in &buffer[..read] {
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(chunk);
+        }
+        if collector.output_full || total_lines >= window_end {
+            total_lines = total_lines.saturating_add(chunk.iter().filter(|&&b| b == b'\n').count());
+            line_has_bytes = chunk.last() != Some(&b'\n');
+            continue;
+        }
+        if total_lines < requested_offset {
+            let nl = chunk.iter().filter(|&&b| b == b'\n').count();
+            if total_lines.saturating_add(nl) < requested_offset {
+                total_lines = total_lines.saturating_add(nl);
+                line_has_bytes = chunk.last() != Some(&b'\n');
+                continue;
+            }
+        }
+        for byte in chunk {
             if *byte == b'\n' {
                 collector.finish_line(total_lines)?;
                 total_lines = total_lines.saturating_add(1);
@@ -597,12 +632,14 @@ fn read_paginated_text(
     let line_offset = requested_offset.min(total_lines);
     let content = String::from_utf8(collector.output)
         .map_err(|error| io_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+    let content_fingerprint = hasher.map(|h| astrcode_core::types::encode_lower_hex(&h.finalize()));
     Ok(Some(PaginatedText {
         content,
         bytes,
         total_lines,
         returned_lines: collector.returned_lines,
         has_more_lines: line_offset.saturating_add(collector.returned_lines) < total_lines,
+        content_fingerprint,
     }))
 }
 
@@ -916,10 +953,11 @@ fn grep_with_access(
     let mut scan_truncated = false;
     let mut skipped_files = 0usize;
     let mut logical_entries = 0usize;
+    let mut read_buf = Vec::with_capacity(64 * 1024);
     'files: for path in searchable.files {
-        let content = match read_bounded_file(&path, HOST_WORKSPACE_MAX_FILE_BYTES) {
-            Ok(Some(content)) => content,
-            Ok(None) => {
+        match read_bounded_file_into(&path, HOST_WORKSPACE_MAX_FILE_BYTES, &mut read_buf) {
+            Ok(true) => {},
+            Ok(false) => {
                 skipped_files += 1;
                 scan_truncated = true;
                 continue;
@@ -928,18 +966,18 @@ fn grep_with_access(
                 skipped_files += 1;
                 continue;
             },
-        };
-        if scanned_bytes.saturating_add(content.len()) > MAX_SEARCH_SCAN_BYTES {
+        }
+        if scanned_bytes.saturating_add(read_buf.len()) > MAX_SEARCH_SCAN_BYTES {
             scan_truncated = true;
             break;
         }
-        scanned_bytes += content.len();
-        let Ok(content) = String::from_utf8(content) else {
+        scanned_bytes += read_buf.len();
+        let Ok(content) = std::str::from_utf8(&read_buf) else {
             skipped_files += 1;
             continue;
         };
         let relative = relative_path_string(&canonical_root, &path);
-        let file_entries = grep_file_entries(&relative, &content, &regex, &request, max_line_chars);
+        let file_entries = grep_file_entries(&relative, content, &regex, &request, max_line_chars);
         for entry in file_entries {
             if logical_entries < offset {
                 logical_entries += 1;
@@ -1513,18 +1551,13 @@ fn write_with_access(
         allow_sensitive_canonical,
         |candidate| ResourceAccess::write_file(candidate),
     )?;
-    let previous_bytes = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .map(Some)
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(io_error)?;
-    if previous_bytes.is_some() {
+    let previous_meta = match std::fs::metadata(&path) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(io_error(error)),
+    };
+    let previous_bytes = previous_meta.as_ref().map(std::fs::Metadata::len);
+    let previous_content = if let Some(existing_meta) = previous_meta.as_ref() {
         // 与 write 工具契约对齐：覆写既有文件前必须已读取且未发生外部漂移。
         let canonical_existing = std::fs::canonicalize(&path).map_err(io_error)?;
         guard.enforce_canonical_access(
@@ -1533,19 +1566,53 @@ fn write_with_access(
             allow_sensitive_canonical,
             |candidate| ResourceAccess::write_file(candidate),
         )?;
-        ensure_observation_current(observations, &canonical_existing)?;
-    }
-    let previous_content = previous_bytes
-        .filter(|bytes| *bytes <= HOST_WORKSPACE_MAX_FILE_BYTES as u64)
-        .and_then(|_| {
-            read_bounded_file(&path, HOST_WORKSPACE_MAX_FILE_BYTES)
-                .ok()
-                .flatten()
-        })
-        .and_then(|bytes| String::from_utf8(bytes).ok());
+        let prior = require_prior_observation(observations, &canonical_existing)?;
+        if existing_meta.len() <= HOST_WORKSPACE_MAX_FILE_BYTES as u64 {
+            if let Some(ref prev) = prior
+                && !observation_metadata_matches(prev, &canonical_existing, existing_meta)
+            {
+                return Err(stale_changed_error(&canonical_existing));
+            }
+            let bytes = if prior.is_some() {
+                read_bounded_file(&canonical_existing, HOST_WORKSPACE_MAX_FILE_BYTES)
+                    .map_err(io_error)?
+            } else {
+                // 未提供观察存储时仅尽力读取旧内容用于生成 diff，不因读取失败中止覆写。
+                read_bounded_file(&canonical_existing, HOST_WORKSPACE_MAX_FILE_BYTES)
+                    .ok()
+                    .flatten()
+            };
+            match bytes {
+                Some(bytes) => {
+                    if let Some(ref prev) = prior {
+                        verify_observation_from_bytes(
+                            &canonical_existing,
+                            prev,
+                            existing_meta,
+                            &bytes,
+                        )?;
+                    }
+                    String::from_utf8(bytes).ok()
+                },
+                None => {
+                    if prior.is_some() {
+                        ensure_observation_current(observations, &canonical_existing)?;
+                    }
+                    None
+                },
+            }
+        } else {
+            if prior.is_some() {
+                ensure_observation_current(observations, &canonical_existing)?;
+            }
+            None
+        }
+    } else {
+        None
+    };
     write_file_atomic_bytes(&path, content.as_bytes()).map_err(io_error)?;
     let canonical_written = std::fs::canonicalize(&path).unwrap_or(path);
-    remember_observation(observations, &canonical_written)?;
+    remember_observation_from_bytes(observations, &canonical_written, content.as_bytes())?;
     Ok(HostWorkspaceWriteOutput {
         path: relative_path.to_owned(),
         created: previous_bytes.is_none(),
@@ -1580,8 +1647,17 @@ fn edit_with_access(
         allow_sensitive_canonical,
         |candidate| ResourceAccess::read_write_file(candidate),
     )?;
-    ensure_observation_current(observations, &path)?;
+    let prior = require_prior_observation(observations, &path)?;
+    let metadata = std::fs::metadata(&path).map_err(io_error)?;
+    if let Some(ref prev) = prior
+        && !observation_metadata_matches(prev, &path, &metadata)
+    {
+        return Err(stale_changed_error(&path));
+    }
     let content = read_bounded_utf8_file(&path, capability)?;
+    if let Some(ref prev) = prior {
+        verify_observation_from_bytes(&path, prev, &metadata, content.as_bytes())?;
+    }
     // read 工具对模型统一返回 LF 换行；匹配与替换在 LF 视图上执行，落盘时还原原始换行风格。
     let uses_crlf = content.contains("\r\n");
     let mut edited_lf = if uses_crlf {
@@ -1628,7 +1704,7 @@ fn edit_with_access(
     };
     enforce_content_limit(&edited)?;
     write_file_atomic_bytes(&path, edited.as_bytes()).map_err(io_error)?;
-    remember_observation(observations, &path)?;
+    remember_observation_from_bytes(observations, &path, edited.as_bytes())?;
     Ok(HostWorkspaceEditOutput {
         path: relative_path.to_owned(),
         operation_count: operations.len(),
@@ -2108,6 +2184,97 @@ fn truncate_chars(value: &str, max_chars: usize) -> (String, bool) {
     (truncated, was_truncated)
 }
 
+fn metadata_modified_unix_nanos(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+}
+
+fn remember_observation_from_bytes(
+    store: Option<&std::sync::Arc<dyn FileObservationStore>>,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), ErrorPayload> {
+    if let Some(store) = store {
+        let metadata = std::fs::metadata(path).map_err(io_error)?;
+        store.remember(FileObservation {
+            path: path.to_string_lossy().into_owned(),
+            bytes: bytes.len() as u64,
+            modified_unix_nanos: metadata_modified_unix_nanos(&metadata),
+            content_fingerprint: astrcode_core::types::encode_lower_hex(&Sha256::digest(bytes)),
+        });
+    }
+    Ok(())
+}
+
+fn require_prior_observation(
+    store: Option<&std::sync::Arc<dyn FileObservationStore>>,
+    path: &Path,
+) -> Result<Option<FileObservation>, ErrorPayload> {
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    let key = path.to_string_lossy();
+    let Some(previous) = store.load(&key) else {
+        return Err(ErrorPayload::new(
+            WireErrorCode::StaleFile,
+            format!("read {} before editing it", path.display()),
+        )
+        .with_hint("read the current file content, then retry the edit")
+        .with_details(serde_json::json!({
+            "path": path.display().to_string(),
+            "reason": "not_observed"
+        })));
+    };
+    Ok(Some(previous))
+}
+
+fn stale_changed_error(path: &Path) -> ErrorPayload {
+    ErrorPayload::new(
+        WireErrorCode::StaleFile,
+        format!(
+            "{} changed after the last read; read it again before editing",
+            path.display()
+        ),
+    )
+    .with_hint("read the current file content, then retry the edit")
+    .with_details(serde_json::json!({
+        "path": path.display().to_string(),
+        "reason": "changed"
+    }))
+}
+
+fn observation_metadata_matches(
+    previous: &FileObservation,
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> bool {
+    previous.path == path.to_string_lossy()
+        && previous.bytes == metadata.len()
+        && previous.modified_unix_nanos == metadata_modified_unix_nanos(metadata)
+}
+
+fn verify_observation_from_bytes(
+    path: &Path,
+    previous: &FileObservation,
+    metadata: &std::fs::Metadata,
+    bytes: &[u8],
+) -> Result<(), ErrorPayload> {
+    if !observation_metadata_matches(previous, path, metadata)
+        || previous.bytes != bytes.len() as u64
+    {
+        return Err(stale_changed_error(path));
+    }
+    let fingerprint = astrcode_core::types::encode_lower_hex(&Sha256::digest(bytes));
+    if previous.content_fingerprint == fingerprint {
+        Ok(())
+    } else {
+        Err(stale_changed_error(path))
+    }
+}
+
 pub(super) fn remember_observation(
     store: Option<&std::sync::Arc<dyn FileObservationStore>>,
     path: &Path,
@@ -2122,50 +2289,27 @@ pub(super) fn ensure_observation_current(
     store: Option<&std::sync::Arc<dyn FileObservationStore>>,
     path: &Path,
 ) -> Result<(), ErrorPayload> {
-    let Some(store) = store else {
+    let Some(previous) = require_prior_observation(store, path)? else {
         return Ok(());
     };
-    let key = path.to_string_lossy();
-    let Some(previous) = store.load(&key) else {
-        return Err(ErrorPayload::new(
-            WireErrorCode::StaleFile,
-            format!("read {} before editing it", path.display()),
-        )
-        .with_hint("read the current file content, then retry the edit")
-        .with_details(serde_json::json!({
-            "path": path.display().to_string(),
-            "reason": "not_observed"
-        })));
-    };
+    let metadata = std::fs::metadata(path).map_err(io_error)?;
+    if !observation_metadata_matches(&previous, path, &metadata) {
+        return Err(stale_changed_error(path));
+    }
     let current = capture_observation(path)?;
     if observations_match(&previous, &current) {
         Ok(())
     } else {
-        Err(ErrorPayload::new(
-            WireErrorCode::StaleFile,
-            format!(
-                "{} changed after the last read; read it again before editing",
-                path.display()
-            ),
-        )
-        .with_hint("read the current file content, then retry the edit")
-        .with_details(serde_json::json!({
-            "path": path.display().to_string(),
-            "reason": "changed"
-        })))
+        Err(stale_changed_error(path))
     }
 }
 
 fn capture_observation(path: &Path) -> Result<FileObservation, ErrorPayload> {
     let metadata = std::fs::metadata(path).map_err(io_error)?;
-    let modified_unix_nanos = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64);
+    let modified_unix_nanos = metadata_modified_unix_nanos(&metadata);
     let mut file = open_file_no_follow(path).map_err(io_error)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 16 * 1024];
+    let mut buffer = [0_u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer).map_err(io_error)?;
         if read == 0 {
@@ -2186,6 +2330,164 @@ fn observations_match(left: &FileObservation, right: &FileObservation) -> bool {
         && left.bytes == right.bytes
         && left.modified_unix_nanos == right.modified_unix_nanos
         && left.content_fingerprint == right.content_fingerprint
+}
+
+#[doc(hidden)]
+#[cfg(feature = "testing")]
+pub mod bench_support {
+    use std::{collections::HashMap, sync::Arc};
+
+    use astrcode_core::tool::{FileObservation, FileObservationStore};
+    use astrcode_extension_sdk::host::{
+        HostOperation, HostWorkspaceEditRequest, HostWorkspaceGrepMode, HostWorkspaceGrepRequest,
+        HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
+    };
+    use parking_lot::Mutex;
+
+    use super::{
+        WorkspaceAccessGuard, edit_with_access, grep_with_access, read_with_access,
+        write_with_access,
+    };
+
+    #[derive(Default)]
+    pub struct BenchObservationStore {
+        entries: Mutex<HashMap<String, FileObservation>>,
+    }
+
+    impl FileObservationStore for BenchObservationStore {
+        fn remember(&self, observation: FileObservation) {
+            self.entries
+                .lock()
+                .insert(observation.path.clone(), observation);
+        }
+
+        fn load(&self, path: &str) -> Option<FileObservation> {
+            self.entries.lock().get(path).cloned()
+        }
+    }
+
+    pub fn run_grep(root: &str, pattern: &str) -> usize {
+        let guard =
+            WorkspaceAccessGuard::new(HostOperation::WorkspaceGrep, root.to_owned(), None, false);
+        let output = grep_with_access(
+            &guard,
+            HostWorkspaceGrepRequest {
+                pattern: pattern.to_owned(),
+                path: None,
+                path_filters: Vec::new(),
+                recursive: true,
+                multiline: false,
+                mode: HostWorkspaceGrepMode::Content,
+                before_context: 0,
+                after_context: 0,
+                max_matches: Some(100),
+                max_bytes: None,
+                max_line_chars: None,
+                offset: 0,
+            },
+        )
+        .expect("bench grep");
+        output.entries.len()
+    }
+
+    pub fn run_paginated_read(
+        root: &str,
+        rel_path: &str,
+        line_offset: usize,
+        line_limit: usize,
+        obs: &Arc<dyn FileObservationStore>,
+    ) -> usize {
+        let guard =
+            WorkspaceAccessGuard::new(HostOperation::WorkspaceRead, root.to_owned(), None, false);
+        let out = read_with_access(
+            &guard,
+            HostWorkspaceReadRequest {
+                path: rel_path.to_owned(),
+                line_offset,
+                line_limit: Some(line_limit),
+                max_bytes: Some(1024 * 1024),
+            },
+            Some(obs),
+        )
+        .expect("bench paginated read");
+        match out {
+            astrcode_extension_sdk::host::HostWorkspaceReadOutput::Text {
+                returned_lines, ..
+            } => returned_lines,
+            _ => 0,
+        }
+    }
+
+    pub fn run_read_then_edit(
+        root: &str,
+        rel_path: &str,
+        old_text: &str,
+        new_text: &str,
+        obs: &Arc<dyn FileObservationStore>,
+    ) -> usize {
+        let read_guard =
+            WorkspaceAccessGuard::new(HostOperation::WorkspaceRead, root.to_owned(), None, false);
+        let _ = read_with_access(
+            &read_guard,
+            HostWorkspaceReadRequest {
+                path: rel_path.to_owned(),
+                line_offset: 0,
+                line_limit: None,
+                max_bytes: None,
+            },
+            Some(obs),
+        )
+        .expect("bench read before edit");
+        let edit_guard =
+            WorkspaceAccessGuard::new(HostOperation::WorkspaceEdit, root.to_owned(), None, false);
+        let out = edit_with_access(
+            &edit_guard,
+            HostWorkspaceEditRequest {
+                path: rel_path.to_owned(),
+                old_text: Some(old_text.to_owned()),
+                new_text: Some(new_text.to_owned()),
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            Some(obs),
+        )
+        .expect("bench edit");
+        out.replacements
+    }
+
+    pub fn run_read_then_write(
+        root: &str,
+        rel_path: &str,
+        content: &str,
+        obs: &Arc<dyn FileObservationStore>,
+    ) -> u64 {
+        let read_guard =
+            WorkspaceAccessGuard::new(HostOperation::WorkspaceRead, root.to_owned(), None, false);
+        let _ = read_with_access(
+            &read_guard,
+            HostWorkspaceReadRequest {
+                path: rel_path.to_owned(),
+                line_offset: 0,
+                line_limit: None,
+                max_bytes: None,
+            },
+            Some(obs),
+        )
+        .expect("bench read before write");
+        let write_guard =
+            WorkspaceAccessGuard::new(HostOperation::WorkspaceWrite, root.to_owned(), None, false);
+        let out = write_with_access(
+            &write_guard,
+            HostWorkspaceWriteRequest {
+                path: rel_path.to_owned(),
+                content: content.to_owned(),
+                create_dirs: false,
+            },
+            Some(obs),
+        )
+        .expect("bench write");
+        out.change.new_bytes
+    }
 }
 
 #[cfg(test)]
