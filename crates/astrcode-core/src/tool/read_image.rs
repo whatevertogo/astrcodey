@@ -25,6 +25,25 @@ pub enum ReadToolInlinePayload {
     },
 }
 
+/// Shortest valid `ReadToolInlinePayload` JSON:
+/// `{"type":"image","mediaType":"a","source":{"inline":"a"}}` (56 bytes).
+const MIN_INLINE_PAYLOAD_BYTES: usize = 56;
+const CANONICAL_IMAGE_PREFIX: &str = "{\"type\":\"image\",\"mediaType\":\"";
+
+fn looks_like_image_payload(trimmed: &str, required_marker: &str) -> bool {
+    if trimmed.len() < MIN_INLINE_PAYLOAD_BYTES
+        || !trimmed.starts_with('{')
+        || !trimmed.trim_end().ends_with('}')
+    {
+        return false;
+    }
+    if trimmed.starts_with(CANONICAL_IMAGE_PREFIX) {
+        return required_marker.is_empty() || trimmed.contains(required_marker);
+    }
+    trimmed.contains("\"image\"")
+        && (required_marker.is_empty() || trimmed.contains(required_marker))
+}
+
 impl ReadToolInlinePayload {
     pub fn image(media_type: impl Into<String>, base64_data: impl Into<String>) -> Self {
         Self::Image {
@@ -48,10 +67,7 @@ impl ReadToolInlinePayload {
     /// `None`。
     pub fn parse_image_borrowed(content: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
         let trimmed = content.trim_start();
-        if !trimmed.starts_with('{')
-            || !trimmed.contains("\"image\"")
-            || !trimmed.contains("\"inline\"")
-        {
+        if !looks_like_image_payload(trimmed, "\"inline\"") {
             return None;
         }
         let probe = serde_json::from_str::<ImagePayloadProbe<'_>>(trimmed).ok()?;
@@ -73,10 +89,7 @@ impl ReadToolInlinePayload {
     /// 从 tool result content 解析外置图片 blob 引用；返回 `(blob_ref, media_type)`。
     pub fn parse_image_blob(content: &str) -> Option<(SessionBlobRef, String)> {
         let trimmed = content.trim_start();
-        if !trimmed.starts_with('{')
-            || !trimmed.contains("\"image\"")
-            || !trimmed.contains("\"blob\"")
-        {
+        if !looks_like_image_payload(trimmed, "\"blob\"") {
             return None;
         }
         match serde_json::from_str(trimmed).ok()? {
@@ -99,7 +112,7 @@ impl ReadToolInlinePayload {
     /// 供 token 估算与 compact 摘要在零磁盘 I/O、零大字符串拷贝下使用。
     pub fn estimated_base64_len(content: &str) -> Option<usize> {
         let trimmed = content.trim_start();
-        if !trimmed.starts_with('{') || !trimmed.contains("\"image\"") {
+        if !looks_like_image_payload(trimmed, "") {
             return None;
         }
         let probe = serde_json::from_str::<ImagePayloadProbe<'_>>(trimmed).ok()?;

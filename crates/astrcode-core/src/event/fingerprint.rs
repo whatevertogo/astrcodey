@@ -63,6 +63,11 @@ impl io::Write for Fnv1a64 {
         Ok(buf.len())
     }
 
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.update(buf);
+        Ok(())
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -82,10 +87,28 @@ impl Serialize for CanonicalJson<'_> {
                 seq.end()
             },
             serde_json::Value::Object(map) => {
+                let mut out = serializer.serialize_map(Some(map.len()))?;
+                if map.len() <= 1 || map.keys().is_sorted() {
+                    for (key, value) in map {
+                        out.serialize_entry(key.as_str(), &CanonicalJson(value))?;
+                    }
+                    return out.end();
+                }
+                if map.len() <= 8 {
+                    let mut stack = [("", &serde_json::Value::Null); 8];
+                    for (slot, (key, value)) in stack.iter_mut().zip(map.iter()) {
+                        *slot = (key.as_str(), value);
+                    }
+                    let slice = &mut stack[..map.len()];
+                    slice.sort_unstable_by_key(|(k, _)| *k);
+                    for &(key, value) in slice.iter() {
+                        out.serialize_entry(key, &CanonicalJson(value))?;
+                    }
+                    return out.end();
+                }
                 let mut entries: Vec<(&str, &serde_json::Value)> =
                     map.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 entries.sort_unstable_by_key(|(k, _)| *k);
-                let mut out = serializer.serialize_map(Some(entries.len()))?;
                 for (key, value) in entries {
                     out.serialize_entry(key, &CanonicalJson(value))?;
                 }

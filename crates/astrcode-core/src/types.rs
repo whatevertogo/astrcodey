@@ -253,23 +253,104 @@ pub fn inline_preview(text: &str, max_chars: usize) -> String {
 
 /// 零分配统计 `serde_json::Value` 紧凑 JSON 序列化后的 Unicode 标量字符数。
 pub fn serialized_json_char_len(value: &serde_json::Value) -> usize {
-    struct Utf8CharCountWriter(usize);
+    serialized_json_len(value, json_string_char_len)
+}
 
-    impl std::io::Write for Utf8CharCountWriter {
+/// 零分配统计 `serde_json::Value` 紧凑 JSON 序列化后的 UTF-8 字节数。
+pub fn serialized_json_byte_len(value: &serde_json::Value) -> usize {
+    serialized_json_len(value, json_string_byte_len)
+}
+
+fn serialized_json_len(value: &serde_json::Value, string_len: fn(&str) -> usize) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(number) => json_number_char_len(number),
+        serde_json::Value::String(text) => string_len(text),
+        serde_json::Value::Array(items) => {
+            let mut total = 2usize; // '[' and ']'
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    total += 1; // ','
+                }
+                total += serialized_json_len(item, string_len);
+            }
+            total
+        },
+        serde_json::Value::Object(map) => {
+            let mut total = 2usize; // '{' and '}'
+            for (index, (key, val)) in map.iter().enumerate() {
+                if index > 0 {
+                    total += 1; // ','
+                }
+                total += string_len(key) + 1 + serialized_json_len(val, string_len);
+            }
+            total
+        },
+    }
+}
+
+fn json_number_char_len(number: &serde_json::Number) -> usize {
+    if let Some(u) = number.as_u64() {
+        return if u == 0 { 1 } else { u.ilog10() as usize + 1 };
+    }
+    if let Some(i) = number.as_i64() {
+        let abs = i.unsigned_abs();
+        let digits = if abs == 0 {
+            1
+        } else {
+            abs.ilog10() as usize + 1
+        };
+        return digits + usize::from(i < 0);
+    }
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            // `serde_json::to_writer` 仅输出合法 UTF-8；非续字节数精确等于 `str::chars().count()`。
-            self.0 += buf.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+            self.0 += buf.len();
             Ok(buf.len())
         }
-
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.0 += buf.len();
+            Ok(())
+        }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-
-    let mut counter = Utf8CharCountWriter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, number);
     counter.0
+}
+
+fn json_string_char_len(text: &str) -> usize {
+    // Matches `serde_json` string escaping: `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t` expand to 2
+    // chars; remaining ASCII control chars (< 0x20) expand to `\u00XX` (6 chars); non-ASCII UTF-8
+    // passes through unescaped (1 scalar per non-continuation byte).
+    let mut chars = 2usize; // enclosing quotes
+    for &byte in text.as_bytes() {
+        if (byte & 0xC0) != 0x80 {
+            chars += 1;
+        }
+        match byte {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => chars += 1,
+            0x00..=0x1F => chars += 5,
+            _ => {},
+        }
+    }
+    chars
+}
+
+fn json_string_byte_len(text: &str) -> usize {
+    let mut bytes = text.len() + 2; // enclosing quotes
+    for &byte in text.as_bytes() {
+        match byte {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => bytes += 1,
+            0x00..=0x1F => bytes += 5,
+            _ => {},
+        }
+    }
+    bytes
 }
 
 fn push_percent_encoded(output: &mut String, ch: char) {
@@ -355,5 +436,26 @@ mod tests {
         let key = project_key_from_path(Path::new(r"D:\work-dir\astrcode"));
 
         assert_eq!(key, "D-work%2Ddir-astrcode");
+    }
+
+    #[test]
+    fn serialized_json_char_len_matches_serde_json_output_exactly() {
+        let sample = serde_json::json!({
+            "null": null,
+            "bools": [true, false],
+            "ints": [0, 1, -1, 42, -999999999999_i64, u64::MAX, i64::MIN],
+            "floats": [0.0, -12.345, 1e20],
+            "empty": "",
+            "ascii": "hello world",
+            "escapes": "quote\"slash\\nl\ncr\rtab\tbs\u{0008}ff\u{000c}ctrl\u{0000}\u{001f}",
+            "unicode": "中文🚀Ωé",
+            "nested": { "k\"1": [{}, []], "empty_arr": [] }
+        });
+        let serialized = serde_json::to_string(&sample).unwrap();
+        assert_eq!(
+            serialized_json_char_len(&sample),
+            serialized.chars().count()
+        );
+        assert_eq!(serialized_json_byte_len(&sample), serialized.len());
     }
 }

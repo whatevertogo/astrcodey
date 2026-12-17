@@ -181,16 +181,15 @@ impl SessionReadModelProjection {
     }
 
     pub fn apply(&mut self, event: &StoredEvent) -> Result<(), ProjectionError> {
-        if event.session_id != self.session_id {
-            return Err(ProjectionError::SessionMismatch {
-                expected: self.session_id.clone(),
-                actual: event.session_id.clone(),
-            });
-        }
-
         match self.model.as_mut() {
             Some(model) => reduce(event, model),
             None => {
+                if event.session_id != self.session_id {
+                    return Err(ProjectionError::SessionMismatch {
+                        expected: self.session_id.clone(),
+                        actual: event.session_id.clone(),
+                    });
+                }
                 let started = validate_first_event(event)?;
                 self.model = Some(SessionReadModel::from_started(
                     self.session_id.clone(),
@@ -223,14 +222,13 @@ impl SessionSummaryProjection {
     }
 
     pub fn apply(&mut self, event: &StoredEvent) -> Result<(), ProjectionError> {
-        if event.session_id != self.session_id {
-            return Err(ProjectionError::SessionMismatch {
-                expected: self.session_id.clone(),
-                actual: event.session_id.clone(),
-            });
-        }
-
         let Some(summary) = self.summary.as_mut() else {
+            if event.session_id != self.session_id {
+                return Err(ProjectionError::SessionMismatch {
+                    expected: self.session_id.clone(),
+                    actual: event.session_id.clone(),
+                });
+            }
             let started = validate_first_event(event)?;
             self.summary = Some(SessionSummary {
                 session_id: self.session_id.clone(),
@@ -254,11 +252,18 @@ impl SessionSummaryProjection {
         };
 
         validate_next_event_details(event.seq, &event.event, &self.session_id, self.last_seq)?;
-        validate_pending_input(event.seq, &event.payload, |accepted_seq| {
-            self.pending_input_seqs.contains(&accepted_seq)
-        })?;
         if let Some(accepted_seq) = execution::settled_input_seq(&event.payload) {
-            self.pending_input_seqs.retain(|&seq| seq != accepted_seq);
+            let Some(pos) = self
+                .pending_input_seqs
+                .iter()
+                .position(|&seq| seq == accepted_seq)
+            else {
+                return Err(ProjectionError::InputNotPending {
+                    seq: event.seq,
+                    accepted_seq,
+                });
+            };
+            self.pending_input_seqs.swap_remove(pos);
         }
         if matches!(event.payload, DurableEventPayload::UserInputAccepted { .. }) {
             self.pending_input_seqs.push(event.seq);
@@ -312,8 +317,14 @@ pub fn replay(
     events: &[StoredEvent],
 ) -> Result<SessionReadModel, ProjectionError> {
     let mut projection = SessionReadModelProjection::new(session_id);
-    for event in events {
-        projection.apply(event)?;
+    if let Some((first, rest)) = events.split_first() {
+        projection.apply(first)?;
+        if let Some(model) = projection.model.as_mut() {
+            model.model_context.messages.reserve(rest.len() / 2);
+            for event in rest {
+                reduce(event, model)?;
+            }
+        }
     }
     projection.into_model()
 }
@@ -329,9 +340,17 @@ fn apply_validated_event(event: &StoredEvent, model: &mut SessionReadModel) {
     model.stats.updated_at = event.timestamp;
     model.stats.event_count += 1;
 
+    let had_pending_tools = !model.execution.pending_tool_calls.is_empty();
     model_context::apply_event(event, &mut model.system_prompt, &mut model.model_context);
     presentation::apply_event(event, &mut model.presentation);
     execution::apply_event(event, &mut model.execution);
+    if had_pending_tools
+        && model.execution.pending_tool_calls.is_empty()
+        && matches!(event.payload, DurableEventPayload::TurnEnded { .. })
+    {
+        model.model_context.has_external_unanswered_tail =
+            model.model_context.has_tail_unanswered_tool_calls();
+    }
     agents::apply_event(event, &mut model.agent_sessions);
 
     match &event.payload {
@@ -408,7 +427,8 @@ impl ToolCallValidationTracker {
                 if !self.tail_coalesces_tool_call {
                     self.tail_unanswered_tool_calls.clear();
                 }
-                self.tail_unanswered_tool_calls.insert(call_id.to_string());
+                self.tail_unanswered_tool_calls
+                    .insert(call_id.as_str().to_owned());
                 self.tail_coalesces_tool_call = true;
             },
             DurableEventPayload::ToolCallSettled { call_id, .. } => {
@@ -453,9 +473,10 @@ fn validate_next_event(
     })?;
     validate_tool_call_event(seq, &event.payload, |call_id| {
         model.execution.pending_tool_calls.contains(call_id)
-            || model
-                .model_context
-                .has_tail_unanswered_tool_call(call_id.as_str())
+            || (model.model_context.has_external_unanswered_tail
+                && model
+                    .model_context
+                    .has_tail_unanswered_tool_call(call_id.as_str()))
     })?;
     model_context::validate_rewrite_fingerprint(event, &model.system_prompt, &model.model_context)
 }

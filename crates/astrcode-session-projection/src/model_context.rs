@@ -72,7 +72,7 @@ pub struct SessionSystemPrompt {
 }
 
 /// 当前发送给 provider 的有序上下文及其压缩、用量与缓存稳态元数据。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionModelContext {
     pub messages: Vec<SequencedLlmMessage>,
     pub usage: Option<ContextTokenAnchor>,
@@ -85,6 +85,21 @@ pub struct SessionModelContext {
     /// 当前会话已有已完成的模型响应且尚未因 compact/换模型/改工具边界重置；
     /// 为真时原生会话应冻结 `system_prompt` 以复用 provider KV cache。
     pub prompt_locked: bool,
+    /// 是否可能存在不在 `execution.pending_tool_calls` 中的尾部未应答工具调用（仅由
+    /// `SessionForked`、`TranscriptRewritten` 或带未结工具的 `TurnEnded` 引入），用于
+    /// 在常规热路径跳过尾部回扫。
+    pub(crate) has_external_unanswered_tail: bool,
+}
+
+impl PartialEq for SessionModelContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages
+            && self.usage == other.usage
+            && self.compactions == other.compactions
+            && self.activated_deferred_tools == other.activated_deferred_tools
+            && self.usage_deferred_tool_count == other.usage_deferred_tool_count
+            && self.prompt_locked == other.prompt_locked
+    }
 }
 
 pub(crate) struct ModelContextValidationState {
@@ -216,6 +231,7 @@ pub(crate) fn apply_event(
                 0
             };
             context.prompt_locked = !messages.is_empty();
+            context.has_external_unanswered_tail = context.has_tail_unanswered_tool_calls();
         },
         DurableEventPayload::TranscriptRewritten {
             source_seq, reason, ..
@@ -223,6 +239,7 @@ pub(crate) fn apply_event(
             context.usage = None;
             context.usage_deferred_tool_count = 0;
             context.prompt_locked = false;
+            context.has_external_unanswered_tail = context.has_tail_unanswered_tool_calls();
             match reason {
                 TranscriptRewriteReason::Compaction(details) => {
                     context.compactions.push(CompactionView {
@@ -238,10 +255,19 @@ pub(crate) fn apply_event(
                 },
             }
         },
-        DurableEventPayload::AssistantMessage { outcome, .. }
-            if *outcome == AssistantAttemptOutcome::Completed =>
-        {
-            context.prompt_locked = true;
+        DurableEventPayload::UserMessage { .. } | DurableEventPayload::TurnAbortedContext => {
+            context.has_external_unanswered_tail = false;
+        },
+        DurableEventPayload::AssistantMessage { outcome, .. } => {
+            context.has_external_unanswered_tail = false;
+            if *outcome == AssistantAttemptOutcome::Completed {
+                context.prompt_locked = true;
+            }
+        },
+        DurableEventPayload::ToolCallSettled { .. } => {
+            if context.has_external_unanswered_tail && !context.has_tail_unanswered_tool_calls() {
+                context.has_external_unanswered_tail = false;
+            }
         },
         DurableEventPayload::TokenUsageRecorded {
             usage,
@@ -305,8 +331,9 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
             thinking_blocks,
             outcome,
         } => {
-            let mut content =
-                Vec::with_capacity(thinking_blocks.len() + usize::from(!text.is_empty()));
+            let mut content = Vec::with_capacity(
+                thinking_blocks.len() + usize::from(!text.is_empty() || thinking_blocks.is_empty()),
+            );
             content.extend(thinking_blocks.iter().cloned().map(LlmContent::from));
             if !text.is_empty() || content.is_empty() {
                 content.push(LlmContent::Text { text: text.clone() });
@@ -340,7 +367,7 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
         } => {
             let tool_call = LlmContent::ToolCall {
                 provider_call_id: Some(provider_call_id.clone()),
-                call_id: call_id.to_string(),
+                call_id: call_id.as_str().to_owned(),
                 name: tool_name.clone(),
                 arguments: astrcode_core::tool::parse_tool_arguments(arguments)
                     .unwrap_or_else(|_| serde_json::Value::String(arguments.clone())),
@@ -464,6 +491,7 @@ fn apply_tool_terminal(
     let tool_name = messages
         .iter()
         .rev()
+        .filter(|entry| entry.message.role == LlmRole::Assistant)
         .flat_map(|entry| &entry.message.content)
         .find_map(|content| match content {
             LlmContent::ToolCall {
@@ -477,7 +505,7 @@ fn apply_tool_terminal(
         message: Arc::new(LlmMessage {
             role: LlmRole::Tool,
             content: vec![LlmContent::ToolResult {
-                tool_call_id: call_id.to_string(),
+                tool_call_id: call_id.as_str().to_owned(),
                 content,
                 is_error,
             }],

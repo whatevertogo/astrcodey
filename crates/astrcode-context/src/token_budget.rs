@@ -5,12 +5,15 @@
 
 use std::borrow::Borrow;
 
-use astrcode_core::llm::{LlmMessage, ModelLimits};
+use astrcode_core::{
+    llm::{LlmMessage, LlmRole, ModelLimits},
+    types::utf8_prefix,
+};
 
 use crate::{
     prompt_engine::system_messages_from_prompt,
     token_estimate::{
-        apply_request_padding, estimate_char_budget, estimate_message_tokens,
+        apply_request_padding, estimate_byte_budget, estimate_message_tokens,
         estimate_raw_message_tokens, estimate_text_tokens,
     },
 };
@@ -111,19 +114,34 @@ pub(crate) fn estimate_turn_growth<'a>(
     messages: impl IntoIterator<Item = &'a LlmMessage>,
     baseline: usize,
 ) -> usize {
-    let turns = turn_token_totals(messages);
-    if turns.is_empty() {
+    let mut current = 0usize;
+    let mut ema: Option<f64> = None;
+    let mut latest = 0usize;
+
+    for message in messages {
+        if message.role == LlmRole::User && current > 0 {
+            ema = Some(match ema {
+                None => current as f64,
+                Some(prev) => prev * 0.6 + current as f64 * 0.4,
+            });
+            latest = current;
+            current = 0;
+        }
+        current = current.saturating_add(estimate_message_tokens(message));
+    }
+
+    if current > 0 {
+        ema = Some(match ema {
+            None => current as f64,
+            Some(prev) => prev * 0.6 + current as f64 * 0.4,
+        });
+        latest = current;
+    }
+
+    let Some(ema) = ema else {
         return baseline;
-    }
-
-    let latest = turns[turns.len() - 1];
-    let mut ema = turns[0] as f64;
-    for tokens in turns.iter().skip(1) {
-        ema = ema * 0.6 + *tokens as f64 * 0.4;
-    }
-    let ema = ema.round() as usize;
-
-    baseline.max(latest.max(ema))
+    };
+    baseline.max(latest.max(ema.round() as usize))
 }
 
 /// 预测性判断：
@@ -146,30 +164,13 @@ pub(crate) fn truncate_text_to_tokens(content: &str, max_tokens: usize, marker: 
     if estimate_text_tokens(content) <= max_tokens {
         return content.to_string();
     }
-    let max_chars = estimate_char_budget(max_tokens);
-    let content_budget = max_chars.saturating_sub(marker.chars().count());
-    let mut truncated = content.chars().take(content_budget).collect::<String>();
+    let max_bytes = estimate_byte_budget(max_tokens);
+    let content_budget = max_bytes.saturating_sub(marker.len());
+    let prefix = utf8_prefix(content, content_budget);
+    let mut truncated = String::with_capacity(prefix.len().saturating_add(marker.len()));
+    truncated.push_str(prefix);
     truncated.push_str(marker);
     truncated
-}
-
-fn turn_token_totals<'a>(messages: impl IntoIterator<Item = &'a LlmMessage>) -> Vec<usize> {
-    let mut turns = Vec::new();
-    let mut current = 0usize;
-
-    for message in messages {
-        if message.role == astrcode_core::llm::LlmRole::User && current > 0 {
-            turns.push(current);
-            current = 0;
-        }
-        current = current.saturating_add(estimate_message_tokens(message));
-    }
-
-    if current > 0 {
-        turns.push(current);
-    }
-
-    turns
 }
 
 #[cfg(test)]
