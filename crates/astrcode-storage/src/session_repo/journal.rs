@@ -172,6 +172,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
                         &model,
                         watermark.next_seq,
                         stamp,
+                        Some(&stored),
                     );
                     Ok(stored)
                 },
@@ -224,6 +225,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
                 &model,
                 log_next_seq,
                 stamp,
+                None,
             );
             Ok(())
         })
@@ -294,6 +296,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
                 &model,
                 log_next_seq,
                 stamp,
+                None,
             );
             Ok(stored)
         })

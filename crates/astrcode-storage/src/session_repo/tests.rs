@@ -2279,3 +2279,114 @@ async fn reconcile_with_corrupt_subagent_keeps_disk_unreconciled() {
         .unwrap_err();
     assert!(matches!(duplicate, StorageError::AlreadyExists(ref id) if id == &child_id));
 }
+
+#[tokio::test]
+async fn narrow_progress_update_preserves_index_accuracy_and_heals_missing_row() {
+    use astrcode_core::{
+        event::{TurnCompletionReason, TurnEndReason},
+        types::new_turn_id,
+    };
+
+    let dir = tempdir().unwrap();
+    let sid = SessionId::new("narrow-update");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event(&sid)).await.unwrap();
+
+    // Saturate search_text beyond 8 KiB with a unique needle at the start.
+    let big_user = format!("needle-alpha {}", "z".repeat(9 * 1024));
+    let turn_id = new_turn_id();
+    repo.append_events_and_sync(vec![
+        DurableEvent::turn(
+            sid.clone(),
+            turn_id.clone(),
+            DurableEventPayload::TurnStarted,
+        ),
+        user_event(&sid, &big_user),
+    ])
+    .await
+    .unwrap();
+
+    // Follow-up events after saturation take the narrow UPDATE path (no FTS trigger rebuild).
+    repo.append_events_and_sync(vec![user_event(&sid, "after-saturation")])
+        .await
+        .unwrap();
+    repo.append_events_and_sync(vec![DurableEvent::turn(
+        sid.clone(),
+        turn_id,
+        DurableEventPayload::TurnEnded {
+            reason: TurnEndReason::Completed {
+                finish_reason: TurnCompletionReason::Stop,
+            },
+        },
+    )])
+    .await
+    .unwrap();
+
+    let entries = repo.index.load_active_entries(true);
+    let indexed = entries.get(&sid).expect("session must be indexed");
+    assert_eq!(indexed.summary.phase, Phase::Idle);
+    assert_eq!(indexed.summary.latest_cursor, "4");
+    assert!(indexed.settled);
+
+    // Externally delete the row, then run another narrow-eligible append: it must heal via
+    // fallback.
+    let index_path = repo.index.db_path().to_path_buf();
+    repo.index.close_connection();
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            rusqlite::params![sid.as_str()],
+        )
+        .unwrap();
+    }
+    let turn_id_2 = new_turn_id();
+    repo.append_events_and_sync(vec![
+        DurableEvent::turn(
+            sid.clone(),
+            turn_id_2.clone(),
+            DurableEventPayload::TurnStarted,
+        ),
+        DurableEvent::turn(
+            sid.clone(),
+            turn_id_2,
+            DurableEventPayload::TurnEnded {
+                reason: TurnEndReason::Completed {
+                    finish_reason: TurnCompletionReason::Stop,
+                },
+            },
+        ),
+    ])
+    .await
+    .unwrap();
+    drop(repo);
+
+    // Reopen and verify FTS5 search finds the healed row, and offset past end still reports exact
+    // total_count.
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let hit = reopened
+        .query_session_catalog(&SessionQuery {
+            text: Some("needle-alpha".into()),
+            limit: Some(10),
+            offset: 0,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit.total_count, 1);
+    assert_eq!(hit.summaries.len(), 1);
+    assert_eq!(hit.summaries[0].latest_cursor, "6");
+
+    let past_end = reopened
+        .query_session_catalog(&SessionQuery {
+            text: Some("needle-alpha".into()),
+            limit: Some(10),
+            offset: 5,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(past_end.total_count, 1);
+    assert!(past_end.summaries.is_empty());
+    assert!(!past_end.has_more);
+}

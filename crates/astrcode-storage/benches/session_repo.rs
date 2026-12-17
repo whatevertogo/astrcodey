@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use astrcode_core::{
     event::{
-        DurableEvent, DurableEventPayload, PersistedSystemPrompt, SessionStarted,
-        SystemPromptSource,
+        AssistantAttemptOutcome, DurableEvent, DurableEventPayload, PersistedSystemPrompt,
+        SessionStarted, SystemPromptSource, ToolCallOutcome, TurnCompletionReason, TurnEndReason,
     },
-    tool::SessionToolSelection,
-    types::{SessionId, new_message_id},
+    tool::{SessionToolSelection, ToolResult},
+    types::{SessionId, ToolCallId, new_message_id, new_turn_id},
 };
 use astrcode_storage::{
-    SessionEventJournal, SessionReader, SessionStore,
-    session_repo::replay_session_events_read_only, testing::filesystem_session_repository,
+    SessionEventJournal, SessionQuery, SessionReader, SessionStore,
+    session_repo::replay_session_events_read_only, sqlite_wal::remove_db_files,
+    testing::filesystem_session_repository,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 
@@ -265,12 +266,216 @@ fn bench_create_and_lookup_populated(c: &mut Criterion) {
     lookup_group.finish();
 }
 
+fn bench_catalog_reconcile_fts_and_narrow_sync(c: &mut Criterion) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    // 1. Cold catalog reconcile over 100 realistic tool-heavy sessions (16 KiB system prompts + 16
+    //    KiB tool results, SQLite index deleted before each iteration).
+    {
+        const SESSIONS: usize = 100;
+        let dir = tempfile::tempdir().unwrap();
+        let projects_base = dir.path().to_path_buf();
+        let big_prompt = "system-prompt-rule ".repeat(900);
+        let big_tool_output = "stdout-line-payload-1234567890\n".repeat(520);
+        runtime.block_on(async {
+            let repo = filesystem_session_repository(projects_base.clone());
+            for idx in 0..SESSIONS {
+                let sid = SessionId::new(format!("heavy-cat-{idx:04}"));
+                let mut started = started_event_in(&sid, &format!("/workspace/proj-{}", idx % 4));
+                if let DurableEventPayload::SessionStarted(ref mut payload) = started.payload {
+                    payload.initial_system_prompt.text = big_prompt.clone();
+                }
+                repo.create_session(started).await.unwrap();
+                let turn_id = new_turn_id();
+                let call_id = ToolCallId::new(format!("call-{idx}"));
+                let needle = if idx % 10 == 0 {
+                    format!("needle-match-{idx} user request")
+                } else {
+                    format!("ordinary session {idx} prompt")
+                };
+                repo.append_events(vec![
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::TurnStarted,
+                    ),
+                    user_event(&sid, &needle),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::AssistantMessage {
+                            message_id: new_message_id(),
+                            text: "running diagnostic tool".into(),
+                            reasoning_content: None,
+                            thinking_blocks: vec![],
+                            outcome: AssistantAttemptOutcome::Completed,
+                        },
+                    ),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::ToolCallRequested {
+                            call_id: call_id.clone(),
+                            provider_call_id: "p1".into(),
+                            tool_name: "shell".into(),
+                            arguments: "{\"command\":\"cargo test --workspace\"}".into(),
+                        },
+                    ),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::ToolCallSettled {
+                            call_id,
+                            outcome: ToolCallOutcome::Completed,
+                            result: ToolResult::success(big_tool_output.clone()),
+                        },
+                    ),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id,
+                        DurableEventPayload::TurnEnded {
+                            reason: TurnEndReason::Completed {
+                                finish_reason: TurnCompletionReason::Stop,
+                            },
+                        },
+                    ),
+                ])
+                .await
+                .unwrap();
+                repo.sync_durable_events(&sid).await.unwrap();
+            }
+        });
+
+        let index_path = projects_base.join(".astrcode-session-index.sqlite3");
+        let mut reconcile_group = c.benchmark_group("cold_catalog_reconcile_heavy");
+        reconcile_group.sample_size(10);
+        reconcile_group.warm_up_time(Duration::from_secs(1));
+        reconcile_group.measurement_time(Duration::from_secs(5));
+        reconcile_group.bench_function("100_sessions", |b| {
+            let base = &projects_base;
+            let index_path = &index_path;
+            b.to_async(&runtime).iter_batched(
+                || {
+                    remove_db_files(index_path);
+                    filesystem_session_repository(base.clone())
+                },
+                |repo| async move {
+                    let catalog = repo
+                        .query_session_catalog(&SessionQuery {
+                            limit: Some(20),
+                            ..SessionQuery::default()
+                        })
+                        .await
+                        .unwrap();
+                    std::hint::black_box(catalog.total_count);
+                },
+                BatchSize::SmallInput,
+            );
+        });
+        reconcile_group.finish();
+
+        // 2. Steady-state paginated FTS5 search over the reconciled corpus.
+        let warm_repo = filesystem_session_repository(projects_base.clone());
+        runtime
+            .block_on(warm_repo.query_session_catalog(&SessionQuery::default()))
+            .unwrap();
+        let fts_query = SessionQuery {
+            text: Some("needle-match".into()),
+            limit: Some(20),
+            offset: 0,
+            ..SessionQuery::default()
+        };
+        let mut fts_group = c.benchmark_group("steady_state_fts5_search");
+        fts_group.sample_size(30);
+        fts_group.warm_up_time(Duration::from_secs(1));
+        fts_group.measurement_time(Duration::from_secs(3));
+        fts_group.bench_function("100_sessions", |b| {
+            let repo = &warm_repo;
+            let query = &fts_query;
+            b.to_async(&runtime).iter(|| async move {
+                let catalog = repo.query_session_catalog(query).await.unwrap();
+                std::hint::black_box(catalog.total_count);
+            });
+        });
+        fts_group.finish();
+    }
+
+    // 3. Durable tool-turn sync on a session with saturated search_text (exercises narrow SQL
+    //    UPDATE).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = filesystem_session_repository(dir.path().into());
+        let sid = SessionId::new("bench-tool-turn");
+        runtime.block_on(async {
+            repo.create_session(started_event(&sid)).await.unwrap();
+            let filler = format!("initial-needle {}", "a".repeat(9 * 1024));
+            repo.append_events_and_sync(vec![user_event(&sid, &filler)])
+                .await
+                .unwrap();
+        });
+        let mut turn_group = c.benchmark_group("append_events_and_sync_tool_turn");
+        turn_group.sample_size(30);
+        turn_group.warm_up_time(Duration::from_secs(1));
+        turn_group.measurement_time(Duration::from_secs(3));
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        turn_group.bench_function("turn_lifecycle", |b| {
+            let repo = &repo;
+            let sid = &sid;
+            let counter = &counter;
+            b.to_async(&runtime).iter(|| async move {
+                let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let turn_id = new_turn_id();
+                let call_id = ToolCallId::new(format!("call-{id}"));
+                let events = vec![
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::TurnStarted,
+                    ),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::ToolCallRequested {
+                            call_id: call_id.clone(),
+                            provider_call_id: "p1".into(),
+                            tool_name: "read".into(),
+                            arguments: "{\"path\":\"src/lib.rs\"}".into(),
+                        },
+                    ),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id.clone(),
+                        DurableEventPayload::ToolCallSettled {
+                            call_id,
+                            outcome: ToolCallOutcome::Completed,
+                            result: ToolResult::success("ok"),
+                        },
+                    ),
+                    DurableEvent::turn(
+                        sid.clone(),
+                        turn_id,
+                        DurableEventPayload::TurnEnded {
+                            reason: TurnEndReason::Completed {
+                                finish_reason: TurnCompletionReason::Stop,
+                            },
+                        },
+                    ),
+                ];
+                let stored = repo.append_events_and_sync(events).await.unwrap();
+                std::hint::black_box(stored.len());
+            });
+        });
+        turn_group.finish();
+    }
+}
+
 criterion_group!(
     benches,
     bench_append,
     bench_append_and_sync,
     bench_cold_open,
     bench_list_all_summaries,
-    bench_create_and_lookup_populated
+    bench_create_and_lookup_populated,
+    bench_catalog_reconcile_fts_and_narrow_sync
 );
 criterion_main!(benches);

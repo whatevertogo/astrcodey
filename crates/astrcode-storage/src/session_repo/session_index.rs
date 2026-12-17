@@ -35,7 +35,7 @@ use crate::{
 };
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const INCREMENTAL_VACUUM_PAGES: usize = 64;
@@ -69,13 +69,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_sessions_active_root_updated
-    ON sessions (is_recycled, is_root, updated_at DESC, session_id ASC);
+    ON sessions (is_recycled, event_format_version, is_root, updated_at DESC, session_id ASC);
 
 CREATE INDEX IF NOT EXISTS idx_sessions_working_dir
-    ON sessions (working_dir, updated_at DESC, session_id ASC);
+    ON sessions (is_recycled, event_format_version, working_dir, updated_at DESC, session_id ASC);
 
 CREATE INDEX IF NOT EXISTS idx_sessions_parent
-    ON sessions (parent_session_id);
+    ON sessions (is_recycled, event_format_version, parent_session_id, updated_at DESC, session_id ASC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
     first_user_message,
@@ -188,6 +188,21 @@ ON CONFLICT(session_id) DO UPDATE SET
     search_text = excluded.search_text
 "#;
 
+const UPDATE_PROGRESS_SQL: &str = r#"
+UPDATE sessions
+SET settled = CASE
+        WHEN log_stamp = ?3 THEN max(settled, ?2)
+        ELSE ?2
+    END,
+    log_stamp = ?3,
+    updated_at = ?4,
+    phase = ?5,
+    latest_cursor = ?6
+WHERE session_id = ?1
+  AND is_recycled = 0
+  AND event_format_version = ?7
+"#;
+
 /// 从单个会话读出、用于写入索引的一条完整记录。
 pub(super) struct IndexedSessionUpsert {
     pub(super) session_dir: PathBuf,
@@ -250,6 +265,11 @@ impl SearchTextCollector {
     pub(crate) fn finish(self) -> String {
         self.text
     }
+}
+
+/// 返回 `search_text` 是否已达到不可再追加任何非空摘录的饱和状态（预留 1 字节分隔符）。
+pub(super) fn is_search_text_saturated(text: &str) -> bool {
+    text.len().saturating_add(1) >= MAX_SEARCH_TEXT_BYTES
 }
 
 /// 从内存读模型中按对话顺序提取有界摘录（最多 `MAX_SEARCH_TEXT_BYTES`），
@@ -380,24 +400,6 @@ impl SessionIndex {
         self.needs_disk_reconcile.load(Ordering::Acquire)
     }
 
-    pub(super) fn mark_disk_reconciled(&self) {
-        if !self.needs_disk_reconcile.load(Ordering::Acquire) {
-            return;
-        }
-        if self
-            .with_conn("mark session index reconciled", |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO index_meta (id, disk_reconciled) VALUES (1, 1)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .is_some()
-        {
-            self.needs_disk_reconcile.store(false, Ordering::Release);
-        }
-    }
-
     /// 撤销 `disk_reconciled` 标记：当已落盘会话未能写入 SQLite 时，强制后续新建查重回退磁盘扫描。
     pub(super) fn invalidate_disk_reconciled(&self) {
         let _ = self.with_conn("invalidate session index reconciled", |conn| {
@@ -433,6 +435,37 @@ impl SessionIndex {
         .is_some()
     }
 
+    /// 仅更新非 FTS 进度列（`settled`/`log_stamp`/`updated_at`/`phase`/`latest_cursor`），
+    /// 避开 `sessions_au` FTS5 触发器与搜索文本提取。
+    ///
+    /// 返回 `Some(true)` 表示命中并更新了既有活跃行，`Some(false)` 表示行缺失需回退全量 upsert，
+    /// `None` 表示 SQLite 索引当前不可用。
+    pub(super) fn update_progress_metadata(
+        &self,
+        session_id: &SessionId,
+        settled: bool,
+        stamp: &LogStamp,
+        updated_at: &str,
+        phase: Phase,
+        latest_cursor: u64,
+    ) -> Option<bool> {
+        let latest_cursor = i64::try_from(latest_cursor).ok()?;
+        let encoded_stamp = serde_json::to_string(stamp).ok()?;
+        self.with_conn("update session progress", |conn| {
+            let mut stmt = conn.prepare_cached(UPDATE_PROGRESS_SQL)?;
+            let changed = stmt.execute(params![
+                session_id.as_str(),
+                i64::from(settled),
+                encoded_stamp.as_str(),
+                updated_at,
+                phase_to_str(phase),
+                latest_cursor,
+                i64::from(EVENT_FORMAT_VERSION),
+            ])?;
+            Ok(changed > 0)
+        })
+    }
+
     /// 仅当索引中尚无完全一致（目录、印记、settled 状态）的记录时才构建并写入，
     /// 命中时跳过摘要与搜索文本提取以避免冷打开路径的无谓分配。
     pub(super) fn upsert_if_stale_with(
@@ -449,15 +482,17 @@ impl SessionIndex {
         let projects_base = self.projects_base.as_path();
         let mut build = Some(build);
         self.with_conn("upsert session if stale", |conn| {
-            let existing: Option<(String, String, i64, i64)> = conn
-                .query_row(
+            let existing: Option<(String, String, i64, i64)> = {
+                let mut stmt = conn.prepare_cached(
                     "SELECT session_dir, log_stamp, settled, event_format_version
                      FROM sessions
                      WHERE session_id = ?1 AND is_recycled = 0",
-                    params![session_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?;
+                )?;
+                stmt.query_row(params![session_id.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .optional()?
+            };
             if let Some((dir, existing_stamp, existing_settled, format_version)) = existing
                 && dir == session_dir.to_string_lossy()
                 && existing_stamp == encoded_stamp
@@ -476,6 +511,7 @@ impl SessionIndex {
     }
 
     /// 在单一事务中批量写入多条冷扫描结果，避免逐行提交开销；返回是否成功写入。
+    #[cfg(test)]
     pub(super) fn upsert_batch(&self, entries: &[IndexedSessionUpsert]) -> bool {
         if entries.is_empty() {
             return true;
@@ -487,11 +523,78 @@ impl SessionIndex {
         .is_some()
     }
 
-    /// 一次性读取全部活跃索引条目（`root_only = true` 仅根会话）。
-    pub(super) fn load_active_entries(
+    /// 单事务完成冷对账的批量 upsert、过期行清理与 `disk_reconciled` 落盘，
+    /// 并在库代数未变化时返回已同步的代数供稳态查询复用。
+    pub(super) fn sync_reconciled_batch(
+        &self,
+        expected_generation: Option<u64>,
+        entries: &[IndexedSessionUpsert],
+        prune_ids: &[SessionId],
+        disk_reconciled: Option<bool>,
+    ) -> Option<u64> {
+        let projects_base = self.projects_base.as_path();
+        let synced = self
+            .with_conn("sync reconciled sessions", |conn| {
+                let generation_matches =
+                    expected_generation.is_some_and(|expected| self.generation() == expected);
+                let tx = conn.transaction()?;
+                let mut skipped_entry = false;
+                if !entries.is_empty() {
+                    let mut stmt = tx.prepare_cached(UPSERT_SQL)?;
+                    for entry in entries {
+                        if let Err(error) = execute_upsert(&mut stmt, projects_base, entry) {
+                            match error {
+                                rusqlite::Error::ToSqlConversionFailure(_) => {
+                                    skipped_entry = true;
+                                    tracing::warn!(
+                                        session_id = %entry.summary.session_id,
+                                        error = %error,
+                                        "skipping invalid session index entry during batch upsert"
+                                    );
+                                },
+                                other => return Err(other),
+                            }
+                        }
+                    }
+                }
+                let deleted = if prune_ids.is_empty() {
+                    0
+                } else {
+                    delete_session_ids(&tx, prune_ids.iter().map(SessionId::as_str))?
+                };
+                let effective_reconciled = if skipped_entry {
+                    Some(false)
+                } else {
+                    disk_reconciled
+                };
+                if let Some(reconciled) = effective_reconciled {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO index_meta (id, disk_reconciled) VALUES (1, ?1)",
+                        params![i64::from(reconciled)],
+                    )?;
+                }
+                tx.commit()?;
+                if let Some(reconciled) = effective_reconciled {
+                    self.needs_disk_reconcile
+                        .store(!reconciled, Ordering::Release);
+                }
+                if deleted > 0 {
+                    incremental_vacuum(conn, INCREMENTAL_VACUUM_PAGES, "session_index");
+                }
+                Ok(generation_matches.then(|| self.generation()))
+            })
+            .flatten();
+        if disk_reconciled == Some(false) {
+            self.needs_disk_reconcile.store(true, Ordering::Release);
+        }
+        synced
+    }
+
+    /// 一次性读取全部活跃索引条目（`root_only = true` 仅根会话），并返回对应的库代数。
+    pub(super) fn load_active_entries_with_generation(
         &self,
         root_only: bool,
-    ) -> HashMap<SessionId, IndexedSessionEntry> {
+    ) -> Option<(HashMap<SessionId, IndexedSessionEntry>, u64)> {
         macro_rules! active_entries_select {
             () => {
                 "SELECT session_id, created_at, updated_at, working_dir, model_id,
@@ -519,9 +622,18 @@ impl SessionIndex {
                 let (session_id, entry) = decode_indexed_entry(row)?;
                 entries.insert(session_id, entry);
             }
-            Ok(entries)
+            Ok((entries, self.generation()))
         })
-        .unwrap_or_default()
+    }
+
+    /// 一次性读取全部活跃索引条目（`root_only = true` 仅根会话）。
+    pub(super) fn load_active_entries(
+        &self,
+        root_only: bool,
+    ) -> HashMap<SessionId, IndexedSessionEntry> {
+        self.load_active_entries_with_generation(root_only)
+            .map(|(entries, _)| entries)
+            .unwrap_or_default()
     }
 
     /// O(1) 查询会话目录提示；调用方须在磁盘上二次验证目录仍存在。
@@ -644,6 +756,7 @@ impl SessionIndex {
     /// 单次持锁完成过期行清理、缺口检测并在稳态下直接执行冷查询，避免二次阻塞调度。
     ///
     /// 若 SQLite 索引不可用则返回 `None`，调用方应回退到内存过滤。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile_or_query_cold_summaries(
         &self,
         valid_active_ids: &HashSet<SessionId>,
@@ -652,6 +765,7 @@ impl SessionIndex {
         query: &SessionQuery,
         exclude_ids: &HashSet<SessionId>,
         fetch_limit: Option<usize>,
+        sql_offset: usize,
     ) -> Option<ColdQueryPlan> {
         self.with_conn("reconcile and query session summaries", |conn| {
             let sql = if root_only {
@@ -698,6 +812,7 @@ impl SessionIndex {
                 query,
                 exclude_ids,
                 fetch_limit,
+                sql_offset,
                 self.generation(),
             )?))
         })
@@ -710,6 +825,7 @@ impl SessionIndex {
         query: &SessionQuery,
         exclude_ids: &HashSet<SessionId>,
         fetch_limit: Option<usize>,
+        sql_offset: usize,
     ) -> FastColdQueryOutcome {
         match self.with_conn("fast query session summaries", |conn| {
             let current_generation = self.generation();
@@ -721,6 +837,7 @@ impl SessionIndex {
                 query,
                 exclude_ids,
                 fetch_limit,
+                sql_offset,
                 current_generation,
             )?))
         }) {
@@ -738,6 +855,7 @@ impl SessionIndex {
         query: &SessionQuery,
         exclude_ids: &HashSet<SessionId>,
         fetch_limit: Option<usize>,
+        sql_offset: usize,
     ) -> Option<ColdQueryResult> {
         let projects_base = self.projects_base.as_path();
         self.with_conn("backfill and query session summaries", |conn| {
@@ -753,6 +871,7 @@ impl SessionIndex {
                 query,
                 exclude_ids,
                 fetch_limit,
+                sql_offset,
                 current_generation,
             )?))
         })
@@ -850,6 +969,7 @@ fn run_cold_query(
     query: &SessionQuery,
     exclude_ids: &HashSet<SessionId>,
     fetch_limit: Option<usize>,
+    sql_offset: usize,
     generation: u64,
 ) -> rusqlite::Result<ColdQueryResult> {
     let mut from_clause = String::from(" FROM sessions AS s");
@@ -860,6 +980,7 @@ fn run_cold_query(
     let mut bind_values = vec![Value::Integer(i64::from(EVENT_FORMAT_VERSION))];
 
     let (fts_match, short_tokens) = split_search_tokens(query.text.as_deref());
+    let has_text_search = fts_match.is_some() || !short_tokens.is_empty();
     if let Some(fts_expr) = fts_match {
         from_clause.push_str(" JOIN sessions_fts ON sessions_fts.rowid = s.rowid");
         conditions.push("sessions_fts MATCH ?".to_owned());
@@ -906,49 +1027,87 @@ fn run_cold_query(
     }
 
     let from_where = format!("{from_clause} WHERE {}", conditions.join(" AND "));
-    let count_matching = || -> rusqlite::Result<usize> {
+    let count_matching = |base_binds: &[Value]| -> rusqlite::Result<usize> {
         let count_sql = format!("SELECT count(*){from_where}");
-        let raw: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(bind_values.iter()),
-            |row| row.get(0),
-        )?;
+        let mut stmt = conn.prepare_cached(&count_sql)?;
+        let raw: i64 = stmt.query_row(rusqlite::params_from_iter(base_binds.iter()), |row| {
+            row.get(0)
+        })?;
         Ok(usize::try_from(raw).unwrap_or(0))
     };
 
     if fetch_limit == Some(0) {
         return Ok(ColdQueryResult {
             summaries: Vec::new(),
-            total_count: count_matching()?,
+            total_count: count_matching(&bind_values)?,
             generation,
         });
     }
 
-    let total_count_from_sql = if fetch_limit.is_some() {
-        Some(count_matching()?)
+    let needs_count = fetch_limit.is_some() || sql_offset > 0;
+    // FTS/text searches already evaluate all matching rows before sorting by `updated_at`,
+    // so `count(*) OVER()` eliminates a second full FTS pass. Non-text paginated queries keep
+    // a cheap index-only `count(*)` so SQLite can stop after `LIMIT` without materializing a
+    // window.
+    let use_window_count = needs_count && has_text_search;
+    let total_count_from_sql = if needs_count && !use_window_count {
+        Some(count_matching(&bind_values)?)
     } else {
         None
     };
 
+    let base_bind_len = bind_values.len();
+    let window_col = if use_window_count {
+        ", count(*) OVER()"
+    } else {
+        ""
+    };
     let mut select_sql = format!(
         "SELECT s.session_id, s.created_at, s.updated_at, s.working_dir, s.model_id,
                 s.model_override_profile, s.model_override_id, s.parent_session_id,
-                s.phase, s.latest_cursor, s.first_user_message, s.source_extension
+                s.phase, s.latest_cursor, s.first_user_message, s.source_extension{window_col}
          {from_where}
          ORDER BY s.updated_at DESC, s.session_id ASC"
     );
-    if let Some(limit) = fetch_limit {
-        select_sql.push_str(" LIMIT ?");
-        bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    match (fetch_limit, sql_offset) {
+        (Some(limit), 0) => {
+            select_sql.push_str(" LIMIT ?");
+            bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        },
+        (Some(limit), offset) => {
+            select_sql.push_str(" LIMIT ? OFFSET ?");
+            bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+            bind_values.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+        },
+        (None, 0) => {},
+        (None, offset) => {
+            select_sql.push_str(" LIMIT -1 OFFSET ?");
+            bind_values.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+        },
     }
 
-    let mut stmt = conn.prepare(&select_sql)?;
+    let mut stmt = conn.prepare_cached(&select_sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_values.iter()))?;
-    let mut summaries = Vec::new();
+    let mut summaries =
+        fetch_limit.map_or_else(Vec::new, |limit| Vec::with_capacity(limit.min(256)));
+    let mut window_total: Option<usize> = None;
     while let Some(row) = rows.next()? {
+        if use_window_count && window_total.is_none() {
+            let raw: i64 = row.get(12)?;
+            window_total = Some(usize::try_from(raw).unwrap_or(0));
+        }
         summaries.push(decode_summary_columns(row)?);
     }
-    let total_count = total_count_from_sql.unwrap_or(summaries.len());
+    let total_count = if let Some(total) = total_count_from_sql {
+        total
+    } else if let Some(total) = window_total {
+        total
+    } else if use_window_count && sql_offset > 0 {
+        // Offset landed past the last matching row, so the window produced 0 rows.
+        count_matching(&bind_values[..base_bind_len])?
+    } else {
+        summaries.len()
+    };
     Ok(ColdQueryResult {
         summaries,
         total_count,
@@ -984,6 +1143,7 @@ fn open_or_recreate(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
             busy_timeout_ms: BUSY_TIMEOUT_MS,
             configure_pragmas: "PRAGMA synchronous = NORMAL;
                                 PRAGMA temp_store = MEMORY;
+                                PRAGMA cache_size = -16000;
                                 PRAGMA foreign_keys = OFF;",
             ensure_wal_on_existing: false,
             label: "session_index",
@@ -1106,8 +1266,8 @@ fn decode_indexed_entry(
     let session_dir = PathBuf::from(row.get::<_, String>(12)?);
     let settled =
         row.get::<_, i64>(13)? != 0 && matches!(summary.phase, Phase::Idle | Phase::Error);
-    let stamp_json: String = row.get(14)?;
-    let stamp = serde_json::from_str::<LogStamp>(&stamp_json)
+    let stamp_raw = row.get_ref(14)?.as_str()?;
+    let stamp = serde_json::from_str::<LogStamp>(stamp_raw)
         .map_err(|error| corrupt_index_row(format!("corrupt log_stamp JSON in index: {error}")))?;
     Ok((
         summary.session_id.clone(),
@@ -1130,8 +1290,8 @@ fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
     let override_profile: Option<String> = row.get(5)?;
     let override_id: Option<String> = row.get(6)?;
     let parent_session_id = row.get::<_, Option<String>>(7)?.map(SessionId::new);
-    let phase_str: String = row.get(8)?;
-    let phase = str_to_phase(&phase_str)
+    let phase_str = row.get_ref(8)?.as_str()?;
+    let phase = str_to_phase(phase_str)
         .ok_or_else(|| corrupt_index_row(format!("invalid session phase '{phase_str}'")))?;
     let latest_cursor_raw: i64 = row.get(9)?;
     let latest_cursor = u64::try_from(latest_cursor_raw)

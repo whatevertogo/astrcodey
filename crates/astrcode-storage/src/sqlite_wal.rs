@@ -62,7 +62,11 @@ pub fn open_read_only_wal(db_path: &Path, busy_timeout_ms: u64) -> rusqlite::Res
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )?;
     Ok(conn)
 }
 
@@ -122,7 +126,7 @@ fn open_and_initialize_wal(
         return Ok((conn, false));
     }
 
-    let conn = if current_version != 0 {
+    let mut conn = if current_version != 0 {
         drop(conn);
         remove_db_files(db_path);
         open_configured_writer(db_path, options)?
@@ -132,11 +136,10 @@ fn open_and_initialize_wal(
     // `auto_vacuum = INCREMENTAL` must execute before `journal_mode = WAL` and DDL on a fresh
     // database so SQLite persists incremental vacuum mode in page 1.
     conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")?;
-    conn.execute_batch(options.schema_sql)?;
-    conn.execute_batch(&format!(
-        "PRAGMA user_version = {};",
-        options.schema_version
-    ))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(options.schema_sql)?;
+    tx.pragma_update(None, "user_version", options.schema_version)?;
+    tx.commit()?;
     verify(&conn)?;
     Ok((conn, true))
 }
