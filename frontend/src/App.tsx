@@ -51,7 +51,7 @@ export default function App() {
   const workingDir = useAppStore((s) => s.workingDir)
   const workspaceConfig = useAppStore((s) => s.workspaceConfig)
   const settledMutationCount = useAppStore((s) => s.settledMutationCount)
-  const phase = useAppStore((s) => s.control?.phase ?? 'idle')
+  const isIdle = useAppStore((s) => (s.control?.phase ?? 'idle') === 'idle')
   const switchSession = useAppStore((s) => s.switchSession)
   const createSession = useAppStore((s) => s.createSession)
   const executeExtensionCommand = useAppStore((s) => s.executeExtensionCommand)
@@ -103,7 +103,7 @@ export default function App() {
   const [showNewProjectModal, setShowNewProjectModal] = useState(false)
   const bridge = useMemo(() => getHostBridge(), [])
   const prevSessionIdRef = useRef<string | null>(null)
-  const prevPhaseRef = useRef(phase)
+  const prevIsIdleRef = useRef(isIdle)
   const prevMutationCountRef = useRef(settledMutationCount)
 
   useEffect(() => {
@@ -121,23 +121,23 @@ export default function App() {
   useEffect(() => {
     if (!activeSessionId) {
       prevSessionIdRef.current = null
-      prevPhaseRef.current = phase
+      prevIsIdleRef.current = isIdle
       prevMutationCountRef.current = settledMutationCount
       return
     }
     const sessionChanged = prevSessionIdRef.current !== activeSessionId
-    const turnCompleted = prevPhaseRef.current !== 'idle' && phase === 'idle'
+    const turnCompleted = !prevIsIdleRef.current && isIdle
     const mutationSettled =
       prevMutationCountRef.current !== settledMutationCount
 
     prevSessionIdRef.current = activeSessionId
-    prevPhaseRef.current = phase
+    prevIsIdleRef.current = isIdle
     prevMutationCountRef.current = settledMutationCount
 
     if (sessionChanged || turnCompleted || mutationSettled) {
       scheduleWorkspaceRefresh(activeSessionId)
     }
-  }, [activeSessionId, phase, settledMutationCount, scheduleWorkspaceRefresh])
+  }, [activeSessionId, isIdle, settledMutationCount, scheduleWorkspaceRefresh])
 
   useEffect(() => {
     if (!activeSessionId) return

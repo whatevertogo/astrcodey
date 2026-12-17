@@ -183,14 +183,23 @@ function useDebouncedCompletion<TTrigger, TItem>(options: {
 export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const submitPrompt = useAppStore((s) => s.submitPrompt)
   const abortCurrentTurn = useAppStore((s) => s.abortCurrentTurn)
-  const control = useAppStore((s) => s.control)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const modelRefreshKey = useAppStore((s) => s.modelRefreshKey)
   const bumpModelRefreshKey = useAppStore((s) => s.bumpModelRefreshKey)
-  const compactSubmitting = useAppStore((s) => s.compactSubmitting)
-  const phase = useAppStore((state) =>
-    effectiveConversationPhase(state.control, state.compactSubmitting)
+  const isCompacting = useAppStore(
+    (state) =>
+      effectiveConversationPhase(state.control, state.compactSubmitting) ===
+      'compacting'
   )
+  const isBusy = useAppStore((state) =>
+    isExecutionPhase(
+      effectiveConversationPhase(state.control, state.compactSubmitting)
+    )
+  )
+  const canInject = useAppStore((state) =>
+    canInjectMidTurn(state.control, state.compactSubmitting)
+  )
+  const retryStatus = useAppStore((state) => state.control?.retryStatus)
   const slashCommands = useAppStore((s) => s.slashCommands)
   const refreshCommands = useAppStore((s) => s.refreshCommands)
   const restorePendingMessage = useAppStore((s) => s.restorePendingMessage)
@@ -220,10 +229,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const textareaMaxHeight = isHero
     ? HERO_TEXTAREA_MAX_HEIGHT_PX
     : DOCKED_TEXTAREA_MAX_HEIGHT_PX
-  const isCompacting = phase === 'compacting'
-  const isBusy = isExecutionPhase(phase)
   const canSubmit = !!activeSessionId && !isCompacting
-  const canInject = canInjectMidTurn(control, compactSubmitting)
   const submitActionLabel = isBusy
     ? composerDeliveryMode === 'queued'
       ? '加入队列'
@@ -812,7 +818,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       : approvalMode === 'manual'
         ? '请求批准'
         : '权限模式'
-  const retryStatus = control?.retryStatus
   const isCompletionOpen = Boolean(
     activeSessionId && (slashTriggerVisible || argTrigger || mentionTrigger)
   )

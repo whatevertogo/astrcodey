@@ -55,7 +55,6 @@ function AssistantRunActions({
   sessionId: string | null
   storageSeq?: number
 }) {
-  const forkSession = useAppStore((state) => state.forkSession)
   const [copied, setCopied] = useState(false)
   const resetTimerRef = useRef<number | null>(null)
 
@@ -110,7 +109,9 @@ function AssistantRunActions({
             ghostIconButton,
             'h-7 gap-1.5 rounded-md px-2 text-[12px] font-medium'
           )}
-          onClick={() => void forkSession(sessionId, storageSeq)}
+          onClick={() =>
+            void useAppStore.getState().forkSession(sessionId, storageSeq)
+          }
           aria-label="从此 Turn 分叉"
         >
           <Icon name="branch" size={15} />
@@ -166,6 +167,15 @@ function toolNeedsAttention(block: ToolActivity['block']) {
   return block.approval != null
 }
 
+function StreamingCommandDetail() {
+  const elapsed = useElapsedSeconds(true)
+  return (
+    <span className="shrink-0 text-[11.5px] text-text-muted/85">
+      · {runningElapsedLabel(elapsed, 'en')}
+    </span>
+  )
+}
+
 function ActivitySummaryContent({
   activity,
   sessionId,
@@ -175,13 +185,10 @@ function ActivitySummaryContent({
   activity: ToolActivity
   sessionId: string | null
   resolvedWorkbenchView: ResolvedToolWorkbenchView | null
-  onOpenWorkbenchView: () => void
+  onOpenWorkbenchView?: () => void
 }) {
   const streaming = activity.block.status === 'running'
-  const elapsed = useElapsedSeconds(streaming && activity.kind === 'command')
   const workingDir = useAppStore((s) => s.workingDir)
-  const openFile = useWorkspaceStore((s) => s.openFile)
-  const openDiff = useWorkspaceStore((s) => s.openDiff)
   const showFileBadge =
     Boolean(activity.fullPath) &&
     (activity.kind === 'read' ||
@@ -191,10 +198,7 @@ function ActivitySummaryContent({
     showFileBadge && activity.fullPath
       ? normalizeWorkspaceRelativePath(activity.fullPath, workingDir)
       : null
-  const runtimeDetail =
-    activity.kind === 'command' && streaming
-      ? runningElapsedLabel(elapsed, 'en')
-      : activity.detail
+  const showStreamingElapsed = activity.kind === 'command' && streaming
   const displayLabel =
     resolvedWorkbenchView?.label ??
     (activity.label && activity.label !== activity.toolName
@@ -216,7 +220,7 @@ function ActivitySummaryContent({
         <FileTypeBadge path={activity.fullPath} />
       ) : null}
       {displayLabel ? (
-        resolvedWorkbenchView && sessionId ? (
+        resolvedWorkbenchView && sessionId && onOpenWorkbenchView ? (
           <InlineActionTrigger
             className={cn(
               'inline-flex min-w-0 items-center gap-1 rounded px-0.5 transition-colors hover:bg-surface-muted hover:underline',
@@ -244,10 +248,11 @@ function ActivitySummaryContent({
             )}
             title={`在右侧打开 ${relPath}`}
             onActivate={() => {
+              const workspace = useWorkspaceStore.getState()
               if (activity.kind === 'edited') {
-                void openDiff(sessionId, relPath)
+                void workspace.openDiff(sessionId, relPath)
               } else {
-                void openFile(sessionId, relPath, {
+                void workspace.openFile(sessionId, relPath, {
                   lineStart: activity.lineStart,
                   lineEnd: activity.lineEnd,
                 })
@@ -290,9 +295,11 @@ function ActivitySummaryContent({
           · {activity.exitStatus}
         </span>
       ) : null}
-      {runtimeDetail ? (
+      {showStreamingElapsed ? (
+        <StreamingCommandDetail />
+      ) : activity.detail ? (
         <span className="shrink-0 text-[11.5px] text-text-muted/85">
-          · {runtimeDetail}
+          · {activity.detail}
         </span>
       ) : null}
       {streaming ? (
@@ -302,7 +309,7 @@ function ActivitySummaryContent({
   )
 }
 
-function ActivityToolRow({
+function WorkbenchActivityToolRow({
   activity,
   sessionId,
 }: {
@@ -310,20 +317,21 @@ function ActivityToolRow({
   sessionId: string | null
 }) {
   const extensions = useAppStore((s) => s.extensions)
-  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
   const resolvedWorkbenchView = resolveToolWorkbenchView(
     extensions,
     activity.workbenchView
   )
   const handleOpenWorkbenchView = () => {
     if (!sessionId || !resolvedWorkbenchView) return
-    openExtensionDockTab(
-      sessionId,
-      resolvedWorkbenchView.extensionId,
-      resolvedWorkbenchView.view.id,
-      resolvedWorkbenchView.view.title,
-      resolvedWorkbenchView.view.icon
-    )
+    useWorkspaceStore
+      .getState()
+      .openExtensionDockTab(
+        sessionId,
+        resolvedWorkbenchView.extensionId,
+        resolvedWorkbenchView.view.id,
+        resolvedWorkbenchView.view.title,
+        resolvedWorkbenchView.view.icon
+      )
   }
 
   return (
@@ -354,6 +362,34 @@ function ActivityToolRow({
     />
   )
 }
+
+const ActivityToolRow = memo(function ActivityToolRow({
+  activity,
+  sessionId,
+}: {
+  activity: ToolActivity
+  sessionId: string | null
+}) {
+  if (activity.workbenchView) {
+    return (
+      <WorkbenchActivityToolRow activity={activity} sessionId={sessionId} />
+    )
+  }
+
+  return (
+    <ToolCallBlock
+      block={activity.block}
+      sessionId={sessionId}
+      summaryContent={
+        <ActivitySummaryContent
+          activity={activity}
+          sessionId={sessionId}
+          resolvedWorkbenchView={null}
+        />
+      }
+    />
+  )
+})
 
 function ToolGroupNode({
   node,
@@ -397,6 +433,55 @@ function ToolGroupNode({
   )
 }
 
+function CollapsedWorkbenchActions({
+  toolActivities,
+  sessionId,
+}: {
+  toolActivities: readonly ToolActivity[]
+  sessionId: string
+}) {
+  const extensions = useAppStore((s) => s.extensions)
+  const collapsedWorkbenchViews = collectResolvedWorkbenchViews(
+    toolActivities,
+    extensions
+  )
+  if (collapsedWorkbenchViews.length === 0) return null
+  return (
+    <>
+      {collapsedWorkbenchViews.map((item) => (
+        <InlineActionTrigger
+          key={`${item.extensionId}:${item.view.id}`}
+          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[12px] font-normal text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
+          title={`在右侧打开 ${item.view.title}`}
+          onActivate={() =>
+            useWorkspaceStore
+              .getState()
+              .openExtensionDockTab(
+                sessionId,
+                item.extensionId,
+                item.view.id,
+                item.view.title,
+                item.view.icon
+              )
+          }
+        >
+          <Icon
+            name={resolveWorkbenchIcon(item.view.icon)}
+            size={12}
+            className="shrink-0 text-text-muted"
+          />
+          <span className="max-w-[180px] truncate">{item.label}</span>
+          <Icon
+            name="panel-right"
+            size={11}
+            className="shrink-0 text-text-muted/75"
+          />
+        </InlineActionTrigger>
+      ))}
+    </>
+  )
+}
+
 function ProcessSummary({
   title,
   entries,
@@ -411,24 +496,21 @@ function ProcessSummary({
   forceOpen: boolean
 }) {
   const [userOpen, setUserOpen] = useState(false)
-  const extensions = useAppStore((s) => s.extensions)
-  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
   if (entries.length === 0) return null
   const open = forceOpen || userOpen
   const hasError = entries.some(
     (entry) =>
       entry.type === 'tool' && toolCallHasError(entry.activity.block.status)
   )
-  const toolActivities = entries
-    .filter(
-      (entry): entry is Extract<ProcessEntry, { type: 'tool' }> =>
-        entry.type === 'tool'
-    )
-    .map((entry) => entry.activity)
-  const collapsedWorkbenchViews =
-    !open && sessionId
-      ? collectResolvedWorkbenchViews(toolActivities, extensions)
-      : []
+  const toolActivities: ToolActivity[] = []
+  let hasWorkbenchViews = false
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]
+    if (entry.type === 'tool') {
+      toolActivities.push(entry.activity)
+      if (entry.activity.workbenchView) hasWorkbenchViews = true
+    }
+  }
   const lastEntry = entries[entries.length - 1]
   const summaryPreview =
     toolActivities.length > 0
@@ -460,36 +542,12 @@ function ProcessSummary({
         <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-text-muted/80 transition-transform duration-150 ease-out group-open:rotate-90">
           <Icon name="chevron-right" size={14} />
         </span>
-        {sessionId && collapsedWorkbenchViews.length > 0
-          ? collapsedWorkbenchViews.map((item) => (
-              <InlineActionTrigger
-                key={`${item.extensionId}:${item.view.id}`}
-                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[12px] font-normal text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
-                title={`在右侧打开 ${item.view.title}`}
-                onActivate={() =>
-                  openExtensionDockTab(
-                    sessionId,
-                    item.extensionId,
-                    item.view.id,
-                    item.view.title,
-                    item.view.icon
-                  )
-                }
-              >
-                <Icon
-                  name={resolveWorkbenchIcon(item.view.icon)}
-                  size={12}
-                  className="shrink-0 text-text-muted"
-                />
-                <span className="max-w-[180px] truncate">{item.label}</span>
-                <Icon
-                  name="panel-right"
-                  size={11}
-                  className="shrink-0 text-text-muted/75"
-                />
-              </InlineActionTrigger>
-            ))
-          : null}
+        {!open && sessionId && hasWorkbenchViews ? (
+          <CollapsedWorkbenchActions
+            toolActivities={toolActivities}
+            sessionId={sessionId}
+          />
+        ) : null}
       </summary>
 
       {open ? (

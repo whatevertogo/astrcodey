@@ -80,6 +80,7 @@ for (const { id, names, Details } of BUILTIN_NAMED_RENDERERS) {
   registerToolRenderer({
     id,
     priority: 100,
+    toolNames: names,
     match: ({ block }) => names.includes(block.name),
     render: ({ block }) => <Details block={block} />,
   })
@@ -88,6 +89,7 @@ for (const { id, names, Details } of BUILTIN_NAMED_RENDERERS) {
 registerToolRenderer({
   id: 'builtin:todoWrite',
   priority: 100,
+  toolNames: ['todoWrite'],
   match: ({ block }) => block.name === 'todoWrite',
   render: ({ block, args, meta }) => {
     const spec = todoWriteRenderSpec(args, meta)

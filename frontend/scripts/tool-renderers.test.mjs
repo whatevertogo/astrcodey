@@ -4,7 +4,10 @@ import { ToolApprovalCard } from '../src/components/Chat/tools/ToolApprovalCard.
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import '../src/components/Chat/tools/builtinRenderers.tsx'
-import { getToolRenderer } from '../src/components/Chat/toolRendererRegistry.tsx'
+import {
+  getToolRenderer,
+  registerToolRenderer,
+} from '../src/components/Chat/toolRendererRegistry.tsx'
 
 function toolContext(name, args, meta, text = '') {
   return {
@@ -191,3 +194,51 @@ const promptFallbackApprovalMarkup = renderToStaticMarkup(
 )
 assert.match(promptFallbackApprovalMarkup, /Run shell command\?/)
 assert.match(promptFallbackApprovalMarkup, /echo from-prompt/)
+
+// Indexed dispatch must preserve exact priority ordering and registration-order
+// tie-breaking across named (`toolNames`) and wildcard renderers.
+const customToolCtx = toolContext('custom_indexed_tool', {}, { custom: true })
+const disposeWildcardEqual = registerToolRenderer({
+  id: 'test:wildcard-equal',
+  priority: 120,
+  match: ({ meta }) => meta.custom === true,
+})
+const disposeNamedEqual = registerToolRenderer({
+  id: 'test:named-equal',
+  priority: 120,
+  toolNames: ['custom_indexed_tool'],
+  match: ({ block }) => block.name === 'custom_indexed_tool',
+})
+const disposeWildcardHigher = registerToolRenderer({
+  id: 'test:wildcard-higher',
+  priority: 150,
+  match: ({ meta }) => meta.override === true,
+})
+try {
+  assert.equal(
+    getToolRenderer(customToolCtx)?.id,
+    'test:wildcard-equal',
+    'earlier-registered wildcard at equal priority must win over later named renderer'
+  )
+  assert.equal(
+    getToolRenderer(toolContext('custom_indexed_tool', {}, {}))?.id,
+    'test:named-equal',
+    'named renderer must match when earlier equal-priority wildcard does not'
+  )
+  assert.equal(
+    getToolRenderer(
+      toolContext('custom_indexed_tool', {}, { custom: true, override: true })
+    )?.id,
+    'test:wildcard-higher',
+    'higher-priority wildcard must win over named renderers'
+  )
+} finally {
+  disposeWildcardHigher()
+  disposeNamedEqual()
+  disposeWildcardEqual()
+}
+assert.equal(
+  getToolRenderer(customToolCtx),
+  undefined,
+  'disposing custom renderers must cleanly rebuild the name index'
+)
