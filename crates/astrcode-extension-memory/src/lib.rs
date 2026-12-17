@@ -26,6 +26,241 @@ mod service;
 mod tokenizer;
 mod workers;
 
+#[doc(hidden)]
+#[cfg(feature = "testing")]
+pub mod bench_support {
+    use std::{collections::HashSet, path::Path};
+
+    use crate::{
+        db::MemoryDb,
+        memory_index::{MultiNamespaceIndexCache, NamespaceIndex, RecallRequest, execute_recall},
+        model::{
+            MemoryDomain, MemoryKind, MemorySource, OWNER_NAMESPACE, RecallMode, UpsertMemoryInput,
+        },
+    };
+
+    pub struct BenchFixture {
+        db: MemoryDb,
+        cache: MultiNamespaceIndexCache,
+        ids: Vec<String>,
+        query_vector: Vec<f32>,
+    }
+
+    impl BenchFixture {
+        pub fn seed(dir: &Path, count: usize, with_vectors: bool, dims: usize) -> Self {
+            let db = MemoryDb::open(dir).expect("open bench memory db");
+            let topics = [
+                "rust compiler borrow checker lifetime inference optimization",
+                "sqlite wal checkpoint busy timeout prepared statement cache",
+                "typescript react virtualized timeline scroll memoization",
+                "distributed consensus raft leader election heartbeat latency",
+                "数据库索引查询优化与事务并发控制策略",
+                "前端渲染性能分析与增量流式状态归约设计",
+                "内存管理零拷贝序列化和分块压缩算法",
+                "异步运行时任务调度通道批处理与背压控制",
+            ];
+            let mut ids = Vec::with_capacity(count);
+            for i in 0..count {
+                let topic = topics[i % topics.len()];
+                let content = format!(
+                    "note #{i:04} module_{m} {topic} variant_{v} details about component_{c}",
+                    m = i % 37,
+                    v = i % 13,
+                    c = i % 53,
+                );
+                let outcome = db
+                    .upsert_memory(UpsertMemoryInput {
+                        namespace: OWNER_NAMESPACE.to_owned(),
+                        kind: MemoryKind::Episodic,
+                        domain: MemoryDomain::ProjectCtx,
+                        subject_id: OWNER_NAMESPACE.to_owned(),
+                        actor_id: None,
+                        memory_key: None,
+                        content,
+                        importance: ((i % 9) + 1) as u8,
+                        confidence: 0.9,
+                        source: MemorySource::Manual,
+                        soft_inferred: false,
+                        occurred_at: None,
+                        raw_ref: None,
+                        replaces: None,
+                        entities: vec![format!("component_{}", i % 53)],
+                        triples: Vec::new(),
+                    })
+                    .expect("seed memory");
+                ids.push(outcome.id);
+            }
+            let mut query_vector = vec![0.0_f32; dims];
+            if with_vectors && dims > 0 {
+                let model_id = "bench-embed-v1";
+                for (i, id) in ids.iter().enumerate() {
+                    let v = synthetic_unit_vec(i, dims);
+                    db.upsert_vector(id, model_id, &v).expect("seed vector");
+                }
+                query_vector = synthetic_unit_vec(0, dims);
+            }
+            let cache = MultiNamespaceIndexCache::default();
+            if with_vectors {
+                cache.set_active_model_id(Some("bench-embed-v1".to_owned()));
+            }
+            Self {
+                db,
+                cache,
+                ids,
+                query_vector,
+            }
+        }
+
+        pub fn upsert_distinct(&self, seq: usize) -> String {
+            self.db
+                .upsert_memory(UpsertMemoryInput {
+                    namespace: OWNER_NAMESPACE.to_owned(),
+                    kind: MemoryKind::Episodic,
+                    domain: MemoryDomain::ProjectCtx,
+                    subject_id: OWNER_NAMESPACE.to_owned(),
+                    actor_id: None,
+                    memory_key: None,
+                    content: format!(
+                        "unique bench observation {seq} covering bespoke_subsystem_{seq} telemetry"
+                    ),
+                    importance: 6,
+                    confidence: 0.9,
+                    source: MemorySource::Manual,
+                    soft_inferred: false,
+                    occurred_at: None,
+                    raw_ref: None,
+                    replaces: None,
+                    entities: Vec::new(),
+                    triples: Vec::new(),
+                })
+                .expect("upsert distinct")
+                .id
+        }
+
+        pub fn upsert_exact_duplicate(&self) -> String {
+            self.db
+                .upsert_memory(UpsertMemoryInput {
+                    namespace: OWNER_NAMESPACE.to_owned(),
+                    kind: MemoryKind::Episodic,
+                    domain: MemoryDomain::ProjectCtx,
+                    subject_id: OWNER_NAMESPACE.to_owned(),
+                    actor_id: None,
+                    memory_key: None,
+                    content: "note #0000 module_0 rust compiler borrow checker lifetime inference \
+                              optimization variant_0 details about component_0"
+                        .to_owned(),
+                    importance: 6,
+                    confidence: 0.9,
+                    source: MemorySource::Manual,
+                    soft_inferred: false,
+                    occurred_at: None,
+                    raw_ref: None,
+                    replaces: None,
+                    entities: Vec::new(),
+                    triples: Vec::new(),
+                })
+                .expect("upsert duplicate")
+                .id
+        }
+
+        pub fn hard_delete(&self, id: &str) {
+            let _ = self
+                .db
+                .soft_delete_memories(OWNER_NAMESPACE, Some(&[id.to_owned()]), None, true)
+                .expect("hard delete bench memory");
+        }
+
+        pub fn write_vector_batch(&self, batch_size: usize, dims: usize) {
+            let model_id = "bench-backfill-v1";
+            let count = batch_size.min(self.ids.len());
+            let vec = synthetic_unit_vec(7, dims);
+            let pairs: Vec<(String, Vec<f32>)> = self.ids[..count]
+                .iter()
+                .map(|id| (id.clone(), vec.clone()))
+                .collect();
+            self.db
+                .upsert_vectors_batch(model_id, &pairs)
+                .expect("upsert vector batch");
+        }
+
+        pub fn warm_index(&self) {
+            let _ = self
+                .cache
+                .get_or_load(&self.db, OWNER_NAMESPACE)
+                .expect("warm index");
+        }
+
+        pub fn build_cold_index(&self, with_vectors: bool) -> usize {
+            let model = with_vectors.then_some("bench-embed-v1");
+            NamespaceIndex::build(&self.db, OWNER_NAMESPACE, model)
+                .expect("build cold index")
+                .slot_notes
+                .len()
+        }
+
+        pub fn recall_auto(&self, query: &str, use_vector: bool) -> usize {
+            let namespaces = [OWNER_NAMESPACE.to_owned()];
+            let cooled = HashSet::new();
+            let out = execute_recall(
+                &self.db,
+                &self.cache,
+                RecallRequest {
+                    namespaces: &namespaces,
+                    query,
+                    query_vector: use_vector.then_some(self.query_vector.as_slice()),
+                    mode: RecallMode::Auto,
+                    limit: 8,
+                    max_chars: 4_000,
+                    min_query_chars: 2,
+                    min_score: 0.15,
+                    cooled_down_ids: &cooled,
+                    include_debug: false,
+                },
+            )
+            .expect("auto recall");
+            out.items.len()
+        }
+
+        pub fn recall_explicit(&self, query: &str, use_vector: bool) -> usize {
+            let namespaces = [OWNER_NAMESPACE.to_owned()];
+            let cooled = HashSet::new();
+            let out = execute_recall(
+                &self.db,
+                &self.cache,
+                RecallRequest {
+                    namespaces: &namespaces,
+                    query,
+                    query_vector: use_vector.then_some(self.query_vector.as_slice()),
+                    mode: RecallMode::Explicit,
+                    limit: 12,
+                    max_chars: 0,
+                    min_query_chars: 1,
+                    min_score: 0.0,
+                    cooled_down_ids: &cooled,
+                    include_debug: false,
+                },
+            )
+            .expect("explicit recall");
+            out.items.len()
+        }
+    }
+
+    fn synthetic_unit_vec(seed: usize, dims: usize) -> Vec<f32> {
+        let mut v = Vec::with_capacity(dims);
+        let mut norm_sq = 0.0_f32;
+        for d in 0..dims {
+            let val = (((seed * 31 + d * 17) % 97) as f32 - 48.0) / 48.0;
+            norm_sq += val * val;
+            v.push(val);
+        }
+        let inv = norm_sq.sqrt().max(1e-6).recip();
+        for x in &mut v {
+            *x *= inv;
+        }
+        v
+    }
+}
+
 use std::sync::Arc;
 
 use astrcode_extension_sdk::{

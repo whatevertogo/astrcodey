@@ -19,8 +19,9 @@ use crate::{
     },
     tokenizer::{
         TemporalIntent, detect_temporal_intent, extract_cjk2_bigrams, extract_hard_qualifiers,
-        is_generic_graph_term, is_immediate_tool_command, is_skip_auto_recall_query,
-        preprocess_recall_query, query_matches_node_name, token_jaccard, tokenize_bm25,
+        for_each_bm25_token, for_each_cjk2_bigram, is_generic_graph_term,
+        is_immediate_tool_command, is_skip_auto_recall_query, preprocess_recall_query,
+        query_matches_node_name, token_jaccard_sets, tokenize_bm25,
     },
 };
 
@@ -36,6 +37,7 @@ struct Cjk2Scratch {
     query_gen: u32,
     marks: Vec<u32>,
     scores: Vec<f32>,
+    counts: Vec<u32>,
     touched: Vec<u32>,
 }
 
@@ -45,6 +47,7 @@ impl Cjk2Scratch {
             query_gen: 0,
             marks: Vec::new(),
             scores: Vec::new(),
+            counts: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -58,6 +61,7 @@ impl Cjk2Scratch {
         if self.marks.len() < slot_count {
             self.marks.resize(slot_count, 0);
             self.scores.resize(slot_count, 0.0);
+            self.counts.resize(slot_count, 0);
         }
         self.touched.clear();
     }
@@ -67,15 +71,80 @@ impl Cjk2Scratch {
         if self.marks[idx] != self.query_gen {
             self.marks[idx] = self.query_gen;
             self.scores[idx] = delta;
+            self.counts[idx] = 1;
             self.touched.push(slot);
         } else {
             self.scores[idx] += delta;
+            self.counts[idx] += 1;
         }
     }
 }
 
+/// Thread-local O(1)-cleared sparse accumulator for zero-HashMap BM25 scoring.
+struct Bm25Scratch {
+    query_gen: u32,
+    marks: Vec<u32>,
+    scores: Vec<f32>,
+    idf_sums: Vec<f32>,
+    max_idfs: Vec<f32>,
+    touched: Vec<u32>,
+}
+
+impl Bm25Scratch {
+    fn new() -> Self {
+        Self {
+            query_gen: 0,
+            marks: Vec::new(),
+            scores: Vec::new(),
+            idf_sums: Vec::new(),
+            max_idfs: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    fn begin(&mut self, slot_count: usize) {
+        self.query_gen = self.query_gen.wrapping_add(1);
+        if self.query_gen == 0 {
+            self.marks.fill(0);
+            self.query_gen = 1;
+        }
+        if self.marks.len() < slot_count {
+            self.marks.resize(slot_count, 0);
+            self.scores.resize(slot_count, 0.0);
+            self.idf_sums.resize(slot_count, 0.0);
+            self.max_idfs.resize(slot_count, 0.0);
+        }
+        self.touched.clear();
+    }
+
+    fn add(&mut self, slot: u32, delta: f32, idf: f32) {
+        let idx = slot as usize;
+        if self.marks[idx] != self.query_gen {
+            self.marks[idx] = self.query_gen;
+            self.scores[idx] = delta;
+            self.idf_sums[idx] = idf;
+            self.max_idfs[idx] = idf;
+            self.touched.push(slot);
+        } else {
+            self.scores[idx] += delta;
+            self.idf_sums[idx] += idf;
+            if idf > self.max_idfs[idx] {
+                self.max_idfs[idx] = idf;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bm25SlotScore {
+    raw: f32,
+    idf_cov: f32,
+    idf_max_ratio: f32,
+}
+
 thread_local! {
     static CJK2_SCRATCH: RefCell<Cjk2Scratch> = RefCell::new(Cjk2Scratch::new());
+    static BM25_SCRATCH: RefCell<Bm25Scratch> = RefCell::new(Bm25Scratch::new());
 }
 
 struct ActiveGraphEdge {
@@ -305,12 +374,14 @@ impl NamespaceIndex {
         let mut cjk2_postings: HashMap<u32, Vec<(u32, u16)>> = HashMap::new();
         let mut doc_lens = Vec::with_capacity(slot_notes.len());
         let mut total_len = 0usize;
+        let mut combined = String::new();
 
         for (slot_idx, rec) in slot_notes.iter().enumerate() {
             let slot = slot_idx as u32;
             id_to_slot.insert(rec.id.clone(), slot);
 
-            let mut combined = rec.content.clone();
+            combined.clear();
+            combined.push_str(&rec.content);
             if let Some(ref k) = rec.memory_key {
                 combined.push(' ');
                 combined.push_str(k);
@@ -320,28 +391,36 @@ impl NamespaceIndex {
                 combined.push_str(e);
             }
 
-            let tokens = tokenize_bm25(&combined, true);
-            doc_lens.push(tokens.len() as u32);
-            total_len += tokens.len();
+            // `slot` strictly increases across documents, so each term's posting list can coalesce
+            // in-document term frequency directly at `last_mut()` without per-document HashMaps.
+            let mut doc_tok_count = 0usize;
+            for_each_bm25_token(&combined, true, |term| {
+                doc_tok_count += 1;
+                if let Some(postings) = bm25_postings.get_mut(term) {
+                    if let Some(last) = postings.last_mut()
+                        && last.0 == slot
+                    {
+                        last.1 = last.1.saturating_add(1);
+                    } else {
+                        postings.push((slot, 1));
+                    }
+                } else {
+                    bm25_postings.insert(term.to_owned(), vec![(slot, 1)]);
+                }
+            });
+            doc_lens.push(doc_tok_count as u32);
+            total_len += doc_tok_count;
 
-            let mut tf_map: HashMap<String, u16> = HashMap::new();
-            for t in tokens {
-                let c = tf_map.entry(t).or_insert(0);
-                *c = c.saturating_add(1);
-            }
-            for (term, tf) in tf_map {
-                bm25_postings.entry(term).or_default().push((slot, tf));
-            }
-
-            let bigrams = extract_cjk2_bigrams(&combined);
-            let mut bg_tf: HashMap<u32, u16> = HashMap::new();
-            for k in bigrams {
-                let c = bg_tf.entry(k).or_insert(0);
-                *c = c.saturating_add(1);
-            }
-            for (key, tf) in bg_tf {
-                cjk2_postings.entry(key).or_default().push((slot, tf));
-            }
+            for_each_cjk2_bigram(&combined, |key| {
+                let postings = cjk2_postings.entry(key).or_default();
+                if let Some(last) = postings.last_mut()
+                    && last.0 == slot
+                {
+                    last.1 = last.1.saturating_add(1);
+                } else {
+                    postings.push((slot, 1));
+                }
+            });
         }
 
         let avg_doc_len = if slot_notes.is_empty() {
@@ -374,76 +453,83 @@ impl NamespaceIndex {
         ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln().max(0.05)
     }
 
-    fn score_bm25(
-        &self,
-        query_tokens: &[String],
-    ) -> (HashMap<u32, f32>, HashMap<u32, f32>, HashMap<u32, f32>) {
+    fn score_bm25(&self, query_tokens: &[String]) -> HashMap<u32, Bm25SlotScore> {
         const K1: f32 = 1.2;
         const B: f32 = 0.75;
 
-        let mut unique_terms: Vec<&str> = Vec::new();
-        let mut seen = HashSet::new();
+        if query_tokens.is_empty() || self.bm25_postings.is_empty() {
+            return HashMap::new();
+        }
+        let mut unique_terms: Vec<&str> = Vec::with_capacity(query_tokens.len());
+        let mut seen = HashSet::with_capacity(query_tokens.len());
         for t in query_tokens {
             if seen.insert(t.as_str()) {
                 unique_terms.push(t.as_str());
             }
         }
 
-        let mut total_query_idf = 0.0_f32;
-        let mut max_query_idf = 0.0_f32;
-        let mut scores: HashMap<u32, f32> = HashMap::new();
-        let mut matched_idf_sum: HashMap<u32, f32> = HashMap::new();
-        let mut matched_max_idf: HashMap<u32, f32> = HashMap::new();
+        let slot_count = self.slot_notes.len();
+        BM25_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.begin(slot_count);
 
-        for term in unique_terms {
-            let Some(postings) = self.bm25_postings.get(term) else {
-                // Unknown query term still carries high theoretical IDF so coverage ratio reflects
-                // misses.
-                let unseen_idf = self.idf(0);
-                total_query_idf += unseen_idf;
-                max_query_idf = max_query_idf.max(unseen_idf);
-                continue;
-            };
-            let idf = self.idf(postings.len());
-            total_query_idf += idf;
-            max_query_idf = max_query_idf.max(idf);
-            for &(slot, tf_u16) in postings {
-                let tf = f32::from(tf_u16);
-                let dl = self.doc_lens[slot as usize] as f32;
-                let denom = tf + K1 * (1.0 - B + B * (dl / self.avg_doc_len));
-                let delta = idf * (tf * (K1 + 1.0) / denom.max(0.01));
-                *scores.entry(slot).or_insert(0.0) += delta;
-                *matched_idf_sum.entry(slot).or_insert(0.0) += idf;
-                let m = matched_max_idf.entry(slot).or_insert(0.0);
-                if idf > *m {
-                    *m = idf;
+            let mut total_query_idf = 0.0_f32;
+            let mut max_query_idf = 0.0_f32;
+            for term in unique_terms {
+                let Some(postings) = self.bm25_postings.get(term) else {
+                    // Unknown query term still carries high theoretical IDF so coverage ratio
+                    // reflects misses.
+                    let unseen_idf = self.idf(0);
+                    total_query_idf += unseen_idf;
+                    max_query_idf = max_query_idf.max(unseen_idf);
+                    continue;
+                };
+                let idf = self.idf(postings.len());
+                total_query_idf += idf;
+                max_query_idf = max_query_idf.max(idf);
+                for &(slot, tf_u16) in postings {
+                    let tf = f32::from(tf_u16);
+                    let dl = self.doc_lens[slot as usize] as f32;
+                    let denom = tf + K1 * (1.0 - B + B * (dl / self.avg_doc_len));
+                    let delta = idf * (tf * (K1 + 1.0) / denom.max(0.01));
+                    scratch.add(slot, delta, idf);
                 }
             }
-        }
 
-        let mut coverage = HashMap::with_capacity(matched_idf_sum.len());
-        if total_query_idf > 0.0 {
-            for (slot, sum) in matched_idf_sum {
-                coverage.insert(slot, (sum / total_query_idf).clamp(0.0, 1.0));
+            let mut out = HashMap::with_capacity(scratch.touched.len());
+            for &slot in &scratch.touched {
+                let idx = slot as usize;
+                let idf_cov = if total_query_idf > 0.0 {
+                    (scratch.idf_sums[idx] / total_query_idf).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let idf_max_ratio = if max_query_idf > 0.0 {
+                    (scratch.max_idfs[idx] / max_query_idf).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                out.insert(
+                    slot,
+                    Bm25SlotScore {
+                        raw: scratch.scores[idx],
+                        idf_cov,
+                        idf_max_ratio,
+                    },
+                );
             }
-        }
-        let mut max_ratio = HashMap::with_capacity(matched_max_idf.len());
-        if max_query_idf > 0.0 {
-            for (slot, m) in matched_max_idf {
-                max_ratio.insert(slot, (m / max_query_idf).clamp(0.0, 1.0));
-            }
-        }
-        (scores, coverage, max_ratio)
+            out
+        })
     }
 
     /// Zero-allocation compact u32 CJK bigram scoring using thread-local generation scratch.
-    /// Returns `(ranked_scores, query_unique_bigram_count, matched_count_per_slot)`.
-    fn score_cjk2(&self, query_bigrams: &[u32]) -> (Vec<(u32, f32)>, usize, HashMap<u32, usize>) {
+    /// Returns `(top64_ranked_(slot, score, match_count), query_unique_bigram_count)`.
+    fn score_cjk2(&self, query_bigrams: &[u32]) -> (Vec<(u32, f32, u32)>, usize) {
         if query_bigrams.is_empty() || self.cjk2_postings.is_empty() {
-            return (Vec::new(), 0, HashMap::new());
+            return (Vec::new(), 0);
         }
-        let mut unique_keys = Vec::new();
-        let mut seen = HashSet::new();
+        let mut unique_keys = Vec::with_capacity(query_bigrams.len());
+        let mut seen = HashSet::with_capacity(query_bigrams.len());
         for &k in query_bigrams {
             if seen.insert(k) {
                 unique_keys.push(k);
@@ -451,7 +537,6 @@ impl NamespaceIndex {
         }
         let unique_count = unique_keys.len();
         let slot_count = self.slot_notes.len();
-        let mut match_counts: HashMap<u32, usize> = HashMap::new();
         let ranked = CJK2_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.begin(slot_count);
@@ -461,14 +546,16 @@ impl NamespaceIndex {
                     for &(slot, tf) in postings {
                         let tf_weight = 1.0 + (f32::from(tf)).ln();
                         scratch.add(slot, idf * tf_weight);
-                        *match_counts.entry(slot).or_insert(0) += 1;
                     }
                 }
             }
-            let mut out: Vec<(u32, f32)> = scratch
+            let mut out: Vec<(u32, f32, u32)> = scratch
                 .touched
                 .iter()
-                .map(|&slot| (slot, scratch.scores[slot as usize]))
+                .map(|&slot| {
+                    let idx = slot as usize;
+                    (slot, scratch.scores[idx], scratch.counts[idx])
+                })
                 .collect();
             if out.len() > 64 {
                 out.select_nth_unstable_by(64, |a, b| {
@@ -479,23 +566,36 @@ impl NamespaceIndex {
             out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             out
         });
-        let kept_slots: HashSet<u32> = ranked.iter().map(|&(slot, _)| slot).collect();
-        match_counts.retain(|slot, _| kept_slots.contains(slot));
-        (ranked, unique_count, match_counts)
+        (ranked, unique_count)
     }
 
-    fn score_vectors(&self, query_vec: &[f32]) -> Vec<(u32, f32)> {
+    /// Computes cosine similarity for every populated slot without full O(n log n) sorting.
+    /// Returns `(dense_slot_sims, top48_above_threshold)` where missing slots carry `f32::NAN`.
+    fn score_vectors(&self, query_vec: &[f32]) -> (Vec<f32>, Vec<(u32, f32)>) {
         if !self.vector_space.is_populated() || query_vec.len() != self.vector_space.dims {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        let mut sims = Vec::with_capacity(self.slot_notes.len());
-        for slot in 0..self.slot_notes.len() {
+        let n = self.slot_notes.len();
+        let mut dense = vec![f32::NAN; n];
+        let mut top_candidates = Vec::new();
+        for (slot, sim_out) in dense.iter_mut().enumerate() {
             if let Some(v) = self.vector_space.vector_for_slot(slot) {
-                sims.push((slot as u32, cosine_similarity(query_vec, v)));
+                let sim = cosine_similarity(query_vec, v);
+                *sim_out = sim;
+                if sim > 0.25 {
+                    top_candidates.push((slot as u32, sim));
+                }
             }
         }
-        sims.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sims
+        if top_candidates.len() > 48 {
+            top_candidates.select_nth_unstable_by(48, |a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            top_candidates.truncate(48);
+        }
+        (dense, top_candidates)
     }
 }
 
@@ -676,110 +776,142 @@ pub(crate) fn execute_recall(
     }
 
     struct NsSignals {
-        bm25_map: HashMap<u32, f32>,
-        idf_cov_map: HashMap<u32, f32>,
-        idf_max_map: HashMap<u32, f32>,
-        cjk2_map: HashMap<u32, f32>,
+        bm25_map: HashMap<u32, Bm25SlotScore>,
+        cjk2_map: HashMap<u32, (f32, u32)>,
         cjk2_query_unique: usize,
-        cjk2_match_counts: HashMap<u32, usize>,
-        vec_ranked: Vec<(u32, f32)>,
-        vec_map: HashMap<u32, f32>,
+        vec_dense: Vec<f32>,
+        vec_top_candidates: Vec<(u32, f32)>,
         graph_map: HashMap<u32, f32>,
     }
 
     // Pass 1: score raw signals per namespace, then compute global cross-namespace maxima and
-    // ranks so a weak lone hit in one namespace never normalizes to 1.0 against strong hits in
-    // another namespace.
+    // ranks (only in Explicit mode where RRF consumes ranks).
+    let is_explicit = req.mode == RecallMode::Explicit;
     let mut per_ns = Vec::with_capacity(ns_indexes.len());
     let mut all_bm25: Vec<((usize, u32), f32)> = Vec::new();
     let mut all_cjk2: Vec<((usize, u32), f32)> = Vec::new();
     let mut all_vec: Vec<((usize, u32), f32)> = Vec::new();
+    let mut all_vec_sims: Vec<f32> = Vec::new();
     let mut all_graph: Vec<((usize, u32), f32)> = Vec::new();
+    let mut global_bm25_max = 1e-6_f32;
+    let mut global_cjk2_max = 1e-6_f32;
+    let mut global_graph_max = 1e-6_f32;
     let mut total_docs = 0usize;
 
     for (ns_pos, idx) in ns_indexes.iter().enumerate() {
         total_docs += idx.slot_notes.len();
-        let (bm25_map, idf_cov_map, idf_max_map) = idx.score_bm25(&query_tokens);
-        let (cjk2_ranked, cjk2_query_unique, cjk2_match_counts) = idx.score_cjk2(&query_bigrams);
-        let cjk2_map: HashMap<u32, f32> = cjk2_ranked.iter().copied().collect();
+        let bm25_map = idx.score_bm25(&query_tokens);
+        let (cjk2_ranked, cjk2_query_unique) = idx.score_cjk2(&query_bigrams);
+        let mut cjk2_map = HashMap::with_capacity(cjk2_ranked.len());
+        for &(slot, sc, cnt) in &cjk2_ranked {
+            cjk2_map.insert(slot, (sc, cnt));
+            global_cjk2_max = global_cjk2_max.max(sc);
+        }
 
-        let vec_ranked = match req.query_vector {
+        let (vec_dense, vec_top_candidates) = match req.query_vector {
             Some(qv) => idx.score_vectors(qv),
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
-        let vec_map: HashMap<u32, f32> = vec_ranked.iter().copied().collect();
 
         // Seed slots from top lexical hits for graph backflow attenuation.
-        let mut seed_slots = HashSet::new();
-        for (&slot, &sc) in &bm25_map {
-            if sc > 0.0 {
+        let mut seed_slots = HashSet::with_capacity(bm25_map.len() + cjk2_ranked.len().min(5));
+        for (&slot, entry) in &bm25_map {
+            if entry.raw > 0.0 {
                 seed_slots.insert(slot);
             }
+            global_bm25_max = global_bm25_max.max(entry.raw);
         }
-        for &(slot, _) in cjk2_ranked.iter().take(5) {
+        for &(slot, _, _) in cjk2_ranked.iter().take(5) {
             seed_slots.insert(slot);
         }
         let graph_map = idx.graph.score_query(&query_lower, &seed_slots);
+        for &sc in graph_map.values() {
+            global_graph_max = global_graph_max.max(sc);
+        }
 
-        for (&slot, &sc) in &bm25_map {
-            all_bm25.push(((ns_pos, slot), sc));
-        }
-        for &(slot, sc) in &cjk2_ranked {
-            all_cjk2.push(((ns_pos, slot), sc));
-        }
-        for &(slot, sim) in &vec_ranked {
-            all_vec.push(((ns_pos, slot), sim));
-        }
-        for (&slot, &sc) in &graph_map {
-            all_graph.push(((ns_pos, slot), sc));
+        if is_explicit {
+            all_bm25.extend(
+                bm25_map
+                    .iter()
+                    .map(|(&slot, entry)| ((ns_pos, slot), entry.raw)),
+            );
+            all_cjk2.extend(
+                cjk2_ranked
+                    .iter()
+                    .map(|&(slot, sc, _)| ((ns_pos, slot), sc)),
+            );
+            for (slot, &sim) in vec_dense.iter().enumerate() {
+                if sim.is_finite() {
+                    all_vec.push(((ns_pos, slot as u32), sim));
+                }
+            }
+            all_graph.extend(graph_map.iter().map(|(&slot, &sc)| ((ns_pos, slot), sc)));
+        } else if !vec_dense.is_empty() {
+            all_vec_sims.extend(vec_dense.iter().copied().filter(|v| v.is_finite()));
         }
 
         per_ns.push(NsSignals {
             bm25_map,
-            idf_cov_map,
-            idf_max_map,
             cjk2_map,
             cjk2_query_unique,
-            cjk2_match_counts,
-            vec_ranked,
-            vec_map,
+            vec_dense,
+            vec_top_candidates,
             graph_map,
         });
     }
 
-    let global_bm25_max = all_bm25
-        .iter()
-        .map(|&(_, v)| v)
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
-    let global_cjk2_max = all_cjk2
-        .iter()
-        .map(|&(_, v)| v)
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
-    let global_graph_max = all_graph
-        .iter()
-        .map(|&(_, v)| v)
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
-
-    let bm25_ranks = global_ranks(all_bm25);
-    let cjk2_ranks = global_ranks(all_cjk2);
-    let graph_ranks = global_ranks(all_graph);
-
-    all_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let has_vec = !all_vec.is_empty();
-    let global_bg_sim = if all_vec.len() <= 3 {
-        all_vec.last().map(|x| x.1).unwrap_or(0.0)
+    let (bm25_ranks, cjk2_ranks, graph_ranks, vec_ranks, has_vec, global_bg_sim) = if is_explicit {
+        let bm25_ranks = global_ranks(all_bm25);
+        let cjk2_ranks = global_ranks(all_cjk2);
+        let graph_ranks = global_ranks(all_graph);
+        all_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let has_vec = !all_vec.is_empty();
+        let global_bg_sim = if all_vec.len() <= 3 {
+            all_vec.last().map(|x| x.1).unwrap_or(0.0)
+        } else {
+            let tail = &all_vec[3..];
+            tail[tail.len() / 2].1
+        };
+        let vec_ranks: HashMap<(usize, u32), usize> = all_vec
+            .iter()
+            .enumerate()
+            .map(|(rank, &(key, _))| (key, rank + 1))
+            .collect();
+        (
+            bm25_ranks,
+            cjk2_ranks,
+            graph_ranks,
+            vec_ranks,
+            has_vec,
+            global_bg_sim,
+        )
     } else {
-        let tail = &all_vec[3..];
-        tail[tail.len() / 2].1
+        let has_vec = !all_vec_sims.is_empty();
+        // Exact median of descending `sorted[3..]` computed in O(n) via selection instead of sort.
+        let global_bg_sim = if all_vec_sims.is_empty() {
+            0.0
+        } else if all_vec_sims.len() <= 3 {
+            all_vec_sims
+                .iter()
+                .copied()
+                .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(0.0)
+        } else {
+            let target_idx = 3 + (all_vec_sims.len() - 3) / 2;
+            let (_, nth, _) = all_vec_sims.select_nth_unstable_by(target_idx, |a, b| {
+                b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            *nth
+        };
+        (
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            has_vec,
+            global_bg_sim,
+        )
     };
-    let vec_ranks: HashMap<(usize, u32), usize> = all_vec
-        .iter()
-        .enumerate()
-        .map(|(rank, &(key, _))| (key, rank + 1))
-        .collect();
 
     let now_ts = Timestamp::now();
     let mut admitted_pool: Vec<ScoredCandidate<'_>> = Vec::new();
@@ -788,28 +920,39 @@ pub(crate) fn execute_recall(
 
     // Pass 2: normalize and gate every candidate against cross-namespace totals.
     for (ns_pos, (idx, sig)) in ns_indexes.iter().zip(&per_ns).enumerate() {
-        let mut candidate_slots = HashSet::new();
+        let mut candidate_slots = HashSet::with_capacity(
+            sig.bm25_map.len()
+                + sig.cjk2_map.len()
+                + sig.graph_map.len()
+                + sig.vec_top_candidates.len(),
+        );
         candidate_slots.extend(sig.bm25_map.keys().copied());
         candidate_slots.extend(sig.cjk2_map.keys().copied());
         candidate_slots.extend(sig.graph_map.keys().copied());
-        for &(slot, sim) in sig.vec_ranked.iter().take(48) {
-            if sim > 0.25 {
-                candidate_slots.insert(slot);
-            }
+        for &(slot, _) in &sig.vec_top_candidates {
+            candidate_slots.insert(slot);
         }
 
         for slot in candidate_slots {
             let key = (ns_pos, slot);
             let rec = &idx.slot_notes[slot as usize];
-            let bm25_raw = sig.bm25_map.get(&slot).copied().unwrap_or(0.0);
+            let (bm25_raw, idf_cov, idf_max_ratio) = match sig.bm25_map.get(&slot) {
+                Some(entry) => (entry.raw, entry.idf_cov, entry.idf_max_ratio),
+                None => (0.0, 0.0, 0.0),
+            };
             let bm25_norm = bm25_raw / global_bm25_max;
-            let cjk2_raw = sig.cjk2_map.get(&slot).copied().unwrap_or(0.0);
+            let (cjk2_raw, cjk2_matches) = sig.cjk2_map.get(&slot).copied().unwrap_or((0.0, 0));
             let cjk2_norm = if cjk2_raw > 0.0 {
                 cjk2_raw / global_cjk2_max
             } else {
                 0.0
             };
-            let vec_sim = sig.vec_map.get(&slot).copied().unwrap_or(0.0);
+            let vec_sim = sig
+                .vec_dense
+                .get(slot as usize)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
             let vec_margin = if has_vec {
                 vec_sim - global_bg_sim
             } else {
@@ -821,11 +964,8 @@ pub(crate) fn execute_recall(
             } else {
                 0.0
             };
-            let idf_cov = sig.idf_cov_map.get(&slot).copied().unwrap_or(0.0);
-            let idf_max_ratio = sig.idf_max_map.get(&slot).copied().unwrap_or(0.0);
             let cjk2_cov = if cjk2_raw > 0.0 && sig.cjk2_query_unique > 0 {
-                (sig.cjk2_match_counts.get(&slot).copied().unwrap_or(0) as f32)
-                    / (sig.cjk2_query_unique as f32)
+                (cjk2_matches as f32) / (sig.cjk2_query_unique as f32)
             } else {
                 0.0
             };
@@ -1044,26 +1184,50 @@ fn mmr_select<'a>(
     limit: usize,
     lambda: f32,
 ) -> Vec<&'a ScoredCandidate<'a>> {
-    let mut selected: Vec<&'a ScoredCandidate<'a>> = Vec::new();
+    if pool.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(limit.min(pool.len()));
     let mut chosen = vec![false; pool.len()];
+    let mut max_sim = vec![0.0_f32; pool.len()];
+    let mut compared_up_to = vec![0usize; pool.len()];
+    let mut token_cache: Vec<Option<HashSet<String>>> = (0..pool.len()).map(|_| None).collect();
 
-    while selected.len() < limit && selected.len() < pool.len() {
+    // `pool` is sorted descending by `final_score`, so round 0 always picks index 0.
+    chosen[0] = true;
+    selected_indices.push(0);
+
+    while selected_indices.len() < limit && selected_indices.len() < pool.len() {
         let mut best_idx: Option<usize> = None;
         let mut best_mmr = f32::NEG_INFINITY;
 
         for (i, cand) in pool.iter().enumerate() {
-            if chosen[i] {
+            if chosen[i] || max_sim[i] >= 0.88 {
                 continue;
             }
-            let max_sim = selected
-                .iter()
-                .map(|prev| candidate_similarity(cand, prev))
-                .fold(0.0_f32, f32::max);
+            // Exact upper bound: since `max_sim >= 0` and `pool` is sorted descending by
+            // `final_score`, once `lambda * final_score <= best_mmr`, no subsequent candidate
+            // can beat `best_mmr`.
+            if best_idx.is_some() && lambda * cand.final_score <= best_mmr {
+                break;
+            }
+            let mut cur_max = max_sim[i];
+            for &prev_idx in &selected_indices[compared_up_to[i]..] {
+                let sim = candidate_similarity_cached(pool, i, prev_idx, &mut token_cache);
+                if sim > cur_max {
+                    cur_max = sim;
+                }
+                if cur_max >= 0.88 {
+                    break;
+                }
+            }
+            max_sim[i] = cur_max;
+            compared_up_to[i] = selected_indices.len();
             // Hard diversity suppression when near-duplicate already picked.
-            if max_sim >= 0.88 {
+            if cur_max >= 0.88 {
                 continue;
             }
-            let mmr = lambda * cand.final_score - (1.0 - lambda) * max_sim;
+            let mmr = lambda * cand.final_score - (1.0 - lambda) * cur_max;
             if mmr > best_mmr {
                 best_mmr = mmr;
                 best_idx = Some(i);
@@ -1073,12 +1237,19 @@ fn mmr_select<'a>(
             break;
         };
         chosen[idx] = true;
-        selected.push(&pool[idx]);
+        selected_indices.push(idx);
     }
-    selected
+    selected_indices.into_iter().map(|i| &pool[i]).collect()
 }
 
-fn candidate_similarity(a: &ScoredCandidate<'_>, b: &ScoredCandidate<'_>) -> f32 {
+fn candidate_similarity_cached(
+    pool: &[ScoredCandidate<'_>],
+    a_idx: usize,
+    b_idx: usize,
+    token_cache: &mut [Option<HashSet<String>>],
+) -> f32 {
+    let a = &pool[a_idx];
+    let b = &pool[b_idx];
     if a.ns_index.namespace == b.ns_index.namespace
         && let (Some(va), Some(vb)) = (
             a.ns_index.vector_space.vector_for_slot(a.slot as usize),
@@ -1087,7 +1258,16 @@ fn candidate_similarity(a: &ScoredCandidate<'_>, b: &ScoredCandidate<'_>) -> f32
     {
         return cosine_similarity(va, vb).max(0.0);
     }
-    token_jaccard(&a.record.content, &b.record.content)
+    if token_cache[a_idx].is_none() {
+        token_cache[a_idx] = Some(tokenize_bm25(&a.record.content, true).into_iter().collect());
+    }
+    if token_cache[b_idx].is_none() {
+        token_cache[b_idx] = Some(tokenize_bm25(&b.record.content, true).into_iter().collect());
+    }
+    match (&token_cache[a_idx], &token_cache[b_idx]) {
+        (Some(sa), Some(sb)) => token_jaccard_sets(sa, sb),
+        _ => 0.0,
+    }
 }
 
 fn matches_any_hard_qualifier(content: &str, qualifiers: &[String]) -> bool {
@@ -1556,5 +1736,95 @@ mod tests {
             "weak secondary-namespace hit must not inflate to 1.0, got {}",
             weak_dbg.signals.bm25
         );
+    }
+
+    #[test]
+    fn mmr_select_matches_brute_force_reference_exactly() {
+        let dir = TempDir::new().unwrap();
+        let db = MemoryDb::open(dir.path()).unwrap();
+        let contents = [
+            "rust compiler borrow checker lifetime optimization alpha",
+            "rust compiler borrow checker lifetime optimization alpha extra",
+            "sqlite wal checkpoint busy timeout pragma tuning beta",
+            "rust compiler borrow checker lifetime optimization gamma",
+            "frontend react timeline paging memoization delta",
+            "sqlite wal checkpoint busy timeout pragma epsilon",
+            "async runtime channel batching backpressure zeta",
+            "rust compiler borrow checker lifetime eta",
+            "distributed consensus raft heartbeat theta",
+            "memory zero copy serialization zstd iota",
+        ];
+        for text in contents {
+            insert_note(&db, text, Vec::new(), Vec::new());
+        }
+        let idx = NamespaceIndex::build(&db, OWNER_NAMESPACE, None).unwrap();
+        let mut pool: Vec<ScoredCandidate<'_>> = idx
+            .slot_notes
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| ScoredCandidate {
+                ns_index: &idx,
+                slot: i as u32,
+                record: rec,
+                final_score: 0.95 - (i as f32) * 0.05,
+                signals: RecallSignalBreakdown {
+                    bm25: 0.5,
+                    cjk2: 0.0,
+                    vector: 0.0,
+                    graph: 0.0,
+                    temporal_boost: 0.0,
+                    idf_coverage: 0.5,
+                    vector_margin: 0.0,
+                },
+            })
+            .collect();
+        pool.sort_by(|a, b| {
+            b.final_score
+                .partial_cmp(&a.final_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.record.id.cmp(&b.record.id))
+        });
+
+        let fast: Vec<&str> = mmr_select(&pool, 6, 0.72)
+            .into_iter()
+            .map(|c| c.record.id.as_str())
+            .collect();
+
+        // Brute-force O(K^2 * N) reference.
+        let mut ref_selected: Vec<&ScoredCandidate<'_>> = Vec::new();
+        let mut ref_chosen = vec![false; pool.len()];
+        while ref_selected.len() < 6 && ref_selected.len() < pool.len() {
+            let mut best_idx = None;
+            let mut best_mmr = f32::NEG_INFINITY;
+            for (i, cand) in pool.iter().enumerate() {
+                if ref_chosen[i] {
+                    continue;
+                }
+                let max_sim = ref_selected
+                    .iter()
+                    .map(|prev| {
+                        crate::tokenizer::token_jaccard(&cand.record.content, &prev.record.content)
+                    })
+                    .fold(0.0_f32, f32::max);
+                if max_sim >= 0.88 {
+                    continue;
+                }
+                let mmr = 0.72 * cand.final_score - 0.28 * max_sim;
+                if mmr > best_mmr {
+                    best_mmr = mmr;
+                    best_idx = Some(i);
+                }
+            }
+            let Some(i) = best_idx else {
+                break;
+            };
+            ref_chosen[i] = true;
+            ref_selected.push(&pool[i]);
+        }
+        let expected: Vec<&str> = ref_selected
+            .into_iter()
+            .map(|c| c.record.id.as_str())
+            .collect();
+        assert_eq!(fast, expected);
     }
 }

@@ -1,10 +1,13 @@
 //! Unified lexical tokenization, compact u32 CJK bigrams, entity boundary matching,
 //! deterministic entity extraction, hard qualifiers, and temporal intent detection.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+// Sorted lexicographically for O(log n) `binary_search`; verified by unit test.
 const EN_STOPWORDS: &[&str] = &[
     "a",
+    "about",
+    "advice",
     "an",
     "and",
     "are",
@@ -29,6 +32,7 @@ const EN_STOPWORDS: &[&str] = &[
     "has",
     "have",
     "he",
+    "help",
     "her",
     "here",
     "hers",
@@ -43,8 +47,10 @@ const EN_STOPWORDS: &[&str] = &[
     "it",
     "its",
     "just",
+    "know",
     "let",
     "like",
+    "looking",
     "make",
     "may",
     "me",
@@ -54,6 +60,7 @@ const EN_STOPWORDS: &[&str] = &[
     "much",
     "must",
     "my",
+    "need",
     "no",
     "not",
     "now",
@@ -68,6 +75,7 @@ const EN_STOPWORDS: &[&str] = &[
     "over",
     "people",
     "please",
+    "question",
     "really",
     "said",
     "same",
@@ -77,6 +85,8 @@ const EN_STOPWORDS: &[&str] = &[
     "should",
     "so",
     "some",
+    "someone",
+    "something",
     "still",
     "such",
     "take",
@@ -121,63 +131,57 @@ const EN_STOPWORDS: &[&str] = &[
     "yet",
     "you",
     "your",
-    "help",
-    "looking",
-    "advice",
-    "question",
-    "about",
-    "need",
-    "know",
-    "someone",
-    "something",
 ];
 
+// Sorted by Unicode scalar value for O(log n) `binary_search`; verified by unit test.
 const ZH_STOP_CHARS: &[char] = &[
-    '的', '了', '和', '是', '在', '我', '你', '他', '她', '它', '们', '这', '那', '有', '就', '不',
-    '也', '都', '很', '会', '要', '把', '被', '让', '给', '到', '说', '去', '来', '做', '吗', '呢',
-    '吧', '啊', '哦', '嗯', '呀', '哈', '哇', '么', '个', '一', '下', '上', '中', '里', '对', '于',
-    '与', '或', '而', '且', '但', '如', '果', '为', '什', '怎', '请', '帮', '能', '可', '以', '用',
-    '过', '着', '之', '其', '所', '得', '地', '想', '看', '问',
+    '一', '上', '下', '不', '与', '且', '个', '中', '为', '么', '之', '也', '了', '于', '什', '他',
+    '以', '们', '会', '但', '你', '做', '其', '到', '去', '可', '吗', '吧', '呀', '呢', '和', '哇',
+    '哈', '哦', '啊', '嗯', '在', '地', '她', '如', '它', '对', '就', '帮', '很', '得', '怎', '想',
+    '我', '或', '所', '把', '是', '有', '来', '果', '用', '的', '看', '着', '给', '而', '能', '被',
+    '要', '让', '说', '请', '过', '这', '那', '都', '里', '问',
 ];
 
+// Sorted lexicographically for O(log n) `binary_search`; verified by unit test.
 const SHORT_TECH_ALLOWLIST: &[&str] = &[
-    "ai", "ui", "ux", "go", "ts", "js", "py", "rs", "db", "ci", "cd", "io", "os", "kv", "pr", "mr",
-    "ip", "qa", "ml", "dl", "rl", "qq", "tg", "id", "v1", "v2", "v3", "c#", "f#",
+    "ai", "c#", "cd", "ci", "db", "dl", "f#", "go", "id", "io", "ip", "js", "kv", "ml", "mr", "os",
+    "pr", "py", "qa", "qq", "rl", "rs", "tg", "ts", "ui", "ux", "v1", "v2", "v3",
 ];
 
+// Sorted lexicographically for O(log n) `binary_search`; verified by unit test.
 const GENERIC_GRAPH_SKIP: &[&str] = &[
-    "user",
-    "owner",
     "assistant",
-    "system",
-    "me",
-    "i",
-    "you",
-    "self",
-    "topic",
-    "general",
-    "memory",
-    "project",
-    "file",
-    "code",
-    "repo",
-    "error",
-    "issue",
     "bug",
+    "code",
+    "error",
+    "file",
+    "general",
+    "i",
+    "issue",
+    "me",
+    "memory",
+    "owner",
+    "project",
+    "repo",
+    "self",
+    "system",
     "test",
-    "用户",
-    "主人",
-    "我",
-    "自己",
-    "助手",
-    "系统",
-    "项目",
-    "代码",
-    "文件",
-    "问题",
-    "测试",
+    "topic",
+    "user",
+    "you",
     "东西",
+    "主人",
     "事情",
+    "代码",
+    "助手",
+    "我",
+    "文件",
+    "测试",
+    "用户",
+    "系统",
+    "自己",
+    "问题",
+    "项目",
 ];
 
 pub(crate) fn is_han(ch: char) -> bool {
@@ -188,25 +192,61 @@ pub(crate) fn is_han(ch: char) -> bool {
 }
 
 pub(crate) fn is_zh_stop_char(ch: char) -> bool {
-    ZH_STOP_CHARS.contains(&ch)
+    ZH_STOP_CHARS.binary_search(&ch).is_ok()
 }
 
 pub(crate) fn is_en_stopword(token: &str) -> bool {
-    EN_STOPWORDS.contains(&token)
+    EN_STOPWORDS.binary_search(&token).is_ok()
 }
 
 pub(crate) fn is_generic_graph_term(norm: &str) -> bool {
-    GENERIC_GRAPH_SKIP.contains(&norm)
+    GENERIC_GRAPH_SKIP.binary_search(&norm).is_ok()
 }
 
 pub(crate) fn normalize_content(s: &str) -> String {
-    s.trim()
-        .strip_prefix("- ")
-        .unwrap_or(s.trim())
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    normalize_content_into(s, &mut out);
+    out
+}
+
+pub(crate) fn normalize_content_into(s: &str, out: &mut String) {
+    out.clear();
+    let trimmed = s.trim();
+    let stripped = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    if stripped.is_ascii() {
+        let mut prev_space = true;
+        for &b in stripped.as_bytes() {
+            if b.is_ascii_whitespace() || b == 0x0B {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(b.to_ascii_lowercase() as char);
+                prev_space = false;
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        return;
+    }
+    let lowered = stripped.to_lowercase();
+    let mut prev_space = true;
+    for ch in lowered.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
 }
 
 pub(crate) fn normalize_entity_name(s: &str) -> String {
@@ -234,76 +274,129 @@ pub(crate) fn is_self_reference(norm_name: &str, subject_id: &str) -> bool {
 /// - Extracts contiguous CJK runs (up to 4-char tokens) plus non-stop singletons for short queries
 pub(crate) fn tokenize_bm25(text: &str, drop_stopwords: bool) -> Vec<String> {
     let mut out = Vec::new();
-    let mut ascii_buf = String::new();
-    let mut han_buf = Vec::<char>::new();
+    for_each_bm25_token(text, drop_stopwords, |tok| out.push(tok.to_owned()));
+    out
+}
 
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+/// Zero-allocation streaming variant of [`tokenize_bm25`], emitting borrowed normalized tokens in
+/// identical order while reusing scratch buffers across the entire input string.
+pub(crate) fn for_each_bm25_token(text: &str, drop_stopwords: bool, mut visit: impl FnMut(&str)) {
+    let mut ascii_buf = String::new();
+    let mut lower_buf = String::new();
+    let mut part_buf = String::new();
+    let mut han_buf = Vec::<char>::new();
+    let mut han_str = String::new();
+
+    let flush_ascii = |buf: &mut String,
+                       lower_buf: &mut String,
+                       part_buf: &mut String,
+                       visit: &mut dyn FnMut(&str)| {
         if buf.is_empty() {
             return;
         }
-        let raw = std::mem::take(buf);
-        let lower = raw.to_ascii_lowercase();
-        let has_code_sep = raw.contains('_')
-            || raw.contains('-')
-            || raw.contains('/')
-            || raw.contains('\\')
-            || raw.contains('.');
-        if should_keep_ascii_token(&lower, drop_stopwords) {
-            out.push(lower.clone());
+        lower_buf.clear();
+        let mut has_code_sep = false;
+        let mut has_camel = false;
+        let mut prev_lower = false;
+        for &b in buf.as_bytes() {
+            if matches!(b, b'_' | b'-' | b'/' | b'\\' | b'.') {
+                has_code_sep = true;
+            }
+            if prev_lower && b.is_ascii_uppercase() {
+                has_camel = true;
+            }
+            prev_lower = b.is_ascii_lowercase();
+            lower_buf.push(b.to_ascii_lowercase() as char);
         }
-        if has_code_sep || has_camel_boundary(&raw) {
-            for part in split_identifier_parts(&raw) {
-                if part != lower && should_keep_ascii_token(&part, drop_stopwords) {
-                    out.push(part);
+        if should_keep_ascii_token(lower_buf, drop_stopwords) {
+            visit(lower_buf);
+        }
+        if has_code_sep || has_camel {
+            part_buf.clear();
+            let mut prev_is_lower = false;
+            for &b in buf.as_bytes() {
+                if matches!(b, b'_' | b'-' | b'.' | b'/' | b'\\') {
+                    if !part_buf.is_empty() {
+                        if part_buf.as_str() != lower_buf.as_str()
+                            && should_keep_ascii_token(part_buf, drop_stopwords)
+                        {
+                            visit(part_buf);
+                        }
+                        part_buf.clear();
+                    }
+                    prev_is_lower = false;
+                    continue;
                 }
+                if b.is_ascii_uppercase() && prev_is_lower && !part_buf.is_empty() {
+                    if part_buf.as_str() != lower_buf.as_str()
+                        && should_keep_ascii_token(part_buf, drop_stopwords)
+                    {
+                        visit(part_buf);
+                    }
+                    part_buf.clear();
+                }
+                prev_is_lower = b.is_ascii_lowercase();
+                part_buf.push(b.to_ascii_lowercase() as char);
+            }
+            if !part_buf.is_empty()
+                && part_buf.as_str() != lower_buf.as_str()
+                && should_keep_ascii_token(part_buf, drop_stopwords)
+            {
+                visit(part_buf);
             }
         }
+        buf.clear();
     };
 
-    let flush_han = |buf: &mut Vec<char>, out: &mut Vec<String>| {
-        if buf.is_empty() {
+    let flush_han = |chars: &mut Vec<char>, han_str: &mut String, visit: &mut dyn FnMut(&str)| {
+        if chars.is_empty() {
             return;
         }
-        let chars = std::mem::take(buf);
         if chars.len() == 1 {
             if !drop_stopwords || !is_zh_stop_char(chars[0]) {
-                out.push(chars[0].to_string());
+                let mut utf8 = [0u8; 4];
+                visit(chars[0].encode_utf8(&mut utf8));
             }
+            chars.clear();
             return;
         }
         // Emit full 3-4 char phrase (2-char runs are emitted once by `windows(2)` below).
         if (3..=4).contains(&chars.len()) {
             let all_stop = chars.iter().all(|c| is_zh_stop_char(*c));
             if !drop_stopwords || !all_stop {
-                out.push(chars.iter().collect());
+                han_str.clear();
+                for &c in chars.iter() {
+                    han_str.push(c);
+                }
+                visit(han_str);
             }
         }
         for pair in chars.windows(2) {
             if drop_stopwords && is_zh_stop_char(pair[0]) && is_zh_stop_char(pair[1]) {
                 continue;
             }
-            let mut s = String::with_capacity(6);
-            s.push(pair[0]);
-            s.push(pair[1]);
-            out.push(s);
+            han_str.clear();
+            han_str.push(pair[0]);
+            han_str.push(pair[1]);
+            visit(han_str);
         }
+        chars.clear();
     };
 
     for ch in text.chars() {
         if is_han(ch) {
-            flush_ascii(&mut ascii_buf, &mut out);
+            flush_ascii(&mut ascii_buf, &mut lower_buf, &mut part_buf, &mut visit);
             han_buf.push(ch);
         } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\' | '#') {
-            flush_han(&mut han_buf, &mut out);
+            flush_han(&mut han_buf, &mut han_str, &mut visit);
             ascii_buf.push(ch);
         } else {
-            flush_ascii(&mut ascii_buf, &mut out);
-            flush_han(&mut han_buf, &mut out);
+            flush_ascii(&mut ascii_buf, &mut lower_buf, &mut part_buf, &mut visit);
+            flush_han(&mut han_buf, &mut han_str, &mut visit);
         }
     }
-    flush_ascii(&mut ascii_buf, &mut out);
-    flush_han(&mut han_buf, &mut out);
-    out
+    flush_ascii(&mut ascii_buf, &mut lower_buf, &mut part_buf, &mut visit);
+    flush_han(&mut han_buf, &mut han_str, &mut visit);
 }
 
 fn should_keep_ascii_token(lower: &str, drop_stopwords: bool) -> bool {
@@ -317,7 +410,8 @@ fn should_keep_ascii_token(lower: &str, drop_stopwords: bool) -> bool {
     if trimmed.len() >= 3 {
         return true;
     }
-    SHORT_TECH_ALLOWLIST.contains(&trimmed) || trimmed.chars().all(|c| c.is_ascii_digit())
+    SHORT_TECH_ALLOWLIST.binary_search(&trimmed).is_ok()
+        || trimmed.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn has_camel_boundary(raw: &str) -> bool {
@@ -327,51 +421,28 @@ fn has_camel_boundary(raw: &str) -> bool {
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
-fn split_identifier_parts(raw: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-
-    for ch in raw.chars() {
-        if matches!(ch, '_' | '-' | '.' | '/' | '\\') {
-            if !cur.is_empty() {
-                parts.push(cur.to_ascii_lowercase());
-                cur.clear();
-            }
-            prev_lower = false;
-            continue;
-        }
-        if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
-            parts.push(cur.to_ascii_lowercase());
-            cur.clear();
-        }
-        prev_lower = ch.is_ascii_lowercase();
-        cur.push(ch);
-    }
-    if !cur.is_empty() {
-        parts.push(cur.to_ascii_lowercase());
-    }
-    parts
-}
-
-/// Packs contiguous BMP Han character pairs into zero-allocation `u32` bigram keys,
-/// skipping pairs where both characters are Chinese stopwords.
-pub(crate) fn extract_cjk2_bigrams(text: &str) -> Vec<u32> {
-    let mut out = Vec::new();
+/// Zero-allocation streaming variant of [`extract_cjk2_bigrams`].
+pub(crate) fn for_each_cjk2_bigram(text: &str, mut visit: impl FnMut(u32)) {
     let mut prev: Option<char> = None;
     for ch in text.chars() {
         if is_han(ch) && (ch as u32) <= 0xFFFF {
             if let Some(p) = prev
                 && !(is_zh_stop_char(p) && is_zh_stop_char(ch))
             {
-                let key = ((p as u32) << 16) | (ch as u32);
-                out.push(key);
+                visit(((p as u32) << 16) | (ch as u32));
             }
             prev = Some(ch);
         } else {
             prev = None;
         }
     }
+}
+
+/// Packs contiguous BMP Han character pairs into zero-allocation `u32` bigram keys,
+/// skipping pairs where both characters are Chinese stopwords.
+pub(crate) fn extract_cjk2_bigrams(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for_each_cjk2_bigram(text, |key| out.push(key));
     out
 }
 
@@ -699,15 +770,90 @@ pub(crate) fn is_meta_memory_command(text: &str) -> bool {
         .any(|p| text.contains(p) || lower.contains(p))
 }
 
+pub(crate) fn token_jaccard_sets(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|tok| large.contains(*tok)).count();
+    let union = a.len() + b.len() - inter;
+    inter as f32 / union as f32
+}
+
+/// Pre-tokenized target for scanning many candidate strings against a Jaccard threshold while
+/// skipping candidate `HashSet` construction whenever the upper bound `|A ∩ B| / |A|` is already
+/// below `min_score`.
+pub(crate) struct TokenJaccardMatcher {
+    token_to_id: HashMap<String, usize>,
+    matched_gen: Vec<u32>,
+    generation: u32,
+    scratch_old: HashSet<String>,
+}
+
+impl TokenJaccardMatcher {
+    pub(crate) fn new(target: &str) -> Self {
+        let mut token_to_id = HashMap::new();
+        for_each_bm25_token(target, true, |tok| {
+            let next_id = token_to_id.len();
+            if !token_to_id.contains_key(tok) {
+                token_to_id.insert(tok.to_owned(), next_id);
+            }
+        });
+        let matched_gen = vec![0u32; token_to_id.len()];
+        Self {
+            token_to_id,
+            matched_gen,
+            generation: 0,
+            scratch_old: HashSet::new(),
+        }
+    }
+
+    /// Returns exact Jaccard similarity iff it is `>= min_score`, otherwise `None`.
+    pub(crate) fn score_if_at_least(&mut self, candidate: &str, min_score: f32) -> Option<f32> {
+        let target_len = self.token_to_id.len();
+        if target_len == 0 {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.matched_gen.fill(0);
+            self.generation = 1;
+        }
+        let cur_gen = self.generation;
+        let mut inter = 0usize;
+        let mut has_any_token = false;
+        for_each_bm25_token(candidate, true, |tok| {
+            has_any_token = true;
+            if let Some(&idx) = self.token_to_id.get(tok)
+                && self.matched_gen[idx] != cur_gen
+            {
+                self.matched_gen[idx] = cur_gen;
+                inter += 1;
+            }
+        });
+        if !has_any_token || (inter as f32 / target_len as f32) < min_score {
+            return None;
+        }
+        self.scratch_old.clear();
+        for_each_bm25_token(candidate, true, |tok| {
+            if !self.scratch_old.contains(tok) {
+                self.scratch_old.insert(tok.to_owned());
+            }
+        });
+        let union = target_len + self.scratch_old.len() - inter;
+        if union == 0 {
+            return None;
+        }
+        let score = inter as f32 / union as f32;
+        (score >= min_score).then_some(score)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn token_jaccard(a: &str, b: &str) -> f32 {
     let sa: HashSet<String> = tokenize_bm25(a, true).into_iter().collect();
     let sb: HashSet<String> = tokenize_bm25(b, true).into_iter().collect();
-    if sa.is_empty() || sb.is_empty() {
-        return 0.0;
-    }
-    let inter = sa.intersection(&sb).count() as f32;
-    let union = sa.union(&sb).count() as f32;
-    inter / union
+    token_jaccard_sets(&sa, &sb)
 }
 
 #[cfg(test)]
@@ -756,6 +902,25 @@ mod tests {
     }
 
     #[test]
+    fn normalize_content_matches_str_lowercase_and_whitespace_for_vtab_and_final_sigma() {
+        for input in [
+            "a\u{000b}b",
+            "  - Hello\t\u{000b}\nWorld  ",
+            "  - ΟΔΥΣΣΕΥΣ  ",
+            "中文\u{3000}ΟΔΥΣΣΕΥΣ\n\t测试",
+        ] {
+            let trimmed = input.trim();
+            let stripped = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            let expected = stripped
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(normalize_content(input), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
     fn two_char_han_bigram_is_not_double_counted_and_code_brackets_are_preserved() {
         let two_char = tokenize_bm25("咖啡", true);
         assert_eq!(two_char, vec!["咖啡".to_owned()]);
@@ -787,5 +952,22 @@ mod tests {
             preprocess_recall_query("[meta:qq] hello world"),
             "hello world"
         );
+    }
+
+    #[test]
+    fn static_lookup_tables_are_strictly_sorted_and_matcher_matches_exact_jaccard() {
+        assert!(EN_STOPWORDS.windows(2).all(|w| w[0] < w[1]));
+        assert!(ZH_STOP_CHARS.windows(2).all(|w| w[0] < w[1]));
+        assert!(SHORT_TECH_ALLOWLIST.windows(2).all(|w| w[0] < w[1]));
+        assert!(GENERIC_GRAPH_SKIP.windows(2).all(|w| w[0] < w[1]));
+
+        let target = normalize_content("  - Rust Compiler Borrow Checker Optimization  ");
+        assert_eq!(target, "rust compiler borrow checker optimization");
+        let mut matcher = TokenJaccardMatcher::new(&target);
+        let similar = normalize_content("rust compiler borrow checker latency");
+        let unrelated = normalize_content("totally different frontend widget");
+        let expected_sim = token_jaccard(&target, &similar);
+        assert!((matcher.score_if_at_least(&similar, 0.5).unwrap() - expected_sim).abs() < 1e-6);
+        assert!(matcher.score_if_at_least(&unrelated, 0.5).is_none());
     }
 }
