@@ -356,6 +356,7 @@ impl SessionMeta {
                 FileSystemSessionRepository::event_log_path(dir, &model.identity.session_id);
             LogStamp::read(&log_path)
         }) else {
+            index.invalidate_disk_reconciled();
             return;
         };
         let entry = IndexedSessionUpsert {
@@ -367,6 +368,8 @@ impl SessionMeta {
         };
         if index.upsert_session(&entry) {
             *last_indexed_state.lock() = Some((last_seq, settled));
+        } else {
+            index.invalidate_disk_reconciled();
         }
     }
 

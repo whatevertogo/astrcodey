@@ -236,7 +236,11 @@ impl SessionStore for FileSystemSessionRepository {
         tokio::fs::rename(&recycled_path, &dest).await?;
         let index = Arc::clone(&self.index);
         let updated = spawn_blocking_storage("session index restore", move || {
-            Ok(index.move_subtree(&recycled_path, &dest, false))
+            let updated = index.move_subtree(&recycled_path, &dest, false);
+            if updated == 0 {
+                index.invalidate_disk_reconciled();
+            }
+            Ok(updated)
         })
         .await
         .unwrap_or(0);
