@@ -38,7 +38,8 @@ use std::{
 
 use astrcode_core::{
     config::defaults::astrcode_dir,
-    event::{DurableEvent, Phase},
+    event::{DurableEvent, DurableEventPayload, Phase, StoredEvent},
+    time::format_rfc3339,
     types::SessionId,
 };
 use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSummary};
@@ -50,7 +51,10 @@ use self::{
     owner_lease::SessionOwnerLease,
     projection::SessionVisibility,
     session_id::validate_session_id,
-    session_index::{IndexedSessionUpsert, SessionIndex, extract_search_text_from_model},
+    session_index::{
+        IndexedSessionUpsert, SessionIndex, extract_search_text_from_model,
+        is_search_text_saturated,
+    },
 };
 use crate::{
     StorageError,
@@ -230,6 +234,15 @@ impl Drop for SessionLifecycleLane {
     }
 }
 
+/// 记录已同步至 SQLite 索引的会话状态，供热写路径跳过 FTS5 重建与重复摘录扫描。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexedMetaState {
+    last_seq: u64,
+    settled: bool,
+    search_text_full: bool,
+    has_first_user_message: bool,
+}
+
 /// 会话的内部元数据，持有事件日志。
 struct SessionMeta {
     /// 事件日志实例（SWMR：读端按发布水印无锁并发，写端由独占 `WriteHandle` 串行）。
@@ -249,8 +262,8 @@ struct SessionMeta {
     dir: PathBuf,
     /// 对外可见状态：读模型快照、已发布日志水印与 sticky durability 状态在同一原子提交点推进。
     visibility: Arc<SessionVisibility>,
-    /// 最近已同步至 SQLite 索引的 `(seq, settled)` 状态，避免重复写入同一版本。
-    last_indexed_state: Arc<Mutex<Option<(u64, bool)>>>,
+    /// 最近已同步至 SQLite 索引的状态，避免重复写入同一版本或无谓触发 FTS5 重建。
+    last_indexed_state: Arc<Mutex<Option<IndexedMetaState>>>,
     /// LRU 访问序号（单调递增）与相对仓库启动时间的最后访问毫秒数。
     last_accessed_tick: AtomicU64,
     last_accessed_ms: AtomicU64,
@@ -268,7 +281,13 @@ impl SessionMeta {
     ) -> Self {
         let canonical_dir = owner_lease.canonical_dir().to_path_buf();
         let settled = !projection.needs_startup_repair();
-        let last_indexed_state = indexed_on_open.then_some((projection.stats.last_seq, settled));
+        let has_first_user_message = projection.first_user_message().is_some();
+        let last_indexed_state = indexed_on_open.then_some(IndexedMetaState {
+            last_seq: projection.stats.last_seq,
+            settled,
+            search_text_full: false,
+            has_first_user_message,
+        });
         let published = log.published();
         Self {
             log,
@@ -300,7 +319,11 @@ impl SessionMeta {
         {
             return false;
         }
-        if *self.last_indexed_state.lock() != Some((model.stats.last_seq, true)) {
+        if !self
+            .last_indexed_state
+            .lock()
+            .is_some_and(|state| state.last_seq == model.stats.last_seq && state.settled)
+        {
             return false;
         }
         self.log.is_clean_for_eviction()
@@ -338,17 +361,19 @@ impl SessionMeta {
     pub(super) fn record_index_if_clean_blocking(
         index: &SessionIndex,
         dir: &Path,
-        last_indexed_state: &Mutex<Option<(u64, bool)>>,
+        last_indexed_state: &Mutex<Option<IndexedMetaState>>,
         model: &SessionReadModel,
         log_next_seq: u64,
         known_stamp: Option<LogStamp>,
+        committed_batch: Option<&[StoredEvent]>,
     ) {
         let last_seq = model.stats.last_seq;
         if last_seq.checked_add(1) != Some(log_next_seq) {
             return;
         }
         let settled = !model.needs_startup_repair();
-        if *last_indexed_state.lock() == Some((last_seq, settled)) {
+        let prev = *last_indexed_state.lock();
+        if prev.is_some_and(|state| state.last_seq == last_seq && state.settled == settled) {
             return;
         }
         let Some(stamp) = known_stamp.or_else(|| {
@@ -359,15 +384,63 @@ impl SessionMeta {
             index.invalidate_disk_reconciled();
             return;
         };
+
+        if let Some(prev_state) = prev {
+            let can_use_narrow = prev_state.last_seq == last_seq
+                || committed_batch.is_some_and(|batch| {
+                    batch
+                        .first()
+                        .is_some_and(|first| prev_state.last_seq.checked_add(1) == Some(first.seq))
+                        && !batch_affects_indexed_content(
+                            batch,
+                            prev_state.search_text_full,
+                            prev_state.has_first_user_message,
+                        )
+                });
+            if can_use_narrow {
+                let updated_at = format_rfc3339(model.stats.updated_at);
+                match index.update_progress_metadata(
+                    &model.identity.session_id,
+                    settled,
+                    &stamp,
+                    &updated_at,
+                    model.execution.phase,
+                    last_seq,
+                ) {
+                    Some(true) => {
+                        *last_indexed_state.lock() = Some(IndexedMetaState {
+                            last_seq,
+                            settled,
+                            ..prev_state
+                        });
+                        return;
+                    },
+                    Some(false) => {
+                        // Index row missing (e.g., DB recreated); fall back to full upsert.
+                    },
+                    None => return,
+                }
+            }
+        }
+
+        let summary = model.to_summary();
+        let search_text = extract_search_text_from_model(model);
+        let search_text_full = is_search_text_saturated(&search_text);
+        let has_first_user_message = summary.first_user_message.is_some();
         let entry = IndexedSessionUpsert {
             session_dir: dir.to_path_buf(),
             settled,
             stamp,
-            summary: model.to_summary(),
-            search_text: extract_search_text_from_model(model),
+            summary,
+            search_text,
         };
         if index.upsert_session(&entry) {
-            *last_indexed_state.lock() = Some((last_seq, settled));
+            *last_indexed_state.lock() = Some(IndexedMetaState {
+                last_seq,
+                settled,
+                search_text_full,
+                has_first_user_message,
+            });
         } else {
             index.invalidate_disk_reconciled();
         }
@@ -391,6 +464,7 @@ impl SessionMeta {
                 &model,
                 log_next_seq,
                 known_stamp,
+                None,
             );
             Ok(())
         })
@@ -412,6 +486,27 @@ impl SessionMeta {
             .await;
         }
     }
+}
+
+/// 判断本批次已提交事件是否可能影响 SQLite 索引的 FTS / 模型元数据列
+/// （`model_id` / `model_override` / `first_user_message` / `search_text`）。
+fn batch_affects_indexed_content(
+    batch: &[StoredEvent],
+    search_text_full: bool,
+    has_first_user_message: bool,
+) -> bool {
+    batch.iter().any(|event| match &event.payload {
+        DurableEventPayload::SessionStarted(_)
+        | DurableEventPayload::ModelIdChanged { .. }
+        | DurableEventPayload::SessionModelConfigured { .. }
+        | DurableEventPayload::TranscriptRewritten { .. }
+        | DurableEventPayload::SessionForked { .. } => true,
+        DurableEventPayload::UserMessage { .. } => !has_first_user_message || !search_text_full,
+        DurableEventPayload::AssistantMessage { .. }
+        | DurableEventPayload::ToolCallRequested { .. }
+        | DurableEventPayload::TurnAbortedContext => !search_text_full,
+        _ => false,
+    })
 }
 
 impl Default for FileSystemSessionRepository {

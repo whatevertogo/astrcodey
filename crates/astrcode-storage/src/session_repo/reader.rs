@@ -272,7 +272,12 @@ impl SessionReader for FileSystemSessionRepository {
                 .collect();
             let (exclude_ids, hot_matches) =
                 collect_hot_matches(&open_metas, query, &self.projects_base);
-            let fetch_limit = cold_fetch_limit(query);
+            let push_offset_to_sql = hot_matches.is_empty();
+            let (fetch_limit, sql_offset) = if push_offset_to_sql {
+                (query.limit, query.offset)
+            } else {
+                (cold_fetch_limit(query), 0)
+            };
             let index = Arc::clone(&self.index);
             let query_for_fast = query.clone();
             let exclude_for_fast = exclude_ids.clone();
@@ -282,19 +287,17 @@ impl SessionReader for FileSystemSessionRepository {
                     &query_for_fast,
                     &exclude_for_fast,
                     fetch_limit,
+                    sql_offset,
                 ))
             })
             .await?;
 
             if let FastColdQueryOutcome::Hit(cold_result) = outcome {
-                let total_count = cold_result.total_count.saturating_add(hot_matches.len());
-                let mut merged = cold_result.summaries;
-                if query.limit != Some(0) {
-                    merged.extend(hot_matches);
-                }
-                return Ok(query.paginate_catalog(
-                    merged,
-                    total_count,
+                return Ok(finalize_cold_query(
+                    query,
+                    cold_result,
+                    hot_matches,
+                    push_offset_to_sql,
                     unsupported_log_count,
                     corrupt_log_count,
                 ));
@@ -312,6 +315,28 @@ impl SessionReader for FileSystemSessionRepository {
         let reconciled = self.reconcile_locations(&locations, root_only).await?;
         let unsupported_log_count = reconciled.unsupported_log_count;
         let corrupt_log_count = reconciled.corrupt_log_count;
+        let has_text_search = query
+            .text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+
+        if let Some(synced_gen) = reconciled.synced_generation
+            && !has_text_search
+        {
+            self.catalog_sync.write().record_synced(
+                root_only,
+                synced_gen,
+                unsupported_log_count,
+                corrupt_log_count,
+            );
+            return Ok(filter_reconciled_catalog(
+                reconciled,
+                &locations,
+                query,
+                &self.projects_base,
+            ));
+        }
+
         let valid_active_ids: HashSet<SessionId> = reconciled
             .summaries
             .iter()
@@ -328,13 +353,50 @@ impl SessionReader for FileSystemSessionRepository {
         };
         let (exclude_ids, hot_matches) =
             collect_hot_matches(&open_metas, query, &self.projects_base);
+        let push_offset_to_sql = hot_matches.is_empty();
+        let (fetch_limit, sql_offset) = if push_offset_to_sql {
+            (query.limit, query.offset)
+        } else {
+            (cold_fetch_limit(query), 0)
+        };
+
+        if let Some(synced_gen) = reconciled.synced_generation {
+            let index = Arc::clone(&self.index);
+            let query_for_fast = query.clone();
+            let exclude_for_fast = exclude_ids.clone();
+            let outcome = spawn_blocking_storage("session index query", move || {
+                Ok(index.query_cold_summaries_if_current(
+                    synced_gen,
+                    &query_for_fast,
+                    &exclude_for_fast,
+                    fetch_limit,
+                    sql_offset,
+                ))
+            })
+            .await?;
+            if let FastColdQueryOutcome::Hit(cold_result) = outcome {
+                self.catalog_sync.write().record_synced(
+                    root_only,
+                    cold_result.generation,
+                    unsupported_log_count,
+                    corrupt_log_count,
+                );
+                return Ok(finalize_cold_query(
+                    query,
+                    cold_result,
+                    hot_matches,
+                    push_offset_to_sql,
+                    unsupported_log_count,
+                    corrupt_log_count,
+                ));
+            }
+        }
 
         let cold_ids = valid_active_ids
             .iter()
             .filter(|id| !exclude_ids.contains(*id))
             .cloned()
             .collect::<Vec<_>>();
-        let fetch_limit = cold_fetch_limit(query);
 
         let index = Arc::clone(&self.index);
         let query_for_plan = query.clone();
@@ -347,6 +409,7 @@ impl SessionReader for FileSystemSessionRepository {
                 &query_for_plan,
                 &exclude_for_plan,
                 fetch_limit,
+                sql_offset,
             ))
         })
         .await?;
@@ -402,6 +465,7 @@ impl SessionReader for FileSystemSessionRepository {
                         &query_for_retry,
                         &exclude_ids,
                         fetch_limit,
+                        sql_offset,
                     ))
                 })
                 .await?
@@ -410,8 +474,8 @@ impl SessionReader for FileSystemSessionRepository {
         };
 
         let Some(cold_result) = cold_result else {
-            return Ok(fallback_filter_catalog(
-                reconciled.into_catalog(),
+            return Ok(filter_reconciled_catalog(
+                reconciled,
                 &locations,
                 query,
                 &self.projects_base,
@@ -423,14 +487,11 @@ impl SessionReader for FileSystemSessionRepository {
             unsupported_log_count,
             corrupt_log_count,
         );
-        let total_count = cold_result.total_count.saturating_add(hot_matches.len());
-        let mut merged = cold_result.summaries;
-        if query.limit != Some(0) {
-            merged.extend(hot_matches);
-        }
-        Ok(query.paginate_catalog(
-            merged,
-            total_count,
+        Ok(finalize_cold_query(
+            query,
+            cold_result,
+            hot_matches,
+            push_offset_to_sql,
             unsupported_log_count,
             corrupt_log_count,
         ))
@@ -441,6 +502,7 @@ struct ReconciledCatalog {
     summaries: Vec<Arc<SessionSummary>>,
     unsupported_log_count: u32,
     corrupt_log_count: u32,
+    synced_generation: Option<u64>,
 }
 
 impl ReconciledCatalog {
@@ -507,10 +569,16 @@ impl FileSystemSessionRepository {
         locations: &BTreeMap<SessionId, PathBuf>,
         root_only: bool,
     ) -> Result<SessionCatalog, StorageError> {
-        Ok(self
-            .reconcile_locations(locations, root_only)
-            .await?
-            .into_catalog())
+        let reconciled = self.reconcile_locations(locations, root_only).await?;
+        if let Some(synced_gen) = reconciled.synced_generation {
+            self.catalog_sync.write().record_synced(
+                root_only,
+                synced_gen,
+                reconciled.unsupported_log_count,
+                reconciled.corrupt_log_count,
+            );
+        }
+        Ok(reconciled.into_catalog())
     }
 
     async fn reconcile_locations(
@@ -522,6 +590,7 @@ impl FileSystemSessionRepository {
             summaries: Vec::with_capacity(locations.len()),
             unsupported_log_count: 0,
             corrupt_log_count: 0,
+            synced_generation: None,
         };
         let (open_metas, cold_candidates) = {
             let sessions = self.sessions.read();
@@ -530,17 +599,18 @@ impl FileSystemSessionRepository {
             for (session_id, session_dir) in locations {
                 match sessions.get(session_id) {
                     // 已打开的会话直接使用内存中的投影
-                    Some(meta) => open_metas.push(Arc::clone(meta)),
+                    Some(meta) => open_metas.push((session_id.clone(), Arc::clone(meta))),
                     None => cold_candidates.push((session_id.clone(), session_dir.clone())),
                 }
             }
             (open_metas, cold_candidates)
         };
         let mut open_meta_dirs = Vec::with_capacity(open_metas.len());
-        for meta in open_metas {
-            let summary = meta.visibility.snapshot().to_summary();
-            open_meta_dirs.push((summary.session_id.clone(), meta.dir.clone()));
-            catalog.summaries.push(Arc::new(summary));
+        for (session_id, meta) in open_metas {
+            open_meta_dirs.push((session_id, meta.dir.clone()));
+            catalog
+                .summaries
+                .push(Arc::new(meta.visibility.snapshot().to_summary()));
         }
 
         if !cold_candidates.is_empty() {
@@ -563,16 +633,18 @@ impl FileSystemSessionRepository {
             };
 
             let mut needs_full_reconcile = !root_only && self.index.needs_disk_reconcile();
-            let indexed_map = if has_memory_miss || needs_full_reconcile {
+            let (indexed_map, indexed_gen) = if has_memory_miss || needs_full_reconcile {
                 let index = Arc::clone(&self.index);
-                Arc::new(
-                    spawn_blocking_storage("session index read", move || {
-                        Ok(index.load_active_entries(root_only))
-                    })
-                    .await?,
-                )
+                match spawn_blocking_storage("session index read", move || {
+                    Ok(index.load_active_entries_with_generation(root_only))
+                })
+                .await?
+                {
+                    Some((entries, generation)) => (Arc::new(entries), Some(generation)),
+                    None => (Arc::new(HashMap::new()), None),
+                }
             } else {
-                Arc::new(HashMap::new())
+                (Arc::new(HashMap::new()), None)
             };
             // `load_active_entries` 首次打开或重建 SQLite 时可能发现 `disk_reconciled =
             // 0`，需重读状态。
@@ -586,26 +658,30 @@ impl FileSystemSessionRepository {
                 move |(session_id, session_dir, cached)| {
                     let log_path =
                         FileSystemSessionRepository::event_log_path(session_dir, session_id);
-                    let current_stamp = LogStamp::read(&log_path);
-                    let indexed_entry = indexed_for_workers.get(session_id).filter(|entry| {
-                        current_stamp.as_ref().is_some_and(|current| {
-                            entry.session_dir == *session_dir && &entry.stamp == current
-                        })
-                    });
-                    if let (Some((cached_stamp, summary)), Some(current)) =
-                        (cached.as_ref(), current_stamp.as_ref())
-                        && cached_stamp == current
-                        && (!needs_full_reconcile || indexed_entry.is_some())
+                    let indexed_entry = indexed_for_workers
+                        .get(session_id)
+                        .filter(|entry| entry.session_dir == *session_dir);
+                    if (cached.is_some() || indexed_entry.is_some())
+                        && let Some(current) = LogStamp::read(&log_path)
                     {
-                        return Ok(ColdSummaryOutcome::Hit(Arc::clone(summary)));
-                    }
-                    if let Some(entry) = indexed_entry {
-                        return Ok(ColdSummaryOutcome::Indexed {
-                            session_id: session_id.clone(),
-                            dir: session_dir.clone(),
-                            stamp: entry.stamp.clone(),
-                            summary: Arc::new(entry.summary.clone()),
-                        });
+                        let indexed_matches =
+                            indexed_entry.is_some_and(|entry| entry.stamp == current);
+                        if let Some((cached_stamp, summary)) = cached.as_ref()
+                            && cached_stamp == &current
+                            && (!needs_full_reconcile || indexed_matches)
+                        {
+                            return Ok(ColdSummaryOutcome::Hit(Arc::clone(summary)));
+                        }
+                        if let Some(entry) = indexed_entry
+                            && entry.stamp == current
+                        {
+                            return Ok(ColdSummaryOutcome::Indexed {
+                                session_id: session_id.clone(),
+                                dir: session_dir.clone(),
+                                stamp: entry.stamp.clone(),
+                                summary: Arc::new(entry.summary.clone()),
+                            });
+                        }
                     }
                     // 解码失败(旧格式或损坏的日志)只跳过该会话并告警:列表边界必须隔离
                     // 单会话失败,不能让一个坏日志拖垮整个枚举;直接打开该会话仍按严格解码失败。
@@ -660,11 +736,18 @@ impl FileSystemSessionRepository {
                         .is_some_and(|entry| entry.session_dir == *dir)
                 });
 
+            let mut any_unstamped = false;
+            let mut all_hits_indexed = true;
             {
                 let mut cache = self.cold_summaries.write();
                 for outcome in outcomes {
                     match outcome {
-                        ColdSummaryOutcome::Hit(summary) => catalog.summaries.push(summary),
+                        ColdSummaryOutcome::Hit(summary) => {
+                            if !indexed_map.contains_key(&summary.session_id) {
+                                all_hits_indexed = false;
+                            }
+                            catalog.summaries.push(summary);
+                        },
                         ColdSummaryOutcome::Indexed {
                             session_id,
                             dir,
@@ -694,6 +777,7 @@ impl FileSystemSessionRepository {
                                     search_text,
                                 });
                             } else {
+                                any_unstamped = true;
                                 cache.remove(&session_id);
                                 has_unindexed_disk_dir = true;
                             }
@@ -720,27 +804,37 @@ impl FileSystemSessionRepository {
                 }
             }
 
-            let mark_reconciled = needs_full_reconcile && !has_unindexed_disk_dir;
-            let invalidate_reconciled = has_unindexed_disk_dir;
-            if !to_upsert.is_empty()
-                || !to_prune.is_empty()
-                || mark_reconciled
-                || invalidate_reconciled
-            {
-                let index = Arc::clone(&self.index);
-                let _ = spawn_blocking_storage("session index sync", move || {
-                    let upserted = index.upsert_batch(&to_upsert);
-                    if !to_prune.is_empty() {
-                        index.remove_sessions(&to_prune);
-                    }
-                    if invalidate_reconciled {
-                        index.invalidate_disk_reconciled();
-                    } else if mark_reconciled && upserted {
-                        index.mark_disk_reconciled();
-                    }
-                    Ok(())
-                })
-                .await;
+            let all_open_indexed = open_meta_dirs.iter().all(|(id, dir)| {
+                indexed_map
+                    .get(id)
+                    .is_some_and(|entry| entry.session_dir == *dir)
+            });
+            let disk_reconciled = if has_unindexed_disk_dir {
+                Some(false)
+            } else if needs_full_reconcile {
+                Some(true)
+            } else {
+                None
+            };
+            let synced_gen =
+                if !to_upsert.is_empty() || !to_prune.is_empty() || disk_reconciled.is_some() {
+                    let index = Arc::clone(&self.index);
+                    spawn_blocking_storage("session index sync", move || {
+                        Ok(index.sync_reconciled_batch(
+                            indexed_gen,
+                            &to_upsert,
+                            &to_prune,
+                            disk_reconciled,
+                        ))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    indexed_gen
+                };
+            if all_open_indexed && all_hits_indexed && !any_unstamped {
+                catalog.synced_generation = synced_gen;
             }
         }
 
@@ -776,13 +870,45 @@ fn cold_fetch_limit(query: &SessionQuery) -> Option<usize> {
     })
 }
 
-fn fallback_filter_catalog(
-    catalog: SessionCatalog,
+fn finalize_cold_query(
+    query: &SessionQuery,
+    cold_result: super::session_index::ColdQueryResult,
+    hot_matches: Vec<SessionSummary>,
+    offset_applied_in_sql: bool,
+    unsupported_log_count: u32,
+    corrupt_log_count: u32,
+) -> SessionCatalog {
+    if offset_applied_in_sql {
+        let summaries = cold_result.summaries;
+        let has_more = query.offset.saturating_add(summaries.len()) < cold_result.total_count;
+        return SessionCatalog {
+            summaries,
+            total_count: cold_result.total_count,
+            has_more,
+            unsupported_log_count,
+            corrupt_log_count,
+        };
+    }
+    let total_count = cold_result.total_count.saturating_add(hot_matches.len());
+    let mut merged = cold_result.summaries;
+    if query.limit != Some(0) {
+        merged.extend(hot_matches);
+    }
+    query.paginate_catalog(
+        merged,
+        total_count,
+        unsupported_log_count,
+        corrupt_log_count,
+    )
+}
+
+fn filter_reconciled_catalog(
+    reconciled: ReconciledCatalog,
     locations: &BTreeMap<SessionId, PathBuf>,
     query: &SessionQuery,
     projects_base: &Path,
 ) -> SessionCatalog {
-    let filtered: Vec<SessionSummary> = catalog
+    let filtered: Vec<SessionSummary> = reconciled
         .summaries
         .into_iter()
         .filter(|summary| {
@@ -792,13 +918,14 @@ fn fallback_filter_catalog(
                 .unwrap_or_else(|| summary.parent_session_id.is_none());
             query.matches_summary(summary, is_root)
         })
+        .map(Arc::unwrap_or_clone)
         .collect();
     let total_count = filtered.len();
     query.paginate_catalog(
         filtered,
         total_count,
-        catalog.unsupported_log_count,
-        catalog.corrupt_log_count,
+        reconciled.unsupported_log_count,
+        reconciled.corrupt_log_count,
     )
 }
 
