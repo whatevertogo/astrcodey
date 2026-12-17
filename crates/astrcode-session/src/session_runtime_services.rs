@@ -36,6 +36,7 @@ pub struct SessionRuntimeServices {
 struct RuntimeGeneration {
     llm: Arc<dyn LlmProvider>,
     effective_config: Arc<EffectiveConfig>,
+    permission_chain: Arc<crate::permission::PermissionChain>,
     extension_generation: u64,
     provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
 }
@@ -48,6 +49,10 @@ pub(crate) struct RuntimeGenerationView {
 impl RuntimeGenerationView {
     pub(crate) fn effective(&self) -> &EffectiveConfig {
         &self.generation.effective_config
+    }
+
+    pub(crate) fn permission_chain(&self) -> Arc<crate::permission::PermissionChain> {
+        Arc::clone(&self.generation.permission_chain)
     }
 
     pub(crate) fn llm(&self) -> Arc<dyn LlmProvider> {
@@ -213,10 +218,13 @@ impl SessionRuntimeServices {
             RuntimeSnapshotState::Stable(generation) => generation,
             RuntimeSnapshotState::Updating => 0,
         };
+        let effective_config = Arc::new(effective_config);
+        let permission_chain = crate::permission::build_default_chain(&effective_config);
         Self {
             runtime_generation: Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
                 llm,
-                effective_config: Arc::new(effective_config),
+                effective_config,
+                permission_chain,
                 extension_generation,
                 provider_resolver,
             })),
@@ -304,6 +312,7 @@ impl SessionRuntimeServices {
         self.runtime_generation.rcu(|current| RuntimeGeneration {
             llm: current.llm.clone(),
             effective_config: current.effective_config.clone(),
+            permission_chain: Arc::clone(&current.permission_chain),
             extension_generation,
             provider_resolver: current.provider_resolver.clone(),
         });
@@ -318,9 +327,11 @@ impl SessionRuntimeServices {
         provider_resolver: Arc<dyn ModelProviderResolver>,
     ) {
         let effective_config = Arc::new(effective_config);
+        let permission_chain = crate::permission::build_default_chain(&effective_config);
         self.runtime_generation.rcu(|current| RuntimeGeneration {
             llm: Arc::clone(&llm),
             effective_config: Arc::clone(&effective_config),
+            permission_chain: Arc::clone(&permission_chain),
             extension_generation: current.extension_generation,
             provider_resolver: Some(Arc::clone(&provider_resolver)),
         });
@@ -357,9 +368,12 @@ impl SessionRuntimeServices {
         extension_generation: u64,
         provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     ) {
+        let effective_config = Arc::new(effective_config);
+        let permission_chain = crate::permission::build_default_chain(&effective_config);
         self.runtime_generation.store(Arc::new(RuntimeGeneration {
             llm,
-            effective_config: Arc::new(effective_config),
+            effective_config,
+            permission_chain,
             extension_generation,
             provider_resolver,
         }));

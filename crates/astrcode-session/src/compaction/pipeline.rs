@@ -126,30 +126,34 @@ impl CompactionPipeline<'_> {
         }
 
         let trigger = self.strategy.trigger();
-        let contributions = match collect_compact_contributions(
-            self.extension_runner,
-            self.hook_call.clone(),
-            trigger,
-            // PreCompact hook 边界按值持有 `Vec<LlmMessage>`,此处一次性 deref clone。
-            self.pre_hook_messages
-                .iter()
-                .map(|message| (**message).clone())
-                .collect(),
-            self.context_settings.post_compact_max_files,
-        )
-        .await
-        {
-            Ok(PreCompactOutcome::Ready(contributions)) => contributions,
-            Ok(PreCompactOutcome::Blocked(reason)) => {
-                return CompactionPipelineOutcome::Skipped { message: reason };
-            },
-            Err(error) => {
-                return CompactionPipelineOutcome::Failed {
-                    error: error.into(),
-                    llm_attempt: LlmCompactAttempt::NotAttempted,
-                    source_snapshot: None,
-                };
-            },
+        let contributions = if self.extension_runner.has_pre_compact_hooks() {
+            match collect_compact_contributions(
+                self.extension_runner,
+                self.hook_call.clone(),
+                trigger,
+                // PreCompact hook 边界按值持有 `Vec<LlmMessage>`,仅在有注册钩子时深拷贝。
+                self.pre_hook_messages
+                    .iter()
+                    .map(|message| (**message).clone())
+                    .collect(),
+                self.context_settings.post_compact_max_files,
+            )
+            .await
+            {
+                Ok(PreCompactOutcome::Ready(contributions)) => contributions,
+                Ok(PreCompactOutcome::Blocked(reason)) => {
+                    return CompactionPipelineOutcome::Skipped { message: reason };
+                },
+                Err(error) => {
+                    return CompactionPipelineOutcome::Failed {
+                        error: error.into(),
+                        llm_attempt: LlmCompactAttempt::NotAttempted,
+                        source_snapshot: None,
+                    };
+                },
+            }
+        } else {
+            CompactContributions::default()
         };
 
         if cancellation.is_cancelled() {
@@ -245,17 +249,14 @@ impl CompactionPipeline<'_> {
             )
             .messages
         });
-        let source_messages: Vec<LlmMessage> = pruned_messages
+        let source_messages: &[Arc<LlmMessage>] = pruned_messages
             .as_deref()
-            .unwrap_or(source_snapshot.messages())
-            .iter()
-            .map(|message| (**message).clone())
-            .collect();
+            .unwrap_or(source_snapshot.messages());
         let execution = if self.use_llm {
             let max_output_tokens = self.context_settings.compact_max_output_tokens;
             let cancel_for_llm = cancellation.clone();
             compact_messages_with_fallback(
-                &source_messages,
+                source_messages,
                 Some(source_snapshot.system_prompt()),
                 self.context_settings,
                 &render_options,
@@ -275,7 +276,7 @@ impl CompactionPipeline<'_> {
             .await
         } else {
             compact_messages_deterministic(
-                &source_messages,
+                source_messages,
                 Some(source_snapshot.system_prompt()),
                 &render_options,
                 keep_recent_turns,

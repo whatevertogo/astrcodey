@@ -10,7 +10,7 @@
 
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use astrcode_core::{
@@ -90,6 +90,31 @@ impl TurnEvents {
             Ok(_) => Ok(()),
             Err(error) => Err(Self::durable_failed(self, error)),
         }
+    }
+
+    pub(crate) async fn durable_batch(
+        &self,
+        payloads: Vec<DurableEventPayload>,
+    ) -> Result<(), TurnError> {
+        match self.try_durable_batch(payloads).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Self::durable_failed(self, error)),
+        }
+    }
+
+    /// 尝试批量落盘但不发 live 错误事件，供调用方在失败后回退到逐条 `durable` 提交。
+    pub(crate) async fn try_durable_batch(
+        &self,
+        payloads: Vec<DurableEventPayload>,
+    ) -> Result<(), TurnError> {
+        if payloads.is_empty() {
+            return Ok(());
+        }
+        self.session
+            .emit_durable_batch(Some(&self.turn_id), payloads)
+            .await
+            .map(|_| ())
+            .map_err(TurnError::from)
     }
 
     pub(crate) async fn sync_durable_events(&self) -> Result<(), TurnError> {
@@ -221,6 +246,7 @@ pub(crate) struct TurnEventSender {
     command_tx: mpsc::Sender<IngressCommand>,
     event_tx: TurnEventTx,
     publisher: Arc<TurnEvents>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl TurnEventSender {
@@ -228,8 +254,18 @@ impl TurnEventSender {
         self.event_tx.clone()
     }
 
+    /// 直接发布瞬态 live 事件（不经由 ingress 队列），用于工具启动通知等无需与队列排队同步的场景。
+    pub(crate) fn emit_live(&self, payload: LiveEventPayload) {
+        self.publisher.live(payload);
+    }
+
     /// 等待 ingress 队列中、本调用之前入队的 publish 全部处理完毕。
     pub(crate) async fn flush(&self) -> Result<(), TurnError> {
+        // `in_flight` 在入队前 `AcqRel` 加一、在 worker 处理完毕并记录错误后 `AcqRel` 减一；
+        // 归零意味着此刻之前入队的所有事件均已处理完毕，免去 oneshot 分配与任务切换。
+        if self.in_flight.load(Ordering::Acquire) == 0 && !self.command_tx.is_closed() {
+            return self.publisher.ingress_result();
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
             .command_tx
@@ -259,6 +295,7 @@ enum IngressCommand {
 
 struct TurnEventPublisher {
     command_tx: mpsc::Sender<IngressCommand>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -267,29 +304,35 @@ impl EventPublisher for TurnEventPublisher {
     // `SessionScopedEventPublisher`，直接拒绝 durable）语义不同：这里接受并入队，
     // 由 ingress worker 经 `dispatch_payload` 持久化。
     fn try_send(&self, payload: EventPayload) -> Result<(), EventSendError> {
-        self.command_tx
-            .try_send(IngressCommand::Publish {
-                payload: Box::new(payload),
-                reply: None,
-            })
-            .map_err(|error| match error {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if let Err(error) = self.command_tx.try_send(IngressCommand::Publish {
+            payload: Box::new(payload),
+            reply: None,
+        }) {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(match error {
                 mpsc::error::TrySendError::Full(_) => EventSendError::Full,
                 mpsc::error::TrySendError::Closed(_) => EventSendError::Closed,
-            })
+            });
+        }
+        Ok(())
     }
 
     async fn send_confirmed(
         &self,
         payload: EventPayload,
     ) -> Result<EventDeliveryReceipt, EventSendError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.command_tx
-            .send(IngressCommand::Publish {
-                payload: Box::new(payload),
-                reply: Some(reply_tx),
-            })
+        let permit = self
+            .command_tx
+            .reserve()
             .await
             .map_err(|_| EventSendError::Closed)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        permit.send(IngressCommand::Publish {
+            payload: Box::new(payload),
+            reply: Some(reply_tx),
+        });
         reply_rx.await.map_err(|_| EventSendError::Closed)?
     }
 }
@@ -323,15 +366,19 @@ impl TurnEventIngress {
 
     fn start_worker(publisher: Arc<TurnEvents>) -> (TurnEventSender, Self) {
         let (command_tx, mut command_rx) = mpsc::channel(TURN_EVENT_INGRESS_CAPACITY);
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let event_tx = TurnEventTx::from_publisher(Arc::new(TurnEventPublisher {
             command_tx: command_tx.clone(),
+            in_flight: Arc::clone(&in_flight),
         }));
         let sender = TurnEventSender {
             command_tx: command_tx.clone(),
             event_tx,
             publisher: Arc::clone(&publisher),
+            in_flight: Arc::clone(&in_flight),
         };
         let publisher_for_worker = Arc::clone(&publisher);
+        let in_flight_for_worker = in_flight;
         let worker = tokio::spawn(async move {
             tracing::debug!("turn event ingress worker started");
             let mut shutdown_ack = None;
@@ -360,6 +407,7 @@ impl TurnEventIngress {
                                 }
                             },
                         }
+                        in_flight_for_worker.fetch_sub(1, Ordering::AcqRel);
                     },
                     IngressCommand::Flush(ack) => {
                         let _ = ack.send(());
@@ -412,7 +460,7 @@ impl TurnEventIngress {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use astrcode_core::{
@@ -438,7 +486,7 @@ mod tests {
         test_support::{ChannelObserver, test_runtime_services, test_runtime_services_with_hooks},
     };
 
-    async fn test_session() -> Session {
+    pub(crate) async fn test_session() -> Session {
         test_session_with_runtime_services(test_runtime_services()).await
     }
 
@@ -570,14 +618,27 @@ mod tests {
         let (command_tx, mut command_rx) = mpsc::channel(1);
         let publisher = TurnEventPublisher {
             command_tx: command_tx.clone(),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         };
         publisher
             .try_send(EventPayload::Live(LiveEventPayload::AgentRunStarted))
             .unwrap();
+        assert_eq!(publisher.in_flight.load(Ordering::Acquire), 1);
         assert_eq!(
             publisher.try_send(EventPayload::Live(LiveEventPayload::AgentRunStarted)),
             Err(EventSendError::Full)
         );
+        assert_eq!(publisher.in_flight.load(Ordering::Acquire), 1);
+
+        // Cancelling send_confirmed while waiting on a full channel must not leak `in_flight`.
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            publisher.send_confirmed(EventPayload::Live(LiveEventPayload::AgentRunStarted)),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(publisher.in_flight.load(Ordering::Acquire), 1);
+
         command_rx.close();
         assert_eq!(
             publisher.try_send(EventPayload::Live(LiveEventPayload::AgentRunStarted)),

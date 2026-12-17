@@ -16,7 +16,7 @@ use astrcode_core::{
 
 use super::{
     ToolCalls,
-    events::{finish_tool_call, missing_tool_outcome},
+    events::{missing_tool_outcome, tool_settled_payload},
 };
 use crate::{
     tool_results::{
@@ -35,9 +35,9 @@ use crate::{
 impl ToolCalls {
     /// 提交工具执行终态。
     ///
-    /// 逐条完成：校验发现工具 -> PostToolUse -> 大结果持久化 -> 去重终态登记 -> durable 落盘，
-    /// 保证同 step 重复调用直接复用已持久化摘要，且单条提交失败不会把已成功提交的前置调用回写为
-    /// Failed。
+    /// 逐条完成：校验发现工具 -> PostToolUse -> 大结果持久化 -> 去重终态登记，并将连续的
+    /// `ToolCallSettled` 事件批量落盘；遇失败钩子、延迟工具激活或单条预处理出错时先刷新已就绪
+    /// 前置批次，保证单条提交失败不会把已成功提交的前置调用回写为 Failed。
     pub(crate) async fn commit_tool_outcomes(
         &self,
         prepared: &[PreparedToolInvocation],
@@ -46,25 +46,88 @@ impl ToolCalls {
         state: &mut TurnState,
         publisher: &TurnEvents,
     ) -> Result<(), TurnError> {
+        let mut pending: Vec<(&str, DurableEventPayload)> = Vec::with_capacity(prepared.len());
+
         for call in prepared {
             let outcome = match outcomes.remove(&call.index) {
                 Some(outcome) => outcome,
                 None => missing_tool_outcome(call),
             };
-            self.commit_single_prepared_call(call, outcome, uncommitted_calls, state, publisher)
-                .await?;
+            let prepared_commit = match self.prepare_call_commit(call, outcome, state).await {
+                Ok(prepared_commit) => prepared_commit,
+                Err(error) => {
+                    // 先把已成功预处理的前置调用落盘，避免外层错误兜底将它们覆盖为 Failed。
+                    let _ =
+                        flush_tool_commits(&mut pending, None, uncommitted_calls, publisher).await;
+                    return Err(error);
+                },
+            };
+            pending.push((&call.call_id, prepared_commit.settled_payload));
+
+            let newly_activated =
+                state.plan_deferred_tool_activations(&prepared_commit.discovered_tools);
+            let needs_barrier =
+                !newly_activated.is_empty() || prepared_commit.failure_hook_meta.is_some();
+            if needs_barrier {
+                let activation = (!newly_activated.is_empty()).then(|| {
+                    DurableEventPayload::DeferredToolsActivated {
+                        call_id: Some(ToolCallId::from(call.call_id.as_str())),
+                        tool_names: newly_activated.clone(),
+                    }
+                });
+                flush_tool_commits(&mut pending, activation, uncommitted_calls, publisher).await?;
+                // 先 durable 落盘再修改内存 `TurnState`，避免落盘失败后状态漂移。
+                if !newly_activated.is_empty() {
+                    state.activate_deferred_tools(newly_activated);
+                }
+                if let Some((cancelled, message)) = prepared_commit.failure_hook_meta {
+                    self.emit_post_tool_use_failure(call, cancelled, &message)
+                        .await;
+                }
+            }
         }
-        Ok(())
+
+        flush_tool_commits(&mut pending, None, uncommitted_calls, publisher).await
     }
 
     pub(super) async fn commit_single_prepared_call(
         &self,
         call: &PreparedToolInvocation,
-        mut outcome: ToolExecutionOutcome,
+        outcome: ToolExecutionOutcome,
         uncommitted_calls: &mut HashSet<String>,
         state: &mut TurnState,
         publisher: &TurnEvents,
     ) -> Result<(), TurnError> {
+        let prepared_commit = self.prepare_call_commit(call, outcome, state).await?;
+        let newly_activated =
+            state.plan_deferred_tool_activations(&prepared_commit.discovered_tools);
+        let activation =
+            (!newly_activated.is_empty()).then(|| DurableEventPayload::DeferredToolsActivated {
+                call_id: Some(ToolCallId::from(call.call_id.as_str())),
+                tool_names: newly_activated.clone(),
+            });
+        let mut pending = vec![(call.call_id.as_str(), prepared_commit.settled_payload)];
+        flush_tool_commits(&mut pending, activation, uncommitted_calls, publisher).await?;
+
+        // 先 durable 落盘再修改内存 `TurnState`，避免落盘失败后状态漂移。
+        if !newly_activated.is_empty() {
+            state.activate_deferred_tools(newly_activated);
+        }
+
+        if let Some((cancelled, message)) = prepared_commit.failure_hook_meta {
+            self.emit_post_tool_use_failure(call, cancelled, &message)
+                .await;
+        }
+
+        Ok(())
+    }
+
+    async fn prepare_call_commit(
+        &self,
+        call: &PreparedToolInvocation,
+        mut outcome: ToolExecutionOutcome,
+        state: &mut TurnState,
+    ) -> Result<PreparedToolCommit, TurnError> {
         let is_reuse = matches!(
             &call.disposition,
             PreparedToolDisposition::ReuseSameStep { .. }
@@ -110,27 +173,12 @@ impl ToolCalls {
                 ToolExecutionOutcome::Completed(_) => None,
             }
         };
-        finish_tool_call(publisher, &call.call_id, outcome).await?;
-        uncommitted_calls.remove(&call.call_id);
-
-        // 先 durable 落盘再修改内存 `TurnState`，避免落盘失败后状态漂移。
-        let newly_activated = state.plan_deferred_tool_activations(&discovered_tools);
-        if !newly_activated.is_empty() {
-            publisher
-                .durable(DurableEventPayload::DeferredToolsActivated {
-                    call_id: Some(ToolCallId::from(call.call_id.as_str())),
-                    tool_names: newly_activated.clone(),
-                })
-                .await?;
-            state.activate_deferred_tools(newly_activated);
-        }
-
-        if let Some((cancelled, message)) = failure_hook_meta {
-            self.emit_post_tool_use_failure(call, cancelled, &message)
-                .await;
-        }
-
-        Ok(())
+        let settled_payload = tool_settled_payload(&call.call_id, outcome);
+        Ok(PreparedToolCommit {
+            settled_payload,
+            discovered_tools,
+            failure_hook_meta,
+        })
     }
 
     pub(super) async fn emit_post_tool_use_failure(
@@ -314,6 +362,52 @@ impl ToolCalls {
     }
 }
 
+struct PreparedToolCommit {
+    settled_payload: DurableEventPayload,
+    discovered_tools: Vec<String>,
+    failure_hook_meta: Option<(bool, String)>,
+}
+
+async fn flush_tool_commits(
+    pending: &mut Vec<(&str, DurableEventPayload)>,
+    deferred_activation: Option<DurableEventPayload>,
+    uncommitted_calls: &mut HashSet<String>,
+    publisher: &TurnEvents,
+) -> Result<(), TurnError> {
+    if pending.is_empty() && deferred_activation.is_none() {
+        return Ok(());
+    }
+    if pending.len() == 1 && deferred_activation.is_none() {
+        if let Some((call_id, payload)) = pending.pop() {
+            publisher.durable(payload).await?;
+            uncommitted_calls.remove(call_id);
+        }
+        return Ok(());
+    }
+
+    let mut batch = Vec::with_capacity(pending.len() + usize::from(deferred_activation.is_some()));
+    batch.extend(pending.iter().map(|(_, payload)| payload.clone()));
+    if let Some(activation) = &deferred_activation {
+        batch.push(activation.clone());
+    }
+    if publisher.try_durable_batch(batch).await.is_ok() {
+        for (call_id, _) in pending.drain(..) {
+            uncommitted_calls.remove(call_id);
+        }
+        return Ok(());
+    }
+
+    // 批量落盘失败时回退为逐条提交，避免单条或瞬时错误把前置已成功调用一并回写为 Failed。
+    for (call_id, payload) in pending.drain(..) {
+        publisher.durable(payload).await?;
+        uncommitted_calls.remove(call_id);
+    }
+    if let Some(activation) = deferred_activation {
+        publisher.durable(activation).await?;
+    }
+    Ok(())
+}
+
 fn extract_planned_file_paths(resources: &[ResourceAccess]) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
@@ -393,5 +487,78 @@ mod tests {
         let activated = state.activate_deferred_tools(planned);
         assert_eq!(activated, vec!["mcp__demo__query"]);
         assert_eq!(state.visible_tools_shared().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn flush_tool_commits_isolates_prior_calls_when_batch_append_fails() {
+        use astrcode_core::{
+            event::ToolCallOutcome,
+            tool::ToolResult,
+            types::{ToolCallId, new_turn_id},
+        };
+
+        let session = crate::turn_publish::tests::test_session().await;
+        let turn_id = new_turn_id();
+        let publisher = TurnEvents::new(session.clone(), turn_id.clone());
+        publisher
+            .durable_batch(vec![
+                DurableEventPayload::TurnStarted,
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "call-ok-1".into(),
+                    call_id: ToolCallId::new("call-ok-1"),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let mut uncommitted: HashSet<String> =
+            ["call-ok-1".to_owned(), "call-undeclared".to_owned()]
+                .into_iter()
+                .collect();
+        let mut pending = vec![
+            (
+                "call-ok-1",
+                DurableEventPayload::ToolCallSettled {
+                    call_id: ToolCallId::new("call-ok-1"),
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success("ok-1"),
+                },
+            ),
+            (
+                "call-undeclared",
+                DurableEventPayload::ToolCallSettled {
+                    call_id: ToolCallId::new("call-undeclared"),
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success("bad"),
+                },
+            ),
+        ];
+
+        assert!(
+            flush_tool_commits(&mut pending, None, &mut uncommitted, &publisher)
+                .await
+                .is_err()
+        );
+        // `call-ok-1` committed cleanly via per-call fallback and was removed from uncommitted,
+        // so outer error cleanup will not overwrite it as Failed.
+        assert!(!uncommitted.contains("call-ok-1"));
+        assert!(uncommitted.contains("call-undeclared"));
+
+        let events = session
+            .runtime()
+            .store()
+            .replay_events(session.id())
+            .await
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            DurableEventPayload::ToolCallSettled {
+                call_id,
+                outcome: ToolCallOutcome::Completed,
+                result,
+            } if call_id.as_str() == "call-ok-1" && result.content == "ok-1"
+        )));
     }
 }
