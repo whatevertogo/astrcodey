@@ -132,14 +132,18 @@ async fn settle_fields(
             outcome,
         }
     };
-    publisher.durable(payload).await?;
     if let Some(usage) = fields.usage {
         publisher
-            .durable(DurableEventPayload::TokenUsageRecorded {
-                usage,
-                model_context_window,
-            })
+            .durable_batch(vec![
+                payload,
+                DurableEventPayload::TokenUsageRecorded {
+                    usage,
+                    model_context_window,
+                },
+            ])
             .await?;
+    } else {
+        publisher.durable(payload).await?;
     }
     Ok(())
 }

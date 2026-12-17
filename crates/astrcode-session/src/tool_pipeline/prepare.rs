@@ -51,21 +51,26 @@ impl ToolCalls {
             return Ok(reject_prepared_tool_call(tc, index, args, guidance));
         }
 
-        let call = self.turn.shared.hook_call_context();
-        let transform_ctx = HookInput::new(
-            call.clone(),
-            PreToolUsePayload::new(
-                tc.call_id.clone().into(),
-                tc.name.clone(),
-                args,
-                self.turn.shared.approval_mode,
-                Arc::clone(tools),
-            ),
-        );
-        let mut tool_input = self
+        let mut tool_input = if self
             .extension_runner
-            .transform_tool_input(transform_ctx)
-            .await?;
+            .has_tool_input_transform_hooks(&tc.name)
+        {
+            let transform_ctx = HookInput::new(
+                self.turn.shared.hook_call_context(),
+                PreToolUsePayload::new(
+                    tc.call_id.clone().into(),
+                    tc.name.clone(),
+                    args,
+                    self.turn.shared.approval_mode,
+                    Arc::clone(tools),
+                ),
+            );
+            self.extension_runner
+                .transform_tool_input(transform_ctx)
+                .await?
+        } else {
+            args
+        };
         let declared_mode = self.tool_registry.execution_mode(&tc.name);
 
         if let Err(error) = self
@@ -135,9 +140,23 @@ impl ToolCalls {
             },
         };
 
+        let permission_ctx = PermissionContext::new(
+            &tc.name,
+            &tool_input,
+            Path::new(&self.turn.shared.working_dir),
+            plan.resources(),
+            self.turn.shared.approval_mode,
+            Some(&self.turn.shared.tool_selection),
+        );
+
         // 静态 `permissions.deny` 与会话工具选择边界必须先于 `PreToolUse` 钩子生效，
         // 避免已被静态拒绝的工具仍触发扩展副作用钩子。
-        if let Some(reason) = self.check_static_deny(&tc.name, &tool_input, &plan) {
+        if let Some(reason) = self
+            .turn
+            .shared
+            .permission_chain
+            .check_static_deny(&permission_ctx)
+        {
             return Ok(self.build_prepared_invocation(
                 tc,
                 index,
@@ -149,67 +168,73 @@ impl ToolCalls {
         }
 
         let mut approvals = Vec::new();
-        let admission_ctx = HookInput::new(
-            call,
-            PreToolUsePayload::new(
-                tc.call_id.clone().into(),
-                tc.name.clone(),
-                tool_input.clone(),
-                self.turn.shared.approval_mode,
-                Arc::clone(tools),
-            )
-            .with_planned_resources(plan.resources().to_vec()),
-        );
-        match self
-            .extension_runner
-            .emit_pre_tool_use(admission_ctx)
-            .await?
-        {
-            PreToolUseAdmission::Allow => {},
-            PreToolUseAdmission::Block { reason } => {
-                return Ok(self.build_prepared_invocation(
-                    tc,
-                    index,
-                    tool_input,
-                    plan,
-                    declared_mode,
-                    PreparedToolDisposition::Rejected {
-                        error: format!("Tool execution blocked by hook: {reason}"),
-                    },
-                ));
-            },
-            PreToolUseAdmission::Ask { requirements } => {
-                for requirement in requirements {
-                    match self.turn.shared.approval_history.resolve_requirement(
-                        requirement.rule_key.as_deref(),
-                        self.turn.shared.approval_mode,
-                        Some("extension"),
-                    ) {
-                        RequirementMemoryDecision::Deny { reason } => {
-                            return Ok(self.build_prepared_invocation(
-                                tc,
-                                index,
-                                tool_input,
-                                plan,
-                                declared_mode,
-                                PreparedToolDisposition::Rejected { error: reason },
-                            ));
+        if self.extension_runner.has_pre_tool_use_hooks(&tc.name) {
+            let admission_ctx = HookInput::new(
+                self.turn.shared.hook_call_context(),
+                PreToolUsePayload::new(
+                    tc.call_id.clone().into(),
+                    tc.name.clone(),
+                    tool_input.clone(),
+                    self.turn.shared.approval_mode,
+                    Arc::clone(tools),
+                )
+                .with_planned_resources(plan.resources().to_vec()),
+            );
+            match self
+                .extension_runner
+                .emit_pre_tool_use(admission_ctx)
+                .await?
+            {
+                PreToolUseAdmission::Allow => {},
+                PreToolUseAdmission::Block { reason } => {
+                    return Ok(self.build_prepared_invocation(
+                        tc,
+                        index,
+                        tool_input,
+                        plan,
+                        declared_mode,
+                        PreparedToolDisposition::Rejected {
+                            error: format!("Tool execution blocked by hook: {reason}"),
                         },
-                        RequirementMemoryDecision::Allow => {},
-                        RequirementMemoryDecision::Ask => approvals.push(PreparedToolApproval {
-                            prompt: requirement.prompt,
-                            rule_key: requirement.rule_key,
-                            source: ApprovalSource::Extension,
-                        }),
+                    ));
+                },
+                PreToolUseAdmission::Ask { requirements } => {
+                    for requirement in requirements {
+                        match self.turn.shared.approval_history.resolve_requirement(
+                            requirement.rule_key.as_deref(),
+                            self.turn.shared.approval_mode,
+                            Some("extension"),
+                        ) {
+                            RequirementMemoryDecision::Deny { reason } => {
+                                return Ok(self.build_prepared_invocation(
+                                    tc,
+                                    index,
+                                    tool_input,
+                                    plan,
+                                    declared_mode,
+                                    PreparedToolDisposition::Rejected { error: reason },
+                                ));
+                            },
+                            RequirementMemoryDecision::Allow => {},
+                            RequirementMemoryDecision::Ask => {
+                                approvals.push(PreparedToolApproval {
+                                    prompt: requirement.prompt,
+                                    rule_key: requirement.rule_key,
+                                    source: ApprovalSource::Extension,
+                                })
+                            },
+                        }
                     }
-                }
-            },
+                },
+            }
         }
 
-        let disposition = compose_permission_resolution(
-            approvals,
-            self.evaluate_post_hook_permission_chain(&tc.name, &tool_input, &plan),
-        );
+        let resolution = self
+            .turn
+            .shared
+            .permission_chain
+            .decide_post_hook(&permission_ctx, &self.turn.shared.approval_history);
+        let disposition = compose_permission_resolution(approvals, resolution);
         Ok(self.build_prepared_invocation(tc, index, tool_input, plan, declared_mode, disposition))
     }
 
@@ -281,43 +306,6 @@ impl ToolCalls {
         publisher: &TurnEvents,
     ) -> Result<(), TurnError> {
         declare_tool_batch(publisher, batch).await
-    }
-
-    fn check_static_deny(
-        &self,
-        tool_name: &str,
-        tool_input: &serde_json::Value,
-        plan: &ToolPlan,
-    ) -> Option<String> {
-        let ctx = PermissionContext::new(
-            tool_name,
-            tool_input,
-            Path::new(&self.turn.shared.working_dir),
-            plan.resources(),
-            self.turn.shared.approval_mode,
-            Some(&self.turn.shared.tool_selection),
-        );
-        self.turn.shared.permission_chain.check_static_deny(&ctx)
-    }
-
-    fn evaluate_post_hook_permission_chain(
-        &self,
-        tool_name: &str,
-        tool_input: &serde_json::Value,
-        plan: &ToolPlan,
-    ) -> PermissionResolution {
-        let ctx = PermissionContext::new(
-            tool_name,
-            tool_input,
-            Path::new(&self.turn.shared.working_dir),
-            plan.resources(),
-            self.turn.shared.approval_mode,
-            Some(&self.turn.shared.tool_selection),
-        );
-        self.turn
-            .shared
-            .permission_chain
-            .decide_post_hook(&ctx, &self.turn.shared.approval_history)
     }
 }
 

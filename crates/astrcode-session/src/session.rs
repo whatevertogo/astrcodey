@@ -173,6 +173,14 @@ impl Session {
     ) -> Result<Vec<Arc<astrcode_core::llm::LlmMessage>>, SessionError> {
         crate::session_blobs::hydrate_messages_for_provider(self, messages).await
     }
+
+    /// Inspect `messages` and allocate a hydrated copy only when blob refs are present.
+    pub(crate) async fn hydrate_messages_if_needed(
+        &self,
+        messages: &[Arc<astrcode_core::llm::LlmMessage>],
+    ) -> Result<Option<Vec<Arc<astrcode_core::llm::LlmMessage>>>, SessionError> {
+        crate::session_blobs::hydrate_messages_if_needed(self, messages).await
+    }
 }
 
 // ── Event emission ──
@@ -207,6 +215,26 @@ impl Session {
             .runtime
             .event_sink()
             .append(self.runtime.store().clone(), event)
+            .await?)
+    }
+
+    pub(crate) async fn emit_durable_batch(
+        &self,
+        turn_id: Option<&TurnId>,
+        payloads: Vec<DurableEventPayload>,
+    ) -> Result<Vec<StoredEventReceipt>, SessionError> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let session_id = self.id();
+        let events = payloads
+            .into_iter()
+            .map(|payload| DurableEvent::new(session_id.clone(), turn_id.cloned(), payload))
+            .collect();
+        Ok(self
+            .runtime
+            .event_sink()
+            .append_batch(self.runtime.store().clone(), events)
             .await?)
     }
 

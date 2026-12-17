@@ -135,6 +135,12 @@ pub(crate) async fn resolve_effective_tool_selection(
     session_id: &SessionId,
     identity: &SessionIdentity,
 ) -> Result<Option<SessionToolSelection>, SessionError> {
+    if identity.parent.is_none() {
+        return Ok(SessionToolSelection::intersect(
+            Some(&identity.tool_selection),
+            None,
+        ));
+    }
     let selections = std::sync::Arc::new(parking_lot::Mutex::new(HashMap::from([(
         session_id.clone(),
         identity.tool_selection.clone(),
