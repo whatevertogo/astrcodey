@@ -1,3 +1,12 @@
+interface FenceCheckpoint {
+  fenceCount: number
+  lastFenceStart: number
+  lastNewlineBeforeLastFence: number
+  lastParagraphBreakBeforeLastFence: number
+  openFenceChar: '`' | '~' | null
+  openFenceLength: number
+}
+
 export interface StreamingMarkdownSplitState {
   text: string
   commitIndex: number
@@ -13,10 +22,49 @@ export interface StreamingMarkdownSplitState {
   openFenceChar: '`' | '~' | null
   openFenceLength: number
   onFenceLine: boolean
+  /** Fence state snapshot right before the current incomplete trailing line (at `lastNewlineIndex + 1`). */
+  lineStartCheckpoint: FenceCheckpoint
 }
 
 const STREAMING_SPLIT_CACHE_LIMIT = 128
 const streamingSplitCache = new Map<string, StreamingMarkdownSplitState>()
+
+function emptyCheckpoint(): FenceCheckpoint {
+  return {
+    fenceCount: 0,
+    lastFenceStart: -1,
+    lastNewlineBeforeLastFence: -1,
+    lastParagraphBreakBeforeLastFence: -1,
+    openFenceChar: null,
+    openFenceLength: 0,
+  }
+}
+
+function snapshotCheckpoint(
+  state: StreamingMarkdownSplitState
+): FenceCheckpoint {
+  return {
+    fenceCount: state.fenceCount,
+    lastFenceStart: state.lastFenceStart,
+    lastNewlineBeforeLastFence: state.lastNewlineBeforeLastFence,
+    lastParagraphBreakBeforeLastFence: state.lastParagraphBreakBeforeLastFence,
+    openFenceChar: state.openFenceChar,
+    openFenceLength: state.openFenceLength,
+  }
+}
+
+function restoreCheckpoint(
+  state: StreamingMarkdownSplitState,
+  cp: FenceCheckpoint
+): void {
+  state.fenceCount = cp.fenceCount
+  state.lastFenceStart = cp.lastFenceStart
+  state.lastNewlineBeforeLastFence = cp.lastNewlineBeforeLastFence
+  state.lastParagraphBreakBeforeLastFence = cp.lastParagraphBreakBeforeLastFence
+  state.openFenceChar = cp.openFenceChar
+  state.openFenceLength = cp.openFenceLength
+  state.onFenceLine = false
+}
 
 function emptySplitState(): StreamingMarkdownSplitState {
   return {
@@ -34,13 +82,17 @@ function emptySplitState(): StreamingMarkdownSplitState {
     openFenceChar: null,
     openFenceLength: 0,
     onFenceLine: false,
+    lineStartCheckpoint: emptyCheckpoint(),
   }
 }
 
 function cloneSplitState(
   state: StreamingMarkdownSplitState
 ): StreamingMarkdownSplitState {
-  return { ...state }
+  return {
+    ...state,
+    lineStartCheckpoint: { ...state.lineStartCheckpoint },
+  }
 }
 
 function scanNewlinesOnly(
@@ -48,29 +100,31 @@ function scanNewlinesOnly(
   nextText: string,
   startIndex: number
 ): void {
-  for (let index = startIndex; index < nextText.length; index++) {
-    if (nextText[index] === '\n') {
-      state.hasNewline = true
-      state.lastNewlineIndex = index
-      if (index > 0 && nextText[index - 1] === '\n') {
-        state.lastParagraphBreakIndex = index - 1
-      }
+  let pos = startIndex
+  while (pos < nextText.length) {
+    const nl = nextText.indexOf('\n', pos)
+    if (nl === -1) break
+    state.hasNewline = true
+    state.lastNewlineIndex = nl
+    if (nl > 0 && nextText[nl - 1] === '\n') {
+      state.lastParagraphBreakIndex = nl - 1
     }
+    // No fence characters were present in this span, so the completed line kept fence state unchanged.
+    state.lineStartCheckpoint = snapshotCheckpoint(state)
+    pos = nl + 1
   }
 }
 
-function scanNewText(
+function scanLinesFrom(
   state: StreamingMarkdownSplitState,
   nextText: string,
-  startIndex: number
+  startLineOffset: number
 ): void {
-  if (startIndex > 0) {
-    scanNewlinesOnly(state, nextText, startIndex)
-    return
-  }
-
-  let lineStart = 0
+  let lineStart = startLineOffset
   while (lineStart < nextText.length) {
+    // Capture checkpoint before inspecting the line in case this line is incomplete at EOF.
+    state.lineStartCheckpoint = snapshotCheckpoint(state)
+
     const newlineIndex = nextText.indexOf('\n', lineStart)
     const lineEnd = newlineIndex === -1 ? nextText.length : newlineIndex
     const contentEnd =
@@ -95,12 +149,8 @@ function scanNewText(
         if (state.openFenceChar === null) {
           // CommonMark: backtick fence info strings cannot contain backticks
           // (so inline spans like ```code``` on a line are not code fences).
-          const backtickInInfo =
-            ch === '`' &&
-            (() => {
-              const nextTick = nextText.indexOf('`', runEnd)
-              return nextTick !== -1 && nextTick < contentEnd
-            })()
+          const nextTick = ch === '`' ? nextText.indexOf('`', runEnd) : -1
+          const backtickInInfo = nextTick !== -1 && nextTick < contentEnd
           if (!backtickInInfo) {
             state.openFenceChar = ch
             state.openFenceLength = runLen
@@ -147,7 +197,9 @@ function scanNewText(
       if (newlineIndex > 0 && nextText[newlineIndex - 1] === '\n') {
         state.lastParagraphBreakIndex = newlineIndex - 1
       }
+      state.onFenceLine = false
       lineStart = newlineIndex + 1
+      state.lineStartCheckpoint = snapshotCheckpoint(state)
     } else {
       break
     }
@@ -173,7 +225,8 @@ function computeCommitIndex(state: StreamingMarkdownSplitState): number {
 
 function finalizeSplitState(
   state: StreamingMarkdownSplitState,
-  text: string
+  text: string,
+  previous: StreamingMarkdownSplitState | null
 ): StreamingMarkdownSplitState {
   state.text = text
   state.commitIndex = computeCommitIndex(state)
@@ -181,7 +234,10 @@ function finalizeSplitState(
     state.committed = ''
     state.tail = text
   } else {
-    state.committed = text.slice(0, state.commitIndex + 1)
+    state.committed =
+      previous && previous.commitIndex === state.commitIndex
+        ? previous.committed
+        : text.slice(0, state.commitIndex + 1)
     state.tail = text.slice(state.commitIndex + 1)
   }
   return state
@@ -189,16 +245,13 @@ function finalizeSplitState(
 
 function rebuildSplitState(text: string): StreamingMarkdownSplitState {
   const state = emptySplitState()
-  scanNewText(state, text, 0)
-  return finalizeSplitState(state, text)
+  scanLinesFrom(state, text, 0)
+  return finalizeSplitState(state, text, null)
 }
 
-function appendedTextMayAffectFence(
-  previous: StreamingMarkdownSplitState,
-  appended: string
-): boolean {
+function appendedHasFenceChar(text: string, startIndex: number): boolean {
   return (
-    previous.onFenceLine || appended.includes('`') || appended.includes('~')
+    text.indexOf('`', startIndex) !== -1 || text.indexOf('~', startIndex) !== -1
   )
 }
 
@@ -214,14 +267,20 @@ export function updateStreamingMarkdownSplit(
     return previous
   }
 
-  const appended = text.slice(previous.text.length)
-  if (appendedTextMayAffectFence(previous, appended)) {
-    return rebuildSplitState(text)
+  const state = cloneSplitState(previous)
+  if (
+    previous.onFenceLine ||
+    appendedHasFenceChar(text, previous.text.length)
+  ) {
+    // Re-scan only from the start of the incomplete trailing line instead of byte 0.
+    const resumeOffset = previous.hasNewline ? previous.lastNewlineIndex + 1 : 0
+    restoreCheckpoint(state, previous.lineStartCheckpoint)
+    scanLinesFrom(state, text, resumeOffset)
+    return finalizeSplitState(state, text, previous)
   }
 
-  const state = cloneSplitState(previous)
-  scanNewText(state, text, previous.text.length)
-  return finalizeSplitState(state, text)
+  scanNewlinesOnly(state, text, previous.text.length)
+  return finalizeSplitState(state, text, previous)
 }
 
 function rememberStreamingSplit(

@@ -86,9 +86,17 @@ assert.equal(
   let state = null
   for (let i = 0; i <= nestedStream.length; i += 1) {
     const prefix = nestedStream.slice(0, i)
+    const prev = state
     state = updateStreamingMarkdownSplit(state, prefix)
     assert.equal(state.commitIndex, findStreamingCommitIndex(prefix), prefix)
     assert.equal(state.fenceCount, fenceCount(prefix), prefix)
+    if (
+      prev &&
+      prev.commitIndex !== -1 &&
+      prev.commitIndex === state.commitIndex
+    ) {
+      assert.equal(state.committed, prev.committed)
+    }
   }
 }
 

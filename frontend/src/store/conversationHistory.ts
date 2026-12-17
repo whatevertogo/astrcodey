@@ -102,15 +102,27 @@ export function prependTimelinePage(
   current: TimelineWindow,
   older: ConversationBlock[]
 ): TimelineWindow {
-  const currentIds = new Set(current.blocks.map((block) => block.id))
-  const uniqueOlder = older.filter((block) => !currentIds.has(block.id))
-  const pageBlockIds = [
-    uniqueOlder.map((block) => block.id),
-    ...current.pageBlockIds,
-  ]
-  const blocks = [...uniqueOlder, ...current.blocks]
+  const currentIds = new Set<string>()
+  for (let i = 0; i < current.blocks.length; i += 1) {
+    currentIds.add(current.blocks[i].id)
+  }
 
+  const uniqueOlder: ConversationBlock[] = []
+  const uniqueOlderIds: string[] = []
+  for (let i = 0; i < older.length; i += 1) {
+    const block = older[i]
+    if (!currentIds.has(block.id)) {
+      uniqueOlder.push(block)
+      uniqueOlderIds.push(block.id)
+    }
+  }
+
+  const pageBlockIds = [uniqueOlderIds, ...current.pageBlockIds]
   if (pageBlockIds.length <= MAX_TIMELINE_PAGES) {
+    const blocks = uniqueOlder.slice()
+    for (let i = 0; i < current.blocks.length; i += 1) {
+      blocks.push(current.blocks[i])
+    }
     return {
       blocks,
       pageBlockIds,
@@ -119,9 +131,24 @@ export function prependTimelinePage(
   }
 
   pageBlockIds.pop()
-  const retainedIds = new Set(pageBlockIds.flat())
+  const retainedIds = new Set<string>()
+  for (let p = 0; p < pageBlockIds.length; p += 1) {
+    const ids = pageBlockIds[p]
+    for (let j = 0; j < ids.length; j += 1) {
+      retainedIds.add(ids[j])
+    }
+  }
+
+  // `uniqueOlder` is `pageBlockIds[0]` so every element is guaranteed retained.
+  const blocks = uniqueOlder.slice()
+  for (let i = 0; i < current.blocks.length; i += 1) {
+    const block = current.blocks[i]
+    if (retainedIds.has(block.id)) {
+      blocks.push(block)
+    }
+  }
   return {
-    blocks: blocks.filter((block) => retainedIds.has(block.id)),
+    blocks,
     pageBlockIds,
     detachedFromLatest: true,
   }
@@ -131,11 +158,35 @@ function mergeById(
   stable: ConversationBlock[],
   updates: ConversationBlock[]
 ): ConversationBlock[] {
-  const merged = [...stable]
-  for (const update of updates) {
-    const index = merged.findIndex((block) => block.id === update.id)
+  if (updates.length === 0) return stable.slice()
+
+  const merged = stable.slice()
+  let idIndex: Map<string, number> | null = null
+  if (updates.length > 1 && merged.length > 16) {
+    idIndex = new Map<string, number>()
+    for (let i = 0; i < merged.length; i += 1) {
+      if (!idIndex.has(merged[i].id)) {
+        idIndex.set(merged[i].id, i)
+      }
+    }
+  }
+
+  for (let u = 0; u < updates.length; u += 1) {
+    const update = updates[u]
+    let index = -1
+    if (idIndex !== null) {
+      index = idIndex.get(update.id) ?? -1
+    } else {
+      for (let i = 0; i < merged.length; i += 1) {
+        if (merged[i].id === update.id) {
+          index = i
+          break
+        }
+      }
+    }
     if (index === -1) {
       merged.push(update)
+      if (idIndex !== null) idIndex.set(update.id, merged.length - 1)
       continue
     }
 

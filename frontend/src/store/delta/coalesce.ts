@@ -16,9 +16,21 @@ export type CoalescedDelta =
     }
   | { kind: 'other'; delta: ConversationDelta }
 
+function formatToolOutputParts(
+  parts: { stream: ToolOutputStream; delta: string }[]
+): string {
+  let out = ''
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]
+    out += (part.stream === 'stderr' ? '\n[stderr] ' : '\n') + part.delta
+  }
+  return out
+}
+
 export function coalesceDeltas(deltas: ConversationDelta[]): CoalescedDelta[] {
   const result: CoalescedDelta[] = []
-  for (const delta of deltas) {
+  for (let i = 0; i < deltas.length; i += 1) {
+    const delta = deltas[i]
     const last = result[result.length - 1]
     switch (delta.kind) {
       case 'toolArgumentsDelta':
@@ -28,7 +40,11 @@ export function coalesceDeltas(deltas: ConversationDelta[]): CoalescedDelta[] {
         ) {
           last.delta += delta.delta
         } else {
-          result.push({ ...delta })
+          result.push({
+            kind: 'toolArgumentsDelta',
+            callId: delta.callId,
+            delta: delta.delta,
+          })
         }
         break
       case 'patchBlock':
@@ -72,113 +88,147 @@ export function coalesceDeltas(deltas: ConversationDelta[]): CoalescedDelta[] {
   return result
 }
 
-const FULL_INDEX_THRESHOLD = 8
+const TAIL_PROBE_LIMIT = 32
+
+/**
+ * Tail-first lazy exact index over `blocks`: resolves active-tail lookups in O(1) without
+ * scanning history, and builds an exact full-history `Map` on the first lookup that misses
+ * the tail window (no fixed capacity limit, exact last-occurrence semantics).
+ */
+export class LazyBlockIndex {
+  private blockIndex: Map<string, number> | null = null
+  private toolCallIndex: Map<string, number> | null = null
+
+  private buildFullIndex(blocks: ConversationBlock[]): void {
+    const byBlock = new Map<string, number>()
+    const byTool = new Map<string, number>()
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i]
+      byBlock.set(block.id, i)
+      if (block.kind === 'toolCall') {
+        byTool.set(block.id, i)
+      }
+    }
+    this.blockIndex = byBlock
+    this.toolCallIndex = byTool
+  }
+
+  findBlockIndex(blocks: ConversationBlock[], blockId: string): number {
+    if (this.blockIndex !== null) {
+      return this.blockIndex.get(blockId) ?? -1
+    }
+    const stop = Math.max(0, blocks.length - TAIL_PROBE_LIMIT)
+    for (let i = blocks.length - 1; i >= stop; i -= 1) {
+      if (blocks[i].id === blockId) return i
+    }
+    if (stop === 0) return -1
+    this.buildFullIndex(blocks)
+    return this.blockIndex!.get(blockId) ?? -1
+  }
+
+  findToolCallIndex(blocks: ConversationBlock[], callId: string): number {
+    if (this.toolCallIndex !== null) {
+      return this.toolCallIndex.get(callId) ?? -1
+    }
+    const stop = Math.max(0, blocks.length - TAIL_PROBE_LIMIT)
+    for (let i = blocks.length - 1; i >= stop; i -= 1) {
+      const block = blocks[i]
+      if (block.kind === 'toolCall' && block.id === callId) return i
+    }
+    if (stop === 0) return -1
+    this.buildFullIndex(blocks)
+    return this.toolCallIndex!.get(callId) ?? -1
+  }
+
+  recordPush(block: ConversationBlock, index: number): void {
+    if (this.blockIndex !== null) {
+      this.blockIndex.set(block.id, index)
+      if (block.kind === 'toolCall') {
+        this.toolCallIndex!.set(block.id, index)
+      }
+    }
+  }
+
+  recordReplace(block: ConversationBlock, index: number): void {
+    if (this.blockIndex !== null) {
+      this.blockIndex.set(block.id, index)
+      if (block.kind === 'toolCall') {
+        this.toolCallIndex!.set(block.id, index)
+      }
+    }
+  }
+
+  invalidate(): void {
+    this.blockIndex = null
+    this.toolCallIndex = null
+  }
+}
 
 export function applyCoalescedDeltas(
   blocks: ConversationBlock[],
-  coalesced: CoalescedDelta[]
+  coalesced: CoalescedDelta[],
+  sharedIndex?: LazyBlockIndex,
+  alreadyOwned = false
 ): ConversationBlock[] {
   if (coalesced.length === 0) return blocks
 
-  const mutations = new Map<number, ConversationBlock>()
-  let blockIndex: Map<string, number> | null = null
-  let toolCallIndex: Map<string, number> | null = null
-  const tailBlockCache = new Map<string, number>()
-  const tailToolCallCache = new Map<string, number>()
-
-  if (coalesced.length >= FULL_INDEX_THRESHOLD) {
-    blockIndex = new Map<string, number>()
-    toolCallIndex = new Map<string, number>()
-    for (let index = 0; index < blocks.length; index += 1) {
-      const block = blocks[index]
-      if (!blockIndex.has(block.id)) {
-        blockIndex.set(block.id, index)
-      }
-      if (block.kind === 'toolCall' && !toolCallIndex.has(block.id)) {
-        toolCallIndex.set(block.id, index)
-      }
+  const index = sharedIndex ?? new LazyBlockIndex()
+  let targetBlocks = blocks
+  let owned = alreadyOwned
+  const ensureOwned = () => {
+    if (!owned) {
+      targetBlocks = targetBlocks.slice()
+      owned = true
     }
   }
 
-  const resolveBlockIndex = (blockId: string): number | undefined => {
-    if (blockIndex) return blockIndex.get(blockId)
-    const cached = tailBlockCache.get(blockId)
-    if (cached !== undefined) return cached === -1 ? undefined : cached
-    for (let i = blocks.length - 1; i >= 0; i -= 1) {
-      if (blocks[i].id === blockId) {
-        tailBlockCache.set(blockId, i)
-        return i
-      }
-    }
-    tailBlockCache.set(blockId, -1)
-    return undefined
-  }
-
-  const resolveToolCallIndex = (callId: string): number | undefined => {
-    if (toolCallIndex) return toolCallIndex.get(callId)
-    const cached = tailToolCallCache.get(callId)
-    if (cached !== undefined) return cached === -1 ? undefined : cached
-    for (let i = blocks.length - 1; i >= 0; i -= 1) {
-      const block = blocks[i]
-      if (block.kind === 'toolCall' && block.id === callId) {
-        tailToolCallCache.set(callId, i)
-        return i
-      }
-    }
-    tailToolCallCache.set(callId, -1)
-    return undefined
-  }
-
-  let changed = false
-
-  for (const c of coalesced) {
+  for (let i = 0; i < coalesced.length; i += 1) {
+    const c = coalesced[i]
     switch (c.kind) {
       case 'toolArgumentsDelta': {
-        const idx = resolveToolCallIndex(c.callId)
-        if (idx === undefined) break
-        const block = mutations.get(idx) ?? blocks[idx]
+        const idx = index.findToolCallIndex(targetBlocks, c.callId)
+        if (idx === -1) break
+        const block = targetBlocks[idx]
         if (block.kind !== 'toolCall' || block.status !== 'preparing') break
-        mutations.set(idx, { ...block, arguments: block.arguments + c.delta })
-        changed = true
+        ensureOwned()
+        targetBlocks[idx] = { ...block, arguments: block.arguments + c.delta }
         break
       }
       case 'patchBlock': {
-        const idx = resolveBlockIndex(c.blockId)
-        if (idx === undefined) break
-        const block = mutations.get(idx) ?? blocks[idx]
+        const idx = index.findBlockIndex(targetBlocks, c.blockId)
+        if (idx === -1) break
+        const block = targetBlocks[idx]
         if (block.kind !== 'assistant' && block.kind !== 'toolCall') break
-        mutations.set(idx, { ...block, text: (block.text ?? '') + c.textDelta })
-        changed = true
+        ensureOwned()
+        targetBlocks[idx] = { ...block, text: (block.text ?? '') + c.textDelta }
         break
       }
       case 'thinkingDelta': {
-        const idx = resolveBlockIndex(c.blockId)
-        if (idx === undefined) break
-        const block = mutations.get(idx) ?? blocks[idx]
+        const idx = index.findBlockIndex(targetBlocks, c.blockId)
+        if (idx === -1) break
+        const block = targetBlocks[idx]
         if (block.kind !== 'assistant') break
-        mutations.set(idx, {
+        ensureOwned()
+        targetBlocks[idx] = {
           ...block,
           reasoningContent: (block.reasoningContent ?? '') + c.delta,
-        })
-        changed = true
+        }
         break
       }
       case 'toolOutput': {
-        const output = c.parts
-          .map((p) => (p.stream === 'stderr' ? '\n[stderr] ' : '\n') + p.delta)
-          .join('')
-        const idx = resolveToolCallIndex(c.callId)
-        if (idx === undefined) break
-        const block = mutations.get(idx) ?? blocks[idx]
+        const idx = index.findToolCallIndex(targetBlocks, c.callId)
+        if (idx === -1) break
+        const block = targetBlocks[idx]
         if (block.kind !== 'toolCall' || toolCallIsTerminal(block.status)) break
+        const output = formatToolOutputParts(c.parts)
         const prefix =
           output.startsWith('\n') && !block.text ? output.slice(1) : output
-        mutations.set(idx, {
+        ensureOwned()
+        targetBlocks[idx] = {
           ...block,
           text: block.text + prefix,
           status: 'running',
-        })
-        changed = true
+        }
         break
       }
       case 'other':
@@ -186,13 +236,5 @@ export function applyCoalescedDeltas(
     }
   }
 
-  let newBlocks = blocks
-  if (changed) {
-    newBlocks = [...blocks]
-    for (const [idx, block] of mutations) {
-      newBlocks[idx] = block
-    }
-  }
-
-  return newBlocks
+  return targetBlocks
 }

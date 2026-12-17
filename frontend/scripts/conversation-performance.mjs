@@ -8,13 +8,17 @@ import { reduceConversationDeltas } from '../../target/frontend-delta/applyDelta
 const HISTORY_BLOCKS = 10_000
 const STREAM_DELTAS = 4_000
 const RECONNECT_DELTAS = 100_000
+const MIXED_TOOL_CALLS = 500
 const STREAM_RUNS = 25
 const RECONNECT_RUNS = 5
+const MIXED_RUNS = 10
 
-// Calibrated CI budgets (shared runner headroom above observed 0.56 ms / 1.55 ms baselines).
+// Calibrated CI budgets (shared runner headroom above observed baselines).
 const BUDGET_MS = {
   streamFold: 25,
   reconnectBurst100k: 100,
+  mixedToolBurst500: 25,
+  alternatingTailDeltas: 5,
 }
 
 const args = process.argv.slice(2)
@@ -106,6 +110,65 @@ const reconnectStats = measureScenario(RECONNECT_RUNS, 1, () => {
   }
 })
 
+// Scenario 3: Realistic mixed tool reconnect burst (500 tool lifecycles on top of 10,000 history blocks).
+const mixedBaseState = makeBaseState()
+const mixedDeltas = []
+for (let i = 0; i < MIXED_TOOL_CALLS; i += 1) {
+  const id = `tool-burst-${i}`
+  mixedDeltas.push(
+    {
+      kind: 'appendBlock',
+      block: {
+        kind: 'toolCall',
+        id,
+        name: i % 2 === 0 ? 'read' : 'edit',
+        arguments: `{"path":"src/file_${i}.ts"}`,
+        text: '',
+        status: 'pending',
+      },
+    },
+    { kind: 'toolExecutionStarted', callId: id },
+    { kind: 'toolOutput', callId: id, stream: 'stdout', delta: `line ${i}` },
+    {
+      kind: 'toolCallSettled',
+      callId: id,
+      status: 'complete',
+      text: `ok ${i}`,
+    }
+  )
+}
+const mixedBurstStats = measureScenario(MIXED_RUNS, 2, () => {
+  const patch = reduceConversationDeltas(mixedBaseState, mixedDeltas, '4')
+  if (patch.blocks?.length !== HISTORY_BLOCKS + 1 + MIXED_TOOL_CALLS) {
+    throw new Error('mixed tool burst produced unexpected block count')
+  }
+  if (patch.blocks?.[0] !== mixedBaseState.blocks[0]) {
+    throw new Error('mixed tool burst replaced an unchanged history block')
+  }
+})
+
+// Scenario 4: 12 alternating thinkingDelta/patchBlock deltas on the active tail block over 10,000 history blocks.
+const alternatingState = makeBaseState()
+const alternatingDeltas = Array.from({ length: 12 }, (_, idx) =>
+  idx % 2 === 0
+    ? { kind: 'thinkingDelta', blockId: 'active-assistant', delta: 't ' }
+    : { kind: 'patchBlock', blockId: 'active-assistant', textDelta: 'p ' }
+)
+const alternatingStats = measureScenario(STREAM_RUNS, 5, () => {
+  const patch = reduceConversationDeltas(
+    alternatingState,
+    alternatingDeltas,
+    '5'
+  )
+  const active = patch.blocks?.at(-1)
+  if (
+    active?.text !== 'p '.repeat(6) ||
+    active?.reasoningContent !== 't '.repeat(6)
+  ) {
+    throw new Error('alternating tail deltas produced unexpected active block')
+  }
+})
+
 const peakRssMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1))
 
 const summary = {
@@ -121,6 +184,18 @@ const summary = {
     runs: RECONNECT_RUNS,
     budgetMs: BUDGET_MS.reconnectBurst100k,
     ...reconnectStats,
+  },
+  mixedToolBurst500: {
+    deltas: mixedDeltas.length,
+    runs: MIXED_RUNS,
+    budgetMs: BUDGET_MS.mixedToolBurst500,
+    ...mixedBurstStats,
+  },
+  alternatingTailDeltas: {
+    deltas: alternatingDeltas.length,
+    runs: STREAM_RUNS,
+    budgetMs: BUDGET_MS.alternatingTailDeltas,
+    ...alternatingStats,
   },
   peakRssMb,
 }
@@ -177,6 +252,16 @@ if (enforceBudgets) {
   if (reconnectStats.medianMs > BUDGET_MS.reconnectBurst100k) {
     violations.push(
       `frontend/active-stream-reconnect: ${reconnectStats.medianMs} ms exceeded budget ${BUDGET_MS.reconnectBurst100k} ms`
+    )
+  }
+  if (mixedBurstStats.medianMs > BUDGET_MS.mixedToolBurst500) {
+    violations.push(
+      `frontend/mixed-tool-burst-500: ${mixedBurstStats.medianMs} ms exceeded budget ${BUDGET_MS.mixedToolBurst500} ms`
+    )
+  }
+  if (alternatingStats.medianMs > BUDGET_MS.alternatingTailDeltas) {
+    violations.push(
+      `frontend/alternating-tail-deltas: ${alternatingStats.medianMs} ms exceeded budget ${BUDGET_MS.alternatingTailDeltas} ms`
     )
   }
   if (violations.length > 0) {

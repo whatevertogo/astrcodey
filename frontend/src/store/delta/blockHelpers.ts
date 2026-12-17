@@ -36,24 +36,6 @@ export function mergeBlock(
   return incoming
 }
 
-export function upsertBlock(
-  blocks: ConversationBlock[],
-  block: ConversationBlock
-): ConversationBlock[] {
-  let idx = -1
-  for (let i = blocks.length - 1; i >= 0; i -= 1) {
-    if (blocks[i].id === block.id) {
-      idx = i
-      break
-    }
-  }
-  if (idx === -1) return [...blocks, block]
-
-  const next = [...blocks]
-  next[idx] = mergeBlock(next[idx], block)
-  return next
-}
-
 export function applyAgentSessionUpdate(
   current: AgentSessionLink | undefined,
   update: AgentSessionUpdate
