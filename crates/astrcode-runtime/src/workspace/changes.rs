@@ -258,16 +258,25 @@ async fn detect_git_repo_prefix(root: &Path) -> Result<Option<String>, Workspace
     if !has_git_marker {
         return Ok(None);
     }
-    match run_git(root, &["rev-parse", "--is-inside-work-tree"]).await {
-        Ok(out) if out.starts_with(b"true") => {},
-        Ok(_) | Err(GitCommandError::NotInstalled) | Err(GitCommandError::NonZero { .. }) => {
+    let out = match run_git(
+        root,
+        &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(GitCommandError::NotInstalled) | Err(GitCommandError::NonZero { .. }) => {
             return Ok(None);
         },
         Err(err) => return Err(err.into()),
+    };
+    let text = String::from_utf8_lossy(&out);
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("true") {
+        return Ok(None);
     }
-    let prefix_bytes = run_git(root, &["rev-parse", "--show-prefix"]).await?;
-    let raw = String::from_utf8_lossy(&prefix_bytes);
-    let trimmed = raw.trim().replace('\\', "/");
+    let raw_prefix = lines.next().unwrap_or("");
+    let trimmed = raw_prefix.trim().replace('\\', "/");
     let prefix = if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
         String::new()
     } else if trimmed.ends_with('/') {
@@ -297,11 +306,17 @@ async fn git_changes(
     root: &Path,
     prefix: &str,
 ) -> Result<WorkspaceChangesSnapshot, WorkspaceError> {
-    let status_bytes = run_git(
-        root,
-        &["status", "--porcelain=v1", "-z", "-uall", "--", "."],
-    )
-    .await?;
+    let (status_res, head_diff_res) = tokio::join!(
+        run_git(
+            root,
+            &["status", "--porcelain=v1", "-z", "-uall", "--", "."],
+        ),
+        run_git(
+            root,
+            &["diff", "--numstat", "-z", "--relative", "HEAD", "--", "."],
+        ),
+    );
+    let status_bytes = status_res?;
     let mut parsed: Vec<PorcelainEntry> = parse_porcelain_z(&status_bytes)
         .into_iter()
         .filter_map(|mut item| {
@@ -322,20 +337,25 @@ async fn git_changes(
         parsed.truncate(MAX_WORKSPACE_CHANGES_FILES);
     }
 
-    let numstat_args: &[&str] = if has_git_head(root).await? {
-        &["diff", "--numstat", "-z", "--relative", "HEAD", "--", "."]
-    } else {
-        &[
-            "diff",
-            "--numstat",
-            "-z",
-            "--relative",
-            "--cached",
-            "--",
-            ".",
-        ]
+    let numstat_bytes = match head_diff_res {
+        Ok(bytes) => bytes,
+        Err(GitCommandError::NonZero { .. }) if !has_git_head(root).await? => {
+            run_git(
+                root,
+                &[
+                    "diff",
+                    "--numstat",
+                    "-z",
+                    "--relative",
+                    "--cached",
+                    "--",
+                    ".",
+                ],
+            )
+            .await?
+        },
+        Err(err) => return Err(err.into()),
     };
-    let numstat_bytes = run_git(root, numstat_args).await?;
     let stats = parse_numstat(&numstat_bytes);
 
     let untracked_paths: Vec<String> = parsed
@@ -1138,5 +1158,60 @@ mod tests {
         assert_eq!(diff.insertions, 3);
         assert_eq!(diff.deletions, 1);
         assert_eq!(diff.status, WorkspaceChangeStatus::Modified);
+    }
+
+    #[tokio::test]
+    #[ignore = "release performance benchmark; run with --release -- --ignored --nocapture"]
+    async fn bench_git_workspace_changes() {
+        use std::{hint::black_box, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "bench@example.com"]);
+        run(&["config", "user.name", "Bench"]);
+        for i in 0..20 {
+            std::fs::write(
+                root.join(format!("file_{i:02}.rs")),
+                format!("fn f_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        for i in 0..5 {
+            std::fs::write(
+                root.join(format!("file_{i:02}.rs")),
+                format!("fn f_{i}() {{ let x = 1; }}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("new_file.rs"), "pub fn added() {}\n").unwrap();
+
+        let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+        let session_id = SessionId::from("git-bench");
+        // Warmup
+        let _ = list_changes(root, &session_id, &store).await.unwrap();
+
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let start = Instant::now();
+            let snap = list_changes(root, &session_id, &store).await.unwrap();
+            black_box(snap.files.len());
+            samples.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "BENCH runtime/git_workspace_changes: median={:.2} ms",
+            samples[samples.len() / 2]
+        );
     }
 }

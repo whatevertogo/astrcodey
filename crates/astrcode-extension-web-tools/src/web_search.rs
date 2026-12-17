@@ -395,8 +395,13 @@ async fn search_duckduckgo(
         .await?;
     ensure_http_ok("DuckDuckGo", &response)?;
 
-    let html = String::from_utf8_lossy(&response.body);
-    Ok(parse_duckduckgo_html(&html, max_results))
+    let body = response.body;
+    tokio::task::spawn_blocking(move || {
+        let html = String::from_utf8_lossy(&body);
+        parse_duckduckgo_html(&html, max_results)
+    })
+    .await
+    .map_err(|error| SearchError::Parse(format!("HTML parse task failed: {error}")))
 }
 
 fn ensure_http_ok(provider: &str, response: &HostNetworkResponse) -> Result<(), SearchError> {

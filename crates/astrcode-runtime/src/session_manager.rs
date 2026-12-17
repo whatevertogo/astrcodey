@@ -402,11 +402,33 @@ impl SessionManager {
         session_id: &SessionId,
         turn_id: &TurnId,
     ) -> Result<bool, SessionManagerError> {
-        let events = self.event_store.replay_events(session_id).await?;
-        Ok(events.iter().any(|event| {
+        // Fast-path 1: cached read model proves `turn_id` is still unsettled without disk I/O.
+        if let Ok(model) = self.read_model(session_id).await
+            && model.execution.unsettled_turn_id.as_ref() == Some(turn_id)
+        {
+            return Ok(false);
+        }
+
+        // Fast-path 2: child turn completion almost always sits near the event-log tail.
+        const TAIL_PROBE_EVENTS: usize = 32;
+        let tail = self
+            .event_store
+            .replay_before_limited(session_id, None, TAIL_PROBE_EVENTS)
+            .await?;
+        let matches_turn_ended = |event: &StoredEvent| {
             event.turn_id.as_ref() == Some(turn_id)
                 && matches!(event.payload, DurableEventPayload::TurnEnded { .. })
-        }))
+        };
+        if tail.iter().rev().any(matches_turn_ended) {
+            return Ok(true);
+        }
+        if tail.first().is_none_or(|event| event.seq == 0) {
+            return Ok(false);
+        }
+
+        // Exact fallback when > TAIL_PROBE_EVENTS occurred after `turn_id`.
+        let events = self.event_store.replay_events(session_id).await?;
+        Ok(events.iter().any(matches_turn_ended))
     }
 
     pub async fn list_summaries(&self) -> Result<Vec<SessionSummary>, SessionManagerError> {

@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     common::{ConnectionSnapshot, HttpPostRequest, build_client, spawn_stream_task},
-    strict_tools::{StrictToolProvider, prepare_strict_tools},
+    strict_tools::{StrictToolProvider, prepare_strict_tools_arc},
     wire::openai::{self as openai_wire, OpenAiApiMode},
 };
 
@@ -107,7 +107,7 @@ impl LlmProvider for StandardProvider {
             max_output_tokens,
             cache_policy: _,
         } = request;
-        let tools = prepare_strict_tools(
+        let tools = prepare_strict_tools_arc(
             &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::OpenAi,
@@ -142,7 +142,7 @@ impl LlmProvider for StandardProvider {
                     .into(),
             });
         }
-        let tools = prepare_strict_tools(
+        let tools = prepare_strict_tools_arc(
             &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::OpenAi,

@@ -11,7 +11,9 @@ use astrcode_runtime::StreamingSnapshot;
 use astrcode_session_projection::{PendingToolApprovalView, SessionReadModel};
 
 use super::{blocks::streaming_assistant_block, fallback_session_title, live::control_from_state};
-use crate::protocol_mapping::agent_session_link_to_dto;
+use crate::{
+    http::conversation_timeline::TimelineBlockJson, protocol_mapping::agent_session_link_to_dto,
+};
 
 pub(in crate::http) fn conversation_state_to_dto(
     session: &SessionReadModel,
@@ -61,48 +63,85 @@ pub(in crate::http) fn conversation_state_to_dto(
     }
 }
 
+#[cfg(test)]
 pub(in crate::http) fn decorate_latest_timeline_items(
     blocks: &mut [ConversationBlockDto],
     is_idle: bool,
     pending_tool_approvals: &BTreeMap<ToolCallId, PendingToolApprovalView>,
 ) {
-    if is_idle {
-        finalize_orphaned_tool_blocks(blocks);
+    for block in blocks {
+        decorate_latest_timeline_item(block, is_idle, pending_tool_approvals);
     }
-    apply_pending_tool_approvals(blocks, pending_tool_approvals);
 }
 
-fn finalize_orphaned_tool_blocks(blocks: &mut [ConversationBlockDto]) {
-    for block in blocks {
-        let ConversationBlockDto::ToolCall { text, status, .. } = block else {
-            continue;
-        };
-        if *status != ToolCallStatusDto::Pending {
-            continue;
+/// Decorates the newest timeline page in place while keeping settled/non-tool `RawValue` blocks
+/// unparsed so initial session opens avoid full JSON decode/re-encode round-trips.
+pub(in crate::http) fn decorate_latest_raw_timeline_items(
+    items: &mut [TimelineBlockJson],
+    is_idle: bool,
+    pending_tool_approvals: &BTreeMap<ToolCallId, PendingToolApprovalView>,
+) {
+    if !is_idle && pending_tool_approvals.is_empty() {
+        return;
+    }
+    for item in items {
+        match item {
+            TimelineBlockJson::Parsed(block) => {
+                decorate_latest_timeline_item(block, is_idle, pending_tool_approvals);
+            },
+            TimelineBlockJson::Raw(raw) => {
+                if !raw_tool_call_may_need_decoration(raw.get(), is_idle, pending_tool_approvals) {
+                    continue;
+                }
+                if let Ok(mut block) = serde_json::from_str::<ConversationBlockDto>(raw.get()) {
+                    decorate_latest_timeline_item(&mut block, is_idle, pending_tool_approvals);
+                    *item = TimelineBlockJson::Parsed(block);
+                }
+            },
         }
+    }
+}
+
+/// Sound O(1)-prefix / compact-JSON pre-check for `TimelineBlockJson::Raw` produced by
+/// `serde_json::to_string(&ConversationBlockDto)` in SQLite timeline projection.
+fn raw_tool_call_may_need_decoration(
+    raw: &str,
+    is_idle: bool,
+    pending_tool_approvals: &BTreeMap<ToolCallId, PendingToolApprovalView>,
+) -> bool {
+    // `ConversationBlockDto` uses `#[serde(tag = "kind", rename_all = "camelCase")]`, so compact
+    // JSON for `ToolCall` always begins with `{"kind":"toolCall",`.
+    if !raw.starts_with(r#"{"kind":"toolCall","#) {
+        return false;
+    }
+    if !pending_tool_approvals.is_empty() {
+        return true;
+    }
+    is_idle && raw.contains(r#""status":"pending""#)
+}
+
+fn decorate_latest_timeline_item(
+    block: &mut ConversationBlockDto,
+    is_idle: bool,
+    pending_tool_approvals: &BTreeMap<ToolCallId, PendingToolApprovalView>,
+) {
+    let ConversationBlockDto::ToolCall {
+        id,
+        text,
+        status,
+        approval: block_approval,
+        ..
+    } = block
+    else {
+        return;
+    };
+    if is_idle && *status == ToolCallStatusDto::Pending {
         *status = ToolCallStatusDto::Interrupted;
         if text.is_empty() {
             *text = "tool execution interrupted before completion".into();
         }
     }
-}
-
-fn apply_pending_tool_approvals(
-    blocks: &mut [ConversationBlockDto],
-    approvals: &BTreeMap<ToolCallId, PendingToolApprovalView>,
-) {
-    for block in blocks {
-        let ConversationBlockDto::ToolCall {
-            id,
-            approval: block_approval,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        let Some(approval) = approvals.get(id.as_str()) else {
-            continue;
-        };
+    if let Some(approval) = pending_tool_approvals.get(id.as_str()) {
         *block_approval = Some(Box::new(ToolApprovalDto {
             call_id: id.clone(),
             effective_arguments: approval.effective_arguments.clone(),
@@ -248,5 +287,76 @@ mod tests {
         session.execution.unsettled_turn_id = None;
         let idle_state = conversation_state_to_dto(&session, None, None);
         assert!(idle_state.control.active_turn_id.is_none());
+    }
+
+    #[test]
+    fn decorate_latest_raw_timeline_items_matches_parsed_and_skips_settled_raw() {
+        let settled_tool = tool_call_block(
+            "tool-done".into(),
+            "read",
+            None,
+            ToolCallStatusDto::Complete,
+        );
+        let orphaned_tool = tool_call_block(
+            "tool-orphan".into(),
+            "shell",
+            None,
+            ToolCallStatusDto::Pending,
+        );
+        let approval_tool = tool_call_block(
+            "tool-approve".into(),
+            "shell",
+            None,
+            ToolCallStatusDto::Running,
+        );
+        let user_block = ConversationBlockDto::User {
+            id: "u1".into(),
+            text: r#"user mentioned "status":"pending""#.into(),
+            attachments: Vec::new(),
+        };
+
+        // Lock wire format invariant required by `raw_tool_call_may_need_decoration`.
+        let orphan_json = serde_json::to_string(&orphaned_tool).unwrap();
+        assert!(orphan_json.starts_with(r#"{"kind":"toolCall","#));
+        assert!(orphan_json.contains(r#""status":"pending""#));
+
+        let approvals = BTreeMap::from([(
+            ToolCallId::new("tool-approve"),
+            PendingToolApprovalView {
+                effective_arguments: serde_json::json!({"command": "cargo test"}),
+                prompt: "Run cargo test?".into(),
+                rule_key: Some("shell".into()),
+            },
+        )]);
+
+        let blocks = vec![user_block, settled_tool, orphaned_tool, approval_tool];
+        let mut parsed = blocks.clone();
+        decorate_latest_timeline_items(&mut parsed, true, &approvals);
+
+        let mut raw_items: Vec<TimelineBlockJson> = blocks
+            .iter()
+            .map(|b| {
+                TimelineBlockJson::Raw(
+                    serde_json::value::RawValue::from_string(serde_json::to_string(b).unwrap())
+                        .unwrap(),
+                )
+            })
+            .collect();
+        decorate_latest_raw_timeline_items(&mut raw_items, true, &approvals);
+
+        // User block stays unparsed RawValue; encoded JSON must be identical to parsed decoration.
+        assert!(matches!(raw_items[0], TimelineBlockJson::Raw(_)));
+        assert_eq!(
+            serde_json::to_value(&raw_items).unwrap(),
+            serde_json::to_value(&parsed).unwrap()
+        );
+
+        // When idle with no approvals, settled tool calls remain unparsed RawValue.
+        let mut settled_only = vec![TimelineBlockJson::Raw(
+            serde_json::value::RawValue::from_string(serde_json::to_string(&blocks[1]).unwrap())
+                .unwrap(),
+        )];
+        decorate_latest_raw_timeline_items(&mut settled_only, true, &BTreeMap::new());
+        assert!(matches!(settled_only[0], TimelineBlockJson::Raw(_)));
     }
 }
