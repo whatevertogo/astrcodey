@@ -1036,3 +1036,119 @@ async fn multi_chunk_initial_sync_corruption_on_second_chunk_resyncs_completely(
     assert_pages_equal(&steady, &expected, "steady-state after multi-chunk resync");
     assert_eq!(store.replay_calls(), 0);
 }
+
+#[tokio::test]
+#[ignore = "release performance benchmark; run with --release -- --ignored --nocapture"]
+async fn bench_timeline_sync_and_latest_page() {
+    use std::{collections::BTreeMap, hint::black_box, time::Instant};
+
+    use crate::http::{
+        conversation_timeline::ConfirmedSessionHead,
+        projection::snapshot::decorate_latest_raw_timeline_items,
+    };
+
+    let session_id = SessionId::new("bench-timeline-session");
+    let store = Arc::new(CountingStore::new());
+    seed_user_session(&store, &session_id, "Analyze repository performance").await;
+
+    let payload_2k = "x".repeat(2048);
+    let mut events = Vec::with_capacity(500);
+    for i in 0..125 {
+        let call_id = ToolCallId::new(format!("call-{i:04}"));
+        events.push(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: format!("Turn {i} user prompt"),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        ));
+        events.push(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::ToolCallRequested {
+                provider_call_id: format!("prov-{i:04}"),
+                call_id: call_id.clone(),
+                tool_name: "read".into(),
+                arguments: format!(r#"{{"path":"src/mod_{i:03}.rs"}}"#),
+            },
+        ));
+        events.push(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::ToolCallSettled {
+                call_id,
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                result: astrcode_core::tool::ToolResult::success(payload_2k.clone()),
+            },
+        ));
+        events.push(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::AssistantMessage {
+                message_id: new_message_id(),
+                text: format!("Turn {i} assistant summary with findings."),
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+            },
+        ));
+    }
+    store.append_events(events).await.unwrap();
+
+    let model = store.session_read_model(&session_id).await.unwrap();
+    let head = ConfirmedSessionHead {
+        confirmed_seq: model.stats.last_seq,
+        session_created_ns: model.stats.created_at.as_nanosecond().to_string(),
+    };
+    let budget = PageBudget {
+        max_items: DEFAULT_PAGE_ITEMS,
+        max_bytes: MAX_PAGE_BYTES,
+    };
+
+    // 1. Cold sync of 500 events into SQLite.
+    let mut sync_samples = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = SqliteConversationTimeline::open_in_projects_dir(dir.path(), store.clone());
+        let start = Instant::now();
+        let page = sqlite
+            .page_before_at_head(&session_id, Some(&head), None, budget)
+            .await
+            .unwrap();
+        black_box(page.items.len());
+        sync_samples.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    sync_samples.sort_by(f64::total_cmp);
+
+    // 2. 100 latest-page fetches + decoration + JSON response encoding (steady state).
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = SqliteConversationTimeline::open_in_projects_dir(dir.path(), store.clone());
+    let _ = sqlite
+        .page_before_at_head(&session_id, Some(&head), None, budget)
+        .await
+        .unwrap();
+    let approvals = BTreeMap::new();
+    let mut page_samples = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let start = Instant::now();
+        for _ in 0..100 {
+            let mut page = sqlite
+                .page_before_raw_at_head(&session_id, Some(&head), None, budget)
+                .await
+                .unwrap();
+            decorate_latest_raw_timeline_items(&mut page.items, true, &approvals);
+            let encoded = serde_json::to_vec(&page.items).unwrap();
+            black_box(encoded.len());
+        }
+        page_samples.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    page_samples.sort_by(f64::total_cmp);
+
+    println!(
+        "BENCH server/timeline_sync_500_events: median={:.2} ms",
+        sync_samples[sync_samples.len() / 2]
+    );
+    println!(
+        "BENCH server/timeline_latest_page_100x_json: median={:.2} ms",
+        page_samples[page_samples.len() / 2]
+    );
+}

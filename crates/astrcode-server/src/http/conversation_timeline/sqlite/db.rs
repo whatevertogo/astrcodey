@@ -523,13 +523,14 @@ impl SqliteTimelineDb {
                     let Ok(idx_i64) = i64::try_from(item_index) else {
                         return Ok(QueryPageResult::InvalidCursor);
                     };
-                    let item_count: Option<i64> = conn
-                        .query_row(
+                    let mut fork_stmt = conn
+                        .prepare_cached(
                             "SELECT item_count FROM timeline_forks
                              WHERE session_id = ?1 AND event_seq = ?2",
-                            params![session_id.as_str(), seq_i64],
-                            |row| row.get(0),
                         )
+                        .map_err(SqlOpError::Sqlite)?;
+                    let item_count: Option<i64> = fork_stmt
+                        .query_row(params![session_id.as_str(), seq_i64], |row| row.get(0))
                         .optional()
                         .map_err(SqlOpError::Sqlite)?;
                     let Some(item_count) = item_count else {
@@ -587,14 +588,17 @@ fn read_session_state(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Option<ProjectedSessionState>, SqlOpError> {
-    let row: Option<(i64, String, i64)> = conn
-        .query_row(
+    let mut stmt = conn
+        .prepare_cached(
             "SELECT projected_seq, session_created_ns, event_format_version
              FROM timeline_sessions
              WHERE session_id = ?1",
-            params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
+        .map_err(SqlOpError::Sqlite)?;
+    let row: Option<(i64, String, i64)> = stmt
+        .query_row(params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()
         .map_err(SqlOpError::Sqlite)?;
     let Some((projected_seq, session_created_ns, event_format_version)) = row else {
@@ -614,18 +618,15 @@ fn read_session_state(
 }
 
 fn delete_session_tx(tx: &rusqlite::Transaction<'_>, session_id: &str) -> rusqlite::Result<usize> {
-    let items = tx.execute(
-        "DELETE FROM timeline_items WHERE session_id = ?1",
-        params![session_id],
-    )?;
-    let forks = tx.execute(
-        "DELETE FROM timeline_forks WHERE session_id = ?1",
-        params![session_id],
-    )?;
-    let sessions = tx.execute(
-        "DELETE FROM timeline_sessions WHERE session_id = ?1",
-        params![session_id],
-    )?;
+    let items = tx
+        .prepare_cached("DELETE FROM timeline_items WHERE session_id = ?1")?
+        .execute(params![session_id])?;
+    let forks = tx
+        .prepare_cached("DELETE FROM timeline_forks WHERE session_id = ?1")?
+        .execute(params![session_id])?;
+    let sessions = tx
+        .prepare_cached("DELETE FROM timeline_sessions WHERE session_id = ?1")?
+        .execute(params![session_id])?;
     Ok(items.saturating_add(forks).saturating_add(sessions))
 }
 
@@ -808,17 +809,11 @@ fn upsert_timeline_item(
         .transpose()
         .map_err(SqlOpError::Encode)?;
 
-    // 若同 block_id 已在更早位置存在（例如多次 compaction 产生的 compact-current），
-    // 删除旧位置并在当前位置写入，保持与 EventLogConversationTimeline 倒序去重完全一致。
-    let mut delete_stmt = tx
-        .prepare_cached("DELETE FROM timeline_items WHERE session_id = ?1 AND block_id = ?2")
-        .map_err(SqlOpError::Sqlite)?;
-    delete_stmt
-        .execute(params![session_id, id])
-        .map_err(SqlOpError::Sqlite)?;
+    // `INSERT OR REPLACE` atomically removes any conflicting `(session_id, block_id)` row at an
+    // earlier sequence (e.g. repeated `compact-current`) and writes the newest position in 1 op.
     let mut insert_stmt = tx
         .prepare_cached(
-            "INSERT INTO timeline_items (
+            "INSERT OR REPLACE INTO timeline_items (
                  session_id, event_seq, item_index, block_id, is_user,
                  encoded_bytes, block_json, raw_attachments_json
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -975,7 +970,8 @@ fn open_or_recreate(target: &DbTarget) -> rusqlite::Result<Connection> {
                 schema_version: TIMELINE_SCHEMA_VERSION,
                 schema_sql: SCHEMA_SQL,
                 busy_timeout_ms: BUSY_TIMEOUT_MS,
-                configure_pragmas: "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+                configure_pragmas: "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; \
+                                    PRAGMA cache_size = -16000;",
                 ensure_wal_on_existing: true,
                 label: "conversation_timeline",
             },

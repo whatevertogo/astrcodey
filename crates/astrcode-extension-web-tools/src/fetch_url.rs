@@ -283,13 +283,18 @@ async fn fetch_with_redirect_policy(
 
         let status_code = response.status;
         let content_type = content_type(&response);
-        let markdown = extract_markdown(&content_type, &response.body)?;
+        let bytes = response.body.len();
         let final_url = response.final_url;
+        let body = response.body;
+        let ct_for_parse = content_type.clone();
+        let markdown = tokio::task::spawn_blocking(move || extract_markdown(&ct_for_parse, &body))
+            .await
+            .map_err(|error| FetchError::Http(format!("HTML extraction task failed: {error}")))??;
         return Ok(FetchResponse::Body {
             final_url,
             status_code,
             content_type,
-            bytes: response.body.len(),
+            bytes,
             markdown,
         });
     }

@@ -13,7 +13,7 @@ use crate::{
         ConnectionSnapshot, HttpPostRequest, append_comma_header, build_client, ensure_header,
         spawn_stream_task,
     },
-    strict_tools::{StrictToolProvider, prepare_strict_tools},
+    strict_tools::{StrictToolProvider, prepare_strict_tools_arc},
     wire::anthropic as anthropic_wire,
 };
 
@@ -196,16 +196,22 @@ impl LlmProvider for AnthropicProvider {
             max_output_tokens,
             cache_policy,
         } = request;
-        let effective_deferred: &[ToolDefinition] = if self.supports_native_deferred_tools() {
-            &deferred_tools
+        let (tools, deferred_tools) = if self.supports_native_deferred_tools() {
+            crate::strict_tools::prepare_anthropic_strict_tools_split_arc(
+                &tools,
+                &deferred_tools,
+                self.config.supports_strict_tool_use,
+            )?
         } else {
-            &[]
+            (
+                prepare_strict_tools_arc(
+                    &tools,
+                    self.config.supports_strict_tool_use,
+                    StrictToolProvider::Anthropic,
+                )?,
+                Arc::from([]),
+            )
         };
-        let (tools, deferred_tools) = crate::strict_tools::prepare_anthropic_strict_tools_split(
-            &tools,
-            effective_deferred,
-            self.config.supports_strict_tool_use,
-        )?;
         let request_body = self.build_request_body(
             &messages,
             &tools,
@@ -248,7 +254,7 @@ impl LlmProvider for AnthropicProvider {
         messages: Vec<Arc<LlmMessage>>,
         tools: Arc<[ToolDefinition]>,
     ) -> Result<ProviderInputTokenCount, LlmError> {
-        let tools = prepare_strict_tools(
+        let tools = prepare_strict_tools_arc(
             &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,

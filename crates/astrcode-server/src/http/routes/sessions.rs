@@ -9,9 +9,9 @@ use astrcode_protocol::{
         CommandCompletionItemDto, CommandCompletionRequest, CommandCompletionResponse,
         CommandInvokeRequest, CommandInvokeResponse, CompactSessionRequest, CompactSessionResponse,
         ConfigureSessionModelRequest, ConfigureSessionToolsRequest, ConfigureSessionToolsResponse,
-        ConversationCursorDto, ConversationItemsPageResponseDto, ConversationTimelineCursorDto,
-        CreateSessionRequest, CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest,
-        PromptSubmitResponse, SessionListItemDto, SessionListResponseDto, SessionModelResponseDto,
+        ConversationCursorDto, ConversationTimelineCursorDto, CreateSessionRequest,
+        CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest, PromptSubmitResponse,
+        SessionListItemDto, SessionListResponseDto, SessionModelResponseDto,
         SlashCommandListResponseDto, ToolApprovalRequest, ToolSelectionDto,
     },
     wire::PhaseDto,
@@ -40,7 +40,7 @@ use super::{
         handler_error_response, internal_error_response, not_found_response,
         projection::{
             fallback_session_title,
-            snapshot::{conversation_state_to_dto, decorate_latest_timeline_items},
+            snapshot::{conversation_state_to_dto, decorate_latest_raw_timeline_items},
         },
         session_read_error_response,
     },
@@ -381,44 +381,28 @@ pub(in crate::http) async fn conversation_items(
         session_created_ns: snapshot.stats.created_at.as_nanosecond().to_string(),
     };
 
-    if let Some(before) = before {
-        drop(snapshot);
-        let page = match state
-            .conversation_timeline
-            .page_before_raw_at_head(&session_id, Some(&pinned_head), Some(&before), budget)
-            .await
-        {
-            Ok(page) => page,
-            Err(error) => return timeline_error_response(error),
-        };
-        return Json(ConversationItemsRawPageResponse {
-            items: page.items,
-            older_cursor: page
-                .older_cursor
-                .map(|cursor| ConversationTimelineCursorDto {
-                    value: cursor.into_string(),
-                }),
-            has_older: page.has_older,
-            snapshot_cursor,
-        })
-        .into_response();
-    }
-
+    let is_latest_page = before.is_none();
     let is_idle = snapshot.execution.unsettled_turn_id.is_none();
-    let pending_tool_approvals = snapshot.execution.pending_tool_approvals.clone();
+    let pending_tool_approvals = if is_latest_page {
+        snapshot.execution.pending_tool_approvals.clone()
+    } else {
+        Default::default()
+    };
     drop(snapshot);
 
     let mut page = match state
         .conversation_timeline
-        .page_before_at_head(&session_id, Some(&pinned_head), None, budget)
+        .page_before_raw_at_head(&session_id, Some(&pinned_head), before.as_ref(), budget)
         .await
     {
         Ok(page) => page,
         Err(error) => return timeline_error_response(error),
     };
-    decorate_latest_timeline_items(&mut page.items, is_idle, &pending_tool_approvals);
+    if is_latest_page {
+        decorate_latest_raw_timeline_items(&mut page.items, is_idle, &pending_tool_approvals);
+    }
 
-    Json(ConversationItemsPageResponseDto {
+    Json(ConversationItemsRawPageResponse {
         items: page.items,
         older_cursor: page
             .older_cursor
