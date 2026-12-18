@@ -6,8 +6,9 @@ import type {
 } from '../../services/types'
 import { toolCallIsTerminal } from '../../services/types'
 import type { AppState } from '../types'
-import { applyAgentSessionUpdate, upsertBlock } from './blockHelpers'
+import { applyAgentSessionUpdate, mergeBlock } from './blockHelpers'
 import {
+  LazyBlockIndex,
   applyCoalescedDeltas,
   coalesceDeltas,
   type CoalescedDelta,
@@ -20,40 +21,6 @@ function isWorkspaceMutatingTool(name: string): boolean {
   return (
     name === 'write' || name === 'edit' || name === 'patch' || name === 'shell'
   )
-}
-
-function findBlockIndexFromTail(
-  blocks: ConversationBlock[],
-  blockId: string
-): number {
-  for (let i = blocks.length - 1; i >= 0; i -= 1) {
-    if (blocks[i].id === blockId) return i
-  }
-  return -1
-}
-
-function findToolCallIndexFromTail(
-  blocks: ConversationBlock[],
-  callId: string
-): number {
-  for (let i = blocks.length - 1; i >= 0; i -= 1) {
-    const block = blocks[i]
-    if (block.kind === 'toolCall' && block.id === callId) return i
-  }
-  return -1
-}
-
-function isNewlySettledToolCall(
-  blocks: ConversationBlock[],
-  block: Extract<ConversationBlock, { kind: 'toolCall' }>
-): boolean {
-  if (!toolCallIsTerminal(block.status)) {
-    return false
-  }
-  const existingIdx = findToolCallIndexFromTail(blocks, block.id)
-  if (existingIdx === -1) return true
-  const existing = blocks[existingIdx]
-  return existing.kind !== 'toolCall' || !toolCallIsTerminal(existing.status)
 }
 
 export type ConversationRenderState = Pick<
@@ -107,27 +74,6 @@ function sameAgentSession(
   )
 }
 
-function updateToolCall(
-  blocks: ConversationBlock[],
-  blockId: string,
-  update: (
-    block: Extract<ConversationBlock, { kind: 'toolCall' }>
-  ) => Extract<ConversationBlock, { kind: 'toolCall' }>
-): ConversationBlock[] {
-  const index = findToolCallIndexFromTail(blocks, blockId)
-  if (index === -1) return blocks
-
-  const block = blocks[index]
-  if (block.kind !== 'toolCall') return blocks
-
-  const updated = update(block)
-  if (updated === block) return blocks
-
-  const next = [...blocks]
-  next[index] = updated
-  return next
-}
-
 /**
  * Applies one animation frame worth of conversation changes without notifying
  * subscribers between individual deltas.
@@ -138,6 +84,55 @@ export function reduceConversationDeltas(
   cursor?: string | null
 ): ConversationRenderPatch {
   let blocks = current.blocks
+  let blocksOwned = false
+  const blockIndex = new LazyBlockIndex()
+
+  const ensureMutableBlocks = () => {
+    if (!blocksOwned) {
+      blocks = blocks.slice()
+      blocksOwned = true
+    }
+  }
+
+  const isNewlySettledToolCall = (
+    block: Extract<ConversationBlock, { kind: 'toolCall' }>
+  ): boolean => {
+    if (!toolCallIsTerminal(block.status)) return false
+    const existingIdx = blockIndex.findToolCallIndex(blocks, block.id)
+    if (existingIdx === -1) return true
+    const existing = blocks[existingIdx]
+    return existing.kind !== 'toolCall' || !toolCallIsTerminal(existing.status)
+  }
+
+  const upsertBlockInPlace = (block: ConversationBlock) => {
+    const existingIdx = blockIndex.findBlockIndex(blocks, block.id)
+    ensureMutableBlocks()
+    if (existingIdx === -1) {
+      blocks.push(block)
+      blockIndex.recordPush(block, blocks.length - 1)
+      return
+    }
+    const merged = mergeBlock(blocks[existingIdx], block)
+    blocks[existingIdx] = merged
+    blockIndex.recordReplace(merged, existingIdx)
+  }
+
+  const updateToolCallInPlace = (
+    callId: string,
+    update: (
+      block: Extract<ConversationBlock, { kind: 'toolCall' }>
+    ) => Extract<ConversationBlock, { kind: 'toolCall' }>
+  ) => {
+    const existingIdx = blockIndex.findToolCallIndex(blocks, callId)
+    if (existingIdx === -1) return
+    const existing = blocks[existingIdx]
+    if (existing.kind !== 'toolCall') return
+    const updated = update(existing)
+    if (updated === existing) return
+    ensureMutableBlocks()
+    blocks[existingIdx] = updated
+  }
+
   const initialSettledToolCount = current.settledToolCount ?? 0
   let settledToolCount = initialSettledToolCount
   const initialSettledMutationCount = current.settledMutationCount ?? 0
@@ -151,25 +146,45 @@ export function reduceConversationDeltas(
   }
   const initialTransientBlockOwners = current.transientBlockOwners ?? {}
   let transientBlockOwners = initialTransientBlockOwners
+  let transientOwnersOwned = false
   let control = current.control
   let agentSessions = current.agentSessions
+  let agentSessionsOwned = false
   let transientHint = current.transientHint
   let pendingBlockDeltas: BlockDelta[] = []
   const updateVisibleBlocks = !current.timelineDetachedFromLatest
 
+  const ensureMutableTransientOwners = () => {
+    if (!transientOwnersOwned) {
+      transientBlockOwners = { ...transientBlockOwners }
+      transientOwnersOwned = true
+    }
+  }
+
   const flushBlockDeltas = () => {
     if (pendingBlockDeltas.length === 0) return
-    blocks = applyCoalescedDeltas(blocks, pendingBlockDeltas)
+    const nextBlocks = applyCoalescedDeltas(
+      blocks,
+      pendingBlockDeltas,
+      blockIndex,
+      blocksOwned
+    )
+    if (nextBlocks !== blocks) {
+      blocks = nextBlocks
+      blocksOwned = true
+    }
     pendingBlockDeltas = []
   }
 
   const promoteTransientBlock = (blockId: string) => {
     if (transientBlockOwners[blockId] === undefined) return
-    transientBlockOwners = { ...transientBlockOwners }
+    ensureMutableTransientOwners()
     delete transientBlockOwners[blockId]
   }
 
-  for (const coalesced of coalesceDeltas(deltas)) {
+  const coalescedList = coalesceDeltas(deltas)
+  for (let i = 0; i < coalescedList.length; i += 1) {
+    const coalesced = coalescedList[i]
     if (coalesced.kind !== 'other') {
       if (updateVisibleBlocks) pendingBlockDeltas.push(coalesced)
       continue
@@ -195,12 +210,14 @@ export function reduceConversationDeltas(
         )
           break
         blocks = blocks.filter((block) => block.id !== delta.callId)
+        blocksOwned = true
+        blockIndex.invalidate()
         promoteTransientBlock(delta.callId)
         break
 
       case 'toolExecutionStarted':
         if (!updateVisibleBlocks) break
-        blocks = updateToolCall(blocks, delta.callId, (block) =>
+        updateToolCallInPlace(delta.callId, (block) =>
           block.status === 'preparing' || block.status === 'pending'
             ? { ...block, status: 'running' }
             : block
@@ -208,7 +225,7 @@ export function reduceConversationDeltas(
         break
 
       case 'toolCallSettled': {
-        const existingIndex = findToolCallIndexFromTail(blocks, delta.callId)
+        const existingIndex = blockIndex.findToolCallIndex(blocks, delta.callId)
         if (existingIndex !== -1) {
           const existingTool = blocks[existingIndex]
           if (existingTool.kind === 'toolCall') {
@@ -219,15 +236,14 @@ export function reduceConversationDeltas(
               recordSettledTool(existingTool.name)
             }
             if (updateVisibleBlocks) {
-              const next = [...blocks]
-              next[existingIndex] = {
+              ensureMutableBlocks()
+              blocks[existingIndex] = {
                 ...existingTool,
                 status: delta.status,
                 text: delta.text,
                 metadata: delta.metadata,
                 approval: undefined,
               }
-              blocks = next
               promoteTransientBlock(delta.callId)
             }
           }
@@ -247,7 +263,7 @@ export function reduceConversationDeltas(
       }
       case 'appendBlock': {
         if (delta.block.kind === 'toolCall') {
-          if (isNewlySettledToolCall(blocks, delta.block)) {
+          if (isNewlySettledToolCall(delta.block)) {
             recordSettledTool(delta.block.name)
           } else if (
             !updateVisibleBlocks &&
@@ -257,11 +273,12 @@ export function reduceConversationDeltas(
           }
         }
         if (!updateVisibleBlocks) break
-        const baseBlocks =
-          delta.block.kind === 'compactSummary'
-            ? blocks.filter((block) => block.kind !== 'compactSummary')
-            : blocks
-        blocks = upsertBlock(baseBlocks, delta.block)
+        if (delta.block.kind === 'compactSummary') {
+          blocks = blocks.filter((block) => block.kind !== 'compactSummary')
+          blocksOwned = true
+          blockIndex.invalidate()
+        }
+        upsertBlockInPlace(delta.block)
         promoteTransientBlock(delta.block.id)
         break
       }
@@ -276,7 +293,7 @@ export function reduceConversationDeltas(
           }
           break
         }
-        const existingIndex = findBlockIndexFromTail(blocks, delta.block.id)
+        const existingIndex = blockIndex.findBlockIndex(blocks, delta.block.id)
         const existing =
           existingIndex !== -1 ? blocks[existingIndex] : undefined
         if (
@@ -284,38 +301,40 @@ export function reduceConversationDeltas(
           toolCallIsTerminal(existing.status)
         )
           break
-        blocks = upsertBlock(blocks, delta.block)
+        upsertBlockInPlace(delta.block)
         if (transientBlockOwners[delta.block.id] !== delta.turnId) {
-          transientBlockOwners = {
-            ...transientBlockOwners,
-            [delta.block.id]: delta.turnId,
-          }
+          ensureMutableTransientOwners()
+          transientBlockOwners[delta.block.id] = delta.turnId
         }
         break
       }
 
       case 'clearTransientBlocks': {
         if (!updateVisibleBlocks) break
-        const ownedIds = Object.entries(transientBlockOwners)
-          .filter(([, turnId]) => turnId === delta.turnId)
-          .map(([blockId]) => blockId)
-        if (ownedIds.length === 0) break
-        const owned = new Set(ownedIds)
+        const owned = new Set<string>()
+        for (const [blockId, turnId] of Object.entries(transientBlockOwners)) {
+          if (turnId === delta.turnId) {
+            owned.add(blockId)
+          }
+        }
+        if (owned.size === 0) break
         blocks = blocks.filter((block) => !owned.has(block.id))
-        transientBlockOwners = { ...transientBlockOwners }
-        for (const blockId of ownedIds) delete transientBlockOwners[blockId]
+        blocksOwned = true
+        blockIndex.invalidate()
+        ensureMutableTransientOwners()
+        for (const blockId of owned) delete transientBlockOwners[blockId]
         break
       }
 
       case 'finalizeBlock':
         if (
           delta.block.kind === 'toolCall' &&
-          isNewlySettledToolCall(blocks, delta.block)
+          isNewlySettledToolCall(delta.block)
         ) {
           recordSettledTool(delta.block.name)
         }
         if (!updateVisibleBlocks) break
-        blocks = upsertBlock(blocks, delta.block)
+        upsertBlockInPlace(delta.block)
         promoteTransientBlock(delta.block.id)
         break
 
@@ -334,18 +353,24 @@ export function reduceConversationDeltas(
         if (index === -1) {
           const nextSession = applyAgentSessionUpdate(undefined, update)
           if (!nextSession) break
-          agentSessions = [...agentSessions, nextSession]
+          if (!agentSessionsOwned) {
+            agentSessions = agentSessions.slice()
+            agentSessionsOwned = true
+          }
+          agentSessions.push(nextSession)
           break
         }
 
-        const current = agentSessions[index]
-        const nextSession = applyAgentSessionUpdate(current, update)
+        const currentSession = agentSessions[index]
+        const nextSession = applyAgentSessionUpdate(currentSession, update)
         if (!nextSession) break
-        if (sameAgentSession(current, nextSession)) break
+        if (sameAgentSession(currentSession, nextSession)) break
 
-        const next = [...agentSessions]
-        next[index] = nextSession
-        agentSessions = next
+        if (!agentSessionsOwned) {
+          agentSessions = agentSessions.slice()
+          agentSessionsOwned = true
+        }
+        agentSessions[index] = nextSession
         break
       }
 
@@ -355,6 +380,7 @@ export function reduceConversationDeltas(
         )
         if (next.length !== agentSessions.length) {
           agentSessions = next
+          agentSessionsOwned = true
         }
         break
       }
@@ -365,7 +391,7 @@ export function reduceConversationDeltas(
 
       case 'toolApprovalRequested':
         if (!updateVisibleBlocks) break
-        blocks = updateToolCall(blocks, delta.approval.callId, (block) => ({
+        updateToolCallInPlace(delta.approval.callId, (block) => ({
           ...block,
           approval: delta.approval,
         }))
@@ -373,7 +399,7 @@ export function reduceConversationDeltas(
 
       case 'toolApprovalResolved':
         if (!updateVisibleBlocks) break
-        blocks = updateToolCall(blocks, delta.callId, (block) => {
+        updateToolCallInPlace(delta.callId, (block) => {
           const next = { ...block }
           delete next.approval
           return next

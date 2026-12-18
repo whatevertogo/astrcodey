@@ -46,6 +46,7 @@ export async function consumeSseStream(
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let scanPos = 0
   let dataLines: string[] = []
   let eventType = 'message'
 
@@ -54,7 +55,7 @@ export async function consumeSseStream(
       eventType = 'message'
       return
     }
-    const payload = dataLines.join('\n')
+    const payload = dataLines.length === 1 ? dataLines[0] : dataLines.join('\n')
     dataLines = []
 
     if (eventType === 'conversation') {
@@ -94,6 +95,20 @@ export async function consumeSseStream(
     }
   }
 
+  const drainCompleteLines = () => {
+    let lineStart = 0
+    let nl = buffer.indexOf('\n', scanPos)
+    while (nl !== -1) {
+      processLine(buffer.slice(lineStart, nl))
+      lineStart = nl + 1
+      nl = buffer.indexOf('\n', lineStart)
+    }
+    if (lineStart > 0) {
+      buffer = buffer.slice(lineStart)
+    }
+    scanPos = buffer.length
+  }
+
   try {
     while (!signal.aborted) {
       let chunk: ReadableStreamReadResult<Uint8Array>
@@ -110,19 +125,13 @@ export async function consumeSseStream(
       if (done) break
 
       buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
-
-      for (const line of lines) {
-        processLine(line)
-      }
+      drainCompleteLines()
     }
 
     buffer += decoder.decode()
+    drainCompleteLines()
     if (buffer) {
-      for (const line of buffer.split(/\r?\n/)) {
-        processLine(line)
-      }
+      processLine(buffer)
     }
     flushEvent()
 
