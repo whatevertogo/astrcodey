@@ -32,12 +32,15 @@ interface ToolCallBlockProps {
 function ToolDetails({
   toolContext,
   renderer,
-  agentChildUi,
+  isAgentTool,
 }: {
   toolContext: ToolRendererContext
   renderer?: ToolRenderer
-  agentChildUi?: ReactNode | null
+  isAgentTool: boolean
 }) {
+  const agentChildUi = isAgentTool ? (
+    <AgentChildSessionContainer toolCallId={toolContext.block.id} />
+  ) : null
   if (toolContext.agentSpec) {
     return (
       <div className="space-y-3">
@@ -48,7 +51,7 @@ function ToolDetails({
   }
   const rendered = renderer?.render?.(toolContext)
   if (rendered !== undefined) {
-    if (rendered === null) return agentChildUi ?? null
+    if (rendered === null) return agentChildUi
     return (
       <div className="space-y-3">
         {rendered}
@@ -56,7 +59,14 @@ function ToolDetails({
       </div>
     )
   }
-  if (agentChildUi) return agentChildUi
+  if (isAgentTool) {
+    return (
+      <AgentChildSessionContainer
+        toolCallId={toolContext.block.id}
+        fallback={<DefaultToolDetails block={toolContext.block} />}
+      />
+    )
+  }
   return <DefaultToolDetails block={toolContext.block} />
 }
 
@@ -107,6 +117,27 @@ function formatMetadata(metadata: unknown): string {
   }
 }
 
+function AgentChildSessionContainer({
+  toolCallId,
+  fallback = null,
+}: {
+  toolCallId: string
+  fallback?: ReactNode
+}) {
+  const linkedAgent = useAppStore((state) =>
+    state.agentSessions.find((agent) => agent.toolCallId === toolCallId)
+  )
+  if (!linkedAgent) return fallback
+  return (
+    <AgentChildSessionPanel
+      agent={linkedAgent}
+      onOpenChild={(childSessionId) =>
+        void useAppStore.getState().switchSession(childSessionId)
+      }
+    />
+  )
+}
+
 function ToolCallDetailsPanel({
   block,
   sessionId,
@@ -119,12 +150,6 @@ function ToolCallDetailsPanel({
   headerAction?: ReactNode
 }) {
   const [showRaw, setShowRaw] = useState(false)
-  const switchSession = useAppStore((s) => s.switchSession)
-  const linkedAgent = useAppStore((state) =>
-    block.name === 'agent'
-      ? state.agentSessions.find((agent) => agent.toolCallId === block.id)
-      : undefined
-  )
   const args = toolArgs(block)
   const meta = toolMeta(block)
   const agentSpec =
@@ -141,12 +166,7 @@ function ToolCallDetailsPanel({
 
   const detailArgs = showRaw ? formatArgs(args, block.arguments) : ''
   const detailMeta = showRaw ? formatMetadata(block.metadata) : ''
-  const agentChildUi = linkedAgent ? (
-    <AgentChildSessionPanel
-      agent={linkedAgent}
-      onOpenChild={(childSessionId) => void switchSession(childSessionId)}
-    />
-  ) : null
+  const isAgentTool = block.name === 'agent'
 
   return (
     <div
@@ -208,7 +228,7 @@ function ToolCallDetailsPanel({
               <ToolDetails
                 toolContext={context}
                 renderer={renderer}
-                agentChildUi={agentChildUi}
+                isAgentTool={isAgentTool}
               />
             </div>
           )}

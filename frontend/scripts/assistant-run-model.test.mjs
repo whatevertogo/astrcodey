@@ -555,3 +555,21 @@ assert.deepEqual(
   ],
   'repeated calls to the same workbench view must deduplicate while keeping the latest label'
 )
+
+// WeakMap identity cache: unchanged immutable ToolBlock references reuse the exact
+// derived ToolActivity object so memoized rows skip redundant work.
+const cachedBlock = tool('cache-1', 'read', 'complete', {
+  argumentsJson: { path: 'src/lib.rs' },
+  metadata: { path: 'src/lib.rs', startLine: 10, shownLines: 5 },
+})
+const firstActivity = toolActivityFor(cachedBlock)
+const secondActivity = toolActivityFor(cachedBlock)
+assert.equal(
+  firstActivity,
+  secondActivity,
+  'toolActivityFor must return the cached ToolActivity for an identical ToolBlock reference'
+)
+const updatedBlock = { ...cachedBlock, status: 'failed' }
+const updatedActivity = toolActivityFor(updatedBlock)
+assert.notEqual(updatedActivity, firstActivity)
+assert.equal(updatedActivity.block.status, 'failed')

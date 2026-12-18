@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 import '../src/components/Chat/tools/builtinRenderers.tsx'
 import { getToolRenderer } from '../src/components/Chat/toolRendererRegistry.tsx'
+import { buildAssistantRunModel } from '../src/components/Chat/assistantRunModel.ts'
 import { ToolApprovalCard } from '../src/components/Chat/tools/ToolApprovalCard.tsx'
 import {
   MAX_TIMELINE_PAGES,
@@ -24,6 +25,7 @@ const RUNS = 5
 const BUDGET_MS = {
   timelinePaging: 100,
   reactToolRows1920: 500,
+  assistantRunStreaming100: 5,
 }
 
 const args = process.argv.slice(2)
@@ -247,6 +249,29 @@ const heapDeltaMb = Number(
 )
 const peakRssMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1))
 
+// 3. Steady-state assistant run model rebuilds across 100 streaming updates on a 32-block run
+// (31 settled tool blocks reused + 1 trailing streaming block updated per tick).
+const streamingRunPrefix = allToolBlocks.slice(0, 31)
+const assistantRunStreamingStats = measure(RUNS, 2, () => {
+  let activityCount = 0
+  let firstSettledActivity = null
+  for (let tick = 0; tick < 100; tick += 1) {
+    const trailing = {
+      ...allToolBlocks[31],
+      text: `streaming chunk ${tick}`,
+      status: tick === 99 ? 'complete' : 'running',
+    }
+    const model = buildAssistantRunModel([...streamingRunPrefix, trailing])
+    if (firstSettledActivity === null) {
+      firstSettledActivity = model.processEntries[0].activity
+    } else {
+      assert.equal(model.processEntries[0].activity, firstSettledActivity)
+    }
+    activityCount += model.processEntries.length
+  }
+  assert.equal(activityCount, 32 * 100)
+})
+
 const report = {
   turns: TURNS,
   toolRows: TOTAL_TOOL_ROWS,
@@ -261,6 +286,12 @@ const report = {
     rows: TOTAL_TOOL_ROWS,
     budgetMs: BUDGET_MS.reactToolRows1920,
     ...reactStats,
+  },
+  assistantRunStreaming100: {
+    blocksPerRun: 32,
+    ticks: 100,
+    budgetMs: BUDGET_MS.assistantRunStreaming100,
+    ...assistantRunStreamingStats,
   },
   heapDeltaMb,
   peakRssMb,
@@ -278,6 +309,13 @@ if (enforceBudgets) {
   if (reactStats.medianMs > BUDGET_MS.reactToolRows1920) {
     violations.push(
       `frontend/react-1920-tool-rows: ${reactStats.medianMs} ms exceeded budget ${BUDGET_MS.reactToolRows1920} ms`
+    )
+  }
+  if (
+    assistantRunStreamingStats.medianMs > BUDGET_MS.assistantRunStreaming100
+  ) {
+    violations.push(
+      `frontend/assistant-run-streaming-100: ${assistantRunStreamingStats.medianMs} ms exceeded budget ${BUDGET_MS.assistantRunStreaming100} ms`
     )
   }
   if (violations.length > 0) {

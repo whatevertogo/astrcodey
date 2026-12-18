@@ -410,7 +410,19 @@ export function collectResolvedWorkbenchViews(
   return [...byKey.values()]
 }
 
+// ToolBlock instances are replaced immutably by conversation reducers on any change,
+// so keying derived ToolActivity by block identity is exact and auto-GC'd.
+const toolActivityCache = new WeakMap<ToolBlock, ToolActivity>()
+
 export function toolActivityFor(block: ToolBlock): ToolActivity {
+  const cached = toolActivityCache.get(block)
+  if (cached !== undefined) return cached
+  const activity = computeToolActivity(block)
+  toolActivityCache.set(block, activity)
+  return activity
+}
+
+function computeToolActivity(block: ToolBlock): ToolActivity {
   const args = toolArgs(block)
   const meta = toolMeta(block)
   const path = pathFor(block)

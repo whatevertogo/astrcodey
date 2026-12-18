@@ -59,6 +59,11 @@ function transformMarkdownUrl(url: string, key: string): string {
   return ''
 }
 
+const COPY_BUTTON_CLASS = cn(
+  ghostIconButton,
+  'h-7 gap-1.5 rounded px-2 text-[13px] opacity-0 translate-y-0.5 group-hover:translate-y-0 group-hover:opacity-100 focus-visible:translate-y-0 focus-visible:opacity-100'
+)
+
 function CopyButton({ code }: { code: string }) {
   const [copied, setCopied] = useState(false)
   const resetTimerRef = useRef<number | null>(null)
@@ -92,10 +97,7 @@ function CopyButton({ code }: { code: string }) {
   return (
     <button
       type="button"
-      className={cn(
-        ghostIconButton,
-        'h-7 gap-1.5 rounded px-2 text-[13px] opacity-0 translate-y-0.5 group-hover:translate-y-0 group-hover:opacity-100 focus-visible:translate-y-0 focus-visible:opacity-100'
-      )}
+      className={COPY_BUTTON_CLASS}
       onClick={() => void handleCopy()}
       title="复制代码"
     >
@@ -150,6 +152,42 @@ function CodeBlockRenderer({
   )
 }
 
+function WorkspaceFileLink({
+  href,
+  children,
+  className,
+  ...rest
+}: React.ComponentPropsWithoutRef<'a'> & { href: string }) {
+  const workingDir = useAppStore((s) => s.workingDir)
+  const fileRef = parseWorkspaceFileRef(href, workingDir)
+  if (fileRef) {
+    const textLabel =
+      typeof children === 'string' && children.trim()
+        ? children.trim()
+        : undefined
+    return (
+      <FileChip
+        path={fileRef.relativePath}
+        label={textLabel}
+        lineStart={fileRef.lineStart}
+        lineEnd={fileRef.lineEnd}
+      />
+    )
+  }
+  if (
+    /^file:/i.test(href) ||
+    WINDOWS_DRIVE_PATH_PATTERN.test(href) ||
+    (href.includes(':') && !/^[^:]*[/\\?#]/.test(href))
+  ) {
+    return <span>{children}</span>
+  }
+  return (
+    <a href={href} className={className} {...rest}>
+      {children}
+    </a>
+  )
+}
+
 function ExternalLink({
   node,
   href,
@@ -158,7 +196,6 @@ function ExternalLink({
   ...rest
 }: React.ComponentPropsWithoutRef<'a'> & ExtraProps) {
   void node
-  const workingDir = useAppStore((s) => s.workingDir)
   if (!href) return <span>{children}</span>
 
   const externalInfo = classifyExternalLink(href)
@@ -192,7 +229,9 @@ function ExternalLink({
     return (
       <a
         href={externalInfo.href}
-        className={cn('group/ext-link', className)}
+        className={
+          className ? cn('group/ext-link', className) : 'group/ext-link'
+        }
         onClick={(event) => {
           if (!getHostBridge().isDesktopHost) return
           // Prevent default even when text is selected so `target="_blank"` never triggers `on_new_window`.
@@ -248,32 +287,10 @@ function ExternalLink({
     return <span>{children}</span>
   }
 
-  const fileRef = parseWorkspaceFileRef(href, workingDir)
-  if (fileRef) {
-    const textLabel =
-      typeof children === 'string' && children.trim()
-        ? children.trim()
-        : undefined
-    return (
-      <FileChip
-        path={fileRef.relativePath}
-        label={textLabel}
-        lineStart={fileRef.lineStart}
-        lineEnd={fileRef.lineEnd}
-      />
-    )
-  }
-  if (
-    /^file:/i.test(href) ||
-    WINDOWS_DRIVE_PATH_PATTERN.test(href) ||
-    (href.includes(':') && !/^[^:]*[/\\?#]/.test(href))
-  ) {
-    return <span>{children}</span>
-  }
   return (
-    <a href={href} className={className} {...rest}>
+    <WorkspaceFileLink href={href} className={className} {...rest}>
       {children}
-    </a>
+    </WorkspaceFileLink>
   )
 }
 

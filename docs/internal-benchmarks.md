@@ -27,7 +27,7 @@ cargo run --release -p astrcode-eval -- --internal-bench --bench-enforce-budgets
 # Frontend 10k-block streaming fold + 100k-delta reconnect burst benchmark
 npm --prefix frontend run profile:conversation -- --enforce-budgets
 
-# Frontend 120-turn x 1,920-tool-row pagination & React render benchmark
+# Frontend 120-turn x 1,920-tool-row pagination, React render & streaming assistant-run benchmark
 npm --prefix frontend run profile:ui-render -- --enforce-budgets
 ```
 
@@ -44,7 +44,7 @@ All backend tracks run against AstrCode's real production code inside private te
 | `blob-io` | `attachment-1mib` (`write_dedup_read`), `attachment-4mib` (`write_dedup_read`), `fork-copy-8x1mib` (`copy_session_blobs`) | Deterministic xorshift32 binary blobs in `<session>/blobs/`; asserts content-addressed deduplication, SHA-256 byte round-trip equality, and fork copy integrity |
 | `stream-reconnect` | `replay-50k` (`full_replay`), `incremental-50k` (`reduce_stream`) | 50,000 dense durable events through batch `replay` and incremental `SessionReadModelProjection` + `SessionSummaryProjection`; asserts exact batch/incremental state equivalence |
 | `frontend` (`profile:conversation`) | `conversation-fold` (`4k deltas`), `active-stream-reconnect` (`100k deltas`) | `reduceConversationDeltas` over 10,000 history blocks; asserts structural sharing (unchanged history block reference identity) |
-| `frontend` (`profile:ui-render`) | `timeline-paging` (`120 turns`), `react-1920-tool-rows` (`1,920 rows`) | `buildConversationView` + `prependTimelinePage` pagination bounds and real `getToolRenderer` + React `renderToStaticMarkup` across 1,920 tool rows |
+| `frontend` (`profile:ui-render`) | `timeline-paging` (`120 turns`), `react-1920-tool-rows` (`1,920 rows`), `assistant-run-streaming-100` (`32 blocks × 100 ticks`) | `buildConversationView` + `prependTimelinePage` pagination bounds, real `getToolRenderer` + React `renderToStaticMarkup` across 1,920 tool rows, and `buildAssistantRunModel` streaming ticks asserting cached `activity` identity for unchanged settled tool blocks |
 
 ## Output Artifacts
 
