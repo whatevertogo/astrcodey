@@ -40,3 +40,8 @@ criterion = { workspace = true, features = ["async_tokio"] }
 name = "session_repo"
 harness = false
 required-features = ["testing"]
+
+[[bench]]
+name = "artifacts_and_blobs"
+harness = false
+required-features = ["testing"]
