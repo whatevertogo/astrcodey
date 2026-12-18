@@ -427,17 +427,19 @@ impl TurnLoop {
 
         // 先派发 AfterProviderResponse，再决定是否 ContinueOneStep / 吸收 mid-turn steer / 结束；
         // StepEnd 由外层 run_one_step 在本函数返回后统一派发，与 tool_calls_stage 顺序一致。
-        let hook_messages = state
-            .transcript
-            .provider_response_messages(prepared.messages);
-        self.dispatch_after_provider_response(
-            prepared.request_id,
-            hook_messages,
-            prepared.model,
-            response_usage,
-            Some(finish_reason),
-        )
-        .await?;
+        if self.extension_hooks.has_after_provider_response_hooks() {
+            let hook_messages = state
+                .transcript
+                .provider_response_messages(prepared.messages);
+            self.dispatch_after_provider_response(
+                prepared.request_id,
+                hook_messages,
+                prepared.model,
+                response_usage,
+                Some(finish_reason),
+            )
+            .await?;
+        }
 
         if self
             .should_continue_after_stop(&text, finish_reason.as_str(), state)
@@ -539,27 +541,36 @@ impl TurnLoop {
             tracing::debug!("injecting tool deduplication system-reminder");
             messages.push(Arc::new(LlmMessage::user(reminder)));
         }
+        let is_own_snapshot_messages = messages.len() == durable_prefix_len;
         let initial_cache_policy = cache_policy_for_prefix(durable_prefix_len, messages.len());
         let request_id = ProviderRequestId::new(uuid::Uuid::new_v4().to_string());
-        let candidate_models = self.runtime_generation.candidate_models();
         let baseline_limits = self.llm.model_limits();
         let baseline_max_output_tokens = self.compute_max_output_tokens(
             self.llm.as_ref(),
             &messages,
             tools_tokens,
             Some(&snapshot),
+            is_own_snapshot_messages,
         );
-        let preparation = self
-            .extension_hooks
-            .prepare_provider_request(self.shared().provider_request_ctx(
-                request_id.clone(),
-                messages.clone(),
-                Arc::clone(&visible_tools),
-                candidate_models,
-                baseline_max_output_tokens,
-            ))
-            .await?;
-        let (chain, acknowledgements) = preparation.into_chain_parts();
+        let (chain, acknowledgements) = if self.extension_hooks.has_before_provider_request_hooks()
+        {
+            let candidate_models = self.runtime_generation.candidate_models();
+            self.extension_hooks
+                .prepare_provider_request(self.shared().provider_request_ctx(
+                    request_id.clone(),
+                    messages.clone(),
+                    Arc::clone(&visible_tools),
+                    candidate_models,
+                    baseline_max_output_tokens,
+                ))
+                .await?
+                .into_chain_parts()
+        } else {
+            (
+                ProviderRequestChain::default(),
+                ProviderRequestAcknowledgements::default(),
+            )
+        };
         let mut prepared = PreparedProviderRequest {
             request_id,
             messages,
@@ -593,19 +604,19 @@ impl TurnLoop {
         let mut response = StreamResponse::empty(new_message_id());
         let mut candidate_models: Option<Vec<ConfiguredModelInfo>> = None;
         let mut retry_counts: Option<Arc<Mutex<HashMap<String, u32>>>> = None;
+        let mut hydrated_checked = false;
         let mut hydrated_messages: Option<Vec<Arc<LlmMessage>>> = None;
         let mut attempt = 1u32;
         let result = loop {
-            let send_messages = match &hydrated_messages {
-                Some(cached) => cached.clone(),
-                None => match self
+            if !hydrated_checked {
+                match self
                     .session
-                    .hydrate_messages_for_provider(prepared.messages.clone())
+                    .hydrate_messages_if_needed(&prepared.messages)
                     .await
                 {
                     Ok(hydrated) => {
-                        hydrated_messages = Some(hydrated.clone());
-                        hydrated
+                        hydrated_messages = hydrated;
+                        hydrated_checked = true;
                     },
                     Err(error) => {
                         break Err(Box::new(StreamFailure {
@@ -614,8 +625,12 @@ impl TurnLoop {
                             emitted_output: false,
                         }));
                     },
-                },
-            };
+                }
+            }
+            let send_messages = hydrated_messages
+                .as_ref()
+                .unwrap_or(&prepared.messages)
+                .clone();
             let model_context_window = prepared.llm.model_limits().max_input_tokens;
             let attempt_result = match self
                 .start_provider_stream(
@@ -674,6 +689,7 @@ impl TurnLoop {
             {
                 Ok(ProviderErrorRecovery::Retry { messages_changed }) => {
                     if messages_changed {
+                        hydrated_checked = false;
                         hydrated_messages = None;
                     }
                     attempt = attempt.saturating_add(1);
@@ -944,15 +960,17 @@ impl TurnLoop {
             ..
         } = prepared;
         let assistant_message_id = state.transcript.last_assistant_message_id();
-        let hook_messages = state.transcript.provider_response_messages(messages);
-        self.dispatch_after_provider_response(
-            request_id.clone(),
-            hook_messages,
-            model.clone(),
-            response_usage,
-            response_finish_reason,
-        )
-        .await?;
+        if self.extension_hooks.has_after_provider_response_hooks() {
+            let hook_messages = state.transcript.provider_response_messages(messages);
+            self.dispatch_after_provider_response(
+                request_id.clone(),
+                hook_messages,
+                model.clone(),
+                response_usage,
+                response_finish_reason,
+            )
+            .await?;
+        }
 
         let visible_tools = state.visible_tools_shared();
 
@@ -982,10 +1000,14 @@ impl TurnLoop {
         messages: &[Arc<LlmMessage>],
         tools_token_estimate: usize,
         snapshot: Option<&astrcode_context::ContextSnapshot>,
+        is_own_snapshot_messages: bool,
     ) -> Option<usize> {
         let model_limits = llm.model_limits();
         let model_context_window = model_limits.max_input_tokens;
         let context_tokens = match snapshot {
+            Some(snapshot) if is_own_snapshot_messages => {
+                snapshot.estimate_own_input_tokens(tools_token_estimate, model_context_window)
+            },
             Some(snapshot) => {
                 snapshot.estimate_input_tokens(messages, tools_token_estimate, model_context_window)
             },
@@ -1117,6 +1139,7 @@ impl TurnLoop {
                 &prepared.messages,
                 prepared.tools_token_estimate,
                 snapshot,
+                false,
             )
         } else {
             baseline_max_output_tokens.flatten()

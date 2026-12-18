@@ -112,8 +112,21 @@ pub(crate) async fn hydrate_messages_for_provider(
     session: &Session,
     messages: Vec<Arc<LlmMessage>>,
 ) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
-    hydrate_messages_for_provider_with_image_limit(session, messages, MAX_INLINE_HISTORY_IMAGES)
-        .await
+    match hydrate_messages_if_needed_with_image_limit(session, &messages, MAX_INLINE_HISTORY_IMAGES)
+        .await?
+    {
+        Some(hydrated) => Ok(hydrated),
+        None => Ok(messages),
+    }
+}
+
+/// Inspect `messages` without cloning the outer `Vec` unless at least one blob ref requires
+/// hydration; returns `Ok(None)` when `messages` can be sent as-is.
+pub(crate) async fn hydrate_messages_if_needed(
+    session: &Session,
+    messages: &[Arc<LlmMessage>],
+) -> Result<Option<Vec<Arc<LlmMessage>>>, SessionError> {
+    hydrate_messages_if_needed_with_image_limit(session, messages, MAX_INLINE_HISTORY_IMAGES).await
 }
 
 enum HydrationTarget {
@@ -134,11 +147,24 @@ struct HydrationOp {
     target: HydrationTarget,
 }
 
+#[cfg(test)]
 async fn hydrate_messages_for_provider_with_image_limit(
     session: &Session,
-    mut messages: Vec<Arc<LlmMessage>>,
+    messages: Vec<Arc<LlmMessage>>,
     max_inline_images: usize,
 ) -> Result<Vec<Arc<LlmMessage>>, SessionError> {
+    match hydrate_messages_if_needed_with_image_limit(session, &messages, max_inline_images).await?
+    {
+        Some(hydrated) => Ok(hydrated),
+        None => Ok(messages),
+    }
+}
+
+async fn hydrate_messages_if_needed_with_image_limit(
+    session: &Session,
+    messages: &[Arc<LlmMessage>],
+    max_inline_images: usize,
+) -> Result<Option<Vec<Arc<LlmMessage>>>, SessionError> {
     // 单遍扫描完成图片计数与需要水合的块规划，避免对每个工具结果反复 JSON 解析 `parse_image_blob`。
     let mut total_images = 0usize;
     let mut ops = Vec::new();
@@ -192,21 +218,22 @@ async fn hydrate_messages_for_provider_with_image_limit(
     }
 
     if ops.is_empty() {
-        return Ok(messages);
+        return Ok(None);
     }
 
+    let mut hydrated = messages.to_vec();
     let offload_before_ordinal = total_images.saturating_sub(max_inline_images);
     let mut ops_iter = ops.into_iter().peekable();
     while let Some(first_op) = ops_iter.next() {
         let msg_idx = first_op.msg_idx;
-        let mut next = (*messages[msg_idx]).clone();
+        let mut next = (*hydrated[msg_idx]).clone();
         apply_hydration_op(session, &mut next, first_op, offload_before_ordinal).await?;
         while let Some(op) = ops_iter.next_if(|op| op.msg_idx == msg_idx) {
             apply_hydration_op(session, &mut next, op, offload_before_ordinal).await?;
         }
-        messages[msg_idx] = Arc::new(next);
+        hydrated[msg_idx] = Arc::new(next);
     }
-    Ok(messages)
+    Ok(Some(hydrated))
 }
 
 async fn apply_hydration_op(

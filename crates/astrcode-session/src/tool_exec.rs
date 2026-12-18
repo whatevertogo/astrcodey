@@ -43,7 +43,7 @@ impl TurnToolContext {
     ) -> Self {
         let effective = runtime_generation.effective();
         let approval_history = session.runtime().approval_history();
-        let permission_chain = crate::permission::build_default_chain(effective);
+        let permission_chain = runtime_generation.permission_chain();
         let shared = crate::turn_context::SharedTurnContext {
             session_id: session.id().clone(),
             turn_id,
@@ -248,18 +248,12 @@ pub(crate) async fn execute_tool_call(
         ),
         result = async {
             if let Some(sender) = &turn.shared.turn_event_sender {
-                sender
-                    .event_tx()
-                    .send(astrcode_core::event::EventPayload::Live(
-                        astrcode_core::event::LiveEventPayload::ToolExecutionStarted {
-                            call_id: call_id.clone().into(),
-                            tool_name: tool_name.clone(),
-                        },
-                    ))
-                    .inspect_err(
-                        |error| tracing::warn!(%error, %call_id, "could not publish tool execution start"),
-                    )
-                    .ok();
+                sender.emit_live(
+                    astrcode_core::event::LiveEventPayload::ToolExecutionStarted {
+                        call_id: call_id.clone().into(),
+                        tool_name: tool_name.clone(),
+                    },
+                );
             }
             tool_registry.execute(&tool_name, tool_input, &tool_ctx).await
         } => {

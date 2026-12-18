@@ -12,31 +12,22 @@ pub(super) async fn declare_tool_batch(
     publisher: &TurnEvents,
     batch: &[PreparedToolInvocation],
 ) -> Result<(), TurnError> {
-    for call in batch {
-        declare_tool_call(publisher, call).await?;
-    }
-    Ok(())
-}
-
-async fn declare_tool_call(
-    publisher: &TurnEvents,
-    call: &PreparedToolInvocation,
-) -> Result<(), TurnError> {
-    publisher
-        .durable(DurableEventPayload::ToolCallRequested {
+    let payloads = batch
+        .iter()
+        .map(|call| DurableEventPayload::ToolCallRequested {
             call_id: call.call_id.clone().into(),
             provider_call_id: call.provider_call_id.clone(),
             tool_name: call.name.clone(),
             arguments: call.raw_arguments.clone(),
         })
-        .await
+        .collect();
+    publisher.durable_batch(payloads).await
 }
 
-pub(super) async fn finish_tool_call(
-    publisher: &TurnEvents,
+pub(super) fn tool_settled_payload(
     call_id: &str,
     outcome: ToolExecutionOutcome,
-) -> Result<(), TurnError> {
+) -> DurableEventPayload {
     let (outcome, result) = match outcome {
         ToolExecutionOutcome::Completed(result) => {
             (ToolCallOutcome::Completed, result.into_result())
@@ -60,12 +51,21 @@ pub(super) async fn finish_tool_call(
                 .with_duration_ms(duration_ms),
         ),
     };
-    let payload = DurableEventPayload::ToolCallSettled {
+    DurableEventPayload::ToolCallSettled {
         call_id: call_id.into(),
         outcome,
         result,
-    };
-    publisher.durable(payload).await
+    }
+}
+
+pub(super) async fn finish_tool_call(
+    publisher: &TurnEvents,
+    call_id: &str,
+    outcome: ToolExecutionOutcome,
+) -> Result<(), TurnError> {
+    publisher
+        .durable(tool_settled_payload(call_id, outcome))
+        .await
 }
 
 /// release 下的兜底：`commit_tool_outcomes` 要求每个 declared call 必有 outcome，

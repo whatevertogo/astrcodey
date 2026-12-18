@@ -1941,6 +1941,13 @@ impl TurnExtensionViewProvider for ExtensionRunner {
 
 #[async_trait::async_trait]
 impl TurnHooks for ExtensionView {
+    fn has_tool_input_transform_hooks(&self, tool_name: &str) -> bool {
+        self.index
+            .tool_input_transform
+            .iter()
+            .any(|(_, target, _)| target.matches(tool_name))
+    }
+
     /// 按确定顺序折叠所有工具参数变换。
     async fn transform_tool_input(
         &self,
@@ -1965,6 +1972,13 @@ impl TurnHooks for ExtensionView {
             }
         }
         Ok(ctx.into_payload().into_tool_input())
+    }
+
+    fn has_pre_tool_use_hooks(&self, tool_name: &str) -> bool {
+        self.index
+            .pre_tool_use
+            .iter()
+            .any(|(_, target, _)| target.matches(tool_name))
     }
 
     /// 在同一份最终参数上组合所有 PreToolUse 准入决策。
@@ -2061,6 +2075,11 @@ impl TurnHooks for ExtensionView {
         }
     }
 
+    fn has_before_provider_request_hooks(&self) -> bool {
+        !self.index.before_provider_request.is_empty()
+            || !self.index.provider_contributions.is_empty()
+    }
+
     /// Prepare request-local provider rewrites and contributions without consuming backing state.
     async fn prepare_provider_request(
         &self,
@@ -2114,6 +2133,10 @@ impl TurnHooks for ExtensionView {
             chain,
             acknowledgements,
         ))
+    }
+
+    fn has_after_provider_response_hooks(&self) -> bool {
+        !self.index.after_provider_response.is_empty()
     }
 
     /// Advisory response observation after a provider call completes.
@@ -2215,6 +2238,10 @@ impl TurnHooks for ExtensionView {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    fn has_pre_compact_hooks(&self) -> bool {
+        !self.index.pre_compact.is_empty()
     }
 
     /// Collect ordered contributions before compacting.

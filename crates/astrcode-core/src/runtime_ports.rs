@@ -203,11 +203,23 @@ pub trait PromptContributor: Send + Sync {
 /// Dispatches turn and session lifecycle hooks.
 #[async_trait::async_trait]
 pub trait TurnHooks: Send + Sync {
+    /// 供调用方在无匹配 `ToolInputTransform` 钩子时跳过上下文克隆。
+    /// 默认返回 `true`，确保未覆写的自定义/测试实现始终被调用。
+    fn has_tool_input_transform_hooks(&self, _tool_name: &str) -> bool {
+        true
+    }
+
     async fn transform_tool_input(
         &self,
         ctx: RuntimePreToolUseContext,
     ) -> Result<serde_json::Value, RuntimePortError> {
         Ok(ctx.into_payload().into_tool_input())
+    }
+
+    /// 供调用方在无匹配 `PreToolUse` 钩子时跳过输入与资源计划克隆。
+    /// 默认返回 `true`，确保未覆写的自定义/测试实现始终被调用。
+    fn has_pre_tool_use_hooks(&self, _tool_name: &str) -> bool {
+        true
     }
 
     async fn emit_pre_tool_use(
@@ -230,11 +242,22 @@ pub trait TurnHooks: Send + Sync {
         Ok(PostToolUseResult::Allow)
     }
 
+    /// 供调用方在无 `BeforeProviderRequest` 或 provider contribution
+    /// 钩子时跳过消息表与候选模型构建。
+    fn has_before_provider_request_hooks(&self) -> bool {
+        true
+    }
+
     async fn prepare_provider_request(
         &self,
         _ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, RuntimePortError> {
         Ok(ProviderRequestPreparation::default())
+    }
+
+    /// 供调用方在无 `AfterProviderResponse` 钩子时跳过响应消息拼接与归一化。
+    fn has_after_provider_response_hooks(&self) -> bool {
+        true
     }
 
     async fn notify_after_provider_response(
@@ -257,6 +280,11 @@ pub trait TurnHooks: Send + Sync {
         _acknowledgements: ProviderRequestAcknowledgements,
     ) -> Result<(), RuntimePortError> {
         Ok(())
+    }
+
+    /// 供调用方在无 `PreCompact` 钩子时跳过整段历史消息深拷贝。
+    fn has_pre_compact_hooks(&self) -> bool {
+        true
     }
 
     async fn collect_pre_compact(
@@ -367,7 +395,27 @@ impl PromptContributor for NoopRuntimePorts {}
 
 #[async_trait::async_trait]
 impl TurnHooks for NoopRuntimePorts {
+    fn has_tool_input_transform_hooks(&self, _tool_name: &str) -> bool {
+        false
+    }
+
+    fn has_pre_tool_use_hooks(&self, _tool_name: &str) -> bool {
+        false
+    }
+
     fn has_post_tool_use_hooks(&self, _tool_name: &str) -> bool {
+        false
+    }
+
+    fn has_before_provider_request_hooks(&self) -> bool {
+        false
+    }
+
+    fn has_after_provider_response_hooks(&self) -> bool {
+        false
+    }
+
+    fn has_pre_compact_hooks(&self) -> bool {
         false
     }
 }

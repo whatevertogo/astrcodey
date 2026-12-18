@@ -6,16 +6,9 @@ use astrcode_context::{ContextSnapshot, token_estimate::estimate_tool_definition
 use astrcode_core::{llm::SharedTranscriptMessage, tool::ToolDefinition};
 use astrcode_session_projection::SessionReadModel;
 
+/// 构造完整带 durable 元数据（`message_id`/`origin`）的快照，供需要保留尾部元数据的
+/// compaction 持久化路径使用。
 pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
-    context_snapshot_for_tools(model, &[])
-}
-
-/// 构造运行时 provider context 快照，并在刚激活新 deferred 工具的过渡步将未锚定工具定义
-/// 估算直接折算进 `usage` 锚点，避免单步批量激活时低估输入 token。
-pub(crate) fn context_snapshot_for_tools(
-    model: &SessionReadModel,
-    visible_tools: &[ToolDefinition],
-) -> ContextSnapshot {
     let transcript: Vec<_> = model
         .model_context
         .messages
@@ -50,7 +43,59 @@ pub(crate) fn context_snapshot_for_tools(
             (snapshot, covered)
         },
     };
-    let (Some(usage), Some(covered_message_count)) = (usage, covered_message_count) else {
+    attach_usage_anchor(snapshot, model, covered_message_count, &[])
+}
+
+/// 构造运行时 provider context 快照，并在刚激活新 deferred 工具的过渡步将未锚定工具定义
+/// 估算直接折算进 `usage` 锚点，避免单步批量激活时低估输入 token。
+///
+/// 请求准备阶段不回写 durable 尾部元数据，因此跳过每条消息的 `message_id` 字符串克隆。
+pub(crate) fn context_snapshot_for_tools(
+    model: &SessionReadModel,
+    visible_tools: &[ToolDefinition],
+) -> ContextSnapshot {
+    let messages: Vec<_> = model
+        .model_context
+        .messages
+        .iter()
+        .map(|entry| Arc::clone(&entry.message))
+        .collect();
+    let transcript_len = messages.len();
+    let usage = model.model_context.usage.as_ref();
+    let (snapshot, covered_message_count) = match usage {
+        Some(usage) if usage.covered_message_count < transcript_len => {
+            let (snapshot, covered) = ContextSnapshot::from_shared_messages_with_prefix(
+                model.stats.last_seq,
+                model.system_prompt.text.clone(),
+                messages,
+                usage.covered_message_count,
+            );
+            (snapshot, Some(covered))
+        },
+        _ => {
+            let snapshot = ContextSnapshot::from_shared_messages(
+                model.stats.last_seq,
+                model.system_prompt.text.clone(),
+                messages,
+            );
+            let covered = usage
+                .is_some_and(|usage| usage.covered_message_count == transcript_len)
+                .then_some(snapshot.messages().len());
+            (snapshot, covered)
+        },
+    };
+    attach_usage_anchor(snapshot, model, covered_message_count, visible_tools)
+}
+
+fn attach_usage_anchor(
+    snapshot: ContextSnapshot,
+    model: &SessionReadModel,
+    covered_message_count: Option<usize>,
+    visible_tools: &[ToolDefinition],
+) -> ContextSnapshot {
+    let (Some(usage), Some(covered_message_count)) =
+        (model.model_context.usage.as_ref(), covered_message_count)
+    else {
         return snapshot;
     };
     let unanchored_names = model

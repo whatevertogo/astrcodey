@@ -57,16 +57,17 @@ impl Session {
         accepted_seq: Option<u64>,
     ) -> Result<MessageId, TurnError> {
         let user_message_id = new_message_id();
-        self.emit_durable(Some(turn_id), DurableEventPayload::TurnStarted)
-            .await?;
-        self.emit_durable(
+        self.emit_durable_batch(
             Some(turn_id),
-            DurableEventPayload::UserMessage {
-                message_id: user_message_id.clone(),
-                text: text.to_string(),
-                attachments: attachments.to_vec(),
-                accepted_seq,
-            },
+            vec![
+                DurableEventPayload::TurnStarted,
+                DurableEventPayload::UserMessage {
+                    message_id: user_message_id.clone(),
+                    text: text.to_string(),
+                    attachments: attachments.to_vec(),
+                    accepted_seq,
+                },
+            ],
         )
         .await?;
         self.emit_live(Some(turn_id), LiveEventPayload::AgentRunStarted);

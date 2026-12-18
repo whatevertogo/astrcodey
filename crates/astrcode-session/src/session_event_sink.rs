@@ -256,6 +256,19 @@ impl SessionEventSink {
             .await
     }
 
+    pub(crate) async fn append_batch(
+        &self,
+        journal: Arc<dyn SessionEventJournal>,
+        events: Vec<DurableEvent>,
+    ) -> Result<Vec<StoredEventReceipt>, SessionEventPublishError> {
+        let Some(first) = events.first() else {
+            return Ok(Vec::new());
+        };
+        self.lane(&first.session_id, journal)?
+            .commit_batch(BatchableDurableCommit::Append, events)
+            .await
+    }
+
     /// Append and fsync one event in the same ordered lane before publishing it.
     pub(crate) async fn append_and_sync(
         &self,
@@ -376,6 +389,11 @@ enum PublishCommand {
         event: DurableEvent,
         reply: oneshot::Sender<Result<StoredEventReceipt, SessionEventPublishError>>,
     },
+    DurableBatch {
+        kind: BatchableDurableCommit,
+        events: Vec<DurableEvent>,
+        reply: oneshot::Sender<Result<Vec<StoredEventReceipt>, SessionEventPublishError>>,
+    },
     Live(LiveEvent),
     Sync {
         reply: oneshot::Sender<Result<(), SessionEventPublishError>>,
@@ -443,6 +461,19 @@ impl SessionEventLane {
     ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.request(|reply| PublishCommand::Durable { kind, event, reply })
             .await
+    }
+
+    async fn commit_batch(
+        &self,
+        kind: BatchableDurableCommit,
+        events: Vec<DurableEvent>,
+    ) -> Result<Vec<StoredEventReceipt>, SessionEventPublishError> {
+        self.request(|reply| PublishCommand::DurableBatch {
+            kind,
+            events,
+            reply,
+        })
+        .await
     }
 
     async fn publish_live_required(
@@ -530,34 +561,7 @@ async fn run_lane(
                     }
                 }
 
-                let batch_len = events.len();
-                let commit_started = std::time::Instant::now();
-                let result = match kind {
-                    BatchableDurableCommit::Append => journal.append_events(events).await,
-                    BatchableDurableCommit::AppendAndSync => {
-                        journal.append_events_and_sync(events).await
-                    },
-                };
-                tracing::debug!(
-                    target: "astrcode::perf",
-                    %session_id,
-                    batch_len,
-                    elapsed_ms = commit_started.elapsed().as_secs_f64() * 1000.0,
-                    "durable commit blocks the session event lane"
-                );
-                match result
-                    .map_err(SessionEventPublishError::from)
-                    .and_then(|stored_events| {
-                        if stored_events.len() == replies.len() {
-                            Ok(stored_events)
-                        } else {
-                            Err(SessionEventPublishError::Task(format!(
-                                "event journal returned {} records for a batch of {}",
-                                stored_events.len(),
-                                replies.len()
-                            )))
-                        }
-                    }) {
+                match commit_durable_events(&journal, &session_id, kind, events).await {
                     Ok(stored_events) => {
                         for (stored, reply) in stored_events.into_iter().zip(replies) {
                             let receipt =
@@ -571,6 +575,23 @@ async fn run_lane(
                         }
                     },
                 }
+            },
+            PublishCommand::DurableBatch {
+                kind,
+                events,
+                reply,
+            } => {
+                let result = commit_durable_events(&journal, &session_id, kind, events)
+                    .await
+                    .map(|stored_events| {
+                        stored_events
+                            .into_iter()
+                            .map(|stored| {
+                                publish_durable(observer.as_ref(), "session.append_event", stored)
+                            })
+                            .collect()
+                    });
+                let _ = reply.send(result);
             },
             PublishCommand::Live(event) => {
                 let event = Event::from(event);
@@ -603,6 +624,37 @@ async fn run_lane(
         sync_lane(&journal, &session_id, reply).await;
     }
     tracing::debug!(%session_id, "session event lane stopped");
+}
+
+async fn commit_durable_events(
+    journal: &Arc<dyn SessionEventJournal>,
+    session_id: &SessionId,
+    kind: BatchableDurableCommit,
+    events: Vec<DurableEvent>,
+) -> Result<Vec<StoredEvent>, SessionEventPublishError> {
+    let batch_len = events.len();
+    let commit_started = std::time::Instant::now();
+    let result = match kind {
+        BatchableDurableCommit::Append => journal.append_events(events).await,
+        BatchableDurableCommit::AppendAndSync => journal.append_events_and_sync(events).await,
+    };
+    tracing::debug!(
+        target: "astrcode::perf",
+        %session_id,
+        batch_len,
+        elapsed_ms = commit_started.elapsed().as_secs_f64() * 1000.0,
+        "durable commit blocks the session event lane"
+    );
+    let stored_events = result.map_err(SessionEventPublishError::from)?;
+    if stored_events.len() == batch_len {
+        Ok(stored_events)
+    } else {
+        Err(SessionEventPublishError::Task(format!(
+            "event journal returned {} records for a batch of {}",
+            stored_events.len(),
+            batch_len
+        )))
+    }
 }
 
 async fn sync_lane(
@@ -1224,5 +1276,51 @@ mod tests {
 
         sink.evict_inactive(&session_id);
         assert!(!sink.state.lock().inactive_sessions.contains(&session_id));
+    }
+
+    #[tokio::test]
+    async fn append_batch_commits_explicit_batch_in_one_journal_call() {
+        let session_id = SessionId::new("batch-commit");
+        let journal = Arc::new(ControlledJournal::new());
+        journal.gate_next.store(false, Ordering::Release);
+        let journal_port: Arc<dyn SessionEventJournal> = journal.clone();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let sink = SessionEventSink::new(ChannelObserver::new(events_tx));
+
+        let receipts = sink
+            .append_batch(
+                journal_port,
+                vec![
+                    DurableEvent::session(session_id.clone(), DurableEventPayload::TurnStarted),
+                    DurableEvent::session(
+                        session_id.clone(),
+                        DurableEventPayload::ErrorOccurred {
+                            code: 1,
+                            message: "one".into(),
+                            recoverable: true,
+                        },
+                    ),
+                    DurableEvent::session(
+                        session_id.clone(),
+                        DurableEventPayload::ErrorOccurred {
+                            code: 2,
+                            message: "two".into(),
+                            recoverable: true,
+                        },
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(receipts[0].seq, 0);
+        assert_eq!(receipts[1].seq, 1);
+        assert_eq!(receipts[2].seq, 2);
+        assert_eq!(*journal.batch_sizes.lock(), vec![3]);
+        for expected_seq in 0..3 {
+            assert_eq!(events_rx.recv().await.unwrap().seq, Some(expected_seq));
+        }
+        sink.shutdown().await;
     }
 }

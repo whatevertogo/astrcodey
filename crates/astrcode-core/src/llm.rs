@@ -509,12 +509,28 @@ pub fn provider_transcript_shared_messages(
     provider_visible_entries(messages, true)
 }
 
+/// [`provider_transcript_shared`] 的前缀映射版本：单次归一化完整 transcript，
+/// 同时返回原始前 `prefix_len` 条消息在归一化结果中仍与单独归一化该前缀完全一致的前缀条数。
+pub fn provider_transcript_shared_with_prefix(
+    messages: Vec<Arc<LlmMessage>>,
+    prefix_len: usize,
+) -> (Vec<Arc<LlmMessage>>, usize) {
+    provider_transcript_entries_with_prefix(messages, prefix_len)
+}
+
 /// [`provider_transcript_shared_messages`] 的前缀映射版本：单次归一化完整 transcript，
 /// 同时返回原始前 `prefix_len` 条消息在归一化结果中仍与单独归一化该前缀完全一致的前缀条数。
 pub fn provider_transcript_shared_messages_with_prefix(
-    mut messages: Vec<SharedTranscriptMessage>,
+    messages: Vec<SharedTranscriptMessage>,
     prefix_len: usize,
 ) -> (Vec<SharedTranscriptMessage>, usize) {
+    provider_transcript_entries_with_prefix(messages, prefix_len)
+}
+
+fn provider_transcript_entries_with_prefix<E: ProviderVisibleEntry>(
+    mut messages: Vec<E>,
+    prefix_len: usize,
+) -> (Vec<E>, usize) {
     if let Some((keep_len, covered)) = try_fast_clean_normalize(&messages, true, prefix_len) {
         if keep_len < messages.len() {
             messages.truncate(keep_len);
@@ -522,7 +538,7 @@ pub fn provider_transcript_shared_messages_with_prefix(
         return (messages, covered);
     }
 
-    let mut prefixed: Vec<PrefixedEntry<SharedTranscriptMessage>> = messages
+    let mut prefixed: Vec<PrefixedEntry<E>> = messages
         .into_iter()
         .enumerate()
         .map(|(index, entry)| PrefixedEntry {
@@ -534,7 +550,7 @@ pub fn provider_transcript_shared_messages_with_prefix(
     let mut covered = 0usize;
     let mut normalized = Vec::with_capacity(prefixed.len());
     for (index, item) in prefixed.into_iter().enumerate() {
-        if item.entry.message.role != LlmRole::System {
+        if item.entry.message().role != LlmRole::System {
             if index < prefix_keep_len {
                 covered += 1;
             }

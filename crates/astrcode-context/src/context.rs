@@ -4,8 +4,9 @@ use astrcode_core::{
     event::ContextTokenAnchor,
     llm::{
         LlmError, LlmMessage, SharedTranscriptMessage, TranscriptMessage, TranscriptMessageOrigin,
-        provider_transcript_messages, provider_transcript_shared_messages,
-        provider_transcript_shared_messages_with_prefix, provider_visible_shared_messages,
+        provider_transcript_messages, provider_transcript_shared,
+        provider_transcript_shared_messages, provider_transcript_shared_messages_with_prefix,
+        provider_transcript_shared_with_prefix, provider_visible_shared_messages,
     },
     types::MessageId,
 };
@@ -115,6 +116,52 @@ impl ContextSnapshot {
         )
     }
 
+    /// 仅携带共享 `Arc<LlmMessage>` 的轻量快照构造（跳过 `message_id`/`origin` 克隆），
+    /// 供不需要 durable 尾部元数据回写的普通请求准备路径使用。
+    pub fn from_shared_messages(
+        source_seq: u64,
+        system_prompt: String,
+        messages: Vec<Arc<LlmMessage>>,
+    ) -> Self {
+        Self::from_normalized_messages(
+            source_seq,
+            system_prompt,
+            provider_transcript_shared(messages),
+        )
+    }
+
+    /// [`Self::from_shared_messages`] 的前缀映射版本。
+    pub fn from_shared_messages_with_prefix(
+        source_seq: u64,
+        system_prompt: String,
+        messages: Vec<Arc<LlmMessage>>,
+        raw_prefix_len: usize,
+    ) -> (Self, usize) {
+        let (normalized, covered_prefix_len) =
+            provider_transcript_shared_with_prefix(messages, raw_prefix_len);
+        (
+            Self::from_normalized_messages(source_seq, system_prompt, normalized),
+            covered_prefix_len,
+        )
+    }
+
+    fn from_normalized_messages(
+        source_seq: u64,
+        system_prompt: String,
+        messages: Vec<Arc<LlmMessage>>,
+    ) -> Self {
+        let system_messages = build_shared_system_messages(&system_prompt);
+        Self {
+            source_seq,
+            system_prompt,
+            system_messages,
+            messages,
+            message_ids: Vec::new(),
+            origins: Vec::new(),
+            input_token_anchor: None,
+        }
+    }
+
     fn from_normalized_shared(
         source_seq: u64,
         system_prompt: String,
@@ -158,6 +205,11 @@ impl ContextSnapshot {
         retained_messages: &[LlmMessage],
     ) -> Option<Vec<TranscriptMessage>> {
         let start = self.messages.len().checked_sub(retained_messages.len())?;
+        if self.message_ids.len() != self.messages.len()
+            || self.origins.len() != self.messages.len()
+        {
+            return None;
+        }
         if self.messages[start..]
             .iter()
             .map(|message| message.as_ref())
