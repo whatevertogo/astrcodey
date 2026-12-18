@@ -106,11 +106,33 @@ pub fn open_file_no_follow(path: &Path) -> io::Result<File> {
 
 /// Read up to `max_bytes` from `path`; returns `Ok(None)` when the file exceeds `max_bytes`.
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-    let file = open_file_no_follow(path)?;
     let mut bytes = Vec::new();
+    if read_bounded_file_into(path, max_bytes, &mut bytes)? {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Read up to `max_bytes` from `path` into a caller-reused buffer; returns `Ok(true)` if the
+/// whole file fit within `max_bytes` or `Ok(false)` if it exceeded `max_bytes`.
+pub fn read_bounded_file_into(
+    path: &Path,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<bool> {
+    out.clear();
+    let file = open_file_no_follow(path)?;
+    // Reserve `min(len, max_bytes) + 1` so `read_to_end`'s trailing EOF probe never reallocates.
+    if out.capacity() == 0
+        && let Ok(meta) = file.metadata()
+    {
+        let reserve = (meta.len().min(max_bytes as u64) as usize).saturating_add(1);
+        out.reserve(reserve);
+    }
     file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok((bytes.len() <= max_bytes).then_some(bytes))
+        .read_to_end(out)?;
+    Ok(out.len() <= max_bytes)
 }
 
 /// Read at most `max_bytes` bytes from `path` along with its metadata byte length and truncation
@@ -118,7 +140,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec
 pub fn read_bounded_file_prefix(path: &Path, max_bytes: usize) -> io::Result<BoundedFilePrefix> {
     let file = open_file_no_follow(path)?;
     let meta_len = file.metadata()?.len();
-    let mut bytes = Vec::with_capacity(meta_len.min(max_bytes as u64) as usize);
+    let mut bytes = Vec::with_capacity((meta_len.min(max_bytes as u64) as usize).saturating_add(1));
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     let truncated = bytes.len() > max_bytes;

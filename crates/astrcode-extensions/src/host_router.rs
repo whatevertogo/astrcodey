@@ -54,6 +54,9 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use wire::wire_payload;
+#[doc(hidden)]
+#[cfg(feature = "testing")]
+pub use workspace::bench_support as workspace_bench;
 
 use self::{
     extension_http::ExtensionHttpGroup, llm::LlmGroup, network::NetworkGroup,
