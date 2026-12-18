@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use astrcode_core::{
@@ -22,7 +22,10 @@ use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
 
-use super::{dir_scan::is_subagent_dir, log_stamp::LogStamp};
+use super::{
+    dir_scan::{has_any_session_dir, is_subagent_dir},
+    log_stamp::LogStamp,
+};
 use crate::{
     SessionQuery,
     sqlite_wal::{
@@ -32,12 +35,17 @@ use crate::{
 };
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const INCREMENTAL_VACUUM_PAGES: usize = 64;
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS index_meta (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    disk_reconciled INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS sessions (
     session_id             TEXT PRIMARY KEY,
     session_dir            TEXT NOT NULL,
@@ -339,6 +347,12 @@ pub(super) enum FastColdQueryOutcome {
     Unavailable,
 }
 
+pub(super) enum DirLookup {
+    Found(PathBuf),
+    MissAuthoritative,
+    MissIncomplete,
+}
+
 pub(super) struct SessionIndex {
     projects_base: PathBuf,
     db_path: PathBuf,
@@ -346,6 +360,9 @@ pub(super) struct SessionIndex {
     /// 单调递增的库代数：每当数据库文件被新建、因 schema 升级重建或损坏自愈时递增，
     /// 供 `FileSystemSessionRepository::query_session_catalog` 零扫描检测是否需要重新与磁盘对账。
     generation: AtomicU64,
+    /// SQLite 在已有会话目录的 `projects_base` 上被新建或重建后，在全量对账完成前可能缺少既有
+    /// 子会话行；为 `true` 时新建会话需回退磁盘子树查重。
+    needs_disk_reconcile: AtomicBool,
 }
 
 impl SessionIndex {
@@ -355,7 +372,42 @@ impl SessionIndex {
             db_path: projects_base.join(FILE_NAME),
             conn: Mutex::new(None),
             generation: AtomicU64::new(1),
+            needs_disk_reconcile: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn needs_disk_reconcile(&self) -> bool {
+        self.needs_disk_reconcile.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_disk_reconciled(&self) {
+        if !self.needs_disk_reconcile.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .with_conn("mark session index reconciled", |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (id, disk_reconciled) VALUES (1, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .is_some()
+        {
+            self.needs_disk_reconcile.store(false, Ordering::Release);
+        }
+    }
+
+    /// 撤销 `disk_reconciled` 标记：当已落盘会话未能写入 SQLite 时，强制后续新建查重回退磁盘扫描。
+    pub(super) fn invalidate_disk_reconciled(&self) {
+        let _ = self.with_conn("invalidate session index reconciled", |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta (id, disk_reconciled) VALUES (1, 0)",
+                [],
+            )?;
+            Ok(())
+        });
+        self.needs_disk_reconcile.store(true, Ordering::Release);
     }
 
     fn generation(&self) -> u64 {
@@ -423,15 +475,16 @@ impl SessionIndex {
         .unwrap_or(false)
     }
 
-    /// 在单一事务中批量写入多条冷扫描结果，避免逐行提交开销。
-    pub(super) fn upsert_batch(&self, entries: &[IndexedSessionUpsert]) {
+    /// 在单一事务中批量写入多条冷扫描结果，避免逐行提交开销；返回是否成功写入。
+    pub(super) fn upsert_batch(&self, entries: &[IndexedSessionUpsert]) -> bool {
         if entries.is_empty() {
-            return;
+            return true;
         }
         let projects_base = self.projects_base.as_path();
-        let _ = self.with_conn("batch upsert sessions", |conn| {
+        self.with_conn("batch upsert sessions", |conn| {
             upsert_batch_in_tx(conn, projects_base, entries)
-        });
+        })
+        .is_some()
     }
 
     /// 一次性读取全部活跃索引条目（`root_only = true` 仅根会话）。
@@ -474,17 +527,38 @@ impl SessionIndex {
     /// O(1) 查询会话目录提示；调用方须在磁盘上二次验证目录仍存在。
     pub(super) fn lookup_dir(&self, session_id: &SessionId, recycled: bool) -> Option<PathBuf> {
         self.with_conn("lookup session dir", |conn| {
-            let dir: Option<String> = conn
-                .query_row(
-                    "SELECT session_dir FROM sessions
-                     WHERE session_id = ?1 AND is_recycled = ?2",
-                    params![session_id.as_str(), i64::from(recycled)],
-                    |row| row.get(0),
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT session_dir FROM sessions
+                 WHERE session_id = ?1 AND is_recycled = ?2",
+            )?;
+            let dir: Option<String> = stmt
+                .query_row(params![session_id.as_str(), i64::from(recycled)], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             Ok(dir.map(PathBuf::from))
         })
         .flatten()
+    }
+
+    /// 新建会话查重用的 O(1) 目录查询，同时标明索引未命中时是否需要回退递归子树扫描。
+    pub(super) fn lookup_dir_for_create(&self, session_id: &SessionId) -> DirLookup {
+        match self.with_conn("lookup session dir for create", |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT session_dir FROM sessions
+                 WHERE session_id = ?1 AND is_recycled = 0",
+            )?;
+            let dir: Option<String> = stmt
+                .query_row(params![session_id.as_str()], |row| row.get(0))
+                .optional()?;
+            Ok(dir.map(PathBuf::from))
+        }) {
+            Some(Some(path)) => DirLookup::Found(path),
+            Some(None) if !self.needs_disk_reconcile.load(Ordering::Acquire) => {
+                DirLookup::MissAuthoritative
+            },
+            Some(None) | None => DirLookup::MissIncomplete,
+        }
     }
 
     /// 移除指定会话及其子树目录下的全部索引记录。
@@ -695,9 +769,28 @@ impl SessionIndex {
             if slot.is_none() {
                 match open_or_recreate(&self.db_path) {
                     Ok((conn, freshly_initialized)) => {
-                        if freshly_initialized {
+                        let reconciled = if freshly_initialized {
                             self.generation.fetch_add(1, Ordering::AcqRel);
-                        }
+                            let empty_disk = !has_any_session_dir(&self.projects_base);
+                            let _ = conn.execute(
+                                "INSERT OR REPLACE INTO index_meta (id, disk_reconciled)
+                                 VALUES (1, ?1)",
+                                params![i64::from(empty_disk)],
+                            );
+                            empty_disk
+                        } else {
+                            conn.query_row(
+                                "SELECT disk_reconciled FROM index_meta WHERE id = 1",
+                                [],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|flag| flag != 0)
+                        };
+                        self.needs_disk_reconcile
+                            .store(!reconciled, Ordering::Release);
                         *slot = Some(conn);
                     },
                     Err(error) => {
@@ -896,6 +989,13 @@ fn open_or_recreate(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
             label: "session_index",
         },
         |conn| {
+            let _: Option<i64> = conn
+                .query_row(
+                    "SELECT disk_reconciled FROM index_meta LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
             let _: Option<i64> = conn
                 .query_row("SELECT 1 FROM sessions LIMIT 1", [], |row| row.get(0))
                 .optional()?;

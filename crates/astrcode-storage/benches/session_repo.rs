@@ -14,15 +14,16 @@ use astrcode_core::{
     types::{SessionId, new_message_id},
 };
 use astrcode_storage::{
-    SessionEventJournal, SessionReader, testing::filesystem_session_repository,
+    SessionEventJournal, SessionReader, SessionStore,
+    session_repo::replay_session_events_read_only, testing::filesystem_session_repository,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 
-fn started_event(session_id: &SessionId) -> DurableEvent {
+fn started_event_in(session_id: &SessionId, working_dir: &str) -> DurableEvent {
     DurableEvent::session(
         session_id.clone(),
         DurableEventPayload::SessionStarted(SessionStarted {
-            working_dir: "/workspace".into(),
+            working_dir: working_dir.into(),
             model_id: "model-a".into(),
             model_override: None,
             parent: None,
@@ -36,6 +37,10 @@ fn started_event(session_id: &SessionId) -> DurableEvent {
             },
         }),
     )
+}
+
+fn started_event(session_id: &SessionId) -> DurableEvent {
+    started_event_in(session_id, "/workspace")
 }
 
 fn user_event(session_id: &SessionId, text: &str) -> DurableEvent {
@@ -190,11 +195,82 @@ fn bench_list_all_summaries(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_create_and_lookup_populated(c: &mut Criterion) {
+    const EXISTING_SESSIONS: usize = 500;
+    const PROJECTS: usize = 4;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage_root = dir.path().to_path_buf();
+    let projects_base = storage_root.join("projects");
+    let mut target_sid = SessionId::new("seed-0");
+
+    runtime.block_on(async {
+        let repo = filesystem_session_repository(projects_base.clone());
+        for index in 0..EXISTING_SESSIONS {
+            let sid = SessionId::new(format!("seed-{index:04}"));
+            let working_dir = format!("/workspace/project-{}", index % PROJECTS);
+            repo.create_session(started_event_in(&sid, &working_dir))
+                .await
+                .unwrap();
+            if index == EXISTING_SESSIONS - 1 {
+                target_sid = sid;
+            }
+        }
+    });
+
+    let mut create_group = c.benchmark_group("create_session_populated");
+    create_group.sample_size(10);
+    create_group.warm_up_time(Duration::from_secs(1));
+    create_group.measurement_time(Duration::from_secs(4));
+    create_group.bench_function("500_existing", |b| {
+        let repo = filesystem_session_repository(projects_base.clone());
+        let mut seq = 0u64;
+        b.to_async(&runtime).iter_custom(|iters| {
+            let repo = &repo;
+            let base = seq;
+            seq += iters;
+            async move {
+                let mut total = Duration::ZERO;
+                for offset in 0..iters {
+                    let sid = SessionId::new(format!("new-{}", base + offset));
+                    let event = started_event_in(&sid, "/workspace/project-0");
+                    let started = std::time::Instant::now();
+                    repo.create_session(event).await.unwrap();
+                    total += started.elapsed();
+                    repo.delete_session(&sid).await.unwrap();
+                }
+                total
+            }
+        });
+    });
+    create_group.finish();
+
+    let mut lookup_group = c.benchmark_group("cold_read_only_lookup");
+    lookup_group.sample_size(20);
+    lookup_group.warm_up_time(Duration::from_secs(1));
+    lookup_group.measurement_time(Duration::from_secs(4));
+    lookup_group.bench_function("500_sessions_4_projects", |b| {
+        let root = storage_root.clone();
+        let sid = target_sid.clone();
+        b.to_async(&runtime).iter(|| {
+            let root = root.clone();
+            let sid = sid.clone();
+            async move {
+                let events = replay_session_events_read_only(&root, &sid).await.unwrap();
+                std::hint::black_box(events.len());
+            }
+        });
+    });
+    lookup_group.finish();
+}
+
 criterion_group!(
     benches,
     bench_append,
     bench_append_and_sync,
     bench_cold_open,
-    bench_list_all_summaries
+    bench_list_all_summaries,
+    bench_create_and_lookup_populated
 );
 criterion_main!(benches);

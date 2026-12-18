@@ -2041,3 +2041,241 @@ async fn recycle_session_invalidates_catalog_sync_when_index_move_affects_zero_r
         "zero-row recycle must invalidate catalog_sync and trigger reconcile"
     );
 }
+
+#[tokio::test]
+async fn create_session_rejects_duplicates_across_projects_and_unreconciled_subagents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_id = SessionId::new("dup-root");
+    let child_id = SessionId::new("dup-child");
+    let other_id = SessionId::new("unrelated-session");
+
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event_with(
+        &root_id,
+        "/workspace/project-a",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.create_session(started_event_with(
+        &child_id,
+        "/workspace/project-a",
+        "model-a",
+        Some(&root_id),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+
+    // Same session_id in another project must still be rejected.
+    let cross_project = repo
+        .create_session(started_event_with(
+            &root_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(cross_project, StorageError::AlreadyExists(ref id) if id == &root_id));
+
+    // Colliding with an indexed subagent must be rejected.
+    let indexed_subagent = repo
+        .create_session(started_event_with(
+            &child_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(indexed_subagent, StorageError::AlreadyExists(ref id) if id == &child_id));
+
+    let index_path = repo.index.db_path().to_path_buf();
+    drop(repo);
+
+    // Delete SQLite index on a populated disk, then open one repo that creates an unrelated
+    // session WITHOUT reconciling, then open a second repo. The unreconciled state must persist
+    // across restarts so colliding with the existing unindexed subagent is still rejected.
+    crate::sqlite_wal::remove_db_files(&index_path);
+    {
+        let writer = FileSystemSessionRepository::with_projects_base(dir.path().into());
+        writer
+            .create_session(started_event_with(
+                &other_id,
+                "/workspace/project-c",
+                "model-a",
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let unindexed_subagent = reopened
+        .create_session(started_event_with(
+            &child_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(unindexed_subagent, StorageError::AlreadyExists(ref id) if id == &child_id),
+        "reopened repo with unreconciled SQLite index must still detect existing subagent"
+    );
+
+    // Full catalog reconcile heals the index and persists disk_reconciled = 1.
+    let all = reopened.list_all_session_summaries().await.unwrap();
+    assert_eq!(all.len(), 3);
+    let after_reconcile = reopened
+        .create_session(started_event_with(
+            &child_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(after_reconcile, StorageError::AlreadyExists(ref id) if id == &child_id));
+}
+
+#[tokio::test]
+async fn reconcile_with_warm_cold_summaries_backfills_rebuilt_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_id = SessionId::new("warm-reconcile-root");
+    let child_id = SessionId::new("warm-reconcile-child");
+
+    {
+        let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+        repo.create_session(started_event_with(
+            &root_id,
+            "/workspace/project-a",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        repo.create_session(started_event_with(
+            &child_id,
+            "/workspace/project-a",
+            "model-a",
+            Some(&root_id),
+            Some("subagent"),
+        ))
+        .await
+        .unwrap();
+    }
+
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    // Warm `cold_summaries` in memory while keeping sessions closed.
+    let initial = reopened.list_all_session_summaries().await.unwrap();
+    assert_eq!(initial.len(), 2);
+
+    // Delete SQLite externally while `cold_summaries` stays warm; reopen DB on next lookup.
+    let index_path = reopened.index.db_path().to_path_buf();
+    reopened.index.close_connection();
+    crate::sqlite_wal::remove_db_files(&index_path);
+    assert!(reopened.index.lookup_dir(&child_id, false).is_none());
+    assert!(reopened.index.needs_disk_reconcile());
+
+    // Reconcile must backfill SQLite despite `cold_summaries` hits before marking reconciled.
+    let healed = reopened.list_all_session_summaries().await.unwrap();
+    assert_eq!(healed.len(), 2);
+    assert!(!reopened.index.needs_disk_reconcile());
+    assert!(reopened.index.lookup_dir(&child_id, false).is_some());
+
+    let duplicate = reopened
+        .create_session(started_event_with(
+            &child_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(duplicate, StorageError::AlreadyExists(ref id) if id == &child_id));
+}
+
+#[tokio::test]
+async fn reconcile_with_corrupt_subagent_keeps_disk_unreconciled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_id = SessionId::new("corrupt-rec-root");
+    let child_id = SessionId::new("corrupt-rec-child");
+
+    let (child_log_path, index_path) = {
+        let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+        repo.create_session(started_event_with(
+            &root_id,
+            "/workspace/project-a",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        repo.create_session(started_event_with(
+            &child_id,
+            "/workspace/project-a",
+            "model-a",
+            Some(&root_id),
+            Some("subagent"),
+        ))
+        .await
+        .unwrap();
+        let child_dir = repo.index.lookup_dir(&child_id, false).unwrap();
+        (
+            FileSystemSessionRepository::event_log_path(&child_dir, &child_id),
+            repo.index.db_path().to_path_buf(),
+        )
+    };
+
+    // Corrupt subagent log while SQLite already had `disk_reconciled = 1`: pruning the
+    // corrupt row must invalidate `disk_reconciled` so duplicate create still sees the dir.
+    std::fs::write(&child_log_path, "{corrupt json\n").unwrap();
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let listed = reopened.list_all_session_summaries().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(reopened.index.needs_disk_reconcile());
+    let duplicate = reopened
+        .create_session(started_event_with(
+            &child_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(duplicate, StorageError::AlreadyExists(ref id) if id == &child_id));
+    drop(reopened);
+
+    // Deleting SQLite and running full reconcile must likewise keep `disk_reconciled = 0`.
+    crate::sqlite_wal::remove_db_files(&index_path);
+    let rebuilt = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let listed = rebuilt.list_all_session_summaries().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(rebuilt.index.needs_disk_reconcile());
+
+    let duplicate = rebuilt
+        .create_session(started_event_with(
+            &child_id,
+            "/workspace/project-b",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(duplicate, StorageError::AlreadyExists(ref id) if id == &child_id));
+}

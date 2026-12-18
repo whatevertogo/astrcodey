@@ -42,9 +42,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
             let lane = self.session_lifecycle_lane(&session_id);
             let _permit = lane.lock().await;
 
-            if self.sessions.read().contains_key(&session_id)
-                || self.find_session_dir(&session_id).await.is_some()
-            {
+            if self.session_exists_for_create(&session_id).await {
                 return Err(StorageError::AlreadyExists(session_id));
             }
 

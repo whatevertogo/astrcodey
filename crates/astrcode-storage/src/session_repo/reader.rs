@@ -536,10 +536,11 @@ impl FileSystemSessionRepository {
             }
             (open_metas, cold_candidates)
         };
+        let mut open_meta_dirs = Vec::with_capacity(open_metas.len());
         for meta in open_metas {
-            catalog
-                .summaries
-                .push(Arc::new(meta.visibility.snapshot().to_summary()));
+            let summary = meta.visibility.snapshot().to_summary();
+            open_meta_dirs.push((summary.session_id.clone(), meta.dir.clone()));
+            catalog.summaries.push(Arc::new(summary));
         }
 
         if !cold_candidates.is_empty() {
@@ -561,7 +562,8 @@ impl FileSystemSessionRepository {
                 (inputs, has_miss)
             };
 
-            let indexed_map = if has_memory_miss {
+            let mut needs_full_reconcile = !root_only && self.index.needs_disk_reconcile();
+            let indexed_map = if has_memory_miss || needs_full_reconcile {
                 let index = Arc::clone(&self.index);
                 Arc::new(
                     spawn_blocking_storage("session index read", move || {
@@ -572,6 +574,9 @@ impl FileSystemSessionRepository {
             } else {
                 Arc::new(HashMap::new())
             };
+            // `load_active_entries` 首次打开或重建 SQLite 时可能发现 `disk_reconciled =
+            // 0`，需重读状态。
+            needs_full_reconcile = !root_only && self.index.needs_disk_reconcile();
 
             let indexed_for_workers = Arc::clone(&indexed_map);
             let outcomes = run_bounded_blocking_workers(
@@ -582,17 +587,19 @@ impl FileSystemSessionRepository {
                     let log_path =
                         FileSystemSessionRepository::event_log_path(session_dir, session_id);
                     let current_stamp = LogStamp::read(&log_path);
+                    let indexed_entry = indexed_for_workers.get(session_id).filter(|entry| {
+                        current_stamp.as_ref().is_some_and(|current| {
+                            entry.session_dir == *session_dir && &entry.stamp == current
+                        })
+                    });
                     if let (Some((cached_stamp, summary)), Some(current)) =
                         (cached.as_ref(), current_stamp.as_ref())
                         && cached_stamp == current
+                        && (!needs_full_reconcile || indexed_entry.is_some())
                     {
                         return Ok(ColdSummaryOutcome::Hit(Arc::clone(summary)));
                     }
-                    if let (Some(entry), Some(current)) =
-                        (indexed_for_workers.get(session_id), current_stamp.as_ref())
-                        && entry.session_dir == *session_dir
-                        && &entry.stamp == current
-                    {
+                    if let Some(entry) = indexed_entry {
                         return Ok(ColdSummaryOutcome::Indexed {
                             session_id: session_id.clone(),
                             dir: session_dir.clone(),
@@ -637,7 +644,7 @@ impl FileSystemSessionRepository {
             .await?;
 
             let mut to_upsert = Vec::new();
-            let mut to_prune = if has_memory_miss {
+            let mut to_prune = if has_memory_miss || needs_full_reconcile {
                 indexed_map
                     .keys()
                     .filter(|id| !locations.contains_key(*id))
@@ -646,6 +653,12 @@ impl FileSystemSessionRepository {
             } else {
                 Vec::new()
             };
+            let mut has_unindexed_disk_dir = needs_full_reconcile
+                && open_meta_dirs.iter().any(|(session_id, dir)| {
+                    !indexed_map
+                        .get(session_id)
+                        .is_some_and(|entry| entry.session_dir == *dir)
+                });
 
             {
                 let mut cache = self.cold_summaries.write();
@@ -682,35 +695,48 @@ impl FileSystemSessionRepository {
                                 });
                             } else {
                                 cache.remove(&session_id);
+                                has_unindexed_disk_dir = true;
                             }
                             catalog.summaries.push(summary);
                         },
                         ColdSummaryOutcome::Missing(session_id) => {
                             cache.remove(&session_id);
                             to_prune.push(session_id);
+                            has_unindexed_disk_dir = true;
                         },
                         ColdSummaryOutcome::Unsupported(session_id) => {
                             cache.remove(&session_id);
                             to_prune.push(session_id);
                             catalog.unsupported_log_count += 1;
+                            has_unindexed_disk_dir = true;
                         },
                         ColdSummaryOutcome::Corrupt(session_id) => {
                             cache.remove(&session_id);
                             to_prune.push(session_id);
                             catalog.corrupt_log_count += 1;
+                            has_unindexed_disk_dir = true;
                         },
                     }
                 }
             }
 
-            if !to_upsert.is_empty() || !to_prune.is_empty() {
+            let mark_reconciled = needs_full_reconcile && !has_unindexed_disk_dir;
+            let invalidate_reconciled = has_unindexed_disk_dir;
+            if !to_upsert.is_empty()
+                || !to_prune.is_empty()
+                || mark_reconciled
+                || invalidate_reconciled
+            {
                 let index = Arc::clone(&self.index);
                 let _ = spawn_blocking_storage("session index sync", move || {
-                    if !to_upsert.is_empty() {
-                        index.upsert_batch(&to_upsert);
-                    }
+                    let upserted = index.upsert_batch(&to_upsert);
                     if !to_prune.is_empty() {
                         index.remove_sessions(&to_prune);
+                    }
+                    if invalidate_reconciled {
+                        index.invalidate_disk_reconciled();
+                    } else if mark_reconciled && upserted {
+                        index.mark_disk_reconciled();
                     }
                     Ok(())
                 })

@@ -12,7 +12,7 @@ use std::{
 
 use astrcode_core::types::{SessionId, project_key_from_path};
 
-use super::{FileSystemSessionRepository, validate_storage_session_id};
+use super::{FileSystemSessionRepository, session_index::DirLookup, validate_storage_session_id};
 use crate::{SessionPathResolver, StorageError, durable_write::spawn_blocking_storage};
 
 /// 判断目录是否位于 `projects_base` 之下的 subagents 子树中。
@@ -200,6 +200,38 @@ impl FileSystemSessionRepository {
         }
     }
 
+    /// 新建会话前的查重检查：优先命中内存与 SQLite 索引，索引权威时仅扫描各项目根会话目录
+    /// (`O(P)`)，避免每次创建会话都对全量既有会话执行 `subagents/` 递归遍历。
+    pub(super) async fn session_exists_for_create(&self, id: &SessionId) -> bool {
+        if self.sessions.read().contains_key(id) {
+            return true;
+        }
+        let projects_base = self.projects_base.clone();
+        let index = std::sync::Arc::clone(&self.index);
+        let id = id.clone();
+        match tokio::task::spawn_blocking(move || match index.lookup_dir_for_create(&id) {
+            DirLookup::Found(hint) => {
+                if validate_indexed_session_dir(&projects_base, &hint, &id, false).is_some() {
+                    true
+                } else {
+                    find_session_dir_blocking(&projects_base, &id).is_some()
+                }
+            },
+            DirLookup::MissAuthoritative => {
+                find_root_session_dir_blocking(&projects_base, &id).is_some()
+            },
+            DirLookup::MissIncomplete => find_session_dir_blocking(&projects_base, &id).is_some(),
+        })
+        .await
+        {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(%error, "session create existence check blocking task failed");
+                false
+            },
+        }
+    }
+
     /// 在所有项目目录中查找指定会话的目录。
     ///
     /// 优先查内存缓存，再查 SQLite 路径提示并二次校验磁盘目录，最后回退到磁盘扫描。
@@ -342,13 +374,52 @@ fn all_session_roots_strict_blocking(projects_base: &Path) -> Result<Vec<PathBuf
     Ok(roots)
 }
 
-pub(super) fn find_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
+/// 判断 `projects_base` 下是否已存在任意会话目录（遇到首个或读取错误时保守返回 `true`）。
+pub(super) fn has_any_session_dir(projects_base: &Path) -> bool {
+    let Ok(roots) = all_session_roots_strict_blocking(projects_base) else {
+        return true;
+    };
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                return true;
+            };
+            if file_type.is_dir() && !is_session_metadata_dir(&entry.file_name().to_string_lossy())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_root_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
     for root in all_session_roots_blocking(projects_base) {
         let dir = root.join(id.as_str());
         if dir.is_dir() {
             return Some(dir);
         }
-        if let Some(found) = search_subagents_tree_blocking(&root, id) {
+    }
+    None
+}
+
+pub(super) fn find_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
+    let roots = all_session_roots_blocking(projects_base);
+    // 先按 O(P) 直接检查全部项目根目录，避免查找靠后项目的根会话时先遍历前面项目的 subagents 子树。
+    for root in &roots {
+        let dir = root.join(id.as_str());
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    for root in &roots {
+        if let Some(found) = search_subagents_tree_blocking(root, id) {
             return Some(found);
         }
     }
@@ -362,15 +433,18 @@ fn search_subagents_tree_blocking(base: &Path, id: &SessionId) -> Option<PathBuf
             continue;
         };
         for entry in entries.flatten() {
-            let subagents = entry.path().join("subagents");
-            if !subagents.is_dir() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir())
+                || is_session_metadata_dir(&entry.file_name().to_string_lossy())
+            {
                 continue;
             }
-            let Ok(extension_entries) = std::fs::read_dir(&subagents) else {
+            let Ok(extension_entries) = std::fs::read_dir(entry.path().join("subagents")) else {
                 continue;
             };
             for extension_entry in extension_entries.flatten() {
-                if extension_entry.file_name() == ".recycled" {
+                if extension_entry.file_name() == ".recycled"
+                    || !extension_entry.file_type().is_ok_and(|t| t.is_dir())
+                {
                     continue;
                 }
                 let extension_dir = extension_entry.path();
