@@ -8,7 +8,8 @@
 | Interface | Preview |
 |---|---|
 | **CLI (TUI)** | <img width="1210" height="924" alt="astrcode TUI screenshot" src="https://github.com/user-attachments/assets/55259723-9bd7-4a1a-a74e-1e799ece2eed" /> |
-| **Web / Desktop** | <img width="1197" height="805" alt="AstrCode Web and Desktop screenshot" src="https://github.com/user-attachments/assets/5ee17441-e478-476e-b8f5-f426e1ff1867" /> |
+| **Web / Desktop** | <img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/9f284738-7a36-4114-b089-ff3166e30cad" />
+ |
 
 AstrCode is a Rust-native personal agent platform built on a single event-sourced kernel, paired with a full-screen terminal TUI, a React 19 + TypeScript web UI, a Tauri v2 desktop app, and an out-of-process extension SDK for Rust and Python. It brings together long-term personal memory, multi-platform IM channels, web research, reusable skills, and MCP integrations — while delivering full local coding, LSP navigation, and sub-agent orchestration as pure-SDK extensions.
 
