@@ -3,6 +3,8 @@
 //! All wrapping is performed using Unicode terminal display width (`unicode-width`)
 //! so CJK glyphs, emojis, and wide punctuation stay aligned inside cards and modals.
 
+use std::borrow::Cow;
+
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -10,6 +12,51 @@ use ratatui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::tui::theme::GrokPalette;
+
+/// Output of rendering a Markdown suffix with an exact immutable commit prefix boundary.
+pub(crate) struct IncrementalMarkdownChunk {
+    pub(crate) lines: Vec<Line<'static>>,
+    /// Absolute byte offset in the input `text` up to which rendered lines cannot change when
+    /// additional bytes are appended to `text`.
+    pub(crate) committed_end_byte: usize,
+    /// Number of leading entries in `lines` belonging to `text[start_byte..committed_end_byte]`.
+    pub(crate) committed_line_count: usize,
+    /// Whether the committed prefix ends with a non-blank rendered line (needed to avoid stacking
+    /// blank paragraph separators across incremental boundaries).
+    pub(crate) committed_has_non_blank_line: bool,
+}
+
+struct RawLine<'a> {
+    text: &'a str,
+    /// Byte offset inside the sliced suffix immediately after `\n`, or `None` if at EOF without
+    /// a terminating newline.
+    next_byte_if_terminated: Option<usize>,
+}
+
+fn split_lines_with_offsets(slice: &str) -> Vec<RawLine<'_>> {
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = slice[pos..].find('\n') {
+        let nl = pos + rel;
+        let line_end = if nl > pos && slice.as_bytes()[nl - 1] == b'\r' {
+            nl - 1
+        } else {
+            nl
+        };
+        lines.push(RawLine {
+            text: &slice[pos..line_end],
+            next_byte_if_terminated: Some(nl + 1),
+        });
+        pos = nl + 1;
+    }
+    if pos < slice.len() {
+        lines.push(RawLine {
+            text: &slice[pos..],
+            next_byte_if_terminated: None,
+        });
+    }
+    lines
+}
 
 /// Renders Markdown content (including incomplete streaming blocks) into styled lines
 /// constrained to `width` terminal columns.
@@ -19,17 +66,45 @@ pub(crate) fn render_markdown(
     palette: &GrokPalette,
     base_style: Style,
 ) -> Vec<Line<'static>> {
+    render_markdown_incremental(text, 0, false, width, palette, base_style).lines
+}
+
+/// Renders `&text[start_byte..]` and reports the exact prefix boundary that is permanently
+/// settled under append-only streaming.
+///
+/// Caller invariant: `start_byte` must lie on a UTF-8 char boundary within `text`
+/// (`text.is_char_boundary(start_byte)`).
+pub(crate) fn render_markdown_incremental(
+    text: &str,
+    start_byte: usize,
+    prev_has_non_blank_line: bool,
+    width: usize,
+    palette: &GrokPalette,
+    base_style: Style,
+) -> IncrementalMarkdownChunk {
     let width = width.max(8);
-    let raw_lines: Vec<&str> = text.lines().collect();
+    debug_assert!(text.is_char_boundary(start_byte));
+    let suffix = &text[start_byte..];
+    let raw_lines = split_lines_with_offsets(suffix);
     if raw_lines.is_empty() {
-        return Vec::new();
+        return IncrementalMarkdownChunk {
+            lines: Vec::new(),
+            committed_end_byte: start_byte,
+            committed_line_count: 0,
+            committed_has_non_blank_line: prev_has_non_blank_line,
+        };
     }
 
     let mut out = Vec::new();
     let mut idx = 0usize;
+    let mut committed_rel_byte = 0usize;
+    let mut committed_line_count = 0usize;
+    let mut committed_has_non_blank_line = prev_has_non_blank_line;
+    let mut can_commit = true;
 
     while idx < raw_lines.len() {
-        let line = raw_lines[idx];
+        let raw = &raw_lines[idx];
+        let line = raw.text;
         let trimmed = line.trim();
 
         // Fenced code block (handles unclosed fences safely during streaming).
@@ -37,22 +112,45 @@ pub(crate) fn render_markdown(
             let lang = fence_rest.trim();
             idx += 1;
             let mut code_lines = Vec::new();
+            let mut closed_next_byte = None;
             while idx < raw_lines.len() {
-                if raw_lines[idx].trim().starts_with("```") {
+                if raw_lines[idx].text.trim().starts_with("```") {
+                    closed_next_byte = raw_lines[idx].next_byte_if_terminated;
                     idx += 1;
                     break;
                 }
-                code_lines.push(raw_lines[idx]);
+                code_lines.push(raw_lines[idx].text);
                 idx += 1;
             }
             render_code_block(lang, &code_lines, width, palette, &mut out);
+            if can_commit && let Some(next_byte) = closed_next_byte {
+                committed_rel_byte = next_byte;
+                committed_line_count = out.len();
+                committed_has_non_blank_line = out
+                    .last()
+                    .map_or(prev_has_non_blank_line, |l| !is_line_blank(l));
+            } else {
+                can_commit = false;
+            }
             continue;
         }
 
         // Blank paragraph separator (avoid stacking multiple blank rows).
         if trimmed.is_empty() {
-            if out.last().is_some_and(|l| !is_line_blank(l)) {
+            let prev_non_blank = out
+                .last()
+                .map_or(prev_has_non_blank_line, |l| !is_line_blank(l));
+            if prev_non_blank {
                 out.push(Line::default());
+            }
+            if can_commit && let Some(next_byte) = raw.next_byte_if_terminated {
+                committed_rel_byte = next_byte;
+                committed_line_count = out.len();
+                committed_has_non_blank_line = out
+                    .last()
+                    .map_or(prev_has_non_blank_line, |l| !is_line_blank(l));
+            } else {
+                can_commit = false;
             }
             idx += 1;
             continue;
@@ -62,24 +160,54 @@ pub(crate) fn render_markdown(
         if is_horizontal_rule(trimmed) {
             let rule = "─".repeat(width.min(64));
             out.push(Line::from(Span::styled(rule, palette.subtle())));
+            if can_commit && let Some(next_byte) = raw.next_byte_if_terminated {
+                committed_rel_byte = next_byte;
+                committed_line_count = out.len();
+                committed_has_non_blank_line = true;
+            } else {
+                can_commit = false;
+            }
             idx += 1;
             continue;
         }
 
         // Markdown pipe table (header + separator row).
-        if looks_like_table_row(trimmed)
+        let row_looks_like_table = looks_like_table_row(trimmed);
+        if row_looks_like_table
             && idx + 1 < raw_lines.len()
-            && is_table_separator(raw_lines[idx + 1].trim())
+            && is_table_separator(raw_lines[idx + 1].text.trim())
         {
-            let mut table_rows = vec![raw_lines[idx]];
+            let mut table_rows = vec![line];
             idx += 2; // skip header + separator
-            while idx < raw_lines.len() && looks_like_table_row(raw_lines[idx].trim()) {
-                table_rows.push(raw_lines[idx]);
+            while idx < raw_lines.len() && looks_like_table_row(raw_lines[idx].text.trim()) {
+                table_rows.push(raw_lines[idx].text);
                 idx += 1;
             }
             render_table(&table_rows, width, palette, &mut out);
+            // A table is permanently settled only once a complete non-table line follows it;
+            // an incomplete trailing line could still gain `|` characters and extend the table.
+            if can_commit
+                && idx < raw_lines.len()
+                && raw_lines[idx].next_byte_if_terminated.is_some()
+                && let Some(next_byte) = raw_lines[idx - 1].next_byte_if_terminated
+            {
+                committed_rel_byte = next_byte;
+                committed_line_count = out.len();
+                committed_has_non_blank_line = out
+                    .last()
+                    .map_or(prev_has_non_blank_line, |l| !is_line_blank(l));
+            } else {
+                can_commit = false;
+            }
             continue;
         }
+
+        // A single complete line that `looks_like_table_row` cannot commit until a complete
+        // following line exists and is not a table separator.
+        let single_line_settled = raw.next_byte_if_terminated.is_some()
+            && (!row_looks_like_table
+                || (idx + 1 < raw_lines.len()
+                    && raw_lines[idx + 1].next_byte_if_terminated.is_some()));
 
         // Headings.
         if let Some((level, heading_text)) = parse_heading(trimmed) {
@@ -100,15 +228,11 @@ pub(crate) fn render_markdown(
                 vec![Span::styled(prefix, palette.accent())],
                 vec![Span::styled("  ", palette.muted())],
             ));
-            idx += 1;
-            continue;
-        }
-
-        // Blockquote.
-        if let Some(quote) = trimmed
+        } else if let Some(quote) = trimmed
             .strip_prefix("> ")
             .or_else(|| trimmed.strip_prefix('>'))
         {
+            // Blockquote.
             let quote_style = palette.secondary().add_modifier(Modifier::ITALIC);
             let spans = parse_inline_spans(quote.trim_start(), quote_style, palette);
             out.extend(wrap_styled_spans(
@@ -117,12 +241,8 @@ pub(crate) fn render_markdown(
                 vec![Span::styled("│ ", palette.accent())],
                 vec![Span::styled("│ ", palette.accent())],
             ));
-            idx += 1;
-            continue;
-        }
-
-        // Unordered bullet list.
-        if let Some((indent, content)) = parse_bullet_item(line) {
+        } else if let Some((indent, content)) = parse_bullet_item(line) {
+            // Unordered bullet list.
             let pad = " ".repeat(indent.min(6));
             let bullet_first = vec![
                 Span::styled(pad.clone(), base_style),
@@ -131,12 +251,8 @@ pub(crate) fn render_markdown(
             let bullet_cont = vec![Span::styled(format!("{pad}  "), base_style)];
             let spans = parse_inline_spans(content, base_style, palette);
             out.extend(wrap_styled_spans(spans, width, bullet_first, bullet_cont));
-            idx += 1;
-            continue;
-        }
-
-        // Ordered list.
-        if let Some((indent, number, content)) = parse_ordered_item(line) {
+        } else if let Some((indent, number, content)) = parse_ordered_item(line) {
+            // Ordered list.
             let pad = " ".repeat(indent.min(6));
             let marker = format!("{pad}{number}. ");
             let cont = " ".repeat(display_width(&marker));
@@ -147,17 +263,33 @@ pub(crate) fn render_markdown(
                 vec![Span::styled(marker, palette.accent())],
                 vec![Span::styled(cont, base_style)],
             ));
-            idx += 1;
-            continue;
+        } else {
+            // Plain paragraph line.
+            let spans = parse_inline_spans(line, base_style, palette);
+            out.extend(wrap_styled_spans(spans, width, Vec::new(), Vec::new()));
         }
 
-        // Plain paragraph line.
-        let spans = parse_inline_spans(line, base_style, palette);
-        out.extend(wrap_styled_spans(spans, width, Vec::new(), Vec::new()));
+        if can_commit
+            && single_line_settled
+            && let Some(next_byte) = raw.next_byte_if_terminated
+        {
+            committed_rel_byte = next_byte;
+            committed_line_count = out.len();
+            committed_has_non_blank_line = out
+                .last()
+                .map_or(prev_has_non_blank_line, |l| !is_line_blank(l));
+        } else {
+            can_commit = false;
+        }
         idx += 1;
     }
 
-    out
+    IncrementalMarkdownChunk {
+        lines: out,
+        committed_end_byte: start_byte + committed_rel_byte,
+        committed_line_count,
+        committed_has_non_blank_line,
+    }
 }
 
 /// Renders a unified diff string with Grok green/red highlighting and hunk headers.
@@ -169,10 +301,10 @@ pub(crate) fn render_diff_lines(
 ) -> Vec<Line<'static>> {
     let width = width.max(12);
     let mut lines = Vec::new();
-    let total_raw = diff.lines().count();
     let limit = max_lines.unwrap_or(usize::MAX);
+    let mut raw_iter = diff.lines();
 
-    for raw in diff.lines().take(limit) {
+    for raw in raw_iter.by_ref().take(limit) {
         let style = if raw.starts_with("+++") || raw.starts_with("---") {
             palette.muted().add_modifier(Modifier::BOLD)
         } else if raw.starts_with("@@") {
@@ -185,24 +317,30 @@ pub(crate) fn render_diff_lines(
             palette.code_block_line()
         };
 
-        let expanded = raw.replace('\t', "    ");
-        let clipped = truncate_to_width(&expanded, width.saturating_sub(2));
+        let expanded = expand_tabs(raw);
+        let clipped = truncate_to_width(expanded.as_ref(), width.saturating_sub(2));
         let pad_len = width.saturating_sub(display_width(&clipped) + 1);
         let padded = format!(" {clipped}{}", " ".repeat(pad_len));
         lines.push(Line::from(Span::styled(padded, style)));
     }
 
-    if total_raw > limit {
+    let remaining = raw_iter.count();
+    if remaining > 0 {
         lines.push(Line::from(Span::styled(
-            format!(
-                " … {} more diff lines (click card to expand)",
-                total_raw - limit
-            ),
+            format!(" … {remaining} more diff lines (click card to expand)"),
             palette.muted(),
         )));
     }
 
     lines
+}
+
+fn expand_tabs(raw: &str) -> Cow<'_, str> {
+    if raw.contains('\t') {
+        Cow::Owned(raw.replace('\t', "    "))
+    } else {
+        Cow::Borrowed(raw)
+    }
 }
 
 /// Wraps plain text into styled `Line`s using display width.
@@ -250,80 +388,69 @@ pub(crate) fn wrap_styled_spans(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans = first_prefix;
     let mut current_width = spans_display_width(&current_spans);
-
-    // Flatten into styled tokens split by whitespace boundaries for natural word wrap.
-    let mut tokens: Vec<(String, Style)> = Vec::new();
-    for span in spans {
-        let style = span.style;
-        let content = span.content.as_ref();
-        let mut buf = String::new();
-        let mut last_ws: Option<bool> = None;
-        for ch in content.chars() {
-            let is_ws = ch.is_whitespace();
-            if let Some(prev) = last_ws
-                && prev != is_ws
-                && !buf.is_empty()
-            {
-                tokens.push((std::mem::take(&mut buf), style));
-            }
-            buf.push(ch);
-            last_ws = Some(is_ws);
-        }
-        if !buf.is_empty() {
-            tokens.push((buf, style));
-        }
-    }
-
     let cont_prefix_width = spans_display_width(&cont_prefix);
 
-    for (token, style) in tokens {
-        let token_w = display_width(&token);
-        let is_ws = token.chars().all(char::is_whitespace);
-
-        if current_width + token_w <= max_width {
-            push_styled_text(&mut current_spans, &token, style);
-            current_width += token_w;
-            continue;
-        }
-
-        // Skip leading spaces right at a soft wrap break.
-        if is_ws {
-            if current_width > cont_prefix_width {
-                lines.push(Line::from(current_spans));
-                current_spans = cont_prefix.clone();
-                current_width = cont_prefix_width;
-            }
-            continue;
-        }
-
-        // If the token fits on a fresh line, move to the next line cleanly.
-        if cont_prefix_width + token_w <= max_width && current_width > cont_prefix_width {
-            lines.push(Line::from(current_spans));
-            current_spans = cont_prefix.clone();
-            current_width = cont_prefix_width;
-            push_styled_text(&mut current_spans, &token, style);
-            current_width += token_w;
-            continue;
-        }
-
-        // Otherwise break the long token character-by-character respecting display width.
-        let mut chunk = String::new();
-        for ch in token.chars() {
-            let cw = char_width(ch);
-            if current_width + cw > max_width && current_width > cont_prefix_width {
-                if !chunk.is_empty() {
-                    push_styled_text(&mut current_spans, &chunk, style);
-                    chunk.clear();
+    for span in &spans {
+        let style = span.style;
+        let content = span.content.as_ref();
+        let mut iter = content.char_indices().peekable();
+        while let Some(&(start, first_ch)) = iter.peek() {
+            let is_ws = first_ch.is_whitespace();
+            let mut end = content.len();
+            while let Some(&(idx, ch)) = iter.peek() {
+                if ch.is_whitespace() != is_ws {
+                    end = idx;
+                    break;
                 }
+                iter.next();
+            }
+            let token = &content[start..end];
+            let token_w = display_width(token);
+
+            if current_width + token_w <= max_width {
+                push_styled_text(&mut current_spans, token, style);
+                current_width += token_w;
+                continue;
+            }
+
+            // Skip leading spaces right at a soft wrap break.
+            if is_ws {
+                if current_width > cont_prefix_width {
+                    lines.push(Line::from(current_spans));
+                    current_spans = cont_prefix.clone();
+                    current_width = cont_prefix_width;
+                }
+                continue;
+            }
+
+            // If the token fits on a fresh line, move to the next line cleanly.
+            if cont_prefix_width + token_w <= max_width && current_width > cont_prefix_width {
                 lines.push(Line::from(current_spans));
                 current_spans = cont_prefix.clone();
                 current_width = cont_prefix_width;
+                push_styled_text(&mut current_spans, token, style);
+                current_width += token_w;
+                continue;
             }
-            chunk.push(ch);
-            current_width += cw;
-        }
-        if !chunk.is_empty() {
-            push_styled_text(&mut current_spans, &chunk, style);
+
+            // Otherwise break the long token character-by-character using borrowed byte slices.
+            let mut chunk_start = 0usize;
+            for (byte_idx, ch) in token.char_indices() {
+                let cw = char_width(ch);
+                if current_width + cw > max_width && current_width > cont_prefix_width {
+                    if byte_idx > chunk_start {
+                        push_styled_text(&mut current_spans, &token[chunk_start..byte_idx], style);
+                        chunk_start = byte_idx;
+                    }
+                    lines.push(Line::from(current_spans));
+                    current_spans = cont_prefix.clone();
+                    current_width = cont_prefix_width;
+                }
+                current_width += cw;
+            }
+            if chunk_start < token.len() {
+                push_styled_text(&mut current_spans, &token[chunk_start..], style);
+            }
         }
     }
 
@@ -336,6 +463,9 @@ pub(crate) fn wrap_styled_spans(
 
 /// Computes terminal display width of a string.
 pub(crate) fn display_width(text: &str) -> usize {
+    if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return text.len();
+    }
     text.chars().map(char_width).sum()
 }
 
@@ -416,19 +546,19 @@ fn render_code_block(
     let inner_width = width.saturating_sub(gutter_digits + 3).max(8);
 
     for (idx, raw) in code_lines.iter().enumerate() {
-        let expanded = raw.replace('\t', "    ");
-        let line_style = style_code_line(lang, &expanded, palette);
-        let chunks = split_to_width(&expanded, inner_width);
+        let expanded = expand_tabs(raw);
+        let line_style = style_code_line(lang, expanded.as_ref(), palette);
+        let chunks = split_to_width(expanded.as_ref(), inner_width);
         for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
             let gutter = if chunk_idx == 0 {
                 format!("{:>width$} │ ", idx + 1, width = gutter_digits)
             } else {
                 format!("{:>width$} · ", "", width = gutter_digits)
             };
-            let pad_len = width.saturating_sub(display_width(&gutter) + display_width(&chunk));
+            let pad_len = width.saturating_sub(display_width(&gutter) + display_width(chunk));
             out.push(Line::from(vec![
                 Span::styled(gutter, palette.subtle().bg(palette.code_bg)),
-                Span::styled(chunk, line_style),
+                Span::styled(chunk.to_string(), line_style),
                 Span::styled(" ".repeat(pad_len), palette.code_block_line()),
             ]));
         }
@@ -487,25 +617,28 @@ fn style_code_line(lang: &str, line: &str, palette: &GrokPalette) -> Style {
     }
 }
 
-fn split_to_width(text: &str, max_width: usize) -> Vec<String> {
+fn split_to_width(text: &str, max_width: usize) -> Vec<&str> {
     if text.is_empty() {
-        return vec![String::new()];
+        return vec![""];
     }
     let max_width = max_width.max(4);
+    if display_width(text) <= max_width {
+        return vec![text];
+    }
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0usize;
     let mut used = 0usize;
-    for ch in text.chars() {
+    for (idx, ch) in text.char_indices() {
         let cw = char_width(ch);
-        if used + cw > max_width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+        if used + cw > max_width && idx > start {
+            out.push(&text[start..idx]);
+            start = idx;
             used = 0;
         }
-        cur.push(ch);
         used += cw;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if start < text.len() {
+        out.push(&text[start..]);
     }
     out
 }
@@ -516,7 +649,7 @@ fn render_table(
     palette: &GrokPalette,
     out: &mut Vec<Line<'static>>,
 ) {
-    let parsed: Vec<Vec<String>> = raw_rows.iter().map(|r| parse_table_cells(r)).collect();
+    let parsed: Vec<Vec<&str>> = raw_rows.iter().map(|r| parse_table_cells(r)).collect();
     let col_count = parsed.iter().map(Vec::len).max().unwrap_or(0);
     if col_count == 0 {
         return;
@@ -552,7 +685,7 @@ fn render_table(
             palette.primary()
         };
         for (col_idx, &col_w) in col_widths.iter().enumerate() {
-            let cell = row.get(col_idx).map(String::as_str).unwrap_or("");
+            let cell = row.get(col_idx).copied().unwrap_or("");
             let clipped = truncate_to_width(cell, col_w);
             let pad = col_w.saturating_sub(display_width(&clipped));
             spans.push(Span::styled(
@@ -587,11 +720,11 @@ fn build_table_border(col_widths: &[usize], left: char, mid: char, right: char) 
     s
 }
 
-fn parse_table_cells(row: &str) -> Vec<String> {
+fn parse_table_cells(row: &str) -> Vec<&str> {
     let trimmed = row.trim();
     let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
-    trimmed.split('|').map(|c| c.trim().to_string()).collect()
+    trimmed.split('|').map(str::trim).collect()
 }
 
 fn looks_like_table_row(trimmed: &str) -> bool {
@@ -599,20 +732,39 @@ fn looks_like_table_row(trimmed: &str) -> bool {
 }
 
 fn is_table_separator(trimmed: &str) -> bool {
-    let cells = parse_table_cells(trimmed);
-    !cells.is_empty()
-        && cells.iter().all(|c| {
-            let c = c.trim();
-            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':') && c.contains('-')
-        })
+    let trimmed = trimmed.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let mut saw_any = false;
+    for cell in trimmed.split('|') {
+        saw_any = true;
+        let c = cell.trim();
+        if c.is_empty() || !c.bytes().all(|b| b == b'-' || b == b':') || !c.contains('-') {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.len() >= 3
-        && (compact.chars().all(|c| c == '-')
-            || compact.chars().all(|c| c == '*')
-            || compact.chars().all(|c| c == '_'))
+    let mut rule_char: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match rule_char {
+            None if matches!(ch, '-' | '*' | '_') => {
+                rule_char = Some(ch);
+                count = 1;
+            },
+            Some(expected) if ch == expected => {
+                count += 1;
+            },
+            _ => return false,
+        }
+    }
+    count >= 3
 }
 
 fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
@@ -668,6 +820,25 @@ fn parse_inline_spans_depth(
     let mut rest = text;
 
     while !rest.is_empty() {
+        // Fast-skip plain text up to the next inline Markdown delimiter byte.
+        match rest
+            .bytes()
+            .position(|b| matches!(b, b'`' | b'*' | b'~' | b'['))
+        {
+            None => {
+                if spans.is_empty() && plain.is_empty() {
+                    return vec![Span::styled(rest.to_string(), base)];
+                }
+                plain.push_str(rest);
+                break;
+            },
+            Some(next) if next > 0 => {
+                plain.push_str(&rest[..next]);
+                rest = &rest[next..];
+            },
+            Some(_) => {},
+        }
+
         // Inline code: `...`
         if let Some(after_tick) = rest.strip_prefix('`')
             && let Some(end) = after_tick.find('`')
@@ -921,6 +1092,71 @@ fn main() {
             nested
                 .iter()
                 .any(|s| s.content.as_ref() == " code " && s.style == palette.inline_code())
+        );
+    }
+
+    #[test]
+    fn incremental_markdown_matches_full_render_at_every_char_boundary() {
+        let palette = ThemeKind::GrokNight.palette();
+        let doc = concat!(
+            "# Heading One\n\n",
+            "Plain paragraph with **bold `code`** and *italic* and [link](https://example.com).\n",
+            "中文宽字符段落测试。\n\n",
+            "---\n\n",
+            "- bullet one\n",
+            "- bullet two\n\n",
+            "1. ordered item\n\n",
+            "> quoted line\n\n",
+            "```rust\n",
+            "fn demo() {\n",
+            "    let x = 1;\n",
+            "}\n",
+            "```\n\n",
+            "| Col A | Col B |\n",
+            "| ----- | ----- |\n",
+            "| val 1 | val 2 |\n",
+            "| val 3 | val 4 |\n\n",
+            "| not | a | table |\n",
+            "just a normal line after pipes\n\n",
+            "Trailing line without newline",
+        );
+
+        let width = 48;
+        let mut committed_lines: Vec<Line<'static>> = Vec::new();
+        let mut committed_byte = 0usize;
+        let mut committed_has_non_blank = false;
+
+        let mut boundaries: Vec<usize> = doc.char_indices().map(|(idx, _)| idx).collect();
+        boundaries.push(doc.len());
+
+        for end in boundaries {
+            let prefix = &doc[..end];
+            let chunk = render_markdown_incremental(
+                prefix,
+                committed_byte,
+                committed_has_non_blank,
+                width,
+                &palette,
+                palette.primary(),
+            );
+            let mut combined = committed_lines.clone();
+            combined.extend(chunk.lines.iter().cloned());
+
+            let expected = render_markdown(prefix, width, &palette, palette.primary());
+            assert_eq!(
+                combined, expected,
+                "incremental render diverged from full render at byte {end} ({prefix:?})"
+            );
+
+            if chunk.committed_end_byte > committed_byte {
+                committed_lines.extend(chunk.lines.into_iter().take(chunk.committed_line_count));
+                committed_byte = chunk.committed_end_byte;
+                committed_has_non_blank = chunk.committed_has_non_blank_line;
+            }
+        }
+        assert!(
+            committed_byte > doc.len() / 2,
+            "expected incremental streaming to commit settled prefix blocks"
         );
     }
 }

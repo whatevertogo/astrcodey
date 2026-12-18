@@ -214,6 +214,7 @@ fn apply_session_event(state: &mut AppState, event: &Event) {
         }) => {
             let entry = state.transcript.ensure_assistant_mut(message_id.as_str());
             entry.reasoning.push_str(chunk);
+            entry.reasoning_revision = entry.reasoning_revision.wrapping_add(1);
             state.status_text = "Thinking".to_string();
         },
         EventPayload::Durable(DurableEventPayload::AssistantMessage {

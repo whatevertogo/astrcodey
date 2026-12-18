@@ -8,6 +8,8 @@
 //! 5. Bottom Footer Bar (1 row): live status + extension items + keycap hints / toast
 //! 6. Floating overlays: `↓ Jump to latest` pill, `/` & `@` inline popups, centered modals
 
+use std::borrow::Cow;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -20,10 +22,11 @@ use ratatui::{
 
 use crate::tui::{
     markdown::{
-        display_width, render_diff_lines, render_markdown, truncate_to_width, wrap_plain_text,
+        display_width, render_diff_lines, render_markdown, render_markdown_incremental,
+        truncate_to_width, wrap_plain_text,
     },
     overlays::{render_active_modal, render_composer_popup},
-    state::{AppState, FoldHitRegion, FrameHitRegions, format_tokens},
+    state::{AppState, FoldHitRegion, format_tokens},
     theme::{BRAND_EMBLEM, GrokPalette, ThemeKind},
     transcript::{
         AssistantEntry, NoticeTone, ThinkingVisibility, ToolCardState, ToolDensity, ToolStatus,
@@ -39,7 +42,9 @@ const MIN_RENDER_HEIGHT: u16 = 7;
 pub(crate) fn render_frame(frame: &mut Frame<'_>, state: &mut AppState) {
     let area = frame.area();
     let palette = state.theme.palette();
-    state.hit_regions = FrameHitRegions::default();
+    state.hit_regions.jump_to_latest_pill = None;
+    state.hit_regions.fold_targets.clear();
+    state.hit_regions.attachment_chips.clear();
 
     if area.width < MIN_RENDER_WIDTH || area.height < MIN_RENDER_HEIGHT {
         let msg = Line::from(Span::styled(
@@ -201,12 +206,67 @@ struct EntryRenderKey {
     theme: ThemeKind,
     tool_density: ToolDensity,
     thinking_visibility: ThinkingVisibility,
-    spinner_frame: Option<&'static str>,
+    has_spinner: bool,
+}
+
+impl EntryRenderKey {
+    fn layout_matches(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.theme == other.theme
+            && self.tool_density == other.tool_density
+            && self.thinking_visibility == other.thinking_visibility
+            && self.has_spinner == other.has_spinner
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpinnerSlot {
+    AssistantHeader { span_idx: usize },
+    ToolHeader { span_idx: usize },
+}
+
+struct CachedAssistantStream {
+    message_id: String,
+    prefix_lines_len: usize,
+    reasoning_len: usize,
+    reasoning_revision: u64,
+    reasoning_expanded: bool,
+    text_replace_epoch: u64,
+    committed_text_bytes: usize,
+    committed_md_lines_len: usize,
+    committed_has_non_blank_line: bool,
 }
 
 struct CachedEntryLines {
     key: EntryRenderKey,
     lines: Vec<RenderedTranscriptLine>,
+    spinner_slot: Option<SpinnerSlot>,
+    rendered_spinner_idx: Option<usize>,
+    assistant_stream: Option<CachedAssistantStream>,
+}
+
+impl CachedEntryLines {
+    fn patch_spinner(&mut self, tick: u64, palette: &GrokPalette) {
+        let Some(slot) = self.spinner_slot else {
+            return;
+        };
+        let spinner_idx = palette.spinner_index(tick);
+        if self.rendered_spinner_idx == Some(spinner_idx) {
+            return;
+        }
+        let (span_idx, label) = match slot {
+            SpinnerSlot::AssistantHeader { span_idx } => {
+                (span_idx, palette.assistant_streaming_label(tick))
+            },
+            SpinnerSlot::ToolHeader { span_idx } => (span_idx, palette.tool_spinner_label(tick)),
+        };
+        if let Some(first_row) = self.lines.first_mut()
+            && let Some(span) = first_row.line.spans.get_mut(span_idx)
+        {
+            span.content = Cow::Borrowed(label);
+            self.rendered_spinner_idx = Some(spinner_idx);
+        }
+    }
 }
 
 /// Per-entry rendered line cache avoiding full-transcript Markdown/diff reparsing on every tick.
@@ -264,14 +324,12 @@ fn render_transcript_pager(
     for idx in 0..entry_count {
         let entry = &state.transcript.entries()[idx];
         let revision = state.transcript.entry_revision(idx);
-        let spinner_frame = match entry {
-            TranscriptEntry::Assistant(a) if a.streaming => Some(palette.spinner_frame(opts.tick)),
-            TranscriptEntry::Tool(c)
-                if matches!(c.status, ToolStatus::Preparing | ToolStatus::Running) =>
-            {
-                Some(palette.spinner_frame(opts.tick))
+        let has_spinner = match entry {
+            TranscriptEntry::Assistant(a) => a.streaming,
+            TranscriptEntry::Tool(c) => {
+                matches!(c.status, ToolStatus::Preparing | ToolStatus::Running)
             },
-            _ => None,
+            _ => false,
         };
         let key = EntryRenderKey {
             revision,
@@ -279,24 +337,36 @@ fn render_transcript_pager(
             theme: state.theme,
             tool_density: opts.tool_density,
             thinking_visibility: opts.thinking_visibility,
-            spinner_frame,
+            has_spinner,
         };
-        let needs_rebuild = state
-            .render_cache
-            .entries
-            .get(idx)
-            .is_none_or(|cached| cached.key != key);
-        if needs_rebuild {
-            let mut lines = Vec::new();
-            render_transcript_entry(idx, entry, text_width, opts, palette, &mut lines);
-            if idx < state.render_cache.entries.len() {
-                state.render_cache.entries[idx] = CachedEntryLines { key, lines };
-            } else {
-                state
-                    .render_cache
-                    .entries
-                    .push(CachedEntryLines { key, lines });
+        if let Some(cached) = state.render_cache.entries.get_mut(idx) {
+            if cached.key == key {
+                cached.patch_spinner(opts.tick, palette);
+            } else if !try_update_assistant_incremental(
+                cached, &key, entry, text_width, opts, palette,
+            ) {
+                let mut lines = Vec::new();
+                let (spinner_slot, assistant_stream) =
+                    render_transcript_entry(idx, entry, text_width, opts, palette, &mut lines);
+                *cached = CachedEntryLines {
+                    key,
+                    lines,
+                    spinner_slot,
+                    rendered_spinner_idx: spinner_slot.map(|_| palette.spinner_index(opts.tick)),
+                    assistant_stream,
+                };
             }
+        } else {
+            let mut lines = Vec::new();
+            let (spinner_slot, assistant_stream) =
+                render_transcript_entry(idx, entry, text_width, opts, palette, &mut lines);
+            state.render_cache.entries.push(CachedEntryLines {
+                key,
+                lines,
+                spinner_slot,
+                rendered_spinner_idx: spinner_slot.map(|_| palette.spinner_index(opts.tick)),
+                assistant_stream,
+            });
         }
         if total_lines > 0 {
             total_lines += 1;
@@ -314,8 +384,7 @@ fn render_transcript_pager(
     let top_line = max_scroll.saturating_sub(state.scroll_offset_from_bottom);
     let end_line = (top_line + viewport_h).min(total_lines);
 
-    let mut visible_lines: Vec<Line<'static>> =
-        Vec::with_capacity(end_line.saturating_sub(top_line));
+    let mut visible_lines: Vec<Line<'_>> = Vec::with_capacity(end_line.saturating_sub(top_line));
     let mut cursor = 0usize;
     for cached in &state.render_cache.entries {
         if cursor >= end_line {
@@ -336,7 +405,13 @@ fn render_transcript_pager(
             let slice_end = end_line.min(entry_end) - cursor;
             for (rel_idx, item) in cached.lines[slice_start..slice_end].iter().enumerate() {
                 let row_offset = cursor + slice_start + rel_idx - top_line;
-                visible_lines.push(item.line.clone());
+                let borrowed_spans: Vec<Span<'_>> = item
+                    .line
+                    .spans
+                    .iter()
+                    .map(|span| Span::styled(span.content.as_ref(), span.style))
+                    .collect();
+                visible_lines.push(Line::from(borrowed_spans).style(item.line.style));
                 if let Some(entry_index) = item.fold_entry {
                     state.hit_regions.fold_targets.push(FoldHitRegion {
                         rect: Rect::new(
@@ -453,6 +528,64 @@ fn render_welcome_banner(
     frame.render_widget(Paragraph::new(lines), banner_area);
 }
 
+fn try_update_assistant_incremental(
+    cached: &mut CachedEntryLines,
+    key: &EntryRenderKey,
+    entry: &TranscriptEntry,
+    width: usize,
+    opts: RenderEntryOptions,
+    palette: &GrokPalette,
+) -> bool {
+    let TranscriptEntry::Assistant(assistant) = entry else {
+        return false;
+    };
+    if !cached.key.layout_matches(key) {
+        return false;
+    }
+    let Some(stream) = cached.assistant_stream.as_mut() else {
+        return false;
+    };
+    if assistant.message_id != stream.message_id
+        || assistant.text_replace_epoch != stream.text_replace_epoch
+        || assistant.reasoning_revision != stream.reasoning_revision
+        || assistant.reasoning.len() != stream.reasoning_len
+        || assistant.is_reasoning_expanded(opts.thinking_visibility) != stream.reasoning_expanded
+        || assistant.text.len() < stream.committed_text_bytes
+        || !assistant.text.is_char_boundary(stream.committed_text_bytes)
+    {
+        return false;
+    }
+
+    cached
+        .lines
+        .truncate(stream.prefix_lines_len + stream.committed_md_lines_len);
+    if !assistant.text.trim().is_empty() {
+        let chunk = render_markdown_incremental(
+            &assistant.text,
+            stream.committed_text_bytes,
+            stream.committed_has_non_blank_line,
+            width.saturating_sub(3),
+            palette,
+            palette.primary(),
+        );
+        if chunk.committed_end_byte > stream.committed_text_bytes {
+            stream.committed_text_bytes = chunk.committed_end_byte;
+            stream.committed_md_lines_len += chunk.committed_line_count;
+            stream.committed_has_non_blank_line = chunk.committed_has_non_blank_line;
+        }
+        for mut line in chunk.lines {
+            line.spans.insert(0, Span::styled("   ", palette.primary()));
+            cached.lines.push(RenderedTranscriptLine {
+                line,
+                fold_entry: None,
+            });
+        }
+    }
+    cached.key.revision = key.revision;
+    cached.patch_spinner(opts.tick, palette);
+    true
+}
+
 fn render_transcript_entry(
     entry_idx: usize,
     entry: &TranscriptEntry,
@@ -460,7 +593,7 @@ fn render_transcript_entry(
     opts: RenderEntryOptions,
     palette: &GrokPalette,
     out: &mut Vec<RenderedTranscriptLine>,
-) {
+) -> (Option<SpinnerSlot>, Option<CachedAssistantStream>) {
     match entry {
         TranscriptEntry::User { text, attachments } => {
             let mut header = vec![
@@ -491,12 +624,14 @@ fn render_transcript_entry(
                     fold_entry: None,
                 });
             }
+            (None, None)
         },
         TranscriptEntry::Assistant(assistant) => {
-            render_assistant_entry(entry_idx, assistant, width, opts, palette, out);
+            render_assistant_entry(entry_idx, assistant, width, opts, palette, out)
         },
         TranscriptEntry::Tool(card) => {
-            render_tool_card(entry_idx, card, width, opts, palette, out);
+            let slot = render_tool_card(entry_idx, card, width, opts, palette, out);
+            (slot, None)
         },
         TranscriptEntry::Notice { title, body, tone } => {
             let (icon, style) = match tone {
@@ -528,6 +663,7 @@ fn render_transcript_entry(
                     fold_entry: None,
                 });
             }
+            (None, None)
         },
     }
 }
@@ -539,28 +675,32 @@ fn render_assistant_entry(
     opts: RenderEntryOptions,
     palette: &GrokPalette,
     out: &mut Vec<RenderedTranscriptLine>,
-) {
+) -> (Option<SpinnerSlot>, Option<CachedAssistantStream>) {
     let mut header = vec![
         Span::styled(format!(" {BRAND_EMBLEM} "), palette.accent_bold()),
         Span::styled("Astrcode", palette.primary().add_modifier(Modifier::BOLD)),
     ];
-    if entry.streaming {
+    let spinner_slot = if entry.streaming {
+        let span_idx = header.len();
         header.push(Span::styled(
-            format!("  {} streaming", palette.spinner_frame(opts.tick)),
+            palette.assistant_streaming_label(opts.tick),
             palette.warning(),
         ));
-    }
+        Some(SpinnerSlot::AssistantHeader { span_idx })
+    } else {
+        None
+    };
     out.push(RenderedTranscriptLine {
         line: Line::from(header),
         fold_entry: None,
     });
 
     // Collapsible Thinking / Reasoning block.
+    let reasoning_expanded = entry.is_reasoning_expanded(opts.thinking_visibility);
     if !entry.reasoning.trim().is_empty() && opts.thinking_visibility != ThinkingVisibility::Hidden
     {
-        let expanded = entry.is_reasoning_expanded(opts.thinking_visibility);
-        let arrow = if expanded { "▾" } else { "▸" };
-        let preview = if expanded {
+        let arrow = if reasoning_expanded { "▾" } else { "▸" };
+        let preview = if reasoning_expanded {
             String::new()
         } else {
             let first = entry.reasoning.lines().next().unwrap_or("").trim();
@@ -577,7 +717,7 @@ fn render_assistant_entry(
             fold_entry: Some(entry_idx),
         });
 
-        if expanded {
+        if reasoning_expanded {
             let reasoning_style = palette.muted().add_modifier(Modifier::ITALIC);
             for line in wrap_plain_text(
                 &entry.reasoning,
@@ -594,15 +734,25 @@ fn render_assistant_entry(
         }
     }
 
+    let prefix_lines_len = out.len();
+    let mut committed_text_bytes = 0usize;
+    let mut committed_md_lines_len = 0usize;
+    let mut committed_has_non_blank_line = false;
+
     // Markdown body.
     if !entry.text.trim().is_empty() {
-        let md_lines = render_markdown(
+        let chunk = render_markdown_incremental(
             &entry.text,
+            0,
+            false,
             width.saturating_sub(3),
             palette,
             palette.primary(),
         );
-        for mut line in md_lines {
+        committed_text_bytes = chunk.committed_end_byte;
+        committed_md_lines_len = chunk.committed_line_count;
+        committed_has_non_blank_line = chunk.committed_has_non_blank_line;
+        for mut line in chunk.lines {
             line.spans.insert(0, Span::styled("   ", palette.primary()));
             out.push(RenderedTranscriptLine {
                 line,
@@ -610,6 +760,19 @@ fn render_assistant_entry(
             });
         }
     }
+
+    let stream = entry.streaming.then(|| CachedAssistantStream {
+        message_id: entry.message_id.clone(),
+        prefix_lines_len,
+        reasoning_len: entry.reasoning.len(),
+        reasoning_revision: entry.reasoning_revision,
+        reasoning_expanded,
+        text_replace_epoch: entry.text_replace_epoch,
+        committed_text_bytes,
+        committed_md_lines_len,
+        committed_has_non_blank_line,
+    });
+    (spinner_slot, stream)
 }
 
 fn render_tool_card(
@@ -619,28 +782,31 @@ fn render_tool_card(
     opts: RenderEntryOptions,
     palette: &GrokPalette,
     out: &mut Vec<RenderedTranscriptLine>,
-) {
+) -> Option<SpinnerSlot> {
     let expanded = card.is_expanded(opts.tool_density);
     let arrow = if expanded { "▾" } else { "▸" };
 
-    let (status_glyph, status_style) = match card.status {
-        ToolStatus::Preparing | ToolStatus::Running => {
-            (palette.spinner_frame(opts.tick), palette.warning())
-        },
-        ToolStatus::PendingApproval => ("⚠", palette.warning()),
-        ToolStatus::Completed => ("✓", palette.success()),
-        ToolStatus::Failed => ("✗", palette.error()),
-        ToolStatus::Cancelled => ("○", palette.muted()),
+    let (status_label, status_style, has_spinner) = match card.status {
+        ToolStatus::Preparing | ToolStatus::Running => (
+            palette.tool_spinner_label(opts.tick),
+            palette.warning(),
+            true,
+        ),
+        ToolStatus::PendingApproval => ("⚠ ", palette.warning(), false),
+        ToolStatus::Completed => ("✓ ", palette.success(), false),
+        ToolStatus::Failed => ("✗ ", palette.error(), false),
+        ToolStatus::Cancelled => ("○ ", palette.muted(), false),
     };
 
     let mut header_spans = vec![
         Span::styled(format!("  {arrow} "), palette.subtle()),
-        Span::styled(format!("{status_glyph} "), status_style),
+        Span::styled(status_label, status_style),
         Span::styled(
             card.display_name.clone(),
             palette.primary().add_modifier(Modifier::BOLD),
         ),
     ];
+    let spinner_slot = has_spinner.then_some(SpinnerSlot::ToolHeader { span_idx: 1 });
 
     if !card.summary.is_empty() {
         let summary_budget = width.saturating_sub(28);
@@ -675,7 +841,7 @@ fn render_tool_card(
     });
 
     if !expanded {
-        return;
+        return spinner_slot;
     }
 
     let inner_width = width.saturating_sub(6).max(10);
@@ -743,14 +909,14 @@ fn render_tool_card(
                 fold_entry: None,
             });
         }
-        return;
+        return spinner_slot;
     }
 
     if card.diff.is_some() {
-        return;
+        return spinner_slot;
     }
 
-    // Streaming or settled output tail.
+    // Streaming or settled output tail without materializing the full line vector.
     let body = if !card.final_content.trim().is_empty() {
         card.final_content.as_str()
     } else {
@@ -758,9 +924,8 @@ fn render_tool_card(
     };
     if !body.trim().is_empty() {
         let preview_limit = if card.expanded == Some(true) { 40 } else { 8 };
-        let body_lines: Vec<&str> = body.lines().collect();
-        let shown = body_lines.len().min(preview_limit);
-        for raw in body_lines.iter().take(shown) {
+        let mut iter = body.lines();
+        for raw in iter.by_ref().take(preview_limit) {
             let clipped = truncate_to_width(raw, inner_width);
             out.push(RenderedTranscriptLine {
                 line: Line::from(vec![
@@ -770,15 +935,13 @@ fn render_tool_card(
                 fold_entry: None,
             });
         }
-        if body_lines.len() > shown {
+        let remaining = iter.count();
+        if remaining > 0 {
             out.push(RenderedTranscriptLine {
                 line: Line::from(vec![
                     rail,
                     Span::styled(
-                        format!(
-                            "… {} more lines (click header to expand)",
-                            body_lines.len() - shown
-                        ),
+                        format!("… {remaining} more lines (click header to expand)"),
                         palette.muted(),
                     ),
                 ]),
@@ -786,6 +949,7 @@ fn render_tool_card(
             });
         }
     }
+    spinner_slot
 }
 
 fn render_attachments_bar(
@@ -980,4 +1144,282 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &
         Paragraph::new(Line::from(spans)).style(palette.footer_bar()),
         area,
     );
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use std::{hint::black_box, time::Instant};
+
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+    use crate::tui::transcript::DiffData;
+
+    fn sample_markdown_20k() -> String {
+        let mut md = String::with_capacity(22 * 1024);
+        for sec in 0..24 {
+            md.push_str(&format!("## Section {sec}: Streaming Architecture\n\n"));
+            md.push_str(
+                "Here is a realistic paragraph with **bold emphasis**, `inline_code()`, \
+                 *italic prose*, ~~deprecated~~, and [documentation](https://example.com/docs) \
+                 plus 中文宽字符对齐测试内容 that wraps across terminal columns.\n\n",
+            );
+            md.push_str("- First bullet item explaining `render_transcript_pager` behavior\n");
+            md.push_str("- Second bullet item with **nested `code` inside bold**\n\n");
+            md.push_str("> Blockquote noting invariants and exact frame-level semantics.\n\n");
+            md.push_str("---\n\n");
+            md.push_str("```rust\n");
+            for line in 0..8 {
+                md.push_str(&format!(
+                    "// comment line {line}\nlet value_{line} = compute({sec}, {line});\n"
+                ));
+            }
+            md.push_str("```\n\n");
+            md.push_str("| Metric | Before | After |\n");
+            md.push_str("| ------ | ------ | ----- |\n");
+            md.push_str(&format!("| section_{sec} | 10.0 ms | 0.1 ms |\n\n"));
+        }
+        md
+    }
+
+    fn median_us(samples: &mut [f64]) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    fn spinner_in_place_patch_and_incremental_streaming_match_cold_frames() {
+        let mut live_state = AppState::new();
+        live_state.is_streaming = true;
+        live_state
+            .transcript
+            .push_user("Check diff".into(), Vec::new());
+        {
+            let card =
+                live_state
+                    .transcript
+                    .ensure_tool_mut("c1", "workspace.read", "src/lib.rs".into());
+            card.status = ToolStatus::Running;
+        }
+
+        let chunks = [
+            "# Summary\n\nParagraph with **bold**",
+            " and `code`.\n\n| A | B |\n",
+            "| - | - |\n| 1 | 2 |\n",
+            "\n```rust\nlet x = 1;\n```\n\nDone.",
+        ];
+        let mut live_term = Terminal::new(TestBackend::new(100, 32)).expect("live terminal");
+        let mut cold_term = Terminal::new(TestBackend::new(100, 32)).expect("cold terminal");
+
+        for (step, chunk) in chunks.iter().enumerate() {
+            let assistant = live_state.transcript.ensure_assistant_mut("m1");
+            assistant.text.push_str(chunk);
+
+            // Render across two consecutive spinner ticks per chunk to exercise both
+            // incremental markdown append AND in-place spinner patching.
+            for sub in 0..2 {
+                live_state.tick = (step * 2 + sub) as u64;
+                live_term
+                    .draw(|f| render_frame(f, &mut live_state))
+                    .expect("live draw");
+
+                let mut cold_state = AppState::new();
+                cold_state.is_streaming = live_state.is_streaming;
+                cold_state.tick = live_state.tick;
+                cold_state
+                    .transcript
+                    .push_user("Check diff".into(), Vec::new());
+                {
+                    let card = cold_state.transcript.ensure_tool_mut(
+                        "c1",
+                        "workspace.read",
+                        "src/lib.rs".into(),
+                    );
+                    card.status = ToolStatus::Running;
+                }
+                {
+                    let assistant = cold_state.transcript.ensure_assistant_mut("m1");
+                    assistant.text = live_state
+                        .transcript
+                        .last_assistant_text()
+                        .unwrap_or("")
+                        .to_string();
+                }
+                cold_term
+                    .draw(|f| render_frame(f, &mut cold_state))
+                    .expect("cold draw");
+
+                assert_eq!(
+                    live_term.backend().buffer(),
+                    cold_term.backend().buffer(),
+                    "frame diverged at step={step}, sub={sub}"
+                );
+            }
+        }
+
+        // Finalize assistant (removes spinner and replaces text cleanly).
+        live_state.is_streaming = false;
+        live_state
+            .transcript
+            .finalize_assistant("m1", "Replaced final text", None);
+        live_term
+            .draw(|f| render_frame(f, &mut live_state))
+            .expect("final draw");
+        assert!(
+            live_state.render_cache.entries[2]
+                .assistant_stream
+                .is_none()
+        );
+        assert!(
+            live_state.render_cache.entries[2]
+                .lines
+                .iter()
+                .any(|row| row.line.to_string().contains("Replaced final text"))
+        );
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_tui_hot_paths() {
+        let md_20k = sample_markdown_20k();
+        let palette = ThemeKind::GrokNight.palette();
+
+        // 1. Cold full markdown render of ~20 KiB rich markdown.
+        {
+            for _ in 0..3 {
+                black_box(render_markdown(&md_20k, 96, &palette, palette.primary()));
+            }
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let start = Instant::now();
+                black_box(render_markdown(&md_20k, 96, &palette, palette.primary()));
+                samples.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            println!(
+                "BENCH tui/markdown_render_20k_cold: median={:.1} us",
+                median_us(&mut samples)
+            );
+        }
+
+        // 2. 100 spinner ticks (12.5 Hz = 8 s) while streaming 20 KiB assistant + 3 running tools.
+        {
+            let mut state = AppState::new();
+            state.is_streaming = true;
+            state
+                .transcript
+                .push_user("Investigate performance".into(), Vec::new());
+            {
+                let assistant = state.transcript.ensure_assistant_mut("msg-1");
+                assistant.text = md_20k.clone();
+                assistant.streaming = true;
+            }
+            for t in 0..3 {
+                let card = state.transcript.ensure_tool_mut(
+                    &format!("call-{t}"),
+                    "workspace.read",
+                    format!("crates/mod_{t}/src/lib.rs"),
+                );
+                card.status = ToolStatus::Running;
+                card.diff = Some(DiffData {
+                    text: "--- a/f.rs\n+++ b/f.rs\n@@ -1,4 +1,4 @@\n-old\n+new\n".repeat(40),
+                    insertions: 40,
+                    deletions: 40,
+                });
+            }
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+            // Prime cache once.
+            terminal
+                .draw(|frame| render_frame(frame, &mut state))
+                .expect("prime");
+
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let start = Instant::now();
+                for _ in 0..100 {
+                    state.tick = state.tick.wrapping_add(1);
+                    terminal
+                        .draw(|frame| render_frame(frame, &mut state))
+                        .expect("draw");
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            println!(
+                "BENCH tui/spinner_100_ticks_populated: median={:.2} ms",
+                median_us(&mut samples)
+            );
+        }
+
+        // 3. Streaming a 20 KiB assistant message in ~200 chunks, drawing each frame.
+        {
+            let chunks: Vec<&str> = {
+                let mut out = Vec::new();
+                let mut pos = 0;
+                while pos < md_20k.len() {
+                    let mut end = (pos + 100).min(md_20k.len());
+                    while end < md_20k.len() && !md_20k.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    out.push(&md_20k[pos..end]);
+                    pos = end;
+                }
+                out
+            };
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+            let mut samples = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let mut state = AppState::new();
+                state.is_streaming = true;
+                let start = Instant::now();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let assistant = state.transcript.ensure_assistant_mut("stream-1");
+                    assistant.text.push_str(chunk);
+                    state.tick = i as u64;
+                    terminal
+                        .draw(|frame| render_frame(frame, &mut state))
+                        .expect("draw");
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            println!(
+                "BENCH tui/streaming_20k_in_200_chunks: median={:.2} ms",
+                median_us(&mut samples)
+            );
+        }
+
+        // 4. Expanded tool card preview over 10,000 lines of output.
+        {
+            let mut big_out = String::with_capacity(400 * 1024);
+            for i in 0..10_000 {
+                big_out.push_str(&format!("output line {i:05}: status ok payload text\n"));
+            }
+            let mut card =
+                ToolCardState::new("c1".into(), "process.run".into(), "cargo test".into());
+            card.status = ToolStatus::Completed;
+            card.final_content = big_out;
+            card.expanded = Some(true);
+            let opts = RenderEntryOptions {
+                tool_density: ToolDensity::Detailed,
+                thinking_visibility: ThinkingVisibility::Collapsed,
+                tick: 0,
+            };
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                out.clear();
+                render_tool_card(0, &card, 100, opts, &palette, &mut out);
+                black_box(&out);
+            }
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let start = Instant::now();
+                out.clear();
+                render_tool_card(0, &card, 100, opts, &palette, &mut out);
+                black_box(&out);
+                samples.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            println!(
+                "BENCH tui/tool_card_preview_10k_lines: median={:.1} us",
+                median_us(&mut samples)
+            );
+        }
+    }
 }

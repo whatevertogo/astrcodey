@@ -12,6 +12,22 @@ pub(crate) const BRAND_EMBLEM: &str = "⣿";
 /// Smooth 10-frame Braille spinner frames.
 pub(crate) const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+const ASSISTANT_STREAMING_LABELS: [&str; 10] = [
+    "  ⠋ streaming",
+    "  ⠙ streaming",
+    "  ⠹ streaming",
+    "  ⠸ streaming",
+    "  ⠼ streaming",
+    "  ⠴ streaming",
+    "  ⠦ streaming",
+    "  ⠧ streaming",
+    "  ⠇ streaming",
+    "  ⠏ streaming",
+];
+
+const TOOL_SPINNER_LABELS: [&str; 10] =
+    ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
+
 /// Selectable visual theme presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThemeKind {
@@ -142,9 +158,20 @@ impl GrokPalette {
         }
     }
 
+    pub(crate) fn spinner_index(&self, tick: u64) -> usize {
+        usize::try_from(tick % (SPINNER_FRAMES.len() as u64)).unwrap_or(0)
+    }
+
     pub(crate) fn spinner_frame(&self, tick: u64) -> &'static str {
-        let idx = usize::try_from(tick % (SPINNER_FRAMES.len() as u64)).unwrap_or(0);
-        SPINNER_FRAMES[idx]
+        SPINNER_FRAMES[self.spinner_index(tick)]
+    }
+
+    pub(crate) fn assistant_streaming_label(&self, tick: u64) -> &'static str {
+        ASSISTANT_STREAMING_LABELS[self.spinner_index(tick)]
+    }
+
+    pub(crate) fn tool_spinner_label(&self, tick: u64) -> &'static str {
+        TOOL_SPINNER_LABELS[self.spinner_index(tick)]
     }
 
     pub(crate) fn primary(&self) -> Style {
