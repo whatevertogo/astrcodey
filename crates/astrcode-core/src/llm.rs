@@ -262,7 +262,9 @@ impl LlmMessage {
     /// 由文本与附件组装用户消息（图片统一走 [`LlmContent::Image`]，非图片内联附件用 XML
     /// 分隔符包装为文本块，外置非图片附件走 [`LlmContent::Attachment`]）。
     pub fn user_with_attachments(text: &str, attachments: &[MessageAttachment]) -> Self {
-        let mut content = Vec::new();
+        let mut content = Vec::with_capacity(
+            attachments.len() + usize::from(!text.is_empty() || attachments.is_empty()),
+        );
         for att in attachments {
             if att.is_image() {
                 content.push(LlmContent::Image {
@@ -367,7 +369,7 @@ impl LlmMessage {
     /// 判断该消息在去掉展示元数据后是否仍应发送给 provider。
     pub fn has_provider_visible_content(&self) -> bool {
         if self.content.iter().any(|content| match content {
-            LlmContent::Text { text } => !text.trim().is_empty(),
+            LlmContent::Text { text } => !text.trim_start().is_empty(),
             LlmContent::Image { .. }
             | LlmContent::Attachment { .. }
             | LlmContent::ToolCall { .. }
@@ -375,7 +377,7 @@ impl LlmMessage {
             LlmContent::Thinking {
                 thinking,
                 signature,
-            } => !thinking.trim().is_empty() || !signature.is_empty(),
+            } => !thinking.trim_start().is_empty() || !signature.is_empty(),
             LlmContent::RedactedThinking { data } => !data.is_empty(),
             LlmContent::ToolReference { .. } => false,
         }) {
@@ -383,7 +385,7 @@ impl LlmMessage {
         }
         self.reasoning_content
             .as_ref()
-            .is_some_and(|r| !r.trim().is_empty())
+            .is_some_and(|r| !r.trim_start().is_empty())
     }
 }
 
@@ -481,44 +483,45 @@ pub fn turn_aborted_context_message() -> LlmMessage {
 /// tool result。这里是所有 provider request 的最后一道边界，负责过滤空消息、
 /// 合并旧日志中的拆分 assistant/tool-call 消息，并裁掉尚未结算的半轮工具调用。
 pub fn provider_visible_messages(messages: Vec<LlmMessage>) -> Vec<LlmMessage> {
-    provider_visible_entries(messages)
+    provider_visible_entries(messages, false)
 }
 
 /// [`provider_transcript_messages`] 的共享版本：未受归一化影响的消息零拷贝复用，
 /// 仅被合并的 assistant 消息经 `Arc::make_mut` copy-on-write，不写穿共享快照。
 pub fn provider_visible_shared_messages(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
-    provider_visible_entries(messages)
+    provider_visible_entries(messages, false)
 }
 
 /// 归一化 durable transcript 并剔除 System 角色，复用 `Arc<LlmMessage>` 避免深拷贝消息体。
 pub fn provider_transcript_shared(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
-    let mut messages = provider_visible_shared_messages(messages);
-    messages.retain(|message| message.role != LlmRole::System);
-    messages
+    provider_visible_entries(messages, true)
 }
 
 /// 归一化 durable transcript，同时保持每条保留消息的来源元数据。
 pub fn provider_transcript_messages(messages: Vec<TranscriptMessage>) -> Vec<TranscriptMessage> {
-    let mut messages = provider_visible_entries(messages);
-    messages.retain(|entry| entry.message.role != LlmRole::System);
-    messages
+    provider_visible_entries(messages, true)
 }
 
 /// [`provider_transcript_messages`] 的共享版本，语义与 owned 路径一致。
 pub fn provider_transcript_shared_messages(
     messages: Vec<SharedTranscriptMessage>,
 ) -> Vec<SharedTranscriptMessage> {
-    let mut messages = provider_visible_entries(messages);
-    messages.retain(|entry| entry.message.role != LlmRole::System);
-    messages
+    provider_visible_entries(messages, true)
 }
 
 /// [`provider_transcript_shared_messages`] 的前缀映射版本：单次归一化完整 transcript，
 /// 同时返回原始前 `prefix_len` 条消息在归一化结果中仍与单独归一化该前缀完全一致的前缀条数。
 pub fn provider_transcript_shared_messages_with_prefix(
-    messages: Vec<SharedTranscriptMessage>,
+    mut messages: Vec<SharedTranscriptMessage>,
     prefix_len: usize,
 ) -> (Vec<SharedTranscriptMessage>, usize) {
+    if let Some((keep_len, covered)) = try_fast_clean_normalize(&messages, true, prefix_len) {
+        if keep_len < messages.len() {
+            messages.truncate(keep_len);
+        }
+        return (messages, covered);
+    }
+
     let mut prefixed: Vec<PrefixedEntry<SharedTranscriptMessage>> = messages
         .into_iter()
         .enumerate()
@@ -633,9 +636,129 @@ impl LlmMessage {
     }
 }
 
-fn provider_visible_entries<E: ProviderVisibleEntry>(mut messages: Vec<E>) -> Vec<E> {
+fn provider_visible_entries<E: ProviderVisibleEntry>(
+    mut messages: Vec<E>,
+    drop_system: bool,
+) -> Vec<E> {
+    if let Some((keep_len, _)) = try_fast_clean_normalize(&messages, drop_system, messages.len()) {
+        if keep_len < messages.len() {
+            messages.truncate(keep_len);
+        }
+        return messages;
+    }
     provider_visible_entries_with_prefix(&mut messages);
+    if drop_system {
+        messages.retain(|entry| entry.message().role != LlmRole::System);
+    }
     messages
+}
+
+/// Single-pass zero-allocation fast path when every message is already visible, requires no
+/// assistant merge, requires no tool-round reordering, and (when `drop_system`) contains no
+/// system messages. Returns `Some((keep_len, covered_prefix_len))` or `None` to fall back to the
+/// general multi-step normalizer.
+fn try_fast_clean_normalize<E: ProviderVisibleEntry>(
+    messages: &[E],
+    drop_system: bool,
+    raw_prefix_len: usize,
+) -> Option<(usize, usize)> {
+    let mut pending_start: Option<usize> = None;
+    let mut pending_calls: Vec<(&str, bool)> = Vec::new();
+    let mut unanswered_count = 0usize;
+    let mut prev_was_assistant = false;
+    let mut prefix_keep_len: Option<usize> = None;
+    let mut keep_len = 0usize;
+
+    for (index, entry) in messages.iter().enumerate() {
+        let message = entry.message();
+        if !message.has_provider_visible_content() {
+            return None;
+        }
+        if drop_system && message.role == LlmRole::System {
+            return None;
+        }
+        if index >= raw_prefix_len && prefix_keep_len.is_none() {
+            prefix_keep_len = Some(pending_start.unwrap_or(keep_len));
+        }
+
+        match message.role {
+            LlmRole::Tool => {
+                prev_was_assistant = false;
+                let mut has_result = false;
+                let mut valid = pending_start.is_some();
+                if valid {
+                    for content in &message.content {
+                        if let LlmContent::ToolResult { tool_call_id, .. } = content {
+                            has_result = true;
+                            let matched = pending_calls
+                                .iter()
+                                .any(|(id, answered)| *id == tool_call_id.as_str() && !*answered);
+                            if !matched {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !has_result || !valid {
+                    let cut = pending_start.unwrap_or(keep_len);
+                    let covered = prefix_keep_len.unwrap_or(cut).min(cut);
+                    return Some((cut, covered));
+                }
+                for content in &message.content {
+                    if let LlmContent::ToolResult { tool_call_id, .. } = content {
+                        for (id, answered) in &mut pending_calls {
+                            if *id == tool_call_id.as_str() && !*answered {
+                                *answered = true;
+                                unanswered_count -= 1;
+                            }
+                        }
+                    }
+                }
+                keep_len += 1;
+                if unanswered_count == 0 {
+                    pending_start = None;
+                    pending_calls.clear();
+                }
+            },
+            LlmRole::Assistant => {
+                let has_tool_call = message
+                    .content
+                    .iter()
+                    .any(|c| matches!(c, LlmContent::ToolCall { .. }));
+                if (prev_was_assistant && has_tool_call) || pending_start.is_some() {
+                    return None;
+                }
+                prev_was_assistant = true;
+                if has_tool_call {
+                    pending_calls.clear();
+                    for content in &message.content {
+                        if let LlmContent::ToolCall { call_id, .. } = content
+                            && !pending_calls.iter().any(|(id, _)| *id == call_id.as_str())
+                        {
+                            pending_calls.push((call_id.as_str(), false));
+                        }
+                    }
+                    unanswered_count = pending_calls.len();
+                    pending_start = Some(keep_len);
+                }
+                keep_len += 1;
+            },
+            LlmRole::User | LlmRole::System => {
+                prev_was_assistant = false;
+                if pending_start.is_some() {
+                    return None;
+                }
+                keep_len += 1;
+            },
+        }
+    }
+
+    if let Some(start) = pending_start {
+        keep_len = start;
+    }
+    let covered = prefix_keep_len.unwrap_or(keep_len).min(keep_len);
+    Some((keep_len, covered))
 }
 
 fn provider_visible_entries_with_prefix<E: ProviderVisibleEntry>(messages: &mut Vec<E>) -> usize {
@@ -685,6 +808,7 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
     // 未结算工具轮次:assistant 消息在 keep 中的起始位置与 (call_id, answered) 表（复用缓冲）。
     let mut pending_start: Option<usize> = None;
     let mut pending_calls: Vec<(&str, bool)> = Vec::new();
+    let mut unanswered_count = 0usize;
     // 轮次未结算时到达的非 Tool 消息(典型:用户在工具执行中插话)。缓冲到该轮
     // 结算后移动到结果之后,保持「assistant tool_calls 后紧跟 tool results」的
     // 协议顺序;若该轮到结尾都未结算,则随截断一起丢弃(沿用旧语义)。
@@ -725,14 +849,15 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
             for content in &message.content {
                 if let LlmContent::ToolResult { tool_call_id, .. } = content {
                     for (id, answered) in &mut pending_calls {
-                        if *id == tool_call_id.as_str() {
+                        if *id == tool_call_id.as_str() && !*answered {
                             *answered = true;
+                            unanswered_count -= 1;
                         }
                     }
                 }
             }
             keep.push(index);
-            if pending_calls.iter().all(|(_, answered)| *answered) {
+            if unanswered_count == 0 {
                 pending_start = None;
                 pending_calls.clear();
                 if !buffered.is_empty() {
@@ -758,6 +883,7 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
                 }
             }
             if !pending_calls.is_empty() {
+                unanswered_count = pending_calls.len();
                 pending_start = Some(keep.len());
             }
         }

@@ -42,11 +42,11 @@ fn is_compressible_message(message: &LlmMessage) -> bool {
         LlmRole::User if is_synthetic_context_message(message) => false,
         LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
             message.content.iter().any(|content| match content {
-                LlmContent::Text { text } => !text.trim().is_empty(),
+                LlmContent::Text { text } => !text.trim_start().is_empty(),
                 LlmContent::Image { .. }
                 | LlmContent::Attachment { .. }
                 | LlmContent::ToolCall { .. } => true,
-                LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
+                LlmContent::ToolResult { content, .. } => !content.trim_start().is_empty(),
                 LlmContent::Thinking { .. }
                 | LlmContent::RedactedThinking { .. }
                 | LlmContent::ToolReference { .. } => false,
@@ -63,8 +63,9 @@ pub(crate) fn first_compressible_index<M: Borrow<LlmMessage>>(messages: &[M]) ->
 }
 
 /// 零分配判断前缀中是否已包含上一轮 `<compact_summary>`。
-pub(crate) fn has_previous_summary(messages: &[LlmMessage]) -> bool {
+pub(crate) fn has_previous_summary<M: Borrow<LlmMessage>>(messages: &[M]) -> bool {
     messages.iter().rev().any(|message| {
+        let message = message.borrow();
         is_compact_summary_message(message)
             && message
                 .content
@@ -78,13 +79,13 @@ pub(crate) fn has_previous_summary(messages: &[LlmMessage]) -> bool {
 ///
 /// Synthetic compact summary 不再作为普通用户消息重复压缩，而是转成
 /// incremental prompt 的 previous summary。
-pub(crate) fn prepare_compact_input(messages: &[LlmMessage]) -> PreparedCompactInput {
+pub(crate) fn prepare_compact_input<M: Borrow<LlmMessage>>(messages: &[M]) -> PreparedCompactInput {
     let prompt_mode = latest_previous_summary(messages)
         .map(|previous_summary| CompactPromptMode::Incremental { previous_summary })
         .unwrap_or(CompactPromptMode::Fresh);
     let messages = messages
         .iter()
-        .filter_map(normalize_compaction_message)
+        .filter_map(|message| normalize_compaction_message(message.borrow()))
         .collect::<Vec<_>>();
     PreparedCompactInput {
         messages,
@@ -123,8 +124,9 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
 }
 
 /// 找到最近一次 compact summary，用于 incremental compact。
-fn latest_previous_summary(messages: &[LlmMessage]) -> Option<String> {
+fn latest_previous_summary<M: Borrow<LlmMessage>>(messages: &[M]) -> Option<String> {
     messages.iter().rev().find_map(|message| {
+        let message = message.borrow();
         if !is_compact_summary_message(message) {
             return None;
         }

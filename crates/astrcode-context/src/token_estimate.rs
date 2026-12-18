@@ -6,12 +6,12 @@
 use astrcode_core::{
     llm::{LlmContent, LlmMessage},
     tool::{ToolDefinition, read_image::ReadToolInlinePayload},
-    types::serialized_json_char_len,
+    types::serialized_json_byte_len,
 };
 
 const MESSAGE_BASE_TOKENS: usize = 6;
 const TOOL_CALL_BASE_TOKENS: usize = 12;
-const CHARS_PER_TOKEN: usize = 4;
+const BYTES_PER_TOKEN: usize = 4;
 const MAX_IMAGE_ESTIMATED_TOKENS: usize = 2048;
 const REQUEST_PADDING_NUMERATOR: usize = 4;
 const REQUEST_PADDING_DENOMINATOR: usize = 3;
@@ -49,7 +49,7 @@ pub fn estimate_tool_definition_tokens<T: std::borrow::Borrow<ToolDefinition>>(
             TOOL_CALL_BASE_TOKENS
                 + estimate_text_tokens(&tool.name)
                 + estimate_text_tokens(&tool.description)
-                + estimate_char_tokens(serialized_json_char_len(&tool.parameters)).max(1)
+                + estimate_byte_tokens(serialized_json_byte_len(&tool.parameters)).max(1)
         })
         .sum();
     apply_request_padding(raw_total)
@@ -71,19 +71,20 @@ pub(crate) fn estimate_message_tokens(message: &LlmMessage) -> usize {
             .sum::<usize>()
 }
 
-/// 按四个字符约等于一个 token 的稳定启发式估算文本。
+/// 按四个字节约等于一个 token 的 O(1) 启发式估算文本（ASCII 与字符数等价，CJK 按 UTF-8
+/// 字节更贴近 BPE 真实切分，且避免重复扫描整段历史文本）。
 pub(crate) fn estimate_text_tokens(text: &str) -> usize {
-    estimate_char_tokens(text.chars().count()).max(1)
+    estimate_byte_tokens(text.len()).max(1)
 }
 
-/// 按四个字符约等于一个 token 估算字符数量；零个字符返回零。
-fn estimate_char_tokens(chars: usize) -> usize {
-    chars.div_ceil(CHARS_PER_TOKEN)
+/// 按四个字节约等于一个 token 估算字节数量；零个字节返回零。
+fn estimate_byte_tokens(bytes: usize) -> usize {
+    bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
-/// 将 token 预算换算为同一启发式下的最大字符预算。
-pub(crate) fn estimate_char_budget(tokens: usize) -> usize {
-    tokens.saturating_mul(CHARS_PER_TOKEN)
+/// 将 token 预算换算为同一启发式下的最大 UTF-8 字节预算。
+pub(crate) fn estimate_byte_budget(tokens: usize) -> usize {
+    tokens.saturating_mul(BYTES_PER_TOKEN)
 }
 
 fn estimate_content_tokens(content: &LlmContent) -> usize {
@@ -91,9 +92,9 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
         LlmContent::Text { text } => estimate_text_tokens(text),
         LlmContent::Image { source, .. } => {
             // Base64 是 ASCII，字节长度等于字符数；视觉块 token 按上限封顶避免数 MB 图虚高。
-            estimate_char_tokens(source.estimated_base64_len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
+            estimate_byte_tokens(source.estimated_base64_len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
         },
-        LlmContent::Attachment { blob, .. } => estimate_char_tokens(blob.byte_len_usize()).max(1),
+        LlmContent::Attachment { blob, .. } => estimate_byte_tokens(blob.byte_len_usize()).max(1),
         LlmContent::ToolCall {
             call_id,
             name,
@@ -105,7 +106,7 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
                 + estimate_text_tokens(call_id)
                 + estimate_text_tokens(name)
                 + raw_arguments.as_deref().map_or_else(
-                    || estimate_char_tokens(serialized_json_char_len(arguments)).max(1),
+                    || estimate_byte_tokens(serialized_json_byte_len(arguments)).max(1),
                     estimate_text_tokens,
                 )
         },
@@ -116,7 +117,7 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
         } => {
             let content_tokens =
                 if let Some(base64_len) = ReadToolInlinePayload::estimated_base64_len(content) {
-                    estimate_char_tokens(base64_len).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
+                    estimate_byte_tokens(base64_len).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
                 } else {
                     estimate_text_tokens(content)
                 };
@@ -126,7 +127,7 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
             thinking,
             signature,
         } => estimate_text_tokens(thinking) + estimate_text_tokens(signature),
-        LlmContent::RedactedThinking { data } => estimate_char_tokens(data.len()).max(1),
+        LlmContent::RedactedThinking { data } => estimate_byte_tokens(data.len()).max(1),
         LlmContent::ToolReference { tool_name } => {
             TOOL_CALL_BASE_TOKENS + estimate_text_tokens(tool_name)
         },
@@ -159,11 +160,32 @@ mod tests {
         ]);
 
         assert_eq!(estimate_text_tokens(""), 1);
-        assert_eq!(estimate_char_tokens(0), 0);
-        assert_eq!(estimate_char_budget(2), 8);
-        assert_eq!(estimate_char_budget(usize::MAX), usize::MAX);
+        assert_eq!(estimate_byte_tokens(0), 0);
+        assert_eq!(estimate_byte_budget(2), 8);
+        assert_eq!(estimate_byte_budget(usize::MAX), usize::MAX);
         assert_eq!(estimate_message_tokens(&message), 26);
         assert_eq!(estimate_request_tokens(std::slice::from_ref(&message)), 35);
+
+        let cjk_args = json!({"查询": "测试中文参数与转义\n\"引号\""});
+        let raw_args = serde_json::to_string(&cjk_args).unwrap();
+        let with_raw = LlmContent::ToolCall {
+            provider_call_id: None,
+            call_id: "c1".into(),
+            name: "search".into(),
+            arguments: cjk_args.clone(),
+            raw_arguments: Some(raw_args),
+        };
+        let without_raw = LlmContent::ToolCall {
+            provider_call_id: None,
+            call_id: "c1".into(),
+            name: "search".into(),
+            arguments: cjk_args,
+            raw_arguments: None,
+        };
+        assert_eq!(
+            estimate_content_tokens(&with_raw),
+            estimate_content_tokens(&without_raw)
+        );
 
         let tools = vec![ToolDefinition {
             name: "read".into(),
@@ -221,7 +243,7 @@ mod tests {
         }];
         assert_eq!(
             estimate_message_tokens(&blob_doc),
-            MESSAGE_BASE_TOKENS + estimate_char_tokens(300_000)
+            MESSAGE_BASE_TOKENS + estimate_byte_tokens(300_000)
         );
     }
 }

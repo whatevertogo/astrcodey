@@ -64,8 +64,8 @@ pub enum LlmCompactAttempt {
     Failed,
 }
 
-struct PreparedCompactParts {
-    prefix: Vec<LlmMessage>,
+struct PreparedCompactParts<'a, M> {
+    prefix: &'a [M],
     retained_messages: Vec<LlmMessage>,
     pre_tokens: usize,
     messages_removed: usize,
@@ -77,14 +77,14 @@ impl From<CompactParseError> for CompactError {
     }
 }
 
-fn compact_messages_with_render_options_and_keep(
-    messages: &[LlmMessage],
+fn compact_messages_with_render_options_and_keep<M: Borrow<LlmMessage>>(
+    messages: &[M],
     system_prompt: Option<&str>,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
 ) -> Result<CompactResult, CompactSkipReason> {
     let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
-    let summary = summarize_prefix(&parts.prefix);
+    let summary = summarize_prefix(parts.prefix);
     Ok(finish_compact_summary(
         summary,
         parts.retained_messages,
@@ -99,8 +99,8 @@ fn compact_messages_with_render_options_and_keep(
 ///
 /// 主路径（forked cache-sharing）原样保留主对话前缀消息，使 provider KV cache 直接命中；
 /// 仅在触发上下文窗口溢出（PTL）时降级到归一化转录并逐轮裁剪最早历史。
-async fn compact_messages_with_request<F, Fut>(
-    messages: &[LlmMessage],
+async fn compact_messages_with_request<M, F, Fut>(
+    messages: &[M],
     system_prompt: Option<&str>,
     settings: &ContextSettings,
     render_options: &CompactSummaryRenderOptions,
@@ -108,11 +108,12 @@ async fn compact_messages_with_request<F, Fut>(
     mut request_text: F,
 ) -> Result<CompactResult, CompactError>
 where
+    M: Borrow<LlmMessage>,
     F: FnMut(CompactLlmRequest) -> Fut,
     Fut: Future<Output = Result<String, CompactError>>,
 {
     let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
-    let primary_mode = if plan::has_previous_summary(&parts.prefix) {
+    let primary_mode = if plan::has_previous_summary(parts.prefix) {
         CompactPromptMode::IncrementalInTranscript
     } else {
         CompactPromptMode::Fresh
@@ -128,7 +129,7 @@ where
     while repair_attempts < max_attempts {
         let compact_request = match &fallback_state {
             None => build_compact_request(
-                &parts.prefix,
+                parts.prefix,
                 &primary_mode,
                 true,
                 system_prompt,
@@ -155,7 +156,7 @@ where
             Ok(output) => output,
             Err(error) if should_retry_prompt_too_long(&error) => {
                 if fallback_state.is_none() {
-                    let prepared_input = plan::prepare_compact_input(&parts.prefix);
+                    let prepared_input = plan::prepare_compact_input(parts.prefix);
                     let round_starts = api_round_starts(&prepared_input.messages);
                     ptl_retries = 1;
                     ptl_rounds_dropped = usize::from(round_starts.len() > 1);
@@ -212,8 +213,8 @@ where
 ///
 /// 先尝试调用 LLM 生成摘要，失败时降级到确定性模板。
 /// 用于 auto-compact 和 manual compact 两条路径。
-pub async fn compact_messages_with_fallback<F, Fut>(
-    messages: &[LlmMessage],
+pub async fn compact_messages_with_fallback<M, F, Fut>(
+    messages: &[M],
     system_prompt: Option<&str>,
     settings: &ContextSettings,
     render_options: &CompactSummaryRenderOptions,
@@ -221,6 +222,7 @@ pub async fn compact_messages_with_fallback<F, Fut>(
     request_text: F,
 ) -> Result<CompactExecution, CompactSkipReason>
 where
+    M: Borrow<LlmMessage>,
     F: FnMut(CompactLlmRequest) -> Fut,
     Fut: Future<Output = Result<String, CompactError>>,
 {
@@ -256,8 +258,8 @@ where
 }
 
 /// 仅使用确定性模板压缩，不调用 LLM。
-pub fn compact_messages_deterministic(
-    messages: &[LlmMessage],
+pub fn compact_messages_deterministic<M: Borrow<LlmMessage>>(
+    messages: &[M],
     system_prompt: Option<&str>,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
@@ -407,29 +409,34 @@ fn split_compact_start<M: Borrow<LlmMessage>>(
     None
 }
 
-fn removed_visible_messages(messages: &[LlmMessage]) -> usize {
+fn removed_visible_messages<M: Borrow<LlmMessage>>(messages: &[M]) -> usize {
     messages
         .iter()
-        .filter(|message| !is_synthetic_context_message(message))
+        .filter(|message| !is_synthetic_context_message((*message).borrow()))
         .count()
 }
 
-fn prepare_compact_parts(
-    messages: &[LlmMessage],
+fn prepare_compact_parts<'a, M: Borrow<LlmMessage>>(
+    messages: &'a [M],
     system_prompt: Option<&str>,
     keep_recent_turns: Option<usize>,
-) -> Result<PreparedCompactParts, CompactSkipReason> {
+) -> Result<PreparedCompactParts<'a, M>, CompactSkipReason> {
     if messages.is_empty() {
         return Err(CompactSkipReason::Empty);
     }
     let keep_start = split_compact_start(messages, keep_recent_turns)
         .ok_or(CompactSkipReason::NothingToCompact)?;
 
-    let prefix = messages[..keep_start].to_vec();
-    let retained_messages = messages[keep_start..].to_vec();
-    let pre_tokens =
-        crate::token_budget::estimate_request_tokens_with_prompt(messages, system_prompt);
-    let messages_removed = removed_visible_messages(&prefix);
+    let prefix = &messages[..keep_start];
+    let retained_messages = messages[keep_start..]
+        .iter()
+        .map(|message| message.borrow().clone())
+        .collect();
+    let pre_tokens = crate::token_budget::estimate_request_tokens_with_prompt(
+        messages.iter().map(Borrow::borrow),
+        system_prompt,
+    );
+    let messages_removed = removed_visible_messages(prefix);
     Ok(PreparedCompactParts {
         prefix,
         retained_messages,
@@ -438,8 +445,8 @@ fn prepare_compact_parts(
     })
 }
 
-fn build_compact_request(
-    history: &[LlmMessage],
+fn build_compact_request<M: Borrow<LlmMessage>>(
+    history: &[M],
     mode: &CompactPromptMode,
     share_prefix_cache: bool,
     system_prompt: Option<&str>,
@@ -453,7 +460,7 @@ fn build_compact_request(
             system_prompt,
         ));
     }
-    messages.extend_from_slice(history);
+    messages.extend(history.iter().map(|message| message.borrow().clone()));
     let durable_prefix_len = share_prefix_cache.then_some(messages.len());
     messages.push(LlmMessage::user(prompt::render_compact_request(
         mode,
@@ -510,7 +517,7 @@ fn finish_compact_summary(
     }
 }
 
-fn summarize_prefix(messages: &[LlmMessage]) -> String {
+fn summarize_prefix<M: Borrow<LlmMessage>>(messages: &[M]) -> String {
     let mut lines = vec![
         "1. Primary Request and Intent:".to_string(),
         format!("   - Compacted {} earlier messages.", messages.len()),
@@ -535,10 +542,11 @@ fn summarize_prefix(messages: &[LlmMessage]) -> String {
     let recent_start = messages.len().saturating_sub(12);
     // 单轮长程任务的前缀超过 12 条消息时，务必保留首条真实用户请求，避免降级摘要丢失主目标。
     if let Some((first_user_idx, first_user)) = messages.iter().enumerate().find(|(_, message)| {
+        let message: &LlmMessage = (*message).borrow();
         message.role == LlmRole::User && !is_synthetic_context_message(message)
     }) && first_user_idx < recent_start
     {
-        let text = visible_message_text(first_user);
+        let text = visible_message_text(first_user.borrow());
         if !text.trim().is_empty() {
             lines.push(format!(
                 "   - {}",
@@ -548,6 +556,7 @@ fn summarize_prefix(messages: &[LlmMessage]) -> String {
     }
 
     for message in &messages[recent_start..] {
+        let message = message.borrow();
         let role = message.role.as_str();
         let text = visible_message_text(message);
         if text.trim().is_empty() {

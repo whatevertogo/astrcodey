@@ -101,7 +101,9 @@ pub(crate) fn apply_phase_transition(
 }
 
 pub(crate) fn apply_event(event: &StoredEvent, execution: &mut SessionExecutionState) {
-    if let Some(accepted_seq) = settled_input_seq(&event.payload) {
+    if !execution.pending_inputs.is_empty()
+        && let Some(accepted_seq) = settled_input_seq(&event.payload)
+    {
         execution
             .pending_inputs
             .retain(|input| input.accepted_seq != accepted_seq);

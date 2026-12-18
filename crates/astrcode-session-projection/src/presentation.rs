@@ -55,14 +55,14 @@ pub(crate) fn apply_event(event: &StoredEvent, presentation: &mut SessionPresent
             reason: message, ..
         } => {
             presentation.artifacts.push(SessionArtifactView::Error {
-                id: event.id.to_string(),
+                id: event.id.as_str().to_owned(),
                 message: message.clone(),
                 seq: event.seq,
             });
         },
         DurableEventPayload::RecapGenerated { text, source } => {
             presentation.artifacts.push(SessionArtifactView::Recap {
-                id: event.id.to_string(),
+                id: event.id.as_str().to_owned(),
                 text: text.clone(),
                 source: source.clone(),
                 seq: event.seq,
