@@ -445,6 +445,7 @@ version = "0.5.1"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
+ "criterion",
  "futures-util",
  "jiff",
  "parking_lot",

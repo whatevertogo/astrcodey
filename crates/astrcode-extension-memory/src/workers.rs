@@ -492,10 +492,7 @@ where
             .map(|((id, _, _), vec)| (id, vec))
             .collect();
         let write_res = tokio::task::spawn_blocking(move || -> crate::db::DbResult<()> {
-            for (id, vec) in pairs {
-                db_write.upsert_vector(&id, &mid_write, &vec)?;
-            }
-            Ok(())
+            db_write.upsert_vectors_batch(&mid_write, &pairs)
         })
         .await;
 

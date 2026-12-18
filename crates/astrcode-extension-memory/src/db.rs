@@ -23,8 +23,8 @@ use crate::{
         TrustLevel, UpsertMemoryInput, UpsertMemoryOutcome, validate_namespace,
     },
     tokenizer::{
-        extract_deterministic_entities, is_generic_graph_term, is_self_reference,
-        normalize_content, normalize_entity_name, token_jaccard,
+        TokenJaccardMatcher, extract_deterministic_entities, is_generic_graph_term,
+        is_self_reference, normalize_content, normalize_content_into, normalize_entity_name,
     },
 };
 
@@ -86,6 +86,7 @@ impl MemoryDb {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+        conn.pragma_update(None, "cache_size", -16000_i64)?;
 
         let db = Self {
             root_dir,
@@ -271,7 +272,6 @@ impl MemoryDb {
             ));
         }
         validate_namespace(&input.namespace).map_err(MemoryDbError::InvalidInput)?;
-        self.ensure_namespace(&input.namespace, EXTENSION_ID, None, None)?;
 
         let now = now_rfc3339();
         let today = now.get(..10).unwrap_or(&now).to_owned();
@@ -287,6 +287,7 @@ impl MemoryDb {
 
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        ensure_namespace_tx(&tx, &input.namespace, EXTENSION_ID, None, None)?;
 
         // 1. Rejection tombstone check: never resurrect previously rejected soft preferences.
         if input.soft_inferred
@@ -344,6 +345,7 @@ impl MemoryDb {
                     &input.subject_id,
                     input.kind,
                     &content,
+                    &content_fp,
                 )?
             };
 
@@ -908,16 +910,26 @@ impl MemoryDb {
         if norm_new.chars().count() < 6 {
             return Ok(Vec::new());
         }
-        let records = self.load_recallable_memories(namespace)?;
+        let mut matcher = TokenJaccardMatcher::new(&norm_new);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT content FROM memories
+             WHERE namespace = ?1 AND status = 'usable' AND invalid_at IS NULL
+             ORDER BY updated_at DESC LIMIT 50000",
+        )?;
+        let mut rows = stmt.query(params![namespace])?;
+        let mut norm_old = String::new();
         let mut out = Vec::new();
-        for rec in records {
-            let norm_old = normalize_content(&rec.content);
+        while let Some(row) = rows.next()? {
+            let rec_content: String = row.get(0)?;
+            normalize_content_into(&rec_content, &mut norm_old);
             if norm_new == norm_old
                 || (norm_old.len() >= 12
-                    && (norm_new.contains(&norm_old) || norm_old.contains(&norm_new)))
-                || token_jaccard(&norm_new, &norm_old) >= 0.55
+                    && (norm_new.contains(norm_old.as_str())
+                        || norm_old.contains(norm_new.as_str())))
+                || matcher.score_if_at_least(&norm_old, 0.55).is_some()
             {
-                out.push(rec.content);
+                out.push(rec_content);
             }
         }
         Ok(out)
@@ -939,15 +951,17 @@ impl MemoryDb {
         let boost = if explicit { 1.25_f64 } else { 1.08_f64 };
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        for id in memory_ids {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE memories
                  SET access_count = access_count + 1,
                      last_accessed_at = ?1,
                      half_life_days = MIN(half_life_days * ?2, 365.0)
                  WHERE id = ?3 AND domain NOT IN ('health', 'constraint')",
-                params![now, boost, id],
             )?;
+            for id in memory_ids {
+                stmt.execute(params![now, boost, id])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -1001,6 +1015,7 @@ impl MemoryDb {
 
     // ─── Vectors (Isolated by model_id) ─────────────────────────────────
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn upsert_vector(
         &self,
         memory_id: &str,
@@ -1010,15 +1025,51 @@ impl MemoryDb {
         let now = now_rfc3339();
         let blob = f32_slice_to_le_bytes(vector);
         let conn = self.conn.lock();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO memory_vectors(memory_id, model_id, dims, vector_blob, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(memory_id, model_id) DO UPDATE SET
                 dims = excluded.dims,
                 vector_blob = excluded.vector_blob,
                 updated_at = excluded.updated_at",
-            params![memory_id, model_id, vector.len() as i64, blob, now],
         )?;
+        stmt.execute(params![memory_id, model_id, vector.len() as i64, blob, now])?;
+        Ok(())
+    }
+
+    pub(crate) fn upsert_vectors_batch(
+        &self,
+        model_id: &str,
+        pairs: &[(String, Vec<f32>)],
+    ) -> DbResult<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO memory_vectors(memory_id, model_id, dims, vector_blob, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(memory_id, model_id) DO UPDATE SET
+                    dims = excluded.dims,
+                    vector_blob = excluded.vector_blob,
+                    updated_at = excluded.updated_at",
+            )?;
+            let mut blob_buf = Vec::new();
+            for (memory_id, vector) in pairs {
+                write_f32_slice_le_bytes(vector, &mut blob_buf);
+                stmt.execute(params![
+                    memory_id,
+                    model_id,
+                    vector.len() as i64,
+                    blob_buf.as_slice(),
+                    now
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1835,7 +1886,7 @@ fn load_vectors_for_namespace_tx(
     namespace: &str,
     model_id: &str,
 ) -> DbResult<BTreeMap<String, Vec<f32>>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT v.memory_id, v.dims, v.vector_blob
          FROM memory_vectors v
          INNER JOIN memories m ON m.id = v.memory_id
@@ -1843,15 +1894,18 @@ fn load_vectors_for_namespace_tx(
            AND v.model_id = ?2",
     )?;
     let mut out = BTreeMap::new();
-    for row in stmt.query_map(params![namespace, model_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)? as usize,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })? {
-        let (id, dims, blob) = row?;
-        if let Some(vec) = le_bytes_to_f32_vec(&blob, dims) {
+    let mut rows = stmt.query(params![namespace, model_id])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let dims = row.get::<_, i64>(1)? as usize;
+        let blob = row.get_ref(2)?.as_blob().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Blob,
+                Box::new(error),
+            )
+        })?;
+        if let Some(vec) = le_bytes_to_f32_vec(blob, dims) {
             out.insert(id, vec);
         }
     }
@@ -2169,14 +2223,31 @@ fn find_by_substring_tx(
     if pat_lower.is_empty() {
         return Ok(None);
     }
-    let active = list_memories_tx(conn, namespace, None, None, false, 2000)?;
-    Ok(active.into_iter().find(|r| {
-        matches!(
-            r.status,
-            MemoryStatus::Usable | MemoryStatus::Pending | MemoryStatus::Paused
-        ) && (r.content.to_lowercase().contains(&pat_lower)
-            || normalize_content(&r.content).contains(&pat_norm))
-    }))
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, content FROM memories
+         WHERE namespace = ?1 AND invalid_at IS NULL AND status IN ('usable', 'pending', 'paused')
+         ORDER BY recorded_at DESC, id ASC LIMIT 2000",
+    )?;
+    let mut rows = stmt.query(params![namespace])?;
+    let mut norm_buf = String::new();
+    let mut matched_id: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let content: String = row.get(1)?;
+        let matches = content.to_lowercase().contains(&pat_lower) || {
+            normalize_content_into(&content, &mut norm_buf);
+            norm_buf.contains(&pat_norm)
+        };
+        if matches {
+            matched_id = Some(row.get(0)?);
+            break;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    match matched_id {
+        Some(id) => get_memory_tx(conn, &id),
+        None => Ok(None),
+    }
 }
 
 fn find_similar_active_tx(
@@ -2185,39 +2256,79 @@ fn find_similar_active_tx(
     subject_id: &str,
     kind: MemoryKind,
     content: &str,
+    content_fp: &str,
 ) -> DbResult<Option<MemoryRecord>> {
     let norm_new = normalize_content(content);
     if norm_new.chars().count() < 6 {
         return Ok(None);
     }
-    let active = list_memories_tx(conn, namespace, Some(kind), None, false, 2000)?;
-    let mut best: Option<(f32, MemoryRecord)> = None;
-    for rec in active {
-        if rec.subject_id != subject_id
-            || !matches!(rec.status, MemoryStatus::Usable | MemoryStatus::Pending)
-        {
-            continue;
-        }
-        let norm_old = normalize_content(&rec.content);
-        if norm_new == norm_old {
-            return Ok(Some(rec));
-        }
-        let score = if norm_old.len() >= 12
-            && (norm_new.contains(&norm_old) || norm_old.contains(&norm_new))
-        {
-            0.8
+
+    // O(log n) indexed exact-fingerprint fast path before scanning candidates.
+    let exact_id: Option<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, content FROM memories
+             WHERE namespace = ?1 AND subject_id = ?2 AND kind = ?3 AND content_fingerprint = ?4
+               AND invalid_at IS NULL AND status IN ('usable', 'pending')
+             ORDER BY recorded_at DESC, id ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![namespace, subject_id, kind.as_str(), content_fp])?;
+        if let Some(row) = rows.next()? {
+            let candidate_content: String = row.get(1)?;
+            if normalize_content(&candidate_content) == norm_new {
+                Some(row.get(0)?)
+            } else {
+                None
+            }
         } else {
-            token_jaccard(&norm_new, &norm_old)
-        };
-        if score >= 0.58 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, rec));
+            None
         }
+    };
+    if let Some(id) = exact_id {
+        return get_memory_tx(conn, &id);
     }
-    Ok(best.map(|(_, r)| r))
+
+    let mut matcher = TokenJaccardMatcher::new(&norm_new);
+    let mut norm_old = String::new();
+    let best_id: Option<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, content FROM memories
+             WHERE namespace = ?1 AND subject_id = ?2 AND kind = ?3
+               AND invalid_at IS NULL AND status IN ('usable', 'pending')
+             ORDER BY recorded_at DESC, id ASC LIMIT 2000",
+        )?;
+        let mut rows = stmt.query(params![namespace, subject_id, kind.as_str()])?;
+        let mut best: Option<(f32, String)> = None;
+        while let Some(row) = rows.next()? {
+            let candidate_content: String = row.get(1)?;
+            normalize_content_into(&candidate_content, &mut norm_old);
+            if norm_new == norm_old {
+                best = Some((1.0, row.get(0)?));
+                break;
+            }
+            let min_needed = best.as_ref().map_or(0.58_f32, |(s, _)| *s);
+            let score = if norm_old.len() >= 12
+                && (norm_new.contains(norm_old.as_str()) || norm_old.contains(norm_new.as_str()))
+            {
+                0.8_f32
+            } else if let Some(jaccard) = matcher.score_if_at_least(&norm_old, min_needed) {
+                jaccard
+            } else {
+                continue;
+            };
+            if score >= 0.58 && best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, row.get(0)?));
+            }
+        }
+        best.map(|(_, id)| id)
+    };
+    match best_id {
+        Some(id) => get_memory_tx(conn, &id),
+        None => Ok(None),
+    }
 }
 
 fn get_memory_tx(conn: &Connection, id: &str) -> DbResult<Option<MemoryRecord>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {MEMORY_SELECT_COLS} FROM memories WHERE id = ?1"
     ))?;
     let mut rows = stmt.query(params![id])?;
@@ -2419,12 +2530,19 @@ fn map_memo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoItem> {
     })
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(v.len() * 4);
+    write_f32_slice_le_bytes(v, &mut bytes);
+    bytes
+}
+
+fn write_f32_slice_le_bytes(v: &[f32], bytes: &mut Vec<u8>) {
+    bytes.clear();
+    bytes.reserve(v.len() * 4);
     for &f in v {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
-    bytes
 }
 
 fn le_bytes_to_f32_vec(bytes: &[u8], dims: usize) -> Option<Vec<f32>> {
@@ -2501,6 +2619,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_slot
 
 CREATE INDEX IF NOT EXISTS idx_memories_ns_status ON memories(namespace, status, invalid_at);
 CREATE INDEX IF NOT EXISTS idx_memories_ns_occurred ON memories(namespace, subject_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_memories_ns_fp
+    ON memories(namespace, subject_id, kind, content_fingerprint)
+    WHERE invalid_at IS NULL AND status IN ('usable', 'pending');
+CREATE INDEX IF NOT EXISTS idx_memories_ns_active_kind
+    ON memories(namespace, subject_id, kind, recorded_at DESC, id ASC)
+    WHERE invalid_at IS NULL AND status IN ('usable', 'pending');
 
 CREATE TABLE IF NOT EXISTS memory_vectors (
     memory_id   TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
