@@ -30,6 +30,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      release_id: ${{ steps.existing_release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,6 +60,39 @@ jobs:
 
       - name: Verify synchronized release metadata and lockfiles
         run: bash scripts/bump-release-version.sh --check "${{ steps.version.outputs.version }}"
+
+      - name: Resolve existing published GitHub Release
+        id: existing_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RESP_FILE="${RUNNER_TEMP}/release-lookup.json"
+          HTTP_CODE=$(curl -sS --retry 3 \
+            -o "${RESP_FILE}" \
+            -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+
+          if [[ "${HTTP_CODE}" == "200" ]]; then
+            RELEASE_ID=$(jq -er '.id' "${RESP_FILE}")
+            if [[ ! "${RELEASE_ID}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "error: unexpected release id '${RELEASE_ID}' for tag ${TAG}" >&2
+              exit 1
+            fi
+            echo "release_id=${RELEASE_ID}" >> "${GITHUB_OUTPUT}"
+            echo "Found published release ${RELEASE_ID} for ${TAG}; desktop assets will upload directly to it."
+          elif [[ "${HTTP_CODE}" == "404" ]]; then
+            echo "release_id=" >> "${GITHUB_OUTPUT}"
+            echo "No published release found for ${TAG}; tauri-action will use a draft release."
+          else
+            echo "error: GitHub API returned HTTP ${HTTP_CODE} while checking release for ${TAG}" >&2
+            cat "${RESP_FILE}" >&2
+            exit 1
+          fi
 
   # ── CLI binary builds ─────────────────────────────────────────────
 
@@ -185,6 +219,7 @@ jobs:
           projectPath: src-tauri
           tauriScript: node ../frontend/node_modules/@tauri-apps/cli/tauri.js
           args: --target ${{ matrix.target }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: ${{ needs.prepare.outputs.tag }}
           releaseName: ${{ needs.prepare.outputs.tag }}
           releaseBody: "__INSTALLERS__"
