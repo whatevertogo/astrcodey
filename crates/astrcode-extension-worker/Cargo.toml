@@ -25,3 +25,6 @@ tokio-util = { workspace = true }
 astrcode-s5r-runtime = { path = "../astrcode-s5r-runtime", features = ["conformance"] }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

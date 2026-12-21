@@ -38,3 +38,6 @@ uuid = { workspace = true }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

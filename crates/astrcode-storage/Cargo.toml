@@ -45,3 +45,6 @@ required-features = ["testing"]
 name = "artifacts_and_blobs"
 harness = false
 required-features = ["testing"]
+
+[lints]
+workspace = true

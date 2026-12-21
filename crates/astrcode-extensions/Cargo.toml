@@ -56,3 +56,6 @@ tempfile = { workspace = true }
 name = "workspace_io"
 harness = false
 required-features = ["testing"]
+
+[lints]
+workspace = true

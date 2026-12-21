@@ -19,3 +19,6 @@ ts-rs = { workspace = true, optional = true }
 [[example]]
 name = "generate-typescript"
 required-features = ["typescript"]
+
+[lints]
+workspace = true
