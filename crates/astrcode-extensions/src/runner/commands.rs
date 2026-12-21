@@ -351,7 +351,7 @@ mod tests {
     fn empty_surface() -> Arc<ResolvedCommandSurface> {
         Arc::new(ResolvedCommandSurface {
             commands: Vec::new(),
-            ui: super::super::ExtensionUiContributions {
+            ui: crate::runner::ExtensionUiContributions {
                 keybindings: Vec::new(),
             },
         })

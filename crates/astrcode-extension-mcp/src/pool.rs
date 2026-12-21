@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+// Re-export for use in lib.rs
+pub(crate) use error::McpPoolError;
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -24,8 +26,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-// Re-export for use in lib.rs
-pub(crate) use self::error::McpPoolError;
 use crate::{
     config::{McpServerConfig, McpServerTransport},
     http_client::HttpPooledClient,

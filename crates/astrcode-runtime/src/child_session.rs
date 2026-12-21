@@ -21,13 +21,13 @@ use astrcode_session_projection::{
     AgentSessionLinkView, AgentSessionStatus, SessionReadModel,
     session_lineage::{ParentChainWalkError, collect_parent_chain},
 };
+use completion::{
+    ChildSessionCompletionGuard, CompletionRetrySchedule, build_background_agent_notification,
+};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use self::completion::{
-    ChildSessionCompletionGuard, CompletionRetrySchedule, build_background_agent_notification,
-};
 use crate::{
     delivery_gates::SessionOperationGuard,
     session_manager::{SessionManager, SessionManagerError},

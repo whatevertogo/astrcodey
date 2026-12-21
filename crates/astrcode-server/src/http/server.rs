@@ -12,21 +12,23 @@ use axum::{
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use super::{
-    HttpState,
-    auth::{collect_allowed_origins, enforce_allowed_http_origin},
-    conversation_timeline::{ConversationTimelineReader, sqlite::SqliteConversationTimeline},
-    daemon::{
-        DaemonCoordinator, DaemonLifecycleMode, DaemonServerOptions, enforce_loopback_host,
-        run_idle_watcher,
+use crate::{
+    bootstrap::RuntimeApp,
+    http::{
+        HttpState,
+        auth::{collect_allowed_origins, enforce_allowed_http_origin},
+        conversation_timeline::{ConversationTimelineReader, sqlite::SqliteConversationTimeline},
+        daemon::{
+            DaemonCoordinator, DaemonLifecycleMode, DaemonServerOptions, enforce_loopback_host,
+            run_idle_watcher,
+        },
+        routes::{
+            acp, config, daemon as daemon_routes, extensions, filesystem, models, sessions, ui_kit,
+            workspace,
+        },
+        stream,
     },
-    routes::{
-        acp, config, daemon as daemon_routes, extensions, filesystem, models, sessions, ui_kit,
-        workspace,
-    },
-    stream,
 };
-use crate::bootstrap::RuntimeApp;
 
 pub(in crate::http) const MAX_PROMPT_HTTP_BODY_BYTES: usize =
     astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES

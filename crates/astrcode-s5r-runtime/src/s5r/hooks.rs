@@ -1,7 +1,7 @@
 //! Typed wire contracts for S5R hook invocations.
 //!
 //! The input DTOs are the single source of truth for a hook event's `input` field: the host
-//! serializes them in `crates/astrcode-extensions/src/s5r_ext/mod.rs`, and the typed handlers on
+//! serializes them in `crates/astrcode-extensions/src/s5r_ext.rs`, and the typed handlers on
 //! the worker side deserialize the same types; the result conversions map the SDK's hook result
 //! enums onto the `HandlerResult` effect/data shapes accepted by the host's `s5r_handler`
 //! parsers.

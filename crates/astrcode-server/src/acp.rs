@@ -30,10 +30,10 @@ use agent_client_protocol::{
 };
 use astrcode_core::types::SessionId;
 use astrcode_runtime::HandlerError;
+use events::ClientUpdateCapabilities;
 use parking_lot::RwLock;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use self::events::ClientUpdateCapabilities;
 use crate::{bootstrap::RuntimeApp, http::ConversationTimelineReader};
 
 /// Serve a single ACP connection over any transport (stdio, WebSocket, or in-memory channel)

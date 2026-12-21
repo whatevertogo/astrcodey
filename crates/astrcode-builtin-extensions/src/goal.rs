@@ -39,8 +39,8 @@ const EXTENSION_ID: &str = "astrcode-goal";
 const GET_GOAL_TOOL_NAME: &str = "getGoal";
 const CREATE_GOAL_TOOL_NAME: &str = "createGoal";
 const UPDATE_GOAL_TOOL_NAME: &str = "updateGoal";
-const CONTINUATION_PROMPT_TEMPLATE: &str = include_str!("templates/continuation.md");
-const BUDGET_LIMIT_PROMPT_TEMPLATE: &str = include_str!("templates/budget_limit.md");
+const CONTINUATION_PROMPT_TEMPLATE: &str = include_str!("goal/templates/continuation.md");
+const BUDGET_LIMIT_PROMPT_TEMPLATE: &str = include_str!("goal/templates/budget_limit.md");
 
 const CREATE_GOAL_DESCRIPTION: &str =
     "Create a session goal for multi-turn autonomous work. Call this only when the user or \

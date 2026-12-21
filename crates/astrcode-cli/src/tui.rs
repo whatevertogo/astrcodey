@@ -25,6 +25,10 @@ use std::{
     time::Duration,
 };
 
+use actions::{
+    ActionOutcome, handle_key_event, handle_mouse_event, handle_paste_event,
+    refresh_command_surface,
+};
 use astrcode_core::types::SessionId;
 use astrcode_runtime::{BootstrapOptions, SessionCommandService};
 use crossterm::{
@@ -39,17 +43,11 @@ use crossterm::{
         EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     },
 };
+use events::apply_runtime_event;
 use futures_util::StreamExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
+use state::AppState;
 
-use self::{
-    actions::{
-        ActionOutcome, handle_key_event, handle_mouse_event, handle_paste_event,
-        refresh_command_surface,
-    },
-    events::apply_runtime_event,
-    state::AppState,
-};
 use crate::transport::{ClientError, InProcessRuntime, NotificationStream, StreamError};
 
 const ANIMATION_TICK_INTERVAL: Duration = Duration::from_millis(80);

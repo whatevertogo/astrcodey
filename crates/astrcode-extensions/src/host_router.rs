@@ -50,18 +50,19 @@ use astrcode_extension_sdk::{
 };
 use astrcode_storage::{EventReader, SessionReader};
 pub(crate) use capability::supported_operation_catalog;
+use extension_http::ExtensionHttpGroup;
+use llm::LlmGroup;
+use network::NetworkGroup;
+use process::ProcessGroup;
 use serde_json::Value;
+use session::SessionGroup;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use wire::wire_payload;
+use workspace::WorkspaceGroup;
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use workspace::bench_support as workspace_bench;
-
-use self::{
-    extension_http::ExtensionHttpGroup, llm::LlmGroup, network::NetworkGroup,
-    process::ProcessGroup, session::SessionGroup, workspace::WorkspaceGroup,
-};
 
 pub(super) const HOST_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 

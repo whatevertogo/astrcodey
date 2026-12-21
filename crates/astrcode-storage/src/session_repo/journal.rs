@@ -38,7 +38,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
 
         let stored_event = {
             // Invariant: `_permit` drops before `evict_cold_sessions` below (see
-            // `session_repo/mod.rs`).
+            // `session_repo.rs`).
             let lane = self.session_lifecycle_lane(&session_id);
             let _permit = lane.lock().await;
 

@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 
-use super::{HttpState, daemon::is_loopback_host_header, error_response};
+use crate::http::{HttpState, daemon::is_loopback_host_header, error_response};
 
 pub(super) fn collect_allowed_origins() -> Vec<HeaderValue> {
     let mut origins = vec![
