@@ -13,6 +13,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep file:line panic backtraces while shrinking dev/test artifacts and cache archives.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   # ── Impact Analysis & Architecture Guard ──────────────────────────
@@ -25,7 +27,10 @@ jobs:
       run_rust: ${{ steps.plan.outputs.run_rust }}
       run_rust_fmt: ${{ steps.plan.outputs.run_rust_fmt }}
       rust_pkg_args: ${{ steps.plan.outputs.rust_pkg_args }}
+      rust_nextest_filter: ${{ steps.plan.outputs.rust_nextest_filter }}
       rust_doc_pkg_args: ${{ steps.plan.outputs.rust_doc_pkg_args }}
+      needs_doctests: ${{ steps.plan.outputs.needs_doctests }}
+      needs_eval: ${{ steps.plan.outputs.needs_eval }}
       needs_desktop: ${{ steps.plan.outputs.needs_desktop }}
       needs_s5r_conformance: ${{ steps.plan.outputs.needs_s5r_conformance }}
       needs_ts_protocol_check: ${{ steps.plan.outputs.needs_ts_protocol_check }}
@@ -46,6 +51,14 @@ jobs:
           if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
             git fetch --no-tags --depth=100 origin "${BASE_REF}"
           fi
+      - name: Ensure push base commit is reachable
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=50 origin "${BEFORE_SHA}" || true
+          fi
       - run: python3 scripts/check-deps.py
       - name: Run CI impact analyzer unit tests
         run: python3 -m unittest discover -s scripts/tests
@@ -61,16 +74,18 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: >-
           python3 scripts/ci_impact.py
           --event-name "${EVENT_NAME}"
           --base-ref "${BASE_REF}"
+          --before-sha "${BEFORE_SHA}"
           --pr-labels "${PR_LABELS_JSON}"
           --github-output "${GITHUB_OUTPUT}"
           --step-summary "${GITHUB_STEP_SUMMARY}"
 
-  # ── Rust ──────────────────────────────────────────────────────────
+  # ── Rust (Core Workspace, excluding astrcode-desktop) ─────────────
 
   fmt:
     name: Rust fmt
@@ -91,53 +106,52 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
-    needs: [impact, fmt]
-    if: >-
-      (!cancelled()) &&
-      needs.impact.result == 'success' &&
-      (needs.fmt.result == 'success' || needs.fmt.result == 'skipped') &&
-      needs.impact.outputs.run_rust == 'true'
+    needs: [impact]
+    if: needs.impact.outputs.run_rust == 'true'
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy
-      - name: Install Linux desktop dependencies
-        if: needs.impact.outputs.needs_desktop == 'true'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Prepare desktop sidecar stub
-        if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs --stub
+          cache-workspace-crates: true
       - name: Run Clippy
-        run: cargo clippy --locked ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --exclude astrcode-desktop --all-targets --all-features -- -D warnings
 
   test:
     name: Test
     runs-on: ubuntu-latest
-    needs: [impact, fmt]
-    if: >-
-      (!cancelled()) &&
-      needs.impact.result == 'success' &&
-      (needs.fmt.result == 'success' || needs.fmt.result == 'skipped') &&
-      needs.impact.outputs.run_rust == 'true'
+    needs: [impact]
+    if: needs.impact.outputs.run_rust == 'true'
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
       - uses: ./.github/actions/setup-rust
-      - name: Install Linux desktop dependencies
-        if: needs.impact.outputs.needs_desktop == 'true'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Ensure s5r-guest target directory exists
+        run: mkdir -p crates/astrcode-extensions/tests/s5r-guest/target
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
+          workspaces: |
+            . -> target
+            crates/astrcode-extensions/tests/s5r-guest -> target
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Prepare desktop sidecar stub
-        if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs --stub
       - name: Build s5r guest binary (E2E)
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
         run: cargo build --release --locked --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml
@@ -151,15 +165,24 @@ jobs:
         if: needs.impact.outputs.needs_ts_protocol_check == 'true'
         run: cargo run -p astrcode-protocol --example generate-typescript --features typescript -- --check
       - uses: actions/setup-python@v7
+        if: needs.impact.outputs.needs_eval == 'true'
         with:
           python-version: "3.14"
       - name: Install Parquet reader for SWE-bench tests
+        if: needs.impact.outputs.needs_eval == 'true'
         run: python -m pip install pyarrow
       - name: Run unit and integration tests (nextest)
-        run: cargo nextest run --locked --no-tests=pass --all-features ${{ needs.impact.outputs.rust_pkg_args }}
+        env:
+          NEXTEST_FILTER: ${{ needs.impact.outputs.rust_nextest_filter }}
+        run: |
+          if [ -n "${NEXTEST_FILTER}" ]; then
+            cargo nextest run --locked --no-tests=pass --all-features --workspace --exclude astrcode-desktop -E "${NEXTEST_FILTER}"
+          else
+            cargo nextest run --locked --no-tests=pass --all-features --workspace --exclude astrcode-desktop
+          fi
       - name: Run doctests
-        if: needs.impact.outputs.rust_doc_pkg_args != ''
-        run: cargo test --doc --all-features ${{ needs.impact.outputs.rust_doc_pkg_args }}
+        if: needs.impact.outputs.needs_doctests == 'true'
+        run: cargo test --doc --locked --all-features --workspace --exclude astrcode-desktop
 
   audit:
     name: Security Audit
@@ -189,12 +212,8 @@ jobs:
   msrv:
     name: MSRV (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    needs: [impact, fmt]
-    if: >-
-      (!cancelled()) &&
-      needs.impact.result == 'success' &&
-      (needs.fmt.result == 'success' || needs.fmt.result == 'skipped') &&
-      needs.impact.outputs.run_rust == 'true'
+    needs: [impact]
+    if: needs.impact.outputs.run_rust == 'true'
     env:
       RUSTUP_TOOLCHAIN: 1.89.0
     strategy:
@@ -203,20 +222,27 @@ jobs:
         os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
+      - uses: ./.github/actions/setup-rust
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux' && needs.impact.outputs.needs_desktop == 'true'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Ensure s5r-guest target directory exists
+        shell: bash
+        run: mkdir -p crates/astrcode-extensions/tests/s5r-guest/target
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-${{ matrix.os }}
           cache-on-failure: true
-      - name: Prepare desktop sidecar stub
-        if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs --stub
-      - run: cargo check --locked ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
+          cache-workspace-crates: true
+          workspaces: |
+            . -> target
+            crates/astrcode-extensions/tests/s5r-guest -> target
+      - run: cargo check --locked --workspace --exclude astrcode-desktop --all-targets --all-features
       - name: Check s5r guest crate on MSRV
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
         run: cargo check --locked --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml --all-targets
@@ -224,12 +250,8 @@ jobs:
   check:
     name: Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    needs: [impact, fmt]
-    if: >-
-      (!cancelled()) &&
-      needs.impact.result == 'success' &&
-      (needs.fmt.result == 'success' || needs.fmt.result == 'skipped') &&
-      needs.impact.outputs.run_rust == 'true'
+    needs: [impact]
+    if: needs.impact.outputs.run_rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -237,14 +259,112 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
+      - run: cargo check --locked --workspace --exclude astrcode-desktop --all-targets --all-features
+
+  # ── Desktop (astrcode-desktop isolated from core feature graph) ──
+
+  desktop:
+    name: Desktop Clippy & Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    needs: [impact]
+    if: needs.impact.outputs.needs_desktop == 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+      - name: Install Linux desktop dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Prepare desktop sidecar stub
-        if: needs.impact.outputs.needs_desktop == 'true'
         run: node frontend/scripts/prepare-sidecar.mjs --stub
-      - run: cargo check --locked ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
+      - name: Run Desktop Clippy
+        run: cargo clippy --locked -p astrcode-desktop --all-targets --all-features -- -D warnings
+      - name: Run Desktop Tests (nextest)
+        run: cargo nextest run --locked --no-tests=pass --all-features -p astrcode-desktop
+
+  desktop-check:
+    name: Desktop Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [impact]
+    if: needs.impact.outputs.needs_desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          cache-workspace-crates: true
+      - name: Prepare desktop sidecar stub
+        run: node frontend/scripts/prepare-sidecar.mjs --stub
+      - run: cargo check --locked -p astrcode-desktop --all-targets --all-features
+
+  desktop-msrv:
+    name: Desktop MSRV (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [impact]
+    if: needs.impact.outputs.needs_desktop == 'true'
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-msrv-${{ matrix.os }}
+          cache-on-failure: true
+          cache-workspace-crates: true
+      - name: Prepare desktop sidecar stub
+        run: node frontend/scripts/prepare-sidecar.mjs --stub
+      - run: cargo check --locked -p astrcode-desktop --all-targets --all-features
 
   # ── Python SDK ────────────────────────────────────────────────────
 
@@ -273,6 +393,12 @@ jobs:
     if: needs.impact.outputs.run_python_conformance == 'true'
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/restore-git-mtime
+        with:
+          event-name: ${{ github.event_name }}
+          base-ref: ${{ github.base_ref }}
       - uses: ./.github/actions/setup-rust
       - uses: actions/setup-python@v7
         with:
@@ -280,6 +406,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
       - name: Run S5R 3.0 conformance against the Python worker
         run: >-
           PYTHONPATH=sdks/python/src
@@ -408,6 +535,9 @@ jobs:
       - deny
       - msrv
       - check
+      - desktop
+      - desktop-check
+      - desktop-msrv
       - python-sdk
       - python-conformance
       - frontend
