@@ -142,6 +142,10 @@ pub fn router_with_daemon(
             "/api/sessions/{id}/approve",
             post(sessions::resolve_tool_approval),
         )
+        .route(
+            "/api/commands",
+            get(sessions::list_commands_for_working_dir),
+        )
         .route("/api/sessions/{id}/commands", get(sessions::list_commands))
         .route(
             "/api/sessions/{id}/commands/{name}/complete",
@@ -158,6 +162,10 @@ pub fn router_with_daemon(
         .route("/api/sessions/{id}/abort", post(sessions::abort_session))
         .route("/api/sessions/{id}/fork", post(sessions::fork_session))
         .route("/api/sessions/{id}", delete(sessions::delete_session))
+        .route(
+            "/api/workspace/search",
+            get(workspace::search_files_by_working_dir),
+        )
         .route(
             "/api/sessions/{id}/workspace/tree",
             get(workspace::list_tree),

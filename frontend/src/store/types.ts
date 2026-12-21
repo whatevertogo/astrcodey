@@ -27,6 +27,18 @@ export interface ActiveSessionStream {
   stop: () => void
 }
 
+export interface DraftSessionModelSelection {
+  profileName: string
+  modelId: string
+}
+
+export interface DraftSession {
+  draftId: string
+  /** `null` 表示无项目通用对话；非空字符串表示项目目录。 */
+  workingDir: string | null
+  modelOverride: DraftSessionModelSelection | null
+}
+
 export interface AppState {
   serverPort: number | null
   connectionStatus: 'disconnected' | 'connecting' | 'connected' | 'error'
@@ -38,6 +50,9 @@ export interface AppState {
   /** 文件夹（workingDir）显示顺序；应用启动后首次拉取会话时排序，之后仅追加/移除。 */
   projectFolderOrder: string[]
   activeSessionId: string | null
+  draftSession: DraftSession | null
+  /** 标识当前输入框归属的会话或草稿；草稿转正为真实会话时保持不变以避免清空输入。 */
+  composerKey: string | null
   activeSessionTitle: string | null
   workingDir: string | null
   workspaceConfig: WorkspaceConfigView | null
@@ -73,7 +88,11 @@ export interface AppState {
   refreshSessions: () => Promise<void>
   refreshWorkspaceConfig: () => Promise<void>
   setWorkspaceConfig: (workspaceConfig: WorkspaceConfigView) => void
-  createSession: (workingDir?: string | null) => Promise<boolean>
+  startNewSession: (
+    workingDir?: string | null,
+    options?: { validateDirectory?: boolean }
+  ) => Promise<boolean>
+  setDraftModelOverride: (selection: DraftSessionModelSelection | null) => void
   deleteSession: (sessionId: string) => Promise<void>
   forkSession: (sourceSessionId: string, storageSeq?: number) => Promise<void>
   deleteProject: (workingDir: string) => Promise<void>

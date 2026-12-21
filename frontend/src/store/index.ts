@@ -6,6 +6,7 @@ import {
 } from '../services/daemonLease'
 import { resolveHostBridge, shouldExpectTauriHost } from '../lib/hostBridge'
 import { errorMessage } from '../lib/utils'
+import { isSameWorkspaceDir } from '../lib/workspacePaths'
 import type { ConversationDelta, PromptAttachment } from '../services/types'
 import { applyDeltaToState } from './delta/applyDelta'
 import { isRegisteredSlashCommand } from '../lib/keybindings'
@@ -27,6 +28,7 @@ import {
   isExecutionPhase,
 } from './phaseHelpers'
 import {
+  compareSessionsByLastUsed,
   computeInitialProjectFolderOrder,
   syncProjectFolderOrder,
 } from '../components/Sidebar/projectFolderOrder'
@@ -59,6 +61,8 @@ function createPromptSubmitFollowUp(get: () => AppState): PromptSubmitFollowUp {
 
 const DEFAULT_SESSION_STATE = {
   activeSessionId: null,
+  draftSession: null,
+  composerKey: null,
   activeSessionTitle: null,
   blocks: [],
   settledToolCount: 0,
@@ -260,18 +264,29 @@ export const useAppStore = create<AppState>((set, get) => {
     refreshSessions: async () => {
       try {
         const response = await api.listSessions()
-        set((current) => ({
-          sessions: response.sessions,
-          unsupportedLogCount: response.unsupportedLogCount ?? 0,
-          corruptLogCount: response.corruptLogCount ?? 0,
-          projectFolderOrder:
-            current.projectFolderOrder.length === 0
-              ? computeInitialProjectFolderOrder(response.sessions)
-              : syncProjectFolderOrder(
-                  current.projectFolderOrder,
-                  response.sessions
-                ),
-        }))
+        const sortedSessions = [...response.sessions].sort(
+          compareSessionsByLastUsed
+        )
+        set((current) => {
+          const activeItem = current.activeSessionId
+            ? sortedSessions.find(
+                (s) => s.sessionId === current.activeSessionId
+              )
+            : undefined
+          return {
+            sessions: sortedSessions,
+            unsupportedLogCount: response.unsupportedLogCount ?? 0,
+            corruptLogCount: response.corruptLogCount ?? 0,
+            ...(activeItem ? { workingDir: activeItem.workingDir } : {}),
+            projectFolderOrder:
+              current.projectFolderOrder.length === 0
+                ? computeInitialProjectFolderOrder(sortedSessions)
+                : syncProjectFolderOrder(
+                    current.projectFolderOrder,
+                    sortedSessions
+                  ),
+          }
+        })
       } catch (err) {
         console.error('Failed to refresh sessions:', err)
         set({
@@ -294,20 +309,52 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ workspaceConfig })
     },
 
-    createSession: async (workingDir?: string | null) => {
-      try {
-        const response = await api.createSession(workingDir)
-        await get().refreshSessions()
-        await get().switchSession(response.sessionId)
-        return true
-      } catch (err) {
-        console.error('Failed to create session:', err)
-        set({
-          transientHint:
-            err instanceof Error ? err.message : '创建会话失败，请重试',
-        })
-        return false
+    startNewSession: async (workingDir, options) => {
+      let normalizedDir = workingDir?.trim() ? workingDir.trim() : null
+      if (normalizedDir && options?.validateDirectory) {
+        try {
+          const listing = await api.listDirectories(normalizedDir, false)
+          normalizedDir = listing.currentPath
+        } catch (err) {
+          console.error('Failed to validate project directory:', err)
+          set({
+            transientHint:
+              err instanceof Error
+                ? err.message
+                : '无法打开项目目录，请检查路径后重试',
+          })
+          return false
+        }
       }
+      const defaultDir =
+        get().workspaceConfig?.effectiveDefaultWorkspaceDir ?? null
+      const isProjectless =
+        !normalizedDir || isSameWorkspaceDir(normalizedDir, defaultDir)
+      const draftId = crypto.randomUUID()
+      teardownActiveSession({
+        draftSession: {
+          draftId,
+          workingDir: isProjectless ? null : normalizedDir,
+          modelOverride: null,
+        },
+        composerKey: draftId,
+        workingDir: isProjectless ? defaultDir : normalizedDir,
+      })
+      void get().refreshCommands()
+      return true
+    },
+
+    setDraftModelOverride: (selection) => {
+      set((current) =>
+        current.draftSession
+          ? {
+              draftSession: {
+                ...current.draftSession,
+                modelOverride: selection,
+              },
+            }
+          : {}
+      )
     },
 
     deleteSession: async (sessionId: string) => {
@@ -372,6 +419,12 @@ export const useAppStore = create<AppState>((set, get) => {
       ) {
         workspaceStore.disposeSessionWorkspace(state.activeSessionId)
         teardownActiveSession()
+      } else if (
+        !state.activeSessionId &&
+        state.draftSession?.workingDir &&
+        isSameWorkspaceDir(state.draftSession.workingDir, workingDir)
+      ) {
+        teardownActiveSession()
       }
       await get().refreshSessions()
     },
@@ -383,6 +436,7 @@ export const useAppStore = create<AppState>((set, get) => {
     switchSession: async (sessionId: string) => {
       const switchGeneration = teardownActiveSession({
         activeSessionId: sessionId,
+        composerKey: sessionId,
         sessionStreamStatus: 'connecting',
       })
 
@@ -606,14 +660,33 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshCommands: async () => {
-      const { activeSessionId } = get()
-      if (!activeSessionId) return
+      const { activeSessionId, draftSession } = get()
+      if (!activeSessionId && !draftSession) return
       const generation = ++commandRefreshGeneration
 
       try {
-        const response = await api.listCommands(activeSessionId)
+        if (activeSessionId) {
+          const response = await api.listCommands(activeSessionId)
+          if (
+            get().activeSessionId !== activeSessionId ||
+            generation !== commandRefreshGeneration
+          ) {
+            return
+          }
+          set({
+            slashCommands: response.commands,
+            keybindings: response.keybindings,
+          })
+          return
+        }
+
+        const targetDraftId = draftSession!.draftId
+        const response = await api.listCommandsForWorkingDir(
+          draftSession!.workingDir
+        )
         if (
-          get().activeSessionId !== activeSessionId ||
+          get().activeSessionId !== null ||
+          get().draftSession?.draftId !== targetDraftId ||
           generation !== commandRefreshGeneration
         ) {
           return
@@ -623,10 +696,11 @@ export const useAppStore = create<AppState>((set, get) => {
           keybindings: response.keybindings,
         })
       } catch (err) {
-        if (
-          get().activeSessionId !== activeSessionId ||
-          generation !== commandRefreshGeneration
-        ) {
+        const stillSameTarget = activeSessionId
+          ? get().activeSessionId === activeSessionId
+          : get().activeSessionId === null &&
+            get().draftSession?.draftId === draftSession?.draftId
+        if (!stillSameTarget || generation !== commandRefreshGeneration) {
           return
         }
         console.error('Failed to refresh commands:', err)
@@ -644,7 +718,117 @@ export const useAppStore = create<AppState>((set, get) => {
       const state = get()
       const { activeSessionId } = state
       if (!activeSessionId) {
-        return false
+        const draft = state.draftSession
+        if (!draft) {
+          return false
+        }
+        const expectedSwitchGen = sessionSwitchGeneration
+        let createdSessionId: string | null = null
+        let promotedDraft = false
+        try {
+          const wire = await Promise.all(attachments.map(attachmentToWire))
+          const created = await api.createSession(draft.workingDir)
+          createdSessionId = created.sessionId
+
+          if (draft.modelOverride) {
+            await api.configureSessionModel(createdSessionId, {
+              profileName: draft.modelOverride.profileName,
+              modelId: draft.modelOverride.modelId,
+            })
+          }
+
+          const [conversationState, timelinePage, commandsResponse] =
+            await Promise.all([
+              api.getConversationState(createdSessionId),
+              api.getConversationItems(createdSessionId),
+              api.listCommands(createdSessionId).catch(() => null),
+            ])
+
+          const slashCommands =
+            commandsResponse?.commands ?? get().slashCommands
+          const keybindings = commandsResponse?.keybindings ?? get().keybindings
+          const compactCommand = isCompactCommand(text, slashCommands)
+          const slashCommand = isRegisteredSlashCommand(text, slashCommands)
+
+          const stillOnDraft =
+            sessionSwitchGeneration === expectedSwitchGen &&
+            get().activeSessionId === null &&
+            get().draftSession?.draftId === draft.draftId
+
+          if (stillOnDraft) {
+            const view = buildConversationView(conversationState, timelinePage)
+            const defaultDir =
+              get().workspaceConfig?.effectiveDefaultWorkspaceDir ?? null
+            promotedDraft = true
+            set({
+              ...view,
+              activeSessionId: createdSessionId,
+              draftSession: null,
+              composerKey: draft.draftId,
+              workingDir: draft.workingDir ?? defaultDir,
+              slashCommands,
+              keybindings,
+              ...(compactCommand ? { compactSubmitting: true } : {}),
+            })
+            const targetId = createdSessionId
+            attachSessionStream(
+              targetId,
+              view.cursor,
+              () =>
+                get().activeSessionId === targetId &&
+                sessionSwitchGeneration === expectedSwitchGen
+            )
+          }
+
+          try {
+            const response = await api.submitPrompt(
+              createdSessionId,
+              text,
+              wire
+            )
+            const delivery = await applyPromptSubmitResponse(
+              response,
+              {
+                submittedSessionId: createdSessionId,
+                compactCommand,
+                slashCommand,
+              },
+              get,
+              set,
+              createPromptSubmitFollowUp(get)
+            )
+            void get().refreshSessions()
+            return delivery
+          } finally {
+            if (compactCommand && get().activeSessionId === createdSessionId) {
+              set({ compactSubmitting: false })
+            }
+          }
+        } catch (err) {
+          console.error('lazy session creation / submitPrompt failed:', err)
+          const hint =
+            err instanceof Error ? err.message : '创建会话或发送失败，请重试'
+          if (createdSessionId) {
+            void api.deleteSession(createdSessionId).catch(() => {})
+          }
+          if (
+            promotedDraft &&
+            createdSessionId &&
+            get().activeSessionId === createdSessionId
+          ) {
+            const defaultDir =
+              get().workspaceConfig?.effectiveDefaultWorkspaceDir ?? null
+            teardownActiveSession({
+              draftSession: draft,
+              composerKey: draft.draftId,
+              workingDir: draft.workingDir ?? defaultDir,
+              transientHint: hint,
+            })
+          } else {
+            set({ transientHint: hint })
+          }
+          return false
+        }
       }
 
       const compactCommand = isCompactCommand(text, state.slashCommands)

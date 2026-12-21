@@ -30,6 +30,7 @@ import {
 
 const COLLAPSED_PROJECTS_STORAGE_KEY = 'astrcode:collapsedProjectDirs'
 const CONVERSATIONS_COLLAPSED_STORAGE_KEY = 'astrcode:conversationsCollapsed'
+const PROJECTS_COLLAPSED_STORAGE_KEY = 'astrcode:projectsCollapsed'
 const DEFAULT_VISIBLE_SESSIONS_PER_PROJECT = 5
 
 const PHASE_LABEL: Record<string, string> = {
@@ -69,11 +70,9 @@ function readCollapsedProjectDirs(): Set<string> {
   }
 }
 
-function readConversationsCollapsed(): boolean {
+function readBooleanFlag(storageKey: string): boolean {
   try {
-    return (
-      window.localStorage.getItem(CONVERSATIONS_COLLAPSED_STORAGE_KEY) === '1'
-    )
+    return window.localStorage.getItem(storageKey) === '1'
   } catch {
     return false
   }
@@ -112,7 +111,7 @@ export default function Sidebar({
   )
   const workingDir = useAppStore((s) => s.workingDir)
   const workspaceConfig = useAppStore((s) => s.workspaceConfig)
-  const createSession = useAppStore((s) => s.createSession)
+  const startNewSession = useAppStore((s) => s.startNewSession)
   const deleteSession = useAppStore((s) => s.deleteSession)
   const deleteProject = useAppStore((s) => s.deleteProject)
   const forkSession = useAppStore((s) => s.forkSession)
@@ -131,9 +130,13 @@ export default function Sidebar({
   const [collapsedProjectDirs, setCollapsedProjectDirs] = useState(
     readCollapsedProjectDirs
   )
-  const [conversationsCollapsed, setConversationsCollapsed] = useState(
-    readConversationsCollapsed
+  const [conversationsCollapsed, setConversationsCollapsed] = useState(() =>
+    readBooleanFlag(CONVERSATIONS_COLLAPSED_STORAGE_KEY)
   )
+  const [projectsCollapsed, setProjectsCollapsed] = useState(() =>
+    readBooleanFlag(PROJECTS_COLLAPSED_STORAGE_KEY)
+  )
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [conversationsExpandedLimit, setConversationsExpandedLimit] =
     useState(false)
   const [expandedProjectLimits, setExpandedProjectLimits] = useState<
@@ -154,6 +157,13 @@ export default function Sidebar({
     return subscribeTheme((_, resolved) => {
       setResolvedTheme(resolved)
     })
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 60_000)
+    return () => window.clearInterval(timer)
   }, [])
 
   const bridge = useMemo(() => getHostBridge(), [])
@@ -201,6 +211,15 @@ export default function Sidebar({
 
   const toggleProjectCollapsed = useCallback((dir: string) => {
     setCollapsedProjectDirs((current) => toggleSetItem(current, dir))
+  }, [])
+
+  const expandProjectDir = useCallback((dir: string) => {
+    setCollapsedProjectDirs((current) => {
+      if (!current.has(dir)) return current
+      const next = new Set(current)
+      next.delete(dir)
+      return next
+    })
   }, [])
 
   const toggleProjectExpandedLimit = useCallback((dir: string) => {
@@ -264,23 +283,36 @@ export default function Sidebar({
     }
   }, [conversationsCollapsed])
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        PROJECTS_COLLAPSED_STORAGE_KEY,
+        projectsCollapsed ? '1' : '0'
+      )
+    } catch {
+      // Ignore storage errors (e.g. private mode or quota exceeded).
+    }
+  }, [projectsCollapsed])
+
   const handleNewProject = useCallback(
     async (dir: string) => {
-      const ok = await createSession(dir)
+      const ok = await startNewSession(dir, { validateDirectory: true })
       if (!ok) return
+      setProjectsCollapsed(false)
+      expandProjectDir(useAppStore.getState().workingDir ?? dir)
       onOpenChat()
       setShowNewProject(false)
     },
-    [createSession, onOpenChat]
+    [expandProjectDir, onOpenChat, startNewSession]
   )
 
   const handleStartWithoutProject = useCallback(async () => {
-    const ok = await createSession()
+    const ok = await startNewSession()
     if (!ok) return
     setConversationsCollapsed(false)
     onOpenChat()
     setShowNewProject(false)
-  }, [createSession, onOpenChat])
+  }, [onOpenChat, startNewSession])
 
   const handleCreateConversation = useCallback(() => {
     const target = resolveNewConversationTarget({
@@ -292,20 +324,25 @@ export default function Sidebar({
     })
     if (target.kind === 'projectless') {
       setConversationsCollapsed(false)
-      onOpenChat()
-      void createSession()
+      void startNewSession().then((ok) => {
+        if (ok) onOpenChat()
+      })
     } else if (target.kind === 'project') {
-      onOpenChat()
-      void createSession(target.workingDir)
+      setProjectsCollapsed(false)
+      expandProjectDir(target.workingDir)
+      void startNewSession(target.workingDir).then((ok) => {
+        if (ok) onOpenChat()
+      })
     } else {
       setShowNewProject(true)
     }
   }, [
     activeSessionId,
-    createSession,
     defaultWorkspaceDir,
+    expandProjectDir,
     onOpenChat,
     sessions,
+    startNewSession,
     workingDir,
     workspaceConfig?.defaultWithoutProject,
   ])
@@ -463,8 +500,9 @@ export default function Sidebar({
               className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
               onClick={() => {
                 setConversationsCollapsed(false)
-                onOpenChat()
-                void createSession()
+                void startNewSession().then((ok) => {
+                  if (ok) onOpenChat()
+                })
               }}
               aria-label="新建无项目对话"
               title="新建无项目对话"
@@ -477,7 +515,10 @@ export default function Sidebar({
             <div className="space-y-px">
               {visibleProjectlessSessions.map((session) => {
                 const isSessionActive = session.sessionId === activeSessionId
-                const relativeTime = formatRelativeTime(session.updatedAt)
+                const relativeTime = formatRelativeTime(
+                  session.updatedAt,
+                  nowMs
+                )
                 const label =
                   session.firstUserMessage || session.title || '新对话'
                 return (
@@ -528,9 +569,22 @@ export default function Sidebar({
         </div>
 
         <div className="mb-1 flex items-center justify-between px-1.5">
-          <span className="text-[11px] font-medium tracking-wide text-text-muted">
-            Projects
-          </span>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-[11px] font-medium tracking-wide text-text-muted transition-colors hover:text-text-primary"
+            onClick={() => setProjectsCollapsed((prev) => !prev)}
+            aria-expanded={!projectsCollapsed}
+          >
+            <span>Projects</span>
+            <Icon
+              name="chevron-down"
+              size={12}
+              className={cn(
+                'transition-transform duration-150',
+                projectsCollapsed && '-rotate-90'
+              )}
+            />
+          </button>
           <button
             type="button"
             className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
@@ -542,159 +596,165 @@ export default function Sidebar({
           </button>
         </div>
 
-        <div className="space-y-1.5">
-          {orderedWorkingDirs.map((dir) => {
-            const orderedSessions = projectGroups.get(dir) ?? []
-            const latestSession = orderedSessions[0]
-            const isCollapsed = visibleCollapsedProjectDirs.has(dir)
-            const isExpandedLimit = expandedProjectLimits.has(dir)
-            const hasOverflow =
-              orderedSessions.length > DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
-            const visibleSessions = isExpandedLimit
-              ? orderedSessions
-              : (() => {
-                  const slice = orderedSessions.slice(
-                    0,
-                    DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
-                  )
-                  if (
-                    activeSessionId &&
-                    !slice.some((s) => s.sessionId === activeSessionId)
-                  ) {
-                    const activeInGroup = orderedSessions.find(
-                      (s) => s.sessionId === activeSessionId
+        {!projectsCollapsed && (
+          <div className="space-y-1.5">
+            {orderedWorkingDirs.map((dir) => {
+              const orderedSessions = projectGroups.get(dir) ?? []
+              const isCollapsed = visibleCollapsedProjectDirs.has(dir)
+              const isExpandedLimit = expandedProjectLimits.has(dir)
+              const hasOverflow =
+                orderedSessions.length > DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
+              const visibleSessions = isExpandedLimit
+                ? orderedSessions
+                : (() => {
+                    const slice = orderedSessions.slice(
+                      0,
+                      DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
                     )
-                    if (activeInGroup) return [...slice, activeInGroup]
-                  }
-                  return slice
-                })()
-            const hiddenCount = orderedSessions.length - visibleSessions.length
-
-            return (
-              <div key={dir}>
-                <div
-                  className="group flex h-7 w-full items-center rounded-md text-[12.5px] font-medium text-text-muted transition-colors hover:bg-surface-muted/60 hover:text-text-primary"
-                  onContextMenu={(event) =>
-                    handleProjectContextMenu(event, dir)
-                  }
-                >
-                  <button
-                    type="button"
-                    className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1 text-left outline-none"
-                    onClick={() => {
-                      if (latestSession) {
-                        onSelectSession(latestSession.sessionId)
-                      }
-                    }}
-                    title={dir}
-                  >
-                    <Icon
-                      name="folder"
-                      size={13}
-                      className="shrink-0 opacity-80"
-                    />
-                    <span className="truncate">{projectNameFromDir(dir)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100"
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      onOpenChat()
-                      void createSession(dir)
-                    }}
-                    aria-label={`在 ${projectNameFromDir(dir)} 中新建对话`}
-                    title="在此项目新建对话"
-                  >
-                    <Icon name="plus" size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      toggleProjectCollapsed(dir)
-                    }}
-                    aria-label={
-                      isCollapsed
-                        ? `展开 ${projectNameFromDir(dir)}`
-                        : `折叠 ${projectNameFromDir(dir)}`
-                    }
-                    aria-expanded={!isCollapsed}
-                  >
-                    <Icon
-                      name="chevron-right"
-                      size={12}
-                      className={cn(
-                        'transition-transform duration-150',
-                        !isCollapsed && 'rotate-90'
-                      )}
-                    />
-                  </button>
-                </div>
-
-                {!isCollapsed && (
-                  <div className="mt-0.5 space-y-px pl-3">
-                    {visibleSessions.map((session) => {
-                      const isSessionActive =
-                        session.sessionId === activeSessionId
-                      const relativeTime = formatRelativeTime(session.updatedAt)
-                      return (
-                        <button
-                          key={session.sessionId}
-                          type="button"
-                          className={cn(
-                            'grid h-7 w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-md px-2 text-left text-[12.5px] outline-none transition-colors duration-100',
-                            isSessionActive && activeView.kind === 'chat'
-                              ? 'bg-surface-muted font-medium text-text-primary'
-                              : 'text-text-secondary hover:bg-surface-muted/65 hover:text-text-primary'
-                          )}
-                          onClick={() => onSelectSession(session.sessionId)}
-                          onContextMenu={(event) =>
-                            handleSessionContextMenu(event, session.sessionId)
-                          }
-                          title={
-                            session.title ||
-                            session.firstUserMessage ||
-                            '新对话'
-                          }
-                        >
-                          <span className="truncate">
-                            {session.firstUserMessage ||
-                              session.title ||
-                              '新对话'}
-                          </span>
-                          {relativeTime ? (
-                            <span className="shrink-0 font-mono text-[11px] text-text-muted tabular-nums">
-                              {relativeTime}
-                            </span>
-                          ) : null}
-                        </button>
+                    if (
+                      activeSessionId &&
+                      !slice.some((s) => s.sessionId === activeSessionId)
+                    ) {
+                      const activeInGroup = orderedSessions.find(
+                        (s) => s.sessionId === activeSessionId
                       )
-                    })}
+                      if (activeInGroup) return [...slice, activeInGroup]
+                    }
+                    return slice
+                  })()
+              const hiddenCount =
+                orderedSessions.length - visibleSessions.length
 
-                    {hasOverflow && (
-                      <button
-                        type="button"
-                        className="flex h-6 w-full items-center rounded-md px-2 text-left text-[11.5px] text-text-muted transition-colors hover:bg-surface-muted/50 hover:text-text-secondary"
-                        onClick={() => toggleProjectExpandedLimit(dir)}
-                      >
-                        {hiddenCount > 0
-                          ? `Show ${hiddenCount} More`
-                          : 'Show Less'}
-                      </button>
-                    )}
+              return (
+                <div key={dir}>
+                  <div
+                    className="group flex h-7 w-full items-center rounded-md text-[12.5px] font-medium text-text-muted transition-colors hover:bg-surface-muted/60 hover:text-text-primary"
+                    onContextMenu={(event) =>
+                      handleProjectContextMenu(event, dir)
+                    }
+                  >
+                    <button
+                      type="button"
+                      className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1 text-left outline-none"
+                      onClick={() => toggleProjectCollapsed(dir)}
+                      aria-expanded={!isCollapsed}
+                      title={dir}
+                    >
+                      <Icon
+                        name="folder"
+                        size={13}
+                        className="shrink-0 opacity-80"
+                      />
+                      <span className="truncate">
+                        {projectNameFromDir(dir)}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        expandProjectDir(dir)
+                        void startNewSession(dir).then((ok) => {
+                          if (ok) onOpenChat()
+                        })
+                      }}
+                      aria-label={`在 ${projectNameFromDir(dir)} 中新建对话`}
+                      title="在此项目新建对话"
+                    >
+                      <Icon name="plus" size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        toggleProjectCollapsed(dir)
+                      }}
+                      aria-label={
+                        isCollapsed
+                          ? `展开 ${projectNameFromDir(dir)}`
+                          : `折叠 ${projectNameFromDir(dir)}`
+                      }
+                      aria-expanded={!isCollapsed}
+                    >
+                      <Icon
+                        name="chevron-right"
+                        size={12}
+                        className={cn(
+                          'transition-transform duration-150',
+                          !isCollapsed && 'rotate-90'
+                        )}
+                      />
+                    </button>
                   </div>
-                )}
+
+                  {!isCollapsed && (
+                    <div className="mt-0.5 space-y-px pl-3">
+                      {visibleSessions.map((session) => {
+                        const isSessionActive =
+                          session.sessionId === activeSessionId
+                        const relativeTime = formatRelativeTime(
+                          session.updatedAt,
+                          nowMs
+                        )
+                        return (
+                          <button
+                            key={session.sessionId}
+                            type="button"
+                            className={cn(
+                              'grid h-7 w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-md px-2 text-left text-[12.5px] outline-none transition-colors duration-100',
+                              isSessionActive && activeView.kind === 'chat'
+                                ? 'bg-surface-muted font-medium text-text-primary'
+                                : 'text-text-secondary hover:bg-surface-muted/65 hover:text-text-primary'
+                            )}
+                            onClick={() => onSelectSession(session.sessionId)}
+                            onContextMenu={(event) =>
+                              handleSessionContextMenu(event, session.sessionId)
+                            }
+                            title={
+                              session.title ||
+                              session.firstUserMessage ||
+                              '新对话'
+                            }
+                          >
+                            <span className="truncate">
+                              {session.firstUserMessage ||
+                                session.title ||
+                                '新对话'}
+                            </span>
+                            {relativeTime ? (
+                              <span className="shrink-0 font-mono text-[11px] text-text-muted tabular-nums">
+                                {relativeTime}
+                              </span>
+                            ) : null}
+                          </button>
+                        )
+                      })}
+
+                      {hasOverflow && (
+                        <button
+                          type="button"
+                          className="flex h-6 w-full items-center rounded-md px-2 text-left text-[11.5px] text-text-muted transition-colors hover:bg-surface-muted/50 hover:text-text-secondary"
+                          onClick={() => toggleProjectExpandedLimit(dir)}
+                        >
+                          {hiddenCount > 0
+                            ? `Show ${hiddenCount} More`
+                            : 'Show Less'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {orderedWorkingDirs.length === 0 && (
+              <div className="px-2 py-2 text-[12.5px] text-text-muted">
+                暂无项目
               </div>
-            )
-          })}
-          {orderedWorkingDirs.length === 0 && (
-            <div className="px-2 py-2 text-[12.5px] text-text-muted">
-              暂无项目
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 底部固定 Settings + 状态 + 主题切换 */}

@@ -23,10 +23,11 @@ export default function ChatView({
 }: ChatViewProps) {
   const hasBlocks = useAppStore((s) => s.blocks.length > 0)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const draftSession = useAppStore((s) => s.draftSession)
   const workingDir = useAppStore((s) => s.workingDir)
   const workspaceConfig = useAppStore((s) => s.workspaceConfig)
   const recentSessionId = useAppStore((s) => s.sessions[0]?.sessionId ?? null)
-  const createSession = useAppStore((s) => s.createSession)
+  const startNewSession = useAppStore((s) => s.startNewSession)
   const switchSession = useAppStore((s) => s.switchSession)
   const compactSubmitting = useAppStore((s) => s.compactSubmitting)
   const phase = useAppStore((state) =>
@@ -37,16 +38,21 @@ export default function ChatView({
   const bridge = getHostBridge()
 
   useKeybindings()
+  const hasConversationSurface =
+    activeSessionId !== null || draftSession !== null
   const showHeroComposer =
-    activeSessionId !== null && !hasBlocks && phase === 'idle'
+    hasConversationSurface && !hasBlocks && phase === 'idle'
   const defaultWithoutProject = workspaceConfig?.defaultWithoutProject ?? false
-  const isProjectlessSession = isSameWorkspaceDir(
-    workingDir,
-    workspaceConfig?.effectiveDefaultWorkspaceDir
-  )
+  const isProjectlessSession =
+    activeSessionId === null
+      ? draftSession?.workingDir === null
+      : isSameWorkspaceDir(
+          workingDir,
+          workspaceConfig?.effectiveDefaultWorkspaceDir
+        )
 
   const handleCreateProject = async (dir: string) => {
-    const ok = await createSession(dir)
+    const ok = await startNewSession(dir, { validateDirectory: true })
     if (!ok) return
     setShowNewProject(false)
   }
@@ -55,7 +61,7 @@ export default function ChatView({
     if (startingProjectless) return
     setStartingProjectless(true)
     try {
-      const ok = await createSession()
+      const ok = await startNewSession()
       if (ok) {
         setShowNewProject(false)
       }
@@ -67,7 +73,7 @@ export default function ChatView({
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
       <TopBar isSidebarOpen={isSidebarOpen} onToggleSidebar={onToggleSidebar} />
-      {activeSessionId === null ? (
+      {!hasConversationSurface ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-[var(--layout-page-padding-x)] pb-12 pt-6">
           <div className="mx-auto flex w-full max-w-[520px] flex-col items-center text-center">
             <span className="mb-5 inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
@@ -170,7 +176,7 @@ export default function ChatView({
                 )}
               </h1>
             </div>
-          ) : (
+          ) : activeSessionId !== null ? (
             <>
               <MessageList
                 sessionId={activeSessionId}
@@ -179,7 +185,7 @@ export default function ChatView({
               />
               <ChangedFilesBar sessionId={activeSessionId} />
             </>
-          )}
+          ) : null}
           <InputBar presentation={showHeroComposer ? 'hero' : 'docked'} />
         </div>
       )}

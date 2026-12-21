@@ -1,9 +1,30 @@
 import type { SessionListItem } from '../../services/types'
 import { isSameWorkspaceDir } from '../../lib/workspacePaths'
 
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function compareIsoTimestampsAsc(a: string, b: string): number {
+  const aMs = Date.parse(a)
+  const bMs = Date.parse(b)
+  const aValid = Number.isFinite(aMs)
+  const bValid = Number.isFinite(bMs)
+  if (aValid && bValid) {
+    return aMs - bMs
+  }
+  if (aValid !== bValid) {
+    return aValid ? -1 : 1
+  }
+  return compareAscii(a, b)
+}
+
 function earliestCreatedAt(sessions: SessionListItem[]): string {
   return sessions.reduce(
-    (min, session) => (session.createdAt < min ? session.createdAt : min),
+    (min, session) =>
+      compareIsoTimestampsAsc(session.createdAt, min) < 0
+        ? session.createdAt
+        : min,
     sessions[0].createdAt
   )
 }
@@ -24,7 +45,10 @@ export function computeInitialProjectFolderOrder(
 
   return [...byWorkingDir.entries()]
     .sort(([, aSessions], [, bSessions]) =>
-      earliestCreatedAt(aSessions).localeCompare(earliestCreatedAt(bSessions))
+      compareIsoTimestampsAsc(
+        earliestCreatedAt(aSessions),
+        earliestCreatedAt(bSessions)
+      )
     )
     .map(([workingDir]) => workingDir)
 }
@@ -48,14 +72,16 @@ export function syncProjectFolderOrder(
   return next
 }
 
-/** 最近使用的会话在前（updatedAt 降序，相同时 createdAt 降序）。 */
+/** 最近使用的会话在前（updatedAt 降序，相同时 createdAt 降序，再按 sessionId 稳定兜底）。 */
 export function compareSessionsByLastUsed(
   a: SessionListItem,
   b: SessionListItem
 ): number {
-  const byUpdated = b.updatedAt.localeCompare(a.updatedAt)
+  const byUpdated = compareIsoTimestampsAsc(b.updatedAt, a.updatedAt)
   if (byUpdated !== 0) return byUpdated
-  return b.createdAt.localeCompare(a.createdAt)
+  const byCreated = compareIsoTimestampsAsc(b.createdAt, a.createdAt)
+  if (byCreated !== 0) return byCreated
+  return compareAscii(a.sessionId, b.sessionId)
 }
 
 export function groupSessionsByWorkingDir(

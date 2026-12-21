@@ -1,8 +1,8 @@
 //! Session 生命周期与对话快照路由。
 
 use astrcode_core::{
-    blob::validate_blob_id, config::SessionModelTarget, tool::SessionToolSelection,
-    types::SessionId, user_input::UserInput,
+    blob::validate_blob_id, config::SessionModelTarget, hostpaths::expand_home_dir,
+    tool::SessionToolSelection, types::SessionId, user_input::UserInput,
 };
 use astrcode_protocol::{
     http::{
@@ -17,7 +17,7 @@ use astrcode_protocol::{
     wire::PhaseDto,
 };
 use astrcode_runtime::session_command_contract::{
-    CommandInvocation, HandlerError, PromptSubmission,
+    CommandInvocation, CommandList, HandlerError, PromptSubmission,
 };
 use astrcode_session::compaction::ManualCompactionOutcome;
 use astrcode_session_projection::SessionSummary;
@@ -44,7 +44,9 @@ use super::{
         },
         session_read_error_response,
     },
-    filesystem::{ensure_workspace_directory, resolve_display_path},
+    filesystem::{
+        ensure_workspace_directory, resolve_display_path, resolve_existing_workspace_directory,
+    },
 };
 use crate::protocol_mapping::{keybinding_to_dto, session_command_entry_to_dto};
 
@@ -64,7 +66,7 @@ pub(in crate::http) struct ListSessionsParams {
 }
 
 impl ListSessionsParams {
-    fn into_session_query(self) -> Option<SessionQuery> {
+    fn into_session_query(self) -> SessionQuery {
         let text = non_empty_trimmed(self.q);
         let working_dir = self.working_dir.filter(|dir| !dir.is_empty());
         let parent_session_id =
@@ -75,19 +77,7 @@ impl ListSessionsParams {
         let limit = self.limit.map(|limit| limit.min(MAX_SESSION_LIST_LIMIT));
         let offset = self.offset.unwrap_or(0);
 
-        let is_unfiltered = text.is_none()
-            && working_dir.is_none()
-            && parent_session_id.is_none()
-            && model_id.is_none()
-            && phase.is_none()
-            && !include_subagents
-            && limit.is_none()
-            && offset == 0;
-        if is_unfiltered {
-            return None;
-        }
-
-        Some(SessionQuery {
+        SessionQuery {
             text,
             working_dir,
             parent_session_id,
@@ -96,7 +86,7 @@ impl ListSessionsParams {
             include_subagents,
             limit,
             offset,
-        })
+        }
     }
 }
 
@@ -105,6 +95,12 @@ fn non_empty_trimmed(value: Option<String>) -> Option<String> {
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::http) struct ListCommandsParams {
+    working_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,11 +295,8 @@ pub(in crate::http) async fn list_sessions(
 ) -> Response {
     let default_workspace_dir = effective_default_workspace_dir(&state).await;
     let manager = state.app.runtime().session_manager();
-    let result = match params.into_session_query() {
-        Some(query) => manager.query_catalog(&query).await,
-        None => manager.list_catalog().await,
-    };
-    match result {
+    let query = params.into_session_query();
+    match manager.query_catalog(&query).await {
         Ok(catalog) => Json(SessionListResponseDto {
             total_count: u32::try_from(catalog.total_count).unwrap_or(u32::MAX),
             has_more: catalog.has_more,
@@ -658,6 +651,21 @@ pub(in crate::http) async fn complete_command(
     }
 }
 
+fn command_list_to_dto(command_list: CommandList) -> SlashCommandListResponseDto {
+    SlashCommandListResponseDto {
+        commands: command_list
+            .commands
+            .into_iter()
+            .map(session_command_entry_to_dto)
+            .collect(),
+        keybindings: command_list
+            .keybindings
+            .into_iter()
+            .map(keybinding_to_dto)
+            .collect(),
+    }
+}
+
 pub(in crate::http) async fn list_commands(
     State(state): State<HttpState>,
     Path(session_id): Path<String>,
@@ -669,24 +677,64 @@ pub(in crate::http) async fn list_commands(
         .command_list(&session_id, false)
         .await
     {
-        Ok(command_list) => {
-            let keybindings = command_list
-                .keybindings
-                .into_iter()
-                .map(keybinding_to_dto)
-                .collect();
-            Json(SlashCommandListResponseDto {
-                commands: command_list
-                    .commands
-                    .into_iter()
-                    .map(session_command_entry_to_dto)
-                    .collect(),
-                keybindings,
-            })
-            .into_response()
-        },
+        Ok(command_list) => Json(command_list_to_dto(command_list)).into_response(),
         Err(error) => handler_error_response(error, "command_list_failed"),
     }
+}
+
+pub(in crate::http) async fn list_commands_for_working_dir(
+    State(state): State<HttpState>,
+    Query(params): Query<ListCommandsParams>,
+) -> Response {
+    let working_dir = match non_empty_trimmed(params.working_dir) {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return bad_request_response(
+                    "invalid_workspace_dir",
+                    "workingDir must not contain NUL",
+                );
+            }
+            let expanded = expand_home_dir(&raw);
+            if !expanded.is_absolute() {
+                return bad_request_response(
+                    "invalid_workspace_dir",
+                    "workingDir must be an absolute path",
+                );
+            }
+            match resolve_existing_workspace_directory(&expanded).await {
+                Ok(dir) => dir,
+                Err(response) => return *response,
+            }
+        },
+        None => {
+            let default_dir = state
+                .app
+                .runtime()
+                .config_manager()
+                .read_effective()
+                .workspace
+                .default_workspace_dir
+                .clone();
+            if let Ok(meta) = tokio::fs::metadata(&default_dir).await
+                && !meta.is_dir()
+            {
+                return bad_request_response(
+                    "invalid_workspace_dir",
+                    format!(
+                        "workspace path `{}` is not a directory",
+                        default_dir.display()
+                    ),
+                );
+            }
+            resolve_display_path(&default_dir).await
+        },
+    };
+    let command_list = state
+        .app
+        .session_commands()
+        .command_list_for_working_dir(&working_dir, false)
+        .await;
+    Json(command_list_to_dto(command_list)).into_response()
 }
 
 pub(in crate::http) async fn compact_session(
@@ -846,9 +894,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_sessions_params_maps_filters_and_treats_blank_query_as_unfiltered() {
-        assert!(ListSessionsParams::default().into_session_query().is_none());
-        assert!(
+    fn list_sessions_params_maps_filters_and_normalizes_blank_query() {
+        assert_eq!(
+            ListSessionsParams::default().into_session_query(),
+            SessionQuery::default()
+        );
+        assert_eq!(
             ListSessionsParams {
                 q: Some("   ".into()),
                 working_dir: Some(String::new()),
@@ -858,8 +909,8 @@ mod tests {
                 offset: Some(0),
                 ..ListSessionsParams::default()
             }
-            .into_session_query()
-            .is_none()
+            .into_session_query(),
+            SessionQuery::default()
         );
 
         let query = ListSessionsParams {
@@ -872,8 +923,7 @@ mod tests {
             limit: Some(9_999),
             offset: Some(10),
         }
-        .into_session_query()
-        .expect("non-empty params should produce a SessionQuery");
+        .into_session_query();
         assert_eq!(query.text.as_deref(), Some("sqlite 索引"));
         assert_eq!(query.working_dir.as_deref(), Some("/repo-a"));
         assert_eq!(

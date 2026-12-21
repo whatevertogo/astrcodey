@@ -224,6 +224,14 @@ pub(in crate::http) async fn resolve_display_path(path: &Path) -> String {
     }
 }
 
+pub(in crate::http) async fn resolve_existing_workspace_directory(
+    path: &Path,
+) -> Result<String, Box<Response>> {
+    let canonical =
+        resolve_existing_directory(path, "invalid_workspace_dir", "workspace directory").await?;
+    Ok(display_path(&canonical))
+}
+
 pub(in crate::http) async fn ensure_workspace_directory(
     path: &Path,
 ) -> Result<String, Box<Response>> {

@@ -1,6 +1,6 @@
 //! Session 绑定工作区文件树、受控读写、搜索与 Diff Review HTTP 路由。
 
-use astrcode_core::types::SessionId;
+use astrcode_core::{hostpaths::expand_home_dir, types::SessionId};
 use astrcode_protocol::http::{
     WorkspaceChangeSourceDto, WorkspaceChangeStatusDto, WorkspaceChangesResponseDto,
     WorkspaceFileChangeDto, WorkspaceFileDiffResponseDto, WorkspaceFileResponseDto,
@@ -9,7 +9,8 @@ use astrcode_protocol::http::{
     WriteWorkspaceFileResponseDto,
 };
 use astrcode_runtime::workspace::{
-    WorkspaceChangeSource, WorkspaceChangeStatus, WorkspaceError, WorkspaceTreeEntryKind,
+    WorkspaceChangeSource, WorkspaceChangeStatus, WorkspaceError, WorkspaceSearchResult,
+    WorkspaceTreeEntryKind,
 };
 use axum::{
     Json,
@@ -41,6 +42,14 @@ pub(in crate::http) struct WorkspaceFileParams {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::http) struct WorkspaceSearchParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::http) struct WorkingDirSearchParams {
+    working_dir: Option<String>,
     q: Option<String>,
     limit: Option<usize>,
 }
@@ -126,6 +135,20 @@ pub(in crate::http) async fn write_file(
     }
 }
 
+fn search_result_to_dto(result: WorkspaceSearchResult) -> WorkspaceSearchResponseDto {
+    WorkspaceSearchResponseDto {
+        items: result
+            .items
+            .into_iter()
+            .map(|item| WorkspaceSearchItemDto {
+                path: item.path,
+                name: item.name,
+            })
+            .collect(),
+        truncated: result.truncated,
+    }
+}
+
 pub(in crate::http) async fn search_files(
     State(state): State<HttpState>,
     Path(session_id): Path<String>,
@@ -140,19 +163,66 @@ pub(in crate::http) async fn search_files(
         .search_files(&sid, &query, limit)
         .await
     {
-        Ok(result) => Json(WorkspaceSearchResponseDto {
-            items: result
-                .items
-                .into_iter()
-                .map(|item| WorkspaceSearchItemDto {
-                    path: item.path,
-                    name: item.name,
-                })
-                .collect(),
-            truncated: result.truncated,
-        })
-        .into_response(),
+        Ok(result) => Json(search_result_to_dto(result)).into_response(),
         Err(error) => workspace_error_response(error),
+    }
+}
+
+pub(in crate::http) async fn search_files_by_working_dir(
+    State(state): State<HttpState>,
+    Query(params): Query<WorkingDirSearchParams>,
+) -> Response {
+    let query = params.q.unwrap_or_default();
+    let limit = params.limit.unwrap_or(40);
+    let explicit_dir = params
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty());
+
+    match explicit_dir {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return bad_request_response(
+                    "invalid_workspace_path",
+                    "workingDir must not contain NUL",
+                );
+            }
+            let expanded = expand_home_dir(raw);
+            match state
+                .app
+                .workspace()
+                .search_files_in_dir(&expanded, &query, limit)
+                .await
+            {
+                Ok(result) => Json(search_result_to_dto(result)).into_response(),
+                Err(error) => workspace_error_response(error),
+            }
+        },
+        None => {
+            let default_dir = state
+                .app
+                .runtime()
+                .config_manager()
+                .read_effective()
+                .workspace
+                .default_workspace_dir
+                .clone();
+            match state
+                .app
+                .workspace()
+                .search_files_in_dir(&default_dir, &query, limit)
+                .await
+            {
+                Ok(result) => Json(search_result_to_dto(result)).into_response(),
+                Err(WorkspaceError::NotFound(_)) => Json(WorkspaceSearchResponseDto {
+                    items: Vec::new(),
+                    truncated: false,
+                })
+                .into_response(),
+                Err(error) => workspace_error_response(error),
+            }
+        },
     }
 }
 
