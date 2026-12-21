@@ -96,7 +96,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
         with:
           node-version-file: .node-version
