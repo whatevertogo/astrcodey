@@ -18,3 +18,6 @@ url = { workspace = true }
 [dev-dependencies]
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

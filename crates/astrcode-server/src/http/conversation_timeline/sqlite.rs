@@ -20,11 +20,11 @@ use std::{
 
 use astrcode_core::types::SessionId;
 use astrcode_storage::{SessionStore, StorageError};
+#[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
+use db::FILE_NAME;
+use db::{DbOpError, QueryPageResult, SqliteTimelineDb};
 use parking_lot::Mutex;
 
-#[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
-use self::db::FILE_NAME;
-use self::db::{DbOpError, QueryPageResult, SqliteTimelineDb};
 use super::{
     ConfirmedSessionHead, ConversationTimelineError, ConversationTimelinePage,
     ConversationTimelineRawPage, ConversationTimelineReader, EVENT_CHUNK,

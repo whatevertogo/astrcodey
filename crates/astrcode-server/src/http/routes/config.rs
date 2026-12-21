@@ -30,12 +30,14 @@ use axum::{
 };
 
 use super::{
-    super::{HttpState, bad_request_response, error_response, internal_error_response},
     ConfigRequestError,
     filesystem::{ensure_workspace_directory, resolve_display_path},
     prepared_config_error_response, update_config,
 };
-use crate::bootstrap::{self, BootstrapOptions};
+use crate::{
+    bootstrap::{self, BootstrapOptions},
+    http::{HttpState, bad_request_response, error_response, internal_error_response},
+};
 
 pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Response {
     let config_manager = state.app.runtime().config_manager();

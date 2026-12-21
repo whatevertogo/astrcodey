@@ -21,13 +21,13 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::value::RawValue;
 
-use super::super::{
-    ConfirmedSessionHead, PageBudget, TimelineBlockJson, TimelineEntry, TimelinePosition, block_id,
-    durable_block_from_payload, externalized_attachments_hydrated_bytes,
-    fork_user_attachments_by_id, persisted_transcript_blocks, tool_call_status,
-};
-use crate::http::projection::{
-    args::project_tool_arguments, blocks::tool_call_block, tool_terminal_metadata,
+use crate::http::{
+    conversation_timeline::{
+        ConfirmedSessionHead, PageBudget, TimelineBlockJson, TimelineEntry, TimelinePosition,
+        block_id, durable_block_from_payload, externalized_attachments_hydrated_bytes,
+        fork_user_attachments_by_id, persisted_transcript_blocks, tool_call_status,
+    },
+    projection::{args::project_tool_arguments, blocks::tool_call_block, tool_terminal_metadata},
 };
 
 // testing 特性下 HTTP 路由使用内存 SQLite；文件模式由生产构建与单元测试使用。

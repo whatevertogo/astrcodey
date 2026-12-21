@@ -25,12 +25,11 @@ use futures_util::{SinkExt, Stream, StreamExt, stream::SplitStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
-use super::HttpState;
 use crate::{
     bootstrap::RuntimeApp,
     http::{
-        ConversationTimelineReader, auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard,
-        error_response,
+        ConversationTimelineReader, HttpState, auth::reject_disallowed_ws_origin,
+        daemon::DaemonLeaseGuard, error_response,
     },
 };
 

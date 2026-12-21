@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::super::{HttpState, auth::require_json_content_type, bad_request_response};
+use crate::http::{HttpState, auth::require_json_content_type, bad_request_response};
 
 pub(in crate::http) async fn get_current_model(State(state): State<HttpState>) -> Response {
     let (raw, eff) = state.app.runtime().config_manager().config_snapshot().await;

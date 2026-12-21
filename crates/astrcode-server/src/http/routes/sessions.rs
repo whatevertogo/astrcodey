@@ -30,8 +30,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{
-    super::{
+use super::filesystem::{
+    ensure_workspace_directory, resolve_display_path, resolve_existing_workspace_directory,
+};
+use crate::{
+    http::{
         HttpState, bad_request_response,
         conversation_timeline::{
             ConfirmedSessionHead, ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES,
@@ -44,11 +47,8 @@ use super::{
         },
         session_read_error_response,
     },
-    filesystem::{
-        ensure_workspace_directory, resolve_display_path, resolve_existing_workspace_directory,
-    },
+    protocol_mapping::{keybinding_to_dto, session_command_entry_to_dto},
 };
-use crate::protocol_mapping::{keybinding_to_dto, session_command_entry_to_dto};
 
 const MAX_SESSION_LIST_LIMIT: usize = 500;
 

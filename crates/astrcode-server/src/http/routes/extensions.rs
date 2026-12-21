@@ -27,14 +27,14 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::{
-    super::{
+use super::{config_update_error_response, reload_extension_registry, update_config};
+use crate::{
+    http::{
         HttpState, auth::require_json_content_type, bad_request_response, error_response,
         internal_error_response, not_found_response,
     },
-    config_update_error_response, reload_extension_registry, update_config,
+    protocol_mapping::{extension_declaration_to_dto, extension_diagnostics_to_dto},
 };
-use crate::protocol_mapping::{extension_declaration_to_dto, extension_diagnostics_to_dto};
 
 fn is_csp_safe_origin(origin: &str) -> bool {
     let trimmed = origin.trim();

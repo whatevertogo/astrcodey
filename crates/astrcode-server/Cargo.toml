@@ -62,3 +62,6 @@ astrcode-runtime = { path = "../astrcode-runtime", features = ["testing"] }
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }
 astrcode-extensions = { path = "../astrcode-extensions", features = ["testing"] }
 astrcode-core = { path = "../astrcode-core", features = ["testing"] }
+
+[lints]
+workspace = true

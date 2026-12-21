@@ -22,7 +22,7 @@ use astrcode_core::{
 use astrcode_protocol::http::{ConversationBlockDto, ToolCallStatusDto};
 use astrcode_storage::{SessionStore, StorageError};
 
-use super::projection::{
+use crate::http::projection::{
     blocks::{
         durable_block_from_payload, hydrate_attachments_to_dtos, persisted_transcript_blocks,
         tool_call_status,

@@ -29,7 +29,7 @@ pub(in crate::http) fn fallback_session_title(
     default_workspace_dir: Option<&str>,
 ) -> String {
     if default_workspace_dir.is_some_and(|default_dir| {
-        super::routes::filesystem::is_same_workspace_dir(working_dir, default_dir)
+        crate::http::routes::filesystem::is_same_workspace_dir(working_dir, default_dir)
     }) {
         return DEFAULT_PROJECTLESS_SESSION_TITLE.to_owned();
     }

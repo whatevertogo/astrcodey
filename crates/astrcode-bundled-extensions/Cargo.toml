@@ -36,3 +36,6 @@ astrcode-extension-mode = { path = "../astrcode-extension-mode", optional = true
 astrcode-extension-channels = { path = "../astrcode-extension-channels", optional = true, default-features = false }
 astrcode-extension-web-tools = { path = "../astrcode-extension-web-tools", optional = true, default-features = false }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

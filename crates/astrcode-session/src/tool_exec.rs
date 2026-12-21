@@ -12,12 +12,13 @@ use astrcode_core::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{
+use crate::{
     deferred_tools::{suggest_tool_alias, tool_is_visible},
     session::Session,
+    session_runtime_services::RuntimeGenerationView,
+    tool_registry::ToolRegistry,
     tool_types::{ExecutableToolInvocation, ToolExecutionOutcome, ToolResultCommit},
 };
-use crate::{session_runtime_services::RuntimeGenerationView, tool_registry::ToolRegistry};
 
 // ─── Runtime context types ──────────────────────────────────────────────
 

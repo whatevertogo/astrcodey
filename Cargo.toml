@@ -38,6 +38,9 @@ rust-version = "1.89"
 license = "AGPL-3.0-only"
 publish = false
 
+[workspace.lints.clippy]
+mod_module_files = "deny"
+
 [workspace.dependencies]
 # Base tokio: enable features per crate to avoid pulling unused subsystems.
 tokio = { version = "1.55.0", default-features = false }

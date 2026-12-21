@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::{Value, json};
 
-pub use super::host::llm::{
+pub use crate::wire::host::llm::{
     HostLlmContent as SessionInspectContent, HostLlmMessage as SessionInspectMessage,
 };
 use crate::wire::{

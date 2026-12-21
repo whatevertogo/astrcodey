@@ -43,19 +43,16 @@ use astrcode_core::{
     types::SessionId,
 };
 use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSummary};
+use log_stamp::LogStamp;
+use owner_lease::SessionOwnerLease;
 use parking_lot::{Mutex, RwLock};
-
-pub use self::reader::replay_session_events_read_only;
-use self::{
-    log_stamp::LogStamp,
-    owner_lease::SessionOwnerLease,
-    projection::SessionVisibility,
-    session_id::validate_session_id,
-    session_index::{
-        IndexedSessionUpsert, SessionIndex, extract_search_text_from_model,
-        is_search_text_saturated,
-    },
+use projection::SessionVisibility;
+pub use reader::replay_session_events_read_only;
+use session_id::validate_session_id;
+use session_index::{
+    IndexedSessionUpsert, SessionIndex, extract_search_text_from_model, is_search_text_saturated,
 };
+
 use crate::{
     StorageError,
     event_log::{EventLog, PublishedWatermark, WriteHandle},

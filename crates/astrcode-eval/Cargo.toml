@@ -46,3 +46,6 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }
+
+[lints]
+workspace = true

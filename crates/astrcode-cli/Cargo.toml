@@ -38,3 +38,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

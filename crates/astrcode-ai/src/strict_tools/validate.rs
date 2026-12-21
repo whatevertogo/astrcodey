@@ -784,10 +784,8 @@ fn schema_error_at(tool: &ToolDefinition, path: &str, message: &str) -> LlmError
 mod tests {
     use serde_json::json;
 
-    use super::{
-        super::{StrictToolProvider, prepare_strict_tools, tool},
-        *,
-    };
+    use super::*;
+    use crate::strict_tools::{StrictToolProvider, prepare_strict_tools, tool};
 
     #[test]
     fn validates_diverse_provider_schema_rules() {

@@ -180,7 +180,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::runner::{ExtensionRunner, RegisteredSourceExtension, SourceGenerationEntry};
+    use crate::runner::{
+        ExtensionRunner, ExtensionRuntimeState, PreparedExtensionGeneration,
+        RegisteredSourceExtension, SourceGenerationEntry,
+    };
     struct Probe {
         failure: tokio::sync::watch::Sender<Option<String>>,
         id: &'static str,
@@ -292,7 +295,7 @@ mod tests {
         provider: bool,
         starts: &Arc<parking_lot::Mutex<Vec<String>>>,
         hosts: &Arc<parking_lot::Mutex<Vec<ExtensionHost>>>,
-    ) -> super::super::PreparedExtensionGeneration {
+    ) -> PreparedExtensionGeneration {
         let mut items = vec![("client", Some("middle@1")), ("middle", Some("base@1"))];
         if provider {
             items.push(("base", None));
@@ -573,10 +576,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let snapshot = runner.registry_snapshot().await;
-                if snapshot.extensions.iter().any(|d| {
-                    d.id == "middle"
-                        && d.runtime_state == super::super::ExtensionRuntimeState::Failed
-                }) {
+                if snapshot
+                    .extensions
+                    .iter()
+                    .any(|d| d.id == "middle" && d.runtime_state == ExtensionRuntimeState::Failed)
+                {
                     assert!(
                         snapshot
                             .extensions

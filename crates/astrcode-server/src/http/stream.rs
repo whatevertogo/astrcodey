@@ -34,7 +34,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{
+use crate::http::{
     HttpState,
     daemon::DaemonLeaseGuard,
     error_response,

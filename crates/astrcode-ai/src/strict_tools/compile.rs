@@ -460,10 +460,8 @@ mod tests {
     use astrcode_core::tool::ToolOrigin;
     use serde_json::json;
 
-    use super::{
-        super::{StrictToolProvider, prepare_strict_tools, tool},
-        *,
-    };
+    use super::*;
+    use crate::strict_tools::{StrictToolProvider, prepare_strict_tools, tool};
 
     #[test]
     fn compiles_natural_optional_schema_for_each_strict_dialect() {

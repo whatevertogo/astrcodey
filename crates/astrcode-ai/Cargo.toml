@@ -21,3 +21,6 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros", "net"] }
+
+[lints]
+workspace = true

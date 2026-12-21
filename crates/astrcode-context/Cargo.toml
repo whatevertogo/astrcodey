@@ -21,3 +21,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [[bench]]
 name = "context_snapshot"
 harness = false
+
+[lints]
+workspace = true

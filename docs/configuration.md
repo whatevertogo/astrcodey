@@ -616,7 +616,7 @@ braveApiKeyEnv = "BRAVE_API_KEY"
 - 配置文件含未知字段 → **加载失败**（不会覆盖你的文件）；修正字段名或删除废弃键后重试。`load()` 仅在 `config.toml` 不存在时生成空骨架，不会主动改写已有 `config.toml`（成功解析后会写入 `~/.astrcode/.last-known-good.toml`）。
 - 解析失败时服务尝试回退到 `.last-known-good.toml`；仍失败则回退到未配置模型状态（`LlmSettings::unconfigured()`，HTTP/UI 仍可用，修复配置后热重载即可对话）。
 
-实现入口：[`effective.rs`](../crates/astrcode-core/src/config/effective.rs)、[`resolve.rs`](../crates/astrcode-core/src/config/resolve.rs)、运行时引导 [`bootstrap/mod.rs`](../crates/astrcode-runtime/src/bootstrap/mod.rs) 与 [`config_resolve.rs`](../crates/astrcode-runtime/src/bootstrap/config_resolve.rs)。
+实现入口：[`effective.rs`](../crates/astrcode-core/src/config/effective.rs)、[`resolve.rs`](../crates/astrcode-core/src/config/resolve.rs)、运行时引导 [`bootstrap.rs`](../crates/astrcode-runtime/src/bootstrap.rs) 与 [`config_resolve.rs`](../crates/astrcode-runtime/src/bootstrap/config_resolve.rs)。
 
 ---
 

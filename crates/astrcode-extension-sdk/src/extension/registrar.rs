@@ -757,6 +757,7 @@ mod tests {
         builder::{command, command_handler, manifest, tool, tool_handler},
         extension::{
             CommandDiscovery, CommandDiscoveryContext, ExtensionCommandResult, ExtensionError,
+            HookResult, LifecycleContext,
         },
         tool::{ToolPlan, ToolResult},
     };
@@ -948,11 +949,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl LifecycleHandler for NoopLifecycle {
-            async fn handle(
-                &self,
-                _ctx: super::super::LifecycleContext,
-            ) -> Result<super::super::HookResult, ExtensionError> {
-                Ok(super::super::HookResult::Allow)
+            async fn handle(&self, _ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
+                Ok(HookResult::Allow)
             }
         }
 

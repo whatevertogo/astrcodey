@@ -15,8 +15,9 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::HttpState;
-use crate::http::{auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard, error_response};
+use crate::http::{
+    HttpState, auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard, error_response,
+};
 
 const ERROR_DAEMON_SHUTTING_DOWN: &str = "daemon_shutting_down";
 const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
