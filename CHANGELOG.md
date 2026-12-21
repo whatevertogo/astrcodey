@@ -5,6 +5,37 @@ All notable changes to AstrCode are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/) (while on `0.x.y`, breaking changes
 bump `minor` and backward-compatible changes bump `patch`).
+## [0.5.2] - 2026-12-21
+
+### ✨ Features
+
+- **config,server,frontend**: 支持无项目对话与默认工作区设置 ([723f5b99](https://github.com/whatevertogo/astrcodey/commit/723f5b99d25cee036cae2dee2775c27b9b70ab3f))
+- **desktop,frontend**: 支持桌面端外部浏览器打开链接与外链交互浮层 (#94) ([d3ce1474](https://github.com/whatevertogo/astrcodey/commit/d3ce1474ddda31e7b3f165f4496d0828f598b0c1))
+
+### 🐛 Bug Fixes
+
+- **future-tasks,extensions**: 修复定时任务能力声明与根会话目录规范化并清理冗余逻辑 (#96) ([cb35e03d](https://github.com/whatevertogo/astrcodey/commit/cb35e03d4161ec24137da7984608827eb07d4ea9))
+- **context,session**: 系统提示词不再携带日期 ([0c58b885](https://github.com/whatevertogo/astrcodey/commit/0c58b885f786c27135bb452e7c8f89f8d61d7379))
+- **shell,ai,session,frontend**: 优化 shell 等待预算策略、schema 约束保留与错误展示 ([9f0810e7](https://github.com/whatevertogo/astrcodey/commit/9f0810e7dfa7c4718e33f372505d44d157fa41c9))
+
+### ⚡ Performance
+
+- **session**: Batch durable turn events, lock-free ingress flush, hook predicates, and zero-metadata request snapshots (#109) ([d592447f](https://github.com/whatevertogo/astrcodey/commit/d592447f3ddee9b335f24f869d299010413e8477))
+- **storage**: Narrow SQLite progress sync, FTS5 window pagination, and SQL offset pushdown (#108) ([d2536f45](https://github.com/whatevertogo/astrcodey/commit/d2536f4575e6494a68845a521809e00e87d1b9fb))
+- **memory**: Indexed fingerprint upsert, batched vector backfill, streaming tokenizer, and branch-and-bound MMR recall (#102) ([12dcd118](https://github.com/whatevertogo/astrcodey/commit/12dcd11812af1ed7fb749657b0720fae69dd40c4))
+- **frontend**: Narrow Zustand subscriptions, cache tool activities, and index tool renderers (#107) ([4924e918](https://github.com/whatevertogo/astrcodey/commit/4924e918fec849d2230ee0f72c91c3910d3dc5a5))
+- **cli**: Decouple TUI spinner ticks, stream Markdown incrementally, and remove wrap allocations (#104) ([a1a711e9](https://github.com/whatevertogo/astrcodey/commit/a1a711e9036bf3e5e83b3d706e88cd57e35aa48b))
+- **frontend**: Eliminate O(N*M) delta array copies, optimize timeline paging, markdown split, and SSE scan (#106) ([fff3d1c1](https://github.com/whatevertogo/astrcodey/commit/fff3d1c1d0267230962f26f26cca9ae24dc7c1ad))
+- **extensions**: Eliminate redundant workspace file reads and reuse grep read buffer (#103) ([75cb4f30](https://github.com/whatevertogo/astrcodey/commit/75cb4f3007020a51e16f132e318ba23beda106f0))
+- **server,runtime,ai**: Cache strict tool schemas, zero-reparse latest timeline, parallelize git changes (#105) ([b0b3210b](https://github.com/whatevertogo/astrcodey/commit/b0b3210b344ec35288ec272b9a7dab548de5340f))
+- **core,context,projection**: Zero-copy compaction prefix, fast transcript normalization, and lean replay (#100) ([7f918709](https://github.com/whatevertogo/astrcodey/commit/7f918709d9b0db4dc343f05b5906bcbebf62280c))
+- **storage**: Seekable zstd tool artifacts and zero-copy hardlink blob fork (#98) ([fd1756b4](https://github.com/whatevertogo/astrcodey/commit/fd1756b453739a1d8014780d2bd6ab366ebd1fed))
+- **storage**: Eliminate O(N) subagent walk on session create and prioritize root lookups (#97) ([9c6c3f66](https://github.com/whatevertogo/astrcodey/commit/9c6c3f669ca57536f463bdd630ef964439400178))
+
+### 📝 Other
+
+- Update README.md ([ad5623bb](https://github.com/whatevertogo/astrcodey/commit/ad5623bb404f3d8cf65d6cc46f4cd1064ac9c390))
+
 ## [0.5.1] - 2026-12-12
 
 ### 🐛 Bug Fixes
