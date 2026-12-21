@@ -53,7 +53,7 @@ export default function App() {
   const settledMutationCount = useAppStore((s) => s.settledMutationCount)
   const isIdle = useAppStore((s) => (s.control?.phase ?? 'idle') === 'idle')
   const switchSession = useAppStore((s) => s.switchSession)
-  const createSession = useAppStore((s) => s.createSession)
+  const startNewSession = useAppStore((s) => s.startNewSession)
   const executeExtensionCommand = useAppStore((s) => s.executeExtensionCommand)
   const unsupportedLogCount = useAppStore((s) => s.unsupportedLogCount)
   const corruptLogCount = useAppStore((s) => s.corruptLogCount)
@@ -174,9 +174,9 @@ export default function App() {
 
   const openView = useCallback(
     (view: MainView) => {
-      navigate(view, activeSessionId)
+      navigate(view, useAppStore.getState().activeSessionId)
     },
-    [activeSessionId, navigate]
+    [navigate]
   )
 
   const handleOpenSession = useCallback(
@@ -190,26 +190,26 @@ export default function App() {
   const handleGoBack = useCallback(() => {
     const target = goBack()
     if (!target) return
-    if (
-      target.view.kind === 'chat' &&
-      target.sessionId &&
-      target.sessionId !== activeSessionId
-    ) {
-      void switchSession(target.sessionId)
+    if (target.view.kind === 'chat') {
+      if (target.sessionId && target.sessionId !== activeSessionId) {
+        void switchSession(target.sessionId)
+      } else if (!target.sessionId && activeSessionId) {
+        void startNewSession(workingDir)
+      }
     }
-  }, [activeSessionId, goBack, switchSession])
+  }, [activeSessionId, goBack, startNewSession, switchSession, workingDir])
 
   const handleGoForward = useCallback(() => {
     const target = goForward()
     if (!target) return
-    if (
-      target.view.kind === 'chat' &&
-      target.sessionId &&
-      target.sessionId !== activeSessionId
-    ) {
-      void switchSession(target.sessionId)
+    if (target.view.kind === 'chat') {
+      if (target.sessionId && target.sessionId !== activeSessionId) {
+        void switchSession(target.sessionId)
+      } else if (!target.sessionId && activeSessionId) {
+        void startNewSession(workingDir)
+      }
     }
-  }, [activeSessionId, goForward, switchSession])
+  }, [activeSessionId, goForward, startNewSession, switchSession, workingDir])
 
   const handleCreateConversation = useCallback(() => {
     const target = resolveNewConversationTarget({
@@ -221,19 +221,21 @@ export default function App() {
       activeSessionId,
     })
     if (target.kind === 'projectless') {
-      openView({ kind: 'chat' })
-      void createSession()
+      void startNewSession().then((ok) => {
+        if (ok) openView({ kind: 'chat' })
+      })
     } else if (target.kind === 'project') {
-      openView({ kind: 'chat' })
-      void createSession(target.workingDir)
+      void startNewSession(target.workingDir).then((ok) => {
+        if (ok) openView({ kind: 'chat' })
+      })
     } else {
       setShowNewProjectModal(true)
     }
   }, [
     activeSessionId,
-    createSession,
     openView,
     sessions,
+    startNewSession,
     workingDir,
     workspaceConfig?.defaultWithoutProject,
     workspaceConfig?.effectiveDefaultWorkspaceDir,
@@ -241,20 +243,20 @@ export default function App() {
 
   const handleConfirmNewProject = useCallback(
     async (dir: string) => {
-      const ok = await createSession(dir)
+      const ok = await startNewSession(dir, { validateDirectory: true })
       if (!ok) return
       openView({ kind: 'chat' })
       setShowNewProjectModal(false)
     },
-    [createSession, openView]
+    [openView, startNewSession]
   )
 
   const handleStartWithoutProject = useCallback(async () => {
-    const ok = await createSession()
+    const ok = await startNewSession()
     if (!ok) return
     openView({ kind: 'chat' })
     setShowNewProjectModal(false)
-  }, [createSession, openView])
+  }, [openView, startNewSession])
 
   const handleOpenPlugins = useCallback(
     () => openView({ kind: 'plugins' }),

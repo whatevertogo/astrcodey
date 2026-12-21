@@ -1877,12 +1877,13 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
             .collect()
     };
 
-    // 默认无参数仅返回根会话，并上报 totalCount / hasMore / corruptLogCount
+    // 默认无参数仅返回根会话（按 updated_at DESC 排序），并上报 totalCount / hasMore /
+    // corruptLogCount
     let default_list: SessionListResponseDto = get_json(&app, "/api/sessions").await;
     assert_eq!(default_list.total_count, 2);
     assert!(!default_list.has_more);
     assert_eq!(default_list.corrupt_log_count, 1);
-    assert_eq!(ids(&default_list), vec!["http-root-a", "http-root-b"]);
+    assert_eq!(ids(&default_list), vec!["http-root-b", "http-root-a"]);
 
     // 中文 FTS5 trigram 命中非首条消息正文（"中文检索"），且保留坏日志诊断计数
     let chinese_fts: SessionListResponseDto =
@@ -2507,6 +2508,17 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
 async fn command_routes_list_invoke_and_complete() {
     let rt = runtime(Arc::new(immediate_llm())).await;
     let app = rt.router();
+
+    let draft_commands: SlashCommandListResponseDto = get_json(&app, "/api/commands").await;
+    assert!(draft_commands.commands.iter().any(|c| c.name == "compact"));
+    assert!(draft_commands.commands.iter().any(|c| c.name == "mode"));
+    assert_eq!(
+        get_resp(&app, "/api/commands?workingDir=relative/path")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
     let session_id = create_session(&app).await;
 
     let body: SlashCommandListResponseDto =
@@ -2705,22 +2717,23 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     assert_eq!(state_dto.cursor.value, state.cursor());
 }
 
-#[tokio::test]
-async fn filesystem_directory_routes_list_create_and_validate_paths() {
-    let rt = runtime(Arc::new(ScriptedLlm::new(vec![]))).await;
-    let app = rt.router();
-    let temp = tempfile::tempdir().unwrap();
-    let encoded_root: String = temp
-        .path()
-        .to_string_lossy()
-        .bytes()
+fn encode_query_component(raw: &str) -> String {
+    raw.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 char::from(b).to_string()
             },
             _ => format!("%{b:02X}"),
         })
-        .collect();
+        .collect()
+}
+
+#[tokio::test]
+async fn filesystem_directory_routes_list_create_and_validate_paths() {
+    let rt = runtime(Arc::new(ScriptedLlm::new(vec![]))).await;
+    let app = rt.router();
+    let temp = tempfile::tempdir().unwrap();
+    let encoded_root = encode_query_component(&temp.path().to_string_lossy());
 
     let initial: ListDirectoriesResponseDto =
         get_json(&app, &format!("/api/fs/directories?path={encoded_root}")).await;
@@ -3841,6 +3854,37 @@ async fn workspace_routes_enforce_sandbox_optimistic_lock_and_diff() {
 
     let rt = runtime(Arc::new(immediate_llm())).await;
     let app = rt.router();
+
+    let encoded_root = encode_query_component(&root.to_string_lossy());
+    let draft_search: WorkspaceSearchResponseDto = get_json(
+        &app,
+        &format!("/api/workspace/search?workingDir={encoded_root}&q=lib"),
+    )
+    .await;
+    assert!(
+        draft_search
+            .items
+            .iter()
+            .any(|item| item.path == "src/lib.rs")
+    );
+    assert!(!draft_search.items.iter().any(|item| item.path == ".env"));
+    assert_eq!(
+        get_resp(&app, "/api/workspace/search?workingDir=relative/path&q=lib")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let encoded_env_dir = encode_query_component(&root.join(".ssh").to_string_lossy());
+    assert_eq!(
+        get_resp(
+            &app,
+            &format!("/api/workspace/search?workingDir={encoded_env_dir}&q=id"),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
     let session_id = create_session_in(&app, &root.to_string_lossy()).await;
     let ws_base = format!("/api/sessions/{session_id}/workspace");
 

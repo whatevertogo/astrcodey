@@ -23,7 +23,19 @@ export function projectNameFromDir(workingDir: string): string {
   return workingDir.split(/[\\/]/).filter(Boolean).pop() ?? workingDir
 }
 
-/** 格式化为紧凑相对时间（如 `5m`、`8h`、`3d`），非法时间返回空串。 */
+function localCalendarDayDiff(fromMs: number, toMs: number): number {
+  const from = new Date(fromMs)
+  const to = new Date(toMs)
+  const fromDayUtc = Date.UTC(
+    from.getFullYear(),
+    from.getMonth(),
+    from.getDate()
+  )
+  const toDayUtc = Date.UTC(to.getFullYear(), to.getMonth(), to.getDate())
+  return Math.max(0, Math.round((toDayUtc - fromDayUtc) / 86_400_000))
+}
+
+/** 格式化为紧凑相对时间（如 `now`、`5m`、`8h`、`1d`、`3d`），非法时间返回空串。 */
 export function formatRelativeTime(
   isoString: string | null | undefined,
   nowMs: number = Date.now()
@@ -36,10 +48,12 @@ export function formatRelativeTime(
   const diffMin = Math.floor(diffSec / 60)
   if (diffMin < 60) return `${diffMin}m`
   const diffHours = Math.floor(diffMin / 60)
-  if (diffHours < 48) return `${diffHours}h`
-  const diffDays = Math.floor(diffHours / 24)
+  const calendarDays = localCalendarDayDiff(parsed, nowMs)
+  if (calendarDays === 0 || diffHours < 6) return `${diffHours}h`
+  const diffDays = Math.max(1, calendarDays, Math.floor(diffHours / 24))
   if (diffDays < 30) return `${diffDays}d`
-  const diffMonths = Math.floor(diffDays / 30)
-  if (diffMonths < 12) return `${diffMonths}mo`
+  if (diffDays < 365) {
+    return `${Math.max(1, Math.min(11, Math.floor(diffDays / 30)))}mo`
+  }
   return `${Math.floor(diffDays / 365)}y`
 }

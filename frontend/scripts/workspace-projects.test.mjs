@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { formatRelativeTime } from '../../target/frontend-workspace-projects/lib/utils.js'
 import { isSameWorkspaceDir } from '../../target/frontend-workspace-projects/lib/workspacePaths.js'
 import {
+  compareSessionsByLastUsed,
   partitionSessionsByWorkspace,
   resolveNewConversationTarget,
 } from '../../target/frontend-workspace-projects/components/Sidebar/projectFolderOrder.js'
@@ -154,6 +156,67 @@ import {
       activeSessionId: null,
     }),
     { kind: 'prompt-user' }
+  )
+}
+
+// ── formatRelativeTime regressions ──
+
+{
+  const now = new Date(2026, 11, 21, 11, 23, 0).getTime()
+  const isoAt = (year, monthIndex, day, hour, minute = 0) =>
+    new Date(year, monthIndex, day, hour, minute, 0).toISOString()
+
+  // Yesterday (< 24h elapsed, >= 6h, crossed local midnight) -> 1d instead of 18h / skipping 1d.
+  assert.equal(formatRelativeTime(isoAt(2026, 11, 20, 17, 0), now), '1d')
+  // Multi-day (< 72h elapsed across 3 local calendar days) -> 3d instead of 2d.
+  assert.equal(formatRelativeTime(isoAt(2026, 11, 18, 16, 58), now), '3d')
+  // Overnight (< 6h across midnight) stays in hours instead of jumping to 1d.
+  const lateNightNow = new Date(2026, 11, 21, 1, 0, 0).getTime()
+  assert.equal(
+    formatRelativeTime(isoAt(2026, 11, 20, 23, 0), lateNightNow),
+    '2h'
+  )
+  // 360~364d window stays 11mo instead of collapsing to 0y.
+  assert.equal(
+    formatRelativeTime(new Date(now - 362 * 86_400_000).toISOString(), now),
+    '11mo'
+  )
+}
+
+// ── compareSessionsByLastUsed sub-second & timezone RFC3339 regression ──
+
+{
+  const wholeSecond = {
+    sessionId: 's-whole',
+    workingDir: '/repo-a',
+    title: 'whole',
+    createdAt: '2026-12-20T10:00:00+00:00',
+    updatedAt: '2026-12-20T10:00:00+00:00',
+    phase: 'idle',
+  }
+  const subSecondLater = {
+    sessionId: 's-subsec',
+    workingDir: '/repo-b',
+    title: 'subsec',
+    createdAt: '2026-12-20T10:00:00.500+00:00',
+    updatedAt: '2026-12-20T10:00:00.500+00:00',
+    phase: 'idle',
+  }
+  const offsetEarlier = {
+    sessionId: 's-offset',
+    workingDir: '/repo-c',
+    title: 'offset',
+    createdAt: '2026-12-20T17:30:00+08:00',
+    updatedAt: '2026-12-20T17:30:00+08:00',
+    phase: 'idle',
+  }
+
+  const sorted = [wholeSecond, offsetEarlier, subSecondLater].sort(
+    compareSessionsByLastUsed
+  )
+  assert.deepEqual(
+    sorted.map((s) => s.sessionId),
+    ['s-subsec', 's-whole', 's-offset']
   )
 }
 

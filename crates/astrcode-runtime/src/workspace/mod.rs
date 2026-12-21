@@ -154,6 +154,55 @@ impl WorkspaceService {
             .map_err(|err| WorkspaceError::Internal(err.to_string()))?
     }
 
+    pub async fn search_files_in_dir(
+        &self,
+        working_dir: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<WorkspaceSearchResult, WorkspaceError> {
+        let raw = working_dir.to_string_lossy();
+        if working_dir.as_os_str().is_empty() || raw.contains('\0') || !working_dir.is_absolute() {
+            return Err(WorkspaceError::InvalidPath(
+                "workingDir must be an absolute path".into(),
+            ));
+        }
+        if has_sensitive_path_component(working_dir) {
+            return Err(WorkspaceError::PermissionDenied(format!(
+                "sensitive path `{}` is not accessible",
+                working_dir.display()
+            )));
+        }
+        let meta = tokio::fs::metadata(working_dir).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                WorkspaceError::NotFound(working_dir.display().to_string())
+            } else {
+                WorkspaceError::Io(err)
+            }
+        })?;
+        if !meta.is_dir() {
+            return Err(WorkspaceError::NotADirectory(
+                working_dir.display().to_string(),
+            ));
+        }
+        let root = tokio::fs::canonicalize(working_dir).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                WorkspaceError::NotFound(working_dir.display().to_string())
+            } else {
+                WorkspaceError::Io(err)
+            }
+        })?;
+        if has_sensitive_path_component(&root) {
+            return Err(WorkspaceError::PermissionDenied(format!(
+                "sensitive path `{}` is not accessible",
+                working_dir.display()
+            )));
+        }
+        let query = query.to_owned();
+        tokio::task::spawn_blocking(move || search::search_files_blocking(&root, &query, limit))
+            .await
+            .map_err(|err| WorkspaceError::Internal(err.to_string()))?
+    }
+
     pub async fn list_changes(
         &self,
         session_id: &SessionId,

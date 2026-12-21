@@ -54,6 +54,7 @@ export default function TopBar({
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const hasDraftSession = useAppStore((s) => s.draftSession !== null)
   const activeSessionTitle = useAppStore((s) => s.activeSessionTitle)
   const workingDir = useAppStore((s) => s.workingDir)
   const defaultWorkspaceDir = useAppStore(
@@ -67,8 +68,9 @@ export default function TopBar({
   const toggleDock = useNavigationStore((s) => s.toggleDock)
 
   const [subsessionMenuOpen, setSubsessionMenuOpen] = useState(false)
+  const hasConversation = Boolean(activeSessionId || hasDraftSession)
   const showProjectPrefix = Boolean(
-    activeSessionId &&
+    hasConversation &&
     workingDir &&
     !isSameWorkspaceDir(workingDir, defaultWorkspaceDir)
   )
@@ -104,7 +106,7 @@ export default function TopBar({
             </span>
           ) : null}
           <span className="min-w-0 truncate text-[13px] font-medium text-text-primary">
-            {activeSessionId ? activeSessionTitle || '新会话' : '对话'}
+            {hasConversation ? activeSessionTitle || '新会话' : '对话'}
           </span>
           {phase !== 'idle' && (
             <span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] text-text-secondary">

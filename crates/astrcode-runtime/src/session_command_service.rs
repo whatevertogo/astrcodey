@@ -321,8 +321,9 @@ impl SessionCommandService {
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, HandlerError> {
         self.runtime
             .session_manager()
-            .list_summaries()
+            .query_catalog(&astrcode_storage::SessionQuery::default())
             .await
+            .map(|catalog| catalog.summaries)
             .map_err(HandlerError::from)
     }
 

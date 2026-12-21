@@ -3,6 +3,7 @@ import {
   useState,
   useCallback,
   useEffect,
+  useMemo,
   type ClipboardEvent,
 } from 'react'
 import { useAppStore } from '../../store/conversation'
@@ -104,8 +105,22 @@ function findLineTokenTrigger(
   }
 }
 
-function fetchMentionCompletions(sessionId: string, trigger: LineTokenTrigger) {
-  return api.searchWorkspaceFiles(sessionId, trigger.query, 20)
+type MentionCompletionScope =
+  | { kind: 'session'; sessionId: string }
+  | { kind: 'draft'; workingDir: string | null }
+
+function fetchMentionCompletions(
+  scope: MentionCompletionScope,
+  trigger: LineTokenTrigger
+) {
+  if (scope.kind === 'session') {
+    return api.searchWorkspaceFiles(scope.sessionId, trigger.query, 20)
+  }
+  return api.searchWorkspaceFilesByWorkingDir(
+    scope.workingDir,
+    trigger.query,
+    20
+  )
 }
 
 function fetchArgCompletions(sessionId: string, trigger: ArgTrigger) {
@@ -117,24 +132,25 @@ function fetchArgCompletions(sessionId: string, trigger: ArgTrigger) {
   )
 }
 
-function useDebouncedCompletion<TTrigger, TItem>(options: {
-  sessionId: string | null
+function useDebouncedCompletion<TScope, TTrigger, TItem>(options: {
+  scopeKey: string | null
+  scope: TScope | null
   delayMs: number
   fetchItems: (
-    sessionId: string,
+    scope: TScope,
     trigger: TTrigger
   ) => Promise<{ items: TItem[]; truncated: boolean }>
 }) {
-  const { sessionId, delayMs, fetchItems } = options
+  const { scopeKey, scope, delayMs, fetchItems } = options
   const [trigger, setTrigger] = useState<TTrigger | null>(null)
   const [items, setItems] = useState<TItem[]>([])
   const [truncated, setTruncated] = useState(false)
   const [loading, setLoading] = useState(false)
   const seqRef = useRef(0)
 
-  const [prevSessionId, setPrevSessionId] = useState(sessionId)
-  if (prevSessionId !== sessionId) {
-    setPrevSessionId(sessionId)
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey)
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey)
     setTrigger(null)
     setItems([])
     setTruncated(false)
@@ -143,7 +159,7 @@ function useDebouncedCompletion<TTrigger, TItem>(options: {
 
   useEffect(() => {
     seqRef.current += 1
-  }, [sessionId])
+  }, [scopeKey])
 
   const close = useCallback(() => {
     seqRef.current += 1
@@ -155,11 +171,11 @@ function useDebouncedCompletion<TTrigger, TItem>(options: {
 
   // 防抖拉取补全候选；序号守卫丢弃过期响应。
   useEffect(() => {
-    if (!trigger || !sessionId) return
+    if (!trigger || !scope) return
     const seq = ++seqRef.current
     const timer = window.setTimeout(() => {
       setLoading(true)
-      fetchItems(sessionId, trigger)
+      fetchItems(scope, trigger)
         .then((response) => {
           if (seqRef.current !== seq) return
           setItems(response.items)
@@ -175,7 +191,7 @@ function useDebouncedCompletion<TTrigger, TItem>(options: {
         })
     }, delayMs)
     return () => window.clearTimeout(timer)
-  }, [delayMs, fetchItems, sessionId, trigger])
+  }, [delayMs, fetchItems, scope, trigger])
 
   return { trigger, setTrigger, items, truncated, loading, close }
 }
@@ -184,6 +200,9 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const submitPrompt = useAppStore((s) => s.submitPrompt)
   const abortCurrentTurn = useAppStore((s) => s.abortCurrentTurn)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const draftSession = useAppStore((s) => s.draftSession)
+  const composerKey = useAppStore((s) => s.composerKey)
+  const setDraftModelOverride = useAppStore((s) => s.setDraftModelOverride)
   const modelRefreshKey = useAppStore((s) => s.modelRefreshKey)
   const bumpModelRefreshKey = useAppStore((s) => s.bumpModelRefreshKey)
   const isCompacting = useAppStore(
@@ -216,10 +235,10 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const [approvalSaving, setApprovalSaving] = useState(false)
   const attachmentsRef = useRef(attachments)
   const sessionAttachmentsRef = useRef<{
-    sessionId: string | null
+    composerKey: string | null
     attachments: PromptAttachment[]
   }>({
-    sessionId: activeSessionId,
+    composerKey,
     attachments: [],
   })
   const [isComposing, setIsComposing] = useState(false)
@@ -229,7 +248,8 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const textareaMaxHeight = isHero
     ? HERO_TEXTAREA_MAX_HEIGHT_PX
     : DOCKED_TEXTAREA_MAX_HEIGHT_PX
-  const canSubmit = !!activeSessionId && !isCompacting
+  const hasTargetSession = Boolean(activeSessionId || draftSession)
+  const canSubmit = hasTargetSession && !isCompacting
   const submitActionLabel = isBusy
     ? composerDeliveryMode === 'queued'
       ? '加入队列'
@@ -250,6 +270,18 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const slashTriggerEndRef = useRef(0)
 
   // ── argument & @ file mention completion state ──
+  const draftId = draftSession?.draftId ?? null
+  const draftWorkingDir = draftSession?.workingDir ?? null
+  const mentionScope = useMemo<MentionCompletionScope | null>(() => {
+    if (activeSessionId) {
+      return { kind: 'session', sessionId: activeSessionId }
+    }
+    if (draftId) {
+      return { kind: 'draft', workingDir: draftWorkingDir }
+    }
+    return null
+  }, [activeSessionId, draftId, draftWorkingDir])
+
   const {
     trigger: argTrigger,
     setTrigger: setArgTrigger,
@@ -257,8 +289,9 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     truncated: argTruncated,
     loading: argLoading,
     close: closeArgTrigger,
-  } = useDebouncedCompletion<ArgTrigger, CommandCompletionItem>({
-    sessionId: activeSessionId,
+  } = useDebouncedCompletion<string, ArgTrigger, CommandCompletionItem>({
+    scopeKey: activeSessionId,
+    scope: activeSessionId,
     delayMs: 250,
     fetchItems: fetchArgCompletions,
   })
@@ -269,15 +302,20 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     truncated: mentionTruncated,
     loading: mentionLoading,
     close: closeMentionTrigger,
-  } = useDebouncedCompletion<LineTokenTrigger, WorkspaceSearchItemDto>({
-    sessionId: activeSessionId,
+  } = useDebouncedCompletion<
+    MentionCompletionScope,
+    LineTokenTrigger,
+    WorkspaceSearchItemDto
+  >({
+    scopeKey: composerKey,
+    scope: mentionScope,
     delayMs: 140,
     fetchItems: fetchMentionCompletions,
   })
 
-  const [prevSessionId, setPrevSessionId] = useState(activeSessionId)
-  if (prevSessionId !== activeSessionId) {
-    setPrevSessionId(activeSessionId)
+  const [prevComposerKey, setPrevComposerKey] = useState(composerKey)
+  if (prevComposerKey !== composerKey) {
+    setPrevComposerKey(composerKey)
     setValue('')
     setAttachments([])
     setAttachmentNotice(null)
@@ -289,23 +327,30 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   useEffect(() => {
     const previous = sessionAttachmentsRef.current
     if (
-      previous.sessionId !== activeSessionId &&
+      previous.composerKey !== composerKey &&
       previous.attachments.length > 0
     ) {
       revokeAttachmentPreviews(previous.attachments)
     }
     sessionAttachmentsRef.current = {
-      sessionId: activeSessionId,
+      composerKey,
       attachments,
     }
     attachmentsRef.current = attachments
-  }, [activeSessionId, attachments])
+  }, [composerKey, attachments])
 
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
     }
-  }, [activeSessionId])
+  }, [composerKey])
+
+  useEffect(() => {
+    if (!draftSession?.draftId) return
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus()
+    })
+  }, [draftSession?.draftId])
 
   useEffect(() => {
     const textarea = textareaRef.current
@@ -381,6 +426,10 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
 
   const updateArgTrigger = useCallback(
     (currentValue: string, cursorPos: number) => {
+      if (!activeSessionId) {
+        if (argTrigger) closeArgTrigger()
+        return
+      }
       // 在当前行找到光标前的 `/name args` 参数补全上下文。
       const lineStart = Math.max(
         0,
@@ -421,7 +470,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       }
       setArgTrigger(trigger)
     },
-    [slashCommands, argTrigger, closeArgTrigger, setArgTrigger]
+    [activeSessionId, slashCommands, argTrigger, closeArgTrigger, setArgTrigger]
   )
 
   const handleArgSelect = useCallback(
@@ -439,7 +488,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
 
   const updateSlashTrigger = useCallback(
     (currentValue: string, cursorPos: number) => {
-      if (!activeSessionId) return
+      if (!hasTargetSession) return
 
       const trigger = findLineTokenTrigger(
         currentValue,
@@ -485,7 +534,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       updateArgTrigger(currentValue, cursorPos)
     },
     [
-      activeSessionId,
+      hasTargetSession,
       argTrigger,
       closeArgTrigger,
       closeMentionTrigger,
@@ -499,7 +548,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
 
   // ── fetch commands when panel opens ──
   useEffect(() => {
-    if (!slashTriggerVisible || !activeSessionId) return
+    if (!slashTriggerVisible || !hasTargetSession) return
 
     let active = true
     void refreshCommands().finally(() => {
@@ -509,7 +558,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     return () => {
       active = false
     }
-  }, [activeSessionId, refreshCommands, slashTriggerVisible])
+  }, [composerKey, hasTargetSession, refreshCommands, slashTriggerVisible])
 
   const handleSlashCommandSelect = useCallback(
     (option: SlashCommandInfo) => {
@@ -612,19 +661,57 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   }, [approvalSaving, bumpModelRefreshKey, configView])
 
   const getScopedCurrentModel = useCallback(async () => {
-    if (activeSessionId) {
-      return api.getSessionModel(activeSessionId)
+    const current = useAppStore.getState()
+    if (current.activeSessionId) {
+      return api.getSessionModel(current.activeSessionId)
+    }
+    const override = current.draftSession?.modelOverride
+    if (override) {
+      const models = await api.listModels().catch(() => [])
+      const matched = models.find(
+        (item) =>
+          item.profileName === override.profileName &&
+          item.modelId === override.modelId
+      )
+      if (matched) {
+        return { ...matched, isOverride: true }
+      }
+      const fallback = await api.getCurrentModel()
+      return {
+        ...fallback,
+        profileName: override.profileName,
+        modelId: override.modelId,
+        isOverride: true,
+      }
     }
     return api.getCurrentModel()
-  }, [activeSessionId])
+  }, [])
 
   const setScopedModel = useCallback(
     async (profileName: string, model: string) => {
-      if (activeSessionId) {
-        return api.configureSessionModel(activeSessionId, {
+      const current = useAppStore.getState()
+      if (current.activeSessionId) {
+        return api.configureSessionModel(current.activeSessionId, {
           profileName,
           modelId: model,
         })
+      }
+      if (current.draftSession) {
+        setDraftModelOverride({ profileName, modelId: model })
+        const models = await api.listModels().catch(() => [])
+        const matched = models.find(
+          (item) => item.profileName === profileName && item.modelId === model
+        )
+        if (matched) {
+          return { ...matched, isOverride: true }
+        }
+        const fallback = await api.getCurrentModel()
+        return {
+          ...fallback,
+          profileName,
+          modelId: model,
+          isOverride: true,
+        }
       }
       await api.updateActiveSelection(
         profileName,
@@ -633,15 +720,21 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       )
       bumpModelRefreshKey()
     },
-    [activeSessionId, bumpModelRefreshKey, configView?.approvalMode]
+    [bumpModelRefreshKey, configView?.approvalMode, setDraftModelOverride]
   )
 
   const resetSessionModelToDefault = useCallback(async () => {
-    if (!activeSessionId) return
-    return api.configureSessionModel(activeSessionId, {
-      inheritDefault: true,
-    })
-  }, [activeSessionId])
+    const current = useAppStore.getState()
+    if (current.activeSessionId) {
+      return api.configureSessionModel(current.activeSessionId, {
+        inheritDefault: true,
+      })
+    }
+    if (current.draftSession) {
+      setDraftModelOverride(null)
+      return api.getCurrentModel()
+    }
+  }, [setDraftModelOverride])
 
   const handlePaste = useCallback(
     (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -664,11 +757,11 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const submit = useCallback(async () => {
     if (submittingRef.current) return
     const trimmed = value.trim()
-    const submitSessionId = activeSessionId
+    const submitComposerKey = composerKey
     const submittedAttachments = attachments
     if (
       (!trimmed && submittedAttachments.length === 0) ||
-      !submitSessionId ||
+      !hasTargetSession ||
       !canSubmit
     ) {
       return
@@ -683,7 +776,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       if (delivery !== 'queued') {
         revokeAttachmentPreviews(submittedAttachments)
       }
-      if (useAppStore.getState().activeSessionId !== submitSessionId) {
+      if (useAppStore.getState().composerKey !== submitComposerKey) {
         return
       }
       const submittedIds = new Set(
@@ -703,7 +796,8 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   }, [
     value,
     attachments,
-    activeSessionId,
+    composerKey,
+    hasTargetSession,
     canSubmit,
     submitPrompt,
     closeSlashTrigger,
@@ -819,7 +913,8 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         ? '请求批准'
         : '权限模式'
   const isCompletionOpen = Boolean(
-    activeSessionId && (slashTriggerVisible || argTrigger || mentionTrigger)
+    hasTargetSession &&
+    (slashTriggerVisible || (activeSessionId && argTrigger) || mentionTrigger)
   )
 
   return (
@@ -907,7 +1002,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                 )}
                 placeholder={
                   isHero
-                    ? '输入任务或问题，/ 执行命令…'
+                    ? '输入任务或问题，@ 引用文件，/ 执行命令…'
                     : '输入问题，@ 引用文件，/ 执行命令…'
                 }
                 value={value}
@@ -923,7 +1018,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                 onCompositionStart={() => setIsComposing(true)}
                 onCompositionEnd={() => setIsComposing(false)}
                 onPaste={handlePaste}
-                disabled={!activeSessionId}
+                disabled={!hasTargetSession}
               />
               <input
                 ref={fileInputRef}
@@ -941,18 +1036,18 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                     onClick={() => fileInputRef.current?.click()}
                     aria-label="添加图片"
                     title="添加图片"
-                    disabled={!activeSessionId}
+                    disabled={!hasTargetSession}
                   >
                     <Icon name="plus" size={16} />
                   </button>
                   <ModelSelector
-                    scopeKey={activeSessionId ?? 'global'}
+                    scopeKey={composerKey ?? 'global'}
                     refreshKey={modelRefreshKey}
                     getCurrentModel={getScopedCurrentModel}
                     listAvailableModels={api.listModels}
                     setModel={setScopedModel}
                     resetToGlobalDefault={
-                      activeSessionId ? resetSessionModelToDefault : undefined
+                      hasTargetSession ? resetSessionModelToDefault : undefined
                     }
                   />
                 </div>
@@ -1031,7 +1126,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                     onClick={() => void submit()}
                     disabled={
                       (!value.trim() && attachments.length === 0) ||
-                      !activeSessionId ||
+                      !hasTargetSession ||
                       !canSubmit
                     }
                     aria-label={submitActionLabel}
@@ -1043,9 +1138,9 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
               </div>
             </div>
           </div>
-          {activeSessionId && slashTriggerVisible && (
+          {hasTargetSession && slashTriggerVisible && (
             <CommandSelector
-              key={activeSessionId}
+              key={composerKey ?? 'composer'}
               visible={slashTriggerVisible}
               options={slashCommands}
               loading={slashLoading}
@@ -1064,7 +1159,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
               onClose={closeArgTrigger}
             />
           )}
-          {activeSessionId && mentionTrigger && (
+          {hasTargetSession && mentionTrigger && (
             <MentionSelector
               visible={true}
               items={mentionItems}

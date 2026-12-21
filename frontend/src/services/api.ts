@@ -268,6 +268,15 @@ export async function listCommands(
   return request<SlashCommandListResponse>(sessionPath(sessionId, '/commands'))
 }
 
+export async function listCommandsForWorkingDir(
+  workingDir?: string | null
+): Promise<SlashCommandListResponse> {
+  const suffix = querySuffix({
+    workingDir: workingDir?.trim() || undefined,
+  })
+  return request<SlashCommandListResponse>(`/api/commands${suffix}`)
+}
+
 /** 执行扩展斜杠命令（与 CLI `ExecuteExtensionCommand` 对齐，不受 turn 忙碌影响）。 */
 export async function executeExtensionCommand(
   sessionId: string,
@@ -630,6 +639,20 @@ export async function searchWorkspaceFiles(
 ): Promise<WorkspaceSearchResponseDto> {
   return request<WorkspaceSearchResponseDto>(
     `${sessionPath(sessionId, '/workspace/search')}${querySuffix({ q, limit })}`
+  )
+}
+
+export async function searchWorkspaceFilesByWorkingDir(
+  workingDir: string | null | undefined,
+  q: string,
+  limit = 40
+): Promise<WorkspaceSearchResponseDto> {
+  return request<WorkspaceSearchResponseDto>(
+    `/api/workspace/search${querySuffix({
+      workingDir: workingDir?.trim() || undefined,
+      q,
+      limit,
+    })}`
   )
 }
 
