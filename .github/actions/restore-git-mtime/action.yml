@@ -1,0 +1,35 @@
+name: Restore Git File Mtimes
+description: Restore deterministic git commit timestamps for unmodified files so cached workspace crates stay fresh.
+
+inputs:
+  event-name:
+    description: GitHub Actions event name (e.g. pull_request, push)
+    required: false
+    default: ""
+  base-ref:
+    description: Pull request base branch name (e.g. main)
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Restore unmodified file mtimes from git history
+      shell: bash
+      env:
+        EVENT_NAME: ${{ inputs.event-name }}
+        BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        set -euo pipefail
+        PYTHON_BIN=""
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON_BIN="python3"
+        elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+          PYTHON_BIN="python"
+        else
+          echo "warning: python not found; skipping git mtime restore" >&2
+          exit 0
+        fi
+        "${PYTHON_BIN}" scripts/restore-git-mtime.py \
+          --event-name "${EVENT_NAME}" \
+          --base-ref "${BASE_REF}"

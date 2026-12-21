@@ -22,6 +22,7 @@ from enum import IntEnum
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Iterable
@@ -40,6 +41,8 @@ def _load_check_deps_module(script_dir: Path):
 _CHECK_DEPS = _load_check_deps_module(Path(__file__).resolve().parent)
 
 WORKSPACE_THRESHOLD_FOR_ALL = 16
+DESKTOP_CRATE = "astrcode-desktop"
+EVAL_CRATE = "astrcode-eval"
 
 GLOBAL_RUST_TRIGGERS: frozenset[str] = frozenset(
     {
@@ -51,8 +54,10 @@ GLOBAL_RUST_TRIGGERS: frozenset[str] = frozenset(
         "deny.toml",
         "scripts/check-deps.py",
         "scripts/ci_impact.py",
+        "scripts/restore-git-mtime.py",
         ".github/workflows/ci.yml",
         ".github/actions/setup-rust/action.yml",
+        ".github/actions/restore-git-mtime/action.yml",
         "frontend/scripts/prepare-sidecar.mjs",
     }
 )
@@ -528,7 +533,10 @@ class ImpactPlan:
     run_rust: bool
     run_rust_fmt: bool
     rust_pkg_args: str
+    rust_nextest_filter: str
     rust_doc_pkg_args: str
+    needs_doctests: bool
+    needs_eval: bool
     affected_crates: list[str]
     needs_desktop: bool
     needs_s5r_conformance: bool
@@ -541,6 +549,39 @@ class ImpactPlan:
     reason: str
 
 
+_RUSTDOC_RUST_TOKENS: frozenset[str] = frozenset(
+    {
+        "rust",
+        "rs",
+        "no_run",
+        "should_panic",
+        "compile_fail",
+        "edition2015",
+        "edition2018",
+        "edition2021",
+        "edition2024",
+        "standalone_crate",
+        "test_harness",
+        "allow_fail",
+        "custom",
+    }
+)
+_RUSTDOC_ERROR_CODE_RE = re.compile(r"^e\d{4}$")
+_DOC_ATTR_CANDIDATE_RE = re.compile(r"\bdoc\s*=")
+_INDENTED_DOC_CANDIDATE_RE = re.compile(r"(?m)^[ \t]*(?:///|//!)(?:[ \t]{4,}\S|[^\n]*\t)")
+
+
+def _src_may_have_doctests(src: str) -> bool:
+    return (
+        "```" in src
+        or "~~~" in src
+        or "/**" in src
+        or "/*!" in src
+        or bool(_DOC_ATTR_CANDIDATE_RE.search(src))
+        or bool(_INDENTED_DOC_CANDIDATE_RE.search(src))
+    )
+
+
 def _crate_has_lib_target(manifest: Path) -> bool:
     if (manifest.parent / "src" / "lib.rs").is_file():
         return True
@@ -549,6 +590,150 @@ def _crate_has_lib_target(manifest: Path) -> bool:
     except OSError:
         return False
     return "lib" in data
+
+
+def _doc_token_to_lines(text: str) -> list[str]:
+    if text.startswith("///") or text.startswith("//!"):
+        return [text[3:]]
+    if text.startswith("/**") or text.startswith("/*!"):
+        body = text[3:-2] if text.endswith("*/") else text[3:]
+        lines: list[str] = []
+        for raw_line in body.splitlines():
+            stripped = raw_line.lstrip()
+            if stripped.startswith("*"):
+                lines.append(stripped[1:])
+            else:
+                lines.append(raw_line)
+        return lines
+    return []
+
+
+def _is_rustdoc_runnable_fence(info: str) -> bool:
+    parts = [p.strip().lower() for p in re.split(r"[\s,]+", info) if p.strip()]
+    if not parts:
+        return True
+    if any(p == "ignore" or p.startswith("ignore-") for p in parts):
+        return False
+    return all(p in _RUSTDOC_RUST_TOKENS or bool(_RUSTDOC_ERROR_CODE_RE.match(p)) for p in parts)
+
+
+def _doc_lines_have_runnable_doctest(lines: list[str]) -> bool:
+    # Match rustdoc's common-indent stripping so `///     code` after a blank line
+    # preserves its 4-space indented code block marker.
+    non_empty_indents = [
+        len(line) - len(line.lstrip(" "))
+        for line in lines
+        if line.strip() and not line.startswith("\t")
+    ]
+    common_indent = min(non_empty_indents) if non_empty_indents else 0
+    normalized = [
+        line[common_indent:] if len(line) >= common_indent and not line.startswith("\t") else line
+        for line in lines
+    ]
+
+    in_fence: tuple[str, int] | None = None
+    prev_blank = True
+
+    for line in normalized:
+        if in_fence is not None:
+            fence_ch, fence_len = in_fence
+            stripped = line.lstrip(" ")
+            if (
+                len(line) - len(stripped) < 4
+                and stripped
+                and set(stripped.rstrip(" ")) == {fence_ch}
+                and len(stripped.rstrip(" ")) >= fence_len
+            ):
+                in_fence = None
+                prev_blank = False
+            continue
+
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if indent < 4 and (stripped.startswith("```") or stripped.startswith("~~~")):
+            fence_ch = stripped[0]
+            fence_len = len(stripped) - len(stripped.lstrip(fence_ch))
+            info = stripped[fence_len:].strip()
+            # Backtick fences cannot contain backticks in the info string (CommonMark).
+            if not (fence_ch == "`" and "`" in info):
+                in_fence = (fence_ch, fence_len)
+                if _is_rustdoc_runnable_fence(info):
+                    return True
+                prev_blank = False
+                continue
+
+        if prev_blank and (line.startswith("    ") or line.startswith("\t")) and line.strip():
+            return True
+
+        prev_blank = not line.strip()
+
+    return False
+
+
+def rust_source_has_runnable_doctests(src: str) -> bool:
+    """Return True if a Rust source file may contain runnable rustdoc tests."""
+    if not _src_may_have_doctests(src):
+        return False
+    tokens = tokenize_rust(src)
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if tok.kind == "doc_comment":
+            lines: list[str] = []
+            while i < n and tokens[i].kind == "doc_comment":
+                lines.extend(_doc_token_to_lines(tokens[i].text))
+                i += 1
+            if _doc_lines_have_runnable_doctest(lines):
+                return True
+            continue
+
+        parsed = _parse_outer_attr(tokens, i) or _parse_inner_attr(tokens, i)
+        if parsed is not None:
+            attr_end, inner = parsed
+            # Conservatively treat `#[doc = ...]` / `#[cfg_attr(..., doc = ...)]` as having doctests
+            # (covers `#[doc = include_str!(...)]`) without triggering on `#[doc(hidden)]`.
+            for idx in range(len(inner) - 1):
+                if inner[idx] == Token("ident", "doc") and inner[idx + 1] == Token("punct", "="):
+                    return True
+            i = attr_end
+            continue
+
+        i += 1
+    return False
+
+
+def crate_has_runnable_doctests(manifest: Path) -> bool:
+    if not _crate_has_lib_target(manifest):
+        return False
+    src_dir = manifest.parent / "src"
+    if not src_dir.is_dir():
+        return False
+    for rs_file in sorted(src_dir.rglob("*.rs")):
+        try:
+            src = rs_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True
+        if rust_source_has_runnable_doctests(src):
+            return True
+    return False
+
+
+def _is_pure_docs_path(path_str: str) -> bool:
+    if path_str in GLOBAL_RUST_TRIGGERS or path_str in AUDIT_TRIGGERS:
+        return False
+    return (
+        path_str.startswith(("docs/", "npm/", "eval-tasks/", "docker/", ".agents/", ".astrcode/"))
+        or path_str
+        in (
+            ".gitattributes",
+            ".gitignore",
+            "LICENSE",
+            "cliff.toml",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+        )
+        or ("/" not in path_str and path_str.endswith(".md"))
+    )
 
 
 def _is_under_cfg_test_module_tree(crate_dir: Path, rel_in_crate: Path) -> bool:
@@ -646,25 +831,63 @@ def compute_impact(
     labels = pr_labels or set()
     members = _CHECK_DEPS.discover_members(root)
     all_crates = sorted(members.keys())
+    all_core_crates = [name for name in all_crates if name != DESKTOP_CRATE]
     crate_dirs: list[tuple[Path, str]] = sorted(
         ((manifest.parent.relative_to(root), name) for name, manifest in members.items()),
         key=lambda item: len(item[0].parts),
         reverse=True,
     )
 
+    normalized = [
+        p.strip().replace("\\", "/").removeprefix("./").lstrip("/")
+        for p in changed_files
+        if p.strip()
+    ]
+
     run_release_build = (
         event_name in ("push", "workflow_dispatch") or "ci:release-build" in labels
     )
 
+    if (
+        event_name == "push"
+        and "ci:full" not in labels
+        and normalized
+        and all(_is_pure_docs_path(p) for p in normalized)
+    ):
+        return ImpactPlan(
+            full_workspace=False,
+            run_rust=False,
+            run_rust_fmt=False,
+            rust_pkg_args="",
+            rust_nextest_filter="",
+            rust_doc_pkg_args="",
+            needs_doctests=False,
+            needs_eval=False,
+            affected_crates=[],
+            needs_desktop=False,
+            needs_s5r_conformance=False,
+            needs_ts_protocol_check=False,
+            run_frontend=False,
+            run_python_sdk=False,
+            run_python_conformance=False,
+            run_audit=False,
+            run_release_build=False,
+            reason="docs-only push; skipped heavy jobs",
+        )
+
     if event_name in ("push", "workflow_dispatch") or "ci:full" in labels:
+        doc_crates = [name for name in all_core_crates if crate_has_runnable_doctests(members[name])]
         return ImpactPlan(
             full_workspace=True,
             run_rust=True,
             run_rust_fmt=True,
-            rust_pkg_args="--workspace",
-            rust_doc_pkg_args="--workspace",
+            rust_pkg_args=f"--workspace --exclude {DESKTOP_CRATE}",
+            rust_nextest_filter="",
+            rust_doc_pkg_args=f"--workspace --exclude {DESKTOP_CRATE}" if doc_crates else "",
+            needs_doctests=bool(doc_crates),
+            needs_eval=EVAL_CRATE in members,
             affected_crates=all_crates,
-            needs_desktop=True,
+            needs_desktop=DESKTOP_CRATE in members,
             needs_s5r_conformance=True,
             needs_ts_protocol_check=True,
             run_frontend=True,
@@ -677,18 +900,16 @@ def compute_impact(
             else "ci:full label present",
         )
 
-    normalized = [
-        p.strip().replace("\\", "/").removeprefix("./").lstrip("/")
-        for p in changed_files
-        if p.strip()
-    ]
     if not normalized:
         return ImpactPlan(
             full_workspace=False,
             run_rust=False,
             run_rust_fmt=False,
             rust_pkg_args="",
+            rust_nextest_filter="",
             rust_doc_pkg_args="",
+            needs_doctests=False,
+            needs_eval=False,
             affected_crates=[],
             needs_desktop=False,
             needs_s5r_conformance=False,
@@ -723,16 +944,7 @@ def compute_impact(
             continue
 
         # Documentation / markdown / license / git metadata outside crates & frontend
-        if (
-            path_str.startswith(
-                ("docs/", "npm/", "eval-tasks/", "docker/", ".agents/", ".astrcode/")
-            )
-            or path_str in (".gitattributes", ".gitignore", "LICENSE", "cliff.toml")
-            or (
-                "/" not in path_str
-                and path_str.endswith(".md")
-            )
-        ):
+        if _is_pure_docs_path(path_str):
             continue
 
         if path_str.startswith("frontend/"):
@@ -819,35 +1031,51 @@ def compute_impact(
         affected_set = reverse_closure(production_seeds, reverse_graph) | local_only_crates
 
     affected_crates = sorted(affected_set)
-    run_rust = bool(affected_crates)
-    full_workspace = force_full_rust or len(affected_crates) >= WORKSPACE_THRESHOLD_FOR_ALL
+    core_affected_crates = [name for name in affected_crates if name != DESKTOP_CRATE]
+    core_affected_set = set(core_affected_crates)
+    run_rust = bool(core_affected_crates)
+    needs_desktop = DESKTOP_CRATE in affected_set
+    full_workspace = force_full_rust or (
+        run_rust
+        and (
+            len(core_affected_crates) >= WORKSPACE_THRESHOLD_FOR_ALL
+            or len(core_affected_crates) == len(all_core_crates)
+        )
+    )
+
+    doc_crates = [
+        name for name in core_affected_crates if crate_has_runnable_doctests(members[name])
+    ]
+    needs_doctests = bool(doc_crates)
+    needs_eval = full_workspace or (EVAL_CRATE in core_affected_set)
 
     if not run_rust:
         rust_pkg_args = ""
+        rust_nextest_filter = ""
         rust_doc_pkg_args = ""
     elif full_workspace:
-        rust_pkg_args = "--workspace"
-        rust_doc_pkg_args = "--workspace"
+        rust_pkg_args = f"--workspace --exclude {DESKTOP_CRATE}"
+        rust_nextest_filter = ""
+        rust_doc_pkg_args = f"--workspace --exclude {DESKTOP_CRATE}" if needs_doctests else ""
     else:
-        rust_pkg_args = " ".join(f"-p {name}" for name in affected_crates)
-        doc_crates = [
-            name for name in affected_crates if _crate_has_lib_target(members[name])
-        ]
+        rust_pkg_args = " ".join(f"-p {name}" for name in core_affected_crates)
+        rust_nextest_filter = " | ".join(f"package({name})" for name in core_affected_crates)
         rust_doc_pkg_args = " ".join(f"-p {name}" for name in doc_crates)
 
     # Protocol crate changes also validate frontend TS contract
-    needs_ts_protocol_check = full_workspace or ("astrcode-protocol" in affected_set) or (
-        "astrcode-protocol" in production_seeds
+    needs_ts_protocol_check = (
+        force_full_rust
+        or ("astrcode-protocol" in core_affected_set)
+        or ("astrcode-protocol" in production_seeds)
     )
     if "astrcode-protocol" in production_seeds:
         run_frontend = True
 
-    needs_desktop = full_workspace or ("astrcode-desktop" in affected_set)
     needs_s5r_conformance = (
-        full_workspace
+        force_full_rust
         or needs_s5r_guest
         or bool(production_seeds & S5R_CONFORMANCE_CRATES)
-        or ("astrcode-s5r-runtime" in affected_set)
+        or ("astrcode-s5r-runtime" in core_affected_set)
     )
     run_python_conformance = run_python_sdk or bool(
         (
@@ -858,12 +1086,16 @@ def compute_impact(
 
     if not reasons:
         if full_workspace and run_rust:
-            reasons.append(f"{len(affected_crates)}/{len(all_crates)} crates affected -> workspace")
+            reasons.append(
+                f"{len(core_affected_crates)}/{len(all_core_crates)} core crates affected -> core workspace"
+            )
         elif run_rust:
             reasons.append(
-                f"selective crates ({len(affected_crates)}/{len(all_crates)}): "
-                + ", ".join(affected_crates)
+                f"selective core crates ({len(core_affected_crates)}/{len(all_core_crates)}): "
+                + ", ".join(core_affected_crates)
             )
+        elif needs_desktop:
+            reasons.append("desktop-only change (astrcode-desktop)")
         elif run_rust_fmt:
             reasons.append("Rust comments/whitespace only (fmt check only)")
         else:
@@ -874,7 +1106,10 @@ def compute_impact(
         run_rust=run_rust,
         run_rust_fmt=run_rust_fmt,
         rust_pkg_args=rust_pkg_args,
+        rust_nextest_filter=rust_nextest_filter,
         rust_doc_pkg_args=rust_doc_pkg_args,
+        needs_doctests=needs_doctests,
+        needs_eval=needs_eval,
         affected_crates=affected_crates,
         needs_desktop=needs_desktop,
         needs_s5r_conformance=needs_s5r_conformance,
@@ -931,19 +1166,49 @@ def _detect_git_diff(root: Path, base_ref: str | None) -> tuple[str | None, list
     return None, []
 
 
+def _detect_push_changed_files(root: Path, before_sha: str | None) -> list[str]:
+    # When GitHub supplies `before_sha`, never fall back to `HEAD^1` on failure:
+    # a multi-commit push whose last commit is docs-only must not hide earlier code commits.
+    if before_sha and set(before_sha) != {"0"}:
+        base_rev = before_sha
+    elif before_sha:
+        # All-zero before SHA (new branch / force-create): conservatively run full CI.
+        return []
+    else:
+        base_rev = "HEAD^1"
+
+    diff = subprocess.run(
+        ["git", "diff", "--name-only", f"{base_rev}..HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if diff.returncode != 0:
+        return []
+    return [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+
+
 def _bool_str(value: bool) -> str:
     return "true" if value else "false"
 
 
 def format_markdown_summary(plan: ImpactPlan) -> str:
+    test_scope = (
+        plan.rust_nextest_filter
+        if plan.rust_nextest_filter
+        else (plan.rust_pkg_args or "skipped")
+    )
     lines = [
         "### CI Impact Plan",
         "",
         f"- **Reason**: {plan.reason}",
         f"- **Rust fmt**: `{_bool_str(plan.run_rust_fmt)}`",
-        f"- **Rust check/clippy/test**: `{_bool_str(plan.run_rust)}` (`{plan.rust_pkg_args or 'skipped'}`)",
-        f"- **Desktop WebKit/sidecar**: `{_bool_str(plan.needs_desktop)}`",
-        f"- **S5R conformance**: `{_bool_str(plan.needs_s5r_conformance)}`",
+        f"- **Rust core check/clippy/test**: `{_bool_str(plan.run_rust)}` (`{test_scope}`)",
+        f"- **Rust doctests / eval (pyarrow)**: `{_bool_str(plan.needs_doctests)}` / `{_bool_str(plan.needs_eval)}`",
+        f"- **Desktop (isolated job)**: `{_bool_str(plan.needs_desktop)}`",
+        f"- **S5R conformance / TS protocol**: `{_bool_str(plan.needs_s5r_conformance)}` / `{_bool_str(plan.needs_ts_protocol_check)}`",
         f"- **Frontend**: `{_bool_str(plan.run_frontend)}`",
         f"- **Python SDK / Conformance**: `{_bool_str(plan.run_python_sdk)}` / `{_bool_str(plan.run_python_conformance)}`",
         f"- **Audit & cargo-deny**: `{_bool_str(plan.run_audit)}`",
@@ -956,6 +1221,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Compute selective CI execution plan.")
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--base-ref", default="main")
+    parser.add_argument("--before-sha", default="")
     parser.add_argument("--pr-labels", default="")
     parser.add_argument("--changed-files", nargs="*", default=None)
     parser.add_argument("--github-output", default=None)
@@ -974,9 +1240,12 @@ def main() -> None:
     if args.changed_files is not None:
         base_rev = None
         changed_files = args.changed_files
-    elif args.event_name in ("push", "workflow_dispatch"):
+    elif args.event_name == "workflow_dispatch":
         base_rev = None
         changed_files = []
+    elif args.event_name == "push":
+        base_rev = None
+        changed_files = _detect_push_changed_files(root, args.before_sha.strip())
     else:
         base_rev, changed_files = _detect_git_diff(root, args.base_ref)
         if base_rev is None and not changed_files:
@@ -996,7 +1265,10 @@ def main() -> None:
         "run_rust": _bool_str(plan.run_rust),
         "run_rust_fmt": _bool_str(plan.run_rust_fmt),
         "rust_pkg_args": plan.rust_pkg_args,
+        "rust_nextest_filter": plan.rust_nextest_filter,
         "rust_doc_pkg_args": plan.rust_doc_pkg_args,
+        "needs_doctests": _bool_str(plan.needs_doctests),
+        "needs_eval": _bool_str(plan.needs_eval),
         "needs_desktop": _bool_str(plan.needs_desktop),
         "needs_s5r_conformance": _bool_str(plan.needs_s5r_conformance),
         "needs_ts_protocol_check": _bool_str(plan.needs_ts_protocol_check),

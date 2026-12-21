@@ -37,6 +37,25 @@ runs:
         echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
         echo "Resolved Rust toolchain: ${CHANNEL}"
 
+    - name: Exclude workspace and Cargo directories from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $paths = @($env:GITHUB_WORKSPACE)
+        if ($env:CARGO_HOME) {
+          $paths += $env:CARGO_HOME
+        } elseif ($env:USERPROFILE) {
+          $paths += (Join-Path $env:USERPROFILE ".cargo")
+        }
+        foreach ($p in $paths | Where-Object { $_ } | Select-Object -Unique) {
+          try {
+            Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+            Write-Host "Excluded from Windows Defender: $p"
+          } catch {
+            Write-Host "Skipped Windows Defender exclusion for ${p}: $($_.Exception.Message)"
+          }
+        }
+
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: ${{ steps.resolve.outputs.channel }}
