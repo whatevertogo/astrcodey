@@ -45,6 +45,7 @@ import {
 
 let commandRefreshGeneration = 0
 let sessionSwitchGeneration = 0
+let sessionsRefreshGeneration = 0
 let conversationRefreshGeneration = 0
 let conversationRehydrateGeneration = 0
 let pendingQueueFlusher: PendingQueueFlusher | null = null
@@ -206,6 +207,7 @@ export const useAppStore = create<AppState>((set, get) => {
   const configRefreshTask = createDebouncedTask(GLOBAL_SYNC_DEBOUNCE_MS, () => {
     void get().refreshWorkspaceConfig()
     get().bumpModelRefreshKey()
+    set((s) => ({ configRefreshKey: s.configRefreshKey + 1 }))
   })
   const extensionsRefreshTask = createDebouncedTask(
     GLOBAL_SYNC_DEBOUNCE_MS,
@@ -216,9 +218,13 @@ export const useAppStore = create<AppState>((set, get) => {
   )
 
   const disposeDeletedSessionsLocally = (
-    sessionIds: readonly string[]
+    sessionIds: readonly string[],
+    options?: { invalidateInFlightRefresh?: boolean }
   ): void => {
     if (sessionIds.length === 0) return
+    if (options?.invalidateInFlightRefresh !== false) {
+      sessionsRefreshGeneration += 1
+    }
     const idSet = new Set(sessionIds)
     const workspaceStore = useWorkspaceStore.getState()
     const navigationStore = useNavigationStore.getState()
@@ -272,6 +278,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...DEFAULT_SESSION_STATE,
     workspaceConfig: null,
     modelRefreshKey: 0,
+    configRefreshKey: 0,
     extensions: [],
     projectFolderOrder: [],
 
@@ -314,6 +321,7 @@ export const useAppStore = create<AppState>((set, get) => {
                     void get().refreshSessions()
                     void get().refreshCommands()
                     get().bumpModelRefreshKey()
+                    set((s) => ({ configRefreshKey: s.configRefreshKey + 1 }))
                     restartGlobalEventsStream()
                     const activeSessionId = get().activeSessionId
                     if (activeSessionId) {
@@ -376,8 +384,12 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshSessions: async () => {
       sessionsRefreshTask.cancel()
+      const requestGeneration = ++sessionsRefreshGeneration
       try {
         const response = await api.listSessions()
+        if (requestGeneration !== sessionsRefreshGeneration) {
+          return
+        }
         const sortedSessions = [...response.sessions].sort(
           compareSessionsByLastUsed
         )
@@ -418,6 +430,9 @@ export const useAppStore = create<AppState>((set, get) => {
           })
         }
       } catch (err) {
+        if (requestGeneration !== sessionsRefreshGeneration) {
+          return
+        }
         console.error('Failed to refresh sessions:', err)
         set({
           transientHint:
@@ -516,7 +531,9 @@ export const useAppStore = create<AppState>((set, get) => {
       options?: { notifyUser?: boolean }
     ) => {
       const isLocalDelete = locallyDeletingSessionIds.has(sessionId)
-      disposeDeletedSessionsLocally([sessionId])
+      disposeDeletedSessionsLocally([sessionId], {
+        invalidateInFlightRefresh: !isLocalDelete,
+      })
 
       if (get().activeSessionId === sessionId) {
         const shouldNotify = Boolean(options?.notifyUser && !isLocalDelete)

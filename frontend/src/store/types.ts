@@ -76,6 +76,7 @@ export interface AppState {
   sessionStreamStatus: SessionStreamStatus
   sessionStreamError: string | null
   modelRefreshKey: number
+  configRefreshKey: number
   agentSessions: AgentSessionLink[]
   keybindings: KeybindingInfo[]
   slashCommands: SlashCommandInfo[]
