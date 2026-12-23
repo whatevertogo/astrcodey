@@ -312,6 +312,7 @@ export const useAppStore = create<AppState>((set, get) => {
                     void get().refreshExtensionData()
                     void get().refreshWorkspaceConfig()
                     void get().refreshSessions()
+                    void get().refreshCommands()
                     get().bumpModelRefreshKey()
                     restartGlobalEventsStream()
                     const activeSessionId = get().activeSessionId
@@ -524,7 +525,9 @@ export const useAppStore = create<AppState>((set, get) => {
         )
       }
 
-      sessionsRefreshTask.schedule()
+      if (!isLocalDelete) {
+        sessionsRefreshTask.schedule()
+      }
     },
 
     handleGlobalRuntimeEvent: (event: GlobalRuntimeEvent) => {

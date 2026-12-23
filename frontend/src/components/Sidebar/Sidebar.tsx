@@ -103,7 +103,6 @@ export default function Sidebar({
 }: SidebarProps) {
   const sessions = useAppStore((s) => s.sessions)
   const extensions = useAppStore((s) => s.extensions)
-  const refreshExtensionData = useAppStore((s) => s.refreshExtensionData)
   const projectFolderOrder = useAppStore((s) => s.projectFolderOrder)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const phase = useAppStore((state) =>
@@ -145,13 +144,6 @@ export default function Sidebar({
   const [resolvedTheme, setResolvedTheme] =
     useState<ResolvedTheme>(getResolvedTheme)
   const menuRef = useRef<HTMLDivElement>(null)
-  const hasFetchedExtensionsRef = useRef(false)
-
-  useEffect(() => {
-    if (hasFetchedExtensionsRef.current || extensions.length > 0) return
-    hasFetchedExtensionsRef.current = true
-    void refreshExtensionData()
-  }, [extensions.length, refreshExtensionData])
 
   useEffect(() => {
     return subscribeTheme((_, resolved) => {

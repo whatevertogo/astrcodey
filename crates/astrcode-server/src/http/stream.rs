@@ -399,8 +399,7 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
     loop {
         match state.notification_rx.try_recv() {
             Ok(notification) => match notification.as_ref() {
-                RuntimeNotification::ExtensionRegistryChanged
-                | RuntimeNotification::ExtensionCommandResult { .. } => {
+                RuntimeNotification::ExtensionCommandResult { .. } => {
                     buffered.push(LiveInput::Notification(notification));
                 },
                 other if is_session_deleted_for(other, &state.session_id) => {
@@ -510,7 +509,8 @@ fn push_notification_sse_items(state: &mut LiveStreamState, notification: &Runti
         | RuntimeNotification::SessionResumed { .. }
         | RuntimeNotification::SessionCreated { .. }
         | RuntimeNotification::SessionUpdated { .. }
-        | RuntimeNotification::ConfigChanged => {
+        | RuntimeNotification::ConfigChanged
+        | RuntimeNotification::ExtensionRegistryChanged => {
             return;
         },
         RuntimeNotification::SessionDeleted { session_id } => {
@@ -525,9 +525,6 @@ fn push_notification_sse_items(state: &mut LiveStreamState, notification: &Runti
             ));
             state.closing = true;
             return;
-        },
-        RuntimeNotification::ExtensionRegistryChanged => {
-            ConversationDeltaDto::ExtensionRegistryChanged
         },
         RuntimeNotification::ExtensionCommandResult {
             command_name,

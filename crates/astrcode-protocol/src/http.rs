@@ -664,8 +664,6 @@ pub enum ConversationDeltaDto {
     AgentSessionRemoved {
         child_session_id: String,
     },
-    /// 扩展注册表发生变化，客户端应重新拉取命令与快捷键快照。
-    ExtensionRegistryChanged,
     /// 当前会话已被删除，客户端应停止重连并退出该会话。
     SessionDeleted,
     ToolApprovalRequested {

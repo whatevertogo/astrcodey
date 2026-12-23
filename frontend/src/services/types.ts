@@ -265,7 +265,6 @@ export type ConversationDelta =
   | { kind: 'thinkingDelta'; blockId: string; delta: string }
   | { kind: 'agentSessionUpdated'; agentSession: AgentSessionUpdate }
   | { kind: 'agentSessionRemoved'; childSessionId: string }
-  | { kind: 'extensionRegistryChanged' }
   | { kind: 'sessionDeleted' }
   | {
       kind: 'toolApprovalRequested'

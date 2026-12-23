@@ -31,7 +31,6 @@ export type ConversationRenderState = Pick<
   | 'cursor'
   | 'compactSubmitting'
   | 'agentSessions'
-  | 'transientHint'
   | 'timelineDetachedFromLatest'
 > & {
   settledToolCount?: number
@@ -150,7 +149,6 @@ export function reduceConversationDeltas(
   let control = current.control
   let agentSessions = current.agentSessions
   let agentSessionsOwned = false
-  let transientHint = current.transientHint
   let pendingBlockDeltas: BlockDelta[] = []
   const updateVisibleBlocks = !current.timelineDetachedFromLatest
 
@@ -196,7 +194,6 @@ export function reduceConversationDeltas(
       case 'updateControlState':
       case 'agentSessionUpdated':
       case 'agentSessionRemoved':
-      case 'extensionRegistryChanged':
       case 'sessionDeleted':
         break
       default:
@@ -386,10 +383,6 @@ export function reduceConversationDeltas(
         break
       }
 
-      case 'extensionRegistryChanged':
-        transientHint = '扩展已更新'
-        break
-
       case 'toolApprovalRequested':
         if (!updateVisibleBlocks) break
         updateToolCallInPlace(delta.approval.callId, (block) => ({
@@ -436,9 +429,6 @@ export function reduceConversationDeltas(
   if (control !== current.control) patch.control = control
   if (agentSessions !== current.agentSessions) {
     patch.agentSessions = agentSessions
-  }
-  if (transientHint !== current.transientHint) {
-    patch.transientHint = transientHint
   }
   if (cursor !== undefined && cursor !== current.cursor) {
     patch.cursor = cursor

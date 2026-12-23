@@ -488,34 +488,37 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
         kind: 'appendBlock',
         block: { kind: 'user', id: 'u-1', text: 'hi', attachments: [] },
       },
-      { kind: 'extensionRegistryChanged' },
       { kind: 'rehydrateRequired' },
     ],
     () => ({
       activeSessionId: 'session-1',
-      refreshSessions: async () => {
-        effectCalls.push('refreshSessions')
-      },
-      refreshExtensionData: async () => {
-        effectCalls.push('refreshExtensionData')
-      },
-      refreshCommands: async () => {
-        effectCalls.push('refreshCommands')
+      handleSessionDeleted: (id) => {
+        effectCalls.push(`handleSessionDeleted:${id}`)
       },
       returnToLatestConversation: async () => {
         effectCalls.push('returnToLatestConversation')
       },
-      switchSession: async () => {
-        effectCalls.push('switchSession')
+    })
+  )
+  assert.deepEqual(effectCalls, ['returnToLatestConversation'])
+
+  // `sessionDeleted` tears down the active session and short-circuits `rehydrateRequired`.
+  effectCalls.length = 0
+  applyConversationDeltaEffects(
+    [{ kind: 'sessionDeleted' }, { kind: 'rehydrateRequired' }],
+    () => ({
+      activeSessionId: 'session-1',
+      handleSessionDeleted: (id, options) => {
+        effectCalls.push(
+          `handleSessionDeleted:${id}:${Boolean(options?.notifyUser)}`
+        )
+      },
+      returnToLatestConversation: async () => {
+        effectCalls.push('returnToLatestConversation')
       },
     })
   )
-  assert.deepEqual(effectCalls, [
-    'refreshSessions',
-    'refreshExtensionData',
-    'refreshCommands',
-    'returnToLatestConversation',
-  ])
+  assert.deepEqual(effectCalls, ['handleSessionDeleted:session-1:true'])
 }
 
 // settledToolCount / settledMutationCount track tool settlements O(1).

@@ -352,7 +352,6 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
         kind,
         childSessionId: requiredString(object, 'childSessionId'),
       }
-    case 'extensionRegistryChanged':
     case 'sessionDeleted':
       return { kind }
     case 'toolApprovalRequested':
