@@ -103,6 +103,8 @@ wire_error_codes! {
     StorageIoError => "storage_io_error",
     StorageLockError => "storage_lock_error",
     CorruptSessionData => "corrupt_session_data",
+    SandboxDenied => "sandbox_denied",
+    SandboxUnavailable => "sandbox_unavailable",
 }
 
 impl Display for WireErrorCode {

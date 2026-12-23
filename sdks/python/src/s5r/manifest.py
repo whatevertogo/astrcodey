@@ -83,6 +83,7 @@ class ExtensionCapability:
     TOOL_INTERCEPT = "tool_intercept"
     TURN_CONTINUATION_CONTROL = "turn_continuation_control"
     LIVE_CONVERSATION = "live_conversation"
+    SANDBOX_CONTROL = "sandbox_control"
 
 
 ALL_CAPABILITIES = frozenset(

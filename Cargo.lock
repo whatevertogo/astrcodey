@@ -252,6 +252,7 @@ dependencies = [
  "astrcode-extension-mcp",
  "astrcode-extension-memory",
  "astrcode-extension-mode",
+ "astrcode-extension-sandbox",
  "astrcode-extension-sdk",
  "astrcode-extension-web-tools",
  "astrcode-extensions",
@@ -487,6 +488,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "astrcode-extension-sandbox"
+version = "0.5.2"
+dependencies = [
+ "astrcode-extension-sdk",
+ "async-trait",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "astrcode-extension-sdk"
 version = "0.5.2"
 dependencies = [
@@ -542,6 +561,7 @@ dependencies = [
  "astrcode-core",
  "astrcode-extension-sdk",
  "astrcode-extensions",
+ "astrcode-infra",
  "astrcode-s5r-runtime",
  "astrcode-session-projection",
  "astrcode-storage",
@@ -576,6 +596,7 @@ dependencies = [
  "futures-util",
  "jiff 1.1.1",
  "libc",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.11.3",

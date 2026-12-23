@@ -62,6 +62,7 @@ extension_capabilities! {
     ToolIntercept => "tool_intercept",
     TurnContinuationControl => "turn_continuation_control",
     LiveConversation => "live_conversation",
+    SandboxControl => "sandbox_control",
 }
 
 #[cfg(test)]
@@ -90,6 +91,7 @@ mod tests {
             ExtensionCapability::ToolIntercept,
             ExtensionCapability::TurnContinuationControl,
             ExtensionCapability::LiveConversation,
+            ExtensionCapability::SandboxControl,
         ] {
             let wire = capability.as_str();
             assert!(wires.insert(wire), "duplicate wire name {wire}");

@@ -382,6 +382,14 @@ pub trait SessionOperationsProvider: Send + Sync {
     }
 }
 
+/// Supplies per-session sandbox policy overrides without coupling `astrcode-session`
+/// to `astrcode-extensions`.
+pub trait SessionSandboxProvider: Send + Sync {
+    fn sandbox_override(&self, _session_id: &str) -> Option<crate::sandbox::SandboxPolicyOverride> {
+        None
+    }
+}
+
 /// Empty extension runtime for sessions that do not use extensions.
 pub struct NoopRuntimePorts;
 
@@ -428,3 +436,5 @@ impl TurnExtensionViewProvider for NoopRuntimePorts {
 }
 
 impl SessionOperationsProvider for NoopRuntimePorts {}
+
+impl SessionSandboxProvider for NoopRuntimePorts {}

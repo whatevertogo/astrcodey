@@ -837,6 +837,7 @@ impl ConfigManager {
                         .commit_with(|extension_generation| {
                             Self::publish_to(
                                 &raw_config,
+                                &extension_runner,
                                 &runtime_services,
                                 &remote_model_limits,
                                 prepared,
@@ -999,6 +1000,7 @@ impl ConfigManager {
 
     fn publish_to(
         raw_config: &RwLock<Arc<Config>>,
+        extension_runner: &ExtensionRunner,
         runtime_services: &SessionRuntimeServices,
         remote_model_limits: &Arc<RwLock<RemoteModelLimitsCache>>,
         prepared: PreparedConfig,
@@ -1014,6 +1016,7 @@ impl ConfigManager {
             Arc::clone(&prepared.llm),
             Arc::clone(remote_model_limits),
         ));
+        extension_runner.update_sandbox_settings(prepared.effective.sandbox.clone());
         runtime_services.publish_runtime_generation_for_extension_with_resolver(
             prepared.effective,
             prepared.llm,

@@ -11,17 +11,18 @@ use crate::{
         HostLlmChatRequest, HostNetworkRequest, HostNetworkResponse, HostOperation,
         HostProcessHandleOutput, HostProcessInputRequest, HostProcessListOutput, HostProcessOutput,
         HostProcessReadOutput, HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
-        HostProcessStatusOutput, HostProcessTargetRequest, HostSessionCancelOutput,
-        HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
-        HostSessionProviderMessagesOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
-        HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionTokenUsageOutput,
-        HostSessionTranscript, HostStorageDeleteRequest, HostStorageGetRequest,
-        HostStorageListRequest, HostStorageSetRequest, HostToolResultReadOutput,
-        HostToolResultReadRequest, HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest,
-        HostWorkspaceEditOutput, HostWorkspaceEditRequest, HostWorkspaceGlobOutput,
-        HostWorkspaceGlobRequest, HostWorkspaceGrepOutput, HostWorkspaceGrepRequest,
-        HostWorkspaceListOutput, HostWorkspaceListRequest, HostWorkspaceReadOutput,
-        HostWorkspaceReadRequest, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
+        HostProcessStatusOutput, HostProcessTargetRequest, HostSandboxSetPolicyRequest,
+        HostSandboxStatusOutput, HostSessionCancelOutput, HostSessionDeliveryOutput,
+        HostSessionExecutionView, HostSessionInputRequest, HostSessionProviderMessagesOutput,
+        HostSessionStateReadOutput, HostSessionStateReadRequest, HostSessionStateWriteRequest,
+        HostSessionSummariesOutput, HostSessionTokenUsageOutput, HostSessionTranscript,
+        HostStorageDeleteRequest, HostStorageGetRequest, HostStorageListRequest,
+        HostStorageSetRequest, HostToolResultReadOutput, HostToolResultReadRequest,
+        HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput,
+        HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
+        HostWorkspaceGrepOutput, HostWorkspaceGrepRequest, HostWorkspaceListOutput,
+        HostWorkspaceListRequest, HostWorkspaceReadOutput, HostWorkspaceReadRequest,
+        HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     model_stream::ModelStream,
@@ -69,6 +70,7 @@ domain_client!(ProcessClient);
 domain_client!(NetworkClient);
 domain_client!(ExtensionHttpClient);
 domain_client!(ServiceClient);
+domain_client!(SandboxClient);
 macro_rules! host_op_method {
     ($(#[$meta:meta])* $fn_name:ident() -> $res:ty, $op:path) => {
         $(#[$meta])*
@@ -337,6 +339,17 @@ host_op_methods!(NetworkClient {
 host_op_methods!(ExtensionHttpClient {
     dispatch_public(ExtensionHttpDispatchRequest) -> ExtensionHttpResponse => operations::ExtensionHttpPublic,
 });
+
+host_op_methods!(SandboxClient {
+    status() -> HostSandboxStatusOutput => operations::SandboxStatus,
+    set_policy(HostSandboxSetPolicyRequest) -> HostSandboxStatusOutput => operations::SandboxSetPolicy,
+});
+
+pub(super) async fn invoke_sandbox_status(
+    transport: &ExtensionHost,
+) -> Result<HostSandboxStatusOutput, HostError> {
+    invoke::<operations::SandboxStatus>(transport, EmptyRequest::default()).await
+}
 
 pub(super) async fn invoke_list_models(
     transport: &ExtensionHost,

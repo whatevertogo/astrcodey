@@ -56,6 +56,7 @@ pub(crate) struct PermissionContext<'a> {
     pub working_dir: &'a Path,
     pub resource_accesses: &'a [ResourceAccess],
     pub approval_mode: ApprovalMode,
+    pub process_sandbox_enforced: bool,
     pub tool_selection: Option<&'a SessionToolSelection>,
     paths: Vec<PathBuf>,
 }
@@ -76,9 +77,15 @@ impl<'a> PermissionContext<'a> {
             working_dir,
             resource_accesses,
             approval_mode,
+            process_sandbox_enforced: false,
             tool_selection,
             paths,
         }
+    }
+
+    pub(crate) fn with_process_sandbox_enforced(mut self, enforced: bool) -> Self {
+        self.process_sandbox_enforced = enforced;
+        self
     }
 
     pub(super) fn paths(&self) -> &[PathBuf] {

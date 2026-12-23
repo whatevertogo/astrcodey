@@ -15,6 +15,11 @@ pub(super) fn rule_key(tool_name: &str) -> String {
 
 impl PermissionPolicy for ProcessResourceAskPolicy {
     fn evaluate(&self, ctx: &PermissionContext<'_>) -> PolicyDecision {
+        // 进程边界已由内核 OS 沙箱兜底（Sandbox-First）时跳过前置人工进程审批，
+        // 仅在 FullAccess 或未启用强制进程隔离时保留手动确认。
+        if ctx.process_sandbox_enforced {
+            return PolicyDecision::Pass;
+        }
         if !ctx
             .resource_accesses
             .iter()
@@ -265,5 +270,57 @@ mod tests {
             ProcessResourceAskPolicy.evaluate(&unknown_ctx),
             PolicyDecision::Ask(ref reqs) if reqs.len() == 1 && reqs[0].rule_key.is_none()
         ));
+    }
+
+    #[test]
+    fn enforced_process_sandbox_skips_upfront_process_ask_for_shell_and_process_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = [ResourceAccess::host(HostResource::Process)];
+
+        for (tool_name, input) in [
+            ("shell", serde_json::json!({"command": "cargo test"})),
+            ("shell", serde_json::json!({"command": "rm -rf target"})),
+            (
+                "shell_poll",
+                serde_json::json!({"shellId": "process-1", "action": "kill"}),
+            ),
+            (
+                "shell_poll",
+                serde_json::json!({"shellId": "process-1", "stdin": "y\n"}),
+            ),
+            ("run_tests", serde_json::json!({"command": "pytest"})),
+        ] {
+            let confined_ctx = PermissionContext::new(
+                tool_name,
+                &input,
+                dir.path(),
+                &process,
+                ApprovalMode::Manual,
+                None,
+            )
+            .with_process_sandbox_enforced(true);
+            assert_eq!(
+                ProcessResourceAskPolicy.evaluate(&confined_ctx),
+                PolicyDecision::Pass,
+                "confined process sandbox must skip upfront ask for {tool_name}: {input}"
+            );
+
+            let unconfined_ctx = PermissionContext::new(
+                tool_name,
+                &input,
+                dir.path(),
+                &process,
+                ApprovalMode::Manual,
+                None,
+            )
+            .with_process_sandbox_enforced(false);
+            assert!(
+                matches!(
+                    ProcessResourceAskPolicy.evaluate(&unconfined_ctx),
+                    PolicyDecision::Ask(_)
+                ),
+                "unconfined mode must still ask for {tool_name}: {input}"
+            );
+        }
     }
 }

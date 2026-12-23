@@ -83,6 +83,8 @@ class HostOperation:
     WORKSPACE_LIST = "astrcode.workspace.list"
     WORKSPACE_READ = "astrcode.workspace.read"
     WORKSPACE_WRITE = "astrcode.workspace.write"
+    SANDBOX_STATUS = "astrcode.sandbox.status"
+    SANDBOX_SET_POLICY = "astrcode.sandbox.set_policy"
 
 
 @dataclass
@@ -530,6 +532,14 @@ class ExtensionHttpClient:
         return await _call(HostOperation.EXTENSION_HTTP_PUBLIC, request)
 
 
+class SandboxClient:
+    async def status(self) -> Any:
+        return await _call(HostOperation.SANDBOX_STATUS, None)
+
+    async def set_policy(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SANDBOX_SET_POLICY, request)
+
+
 class BackgroundHost:
     """Host handle that escapes the handler lifecycle (root session domain only).
 
@@ -581,6 +591,7 @@ _PROCESS = ProcessClient()
 _NETWORK = NetworkClient()
 _SERVICES = ServiceClient()
 _EXTENSION_HTTP = ExtensionHttpClient()
+_SANDBOX = SandboxClient()
 
 
 class _HostDomainsMixin:
@@ -631,6 +642,10 @@ class _HostDomainsMixin:
     @staticmethod
     def extension_http() -> ExtensionHttpClient:
         return _EXTENSION_HTTP
+
+    @staticmethod
+    def sandbox() -> SandboxClient:
+        return _SANDBOX
 
 
 class WorkerHost(_HostDomainsMixin):

@@ -276,6 +276,7 @@ mod tests {
             agent: Default::default(),
             workspace: Default::default(),
             permissions: Default::default(),
+            sandbox: Default::default(),
             extensions: ExtensionSettings::default(),
         };
         crate::config_manager::assemble_session_runtime_services(llm, effective, extension_runner)

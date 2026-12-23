@@ -21,6 +21,7 @@ members = [
     "crates/astrcode-extension-memory",
     "crates/astrcode-extension-mode",
     "crates/astrcode-extension-channels",
+    "crates/astrcode-extension-sandbox",
     "crates/astrcode-extension-web-tools",
     "crates/astrcode-bundled-extensions",
     "crates/astrcode-runtime",

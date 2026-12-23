@@ -5,11 +5,11 @@ use crate::{
     host::{
         HostConfigureSessionModelRequest, HostConfigureSessionToolsRequest, HostError,
         HostNetworkRequest, HostOperation, HostProcessReadRequest, HostProcessRequest,
-        HostProcessStartRequest, HostProcessTargetRequest, HostSessionInputRequest,
-        HostSessionStateReadRequest, HostSessionStateWriteRequest, HostToolResultReadRequest,
-        HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest, HostWorkspaceGlobRequest,
-        HostWorkspaceGrepMode, HostWorkspaceGrepRequest, HostWorkspaceListRequest,
-        HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
+        HostProcessStartRequest, HostProcessTargetRequest, HostSandboxSetPolicyRequest,
+        HostSessionInputRequest, HostSessionStateReadRequest, HostSessionStateWriteRequest,
+        HostToolResultReadRequest, HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest,
+        HostWorkspaceGlobRequest, HostWorkspaceGrepMode, HostWorkspaceGrepRequest,
+        HostWorkspaceListRequest, HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     wire::session::{
@@ -171,6 +171,8 @@ mod tests {
             HostOperation::SessionInspectSnapshot,
             HostOperation::SessionInspectReadModel,
             HostOperation::SessionInspectProviderMessages,
+            HostOperation::SandboxStatus,
+            HostOperation::SandboxSetPolicy,
         ];
         let covered = expected_operations.iter().copied().collect::<HashSet<_>>();
         let expected = crate::host::internal::HOST_OPERATION_SPECS
@@ -194,6 +196,7 @@ mod tests {
                 crate::extension::ExtensionCapability::WorkspaceWrite,
                 crate::extension::ExtensionCapability::ToolResultRead,
                 crate::extension::ExtensionCapability::SessionInspect,
+                crate::extension::ExtensionCapability::SandboxControl,
             ],
             expected_operations.iter().copied(),
             true,
@@ -442,6 +445,13 @@ mod tests {
             host.session_inspect()
                 .unwrap()
                 .provider_messages("session-1"),
+        )
+        .await;
+        expect_backend_error(host.sandbox().unwrap().status()).await;
+        expect_backend_error(
+            host.sandbox()
+                .unwrap()
+                .set_policy(HostSandboxSetPolicyRequest::default()),
         )
         .await;
 

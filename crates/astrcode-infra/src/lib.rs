@@ -9,6 +9,7 @@ pub mod fs;
 #[cfg(feature = "log")]
 pub mod log;
 pub mod paths;
+pub mod sandbox;
 
 #[cfg(target_os = "macos")]
 pub use paths::trusted_tmp_launch_path;

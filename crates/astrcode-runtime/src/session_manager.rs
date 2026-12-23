@@ -885,6 +885,7 @@ mod tests {
                 agent: Default::default(),
                 workspace: Default::default(),
                 permissions: Default::default(),
+                sandbox: Default::default(),
                 extensions: Default::default(),
             },
             SessionExtensionPorts::from_immutable_ports(

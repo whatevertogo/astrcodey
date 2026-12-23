@@ -7,8 +7,12 @@ use std::{
 
 use astrcode_core::{
     event::DurableEventPayload,
-    permission::ApprovalDecision,
-    tool::{ExecutionMode, ToolDefinition},
+    permission::{ApprovalDecision, ApprovalSource},
+    sandbox::{EscalationPolicy, SANDBOX_DENIED_PREFIX, SandboxPolicy, looks_like_sandbox_denial},
+    tool::{
+        ExecutionMode, ToolDefinition,
+        access::{HostResource, ResourceAccess},
+    },
     types::ToolCallId,
 };
 use futures_util::FutureExt;
@@ -17,7 +21,7 @@ use tokio::{sync::oneshot, task::JoinSet};
 use super::{ToolCalls, events::finish_tool_call};
 use crate::{
     permission::{APPROVAL_TIMEOUT_SECS, RequirementMemoryDecision},
-    tool_exec::execute_tool_call,
+    tool_exec::execute_tool_call_with_sandbox,
     tool_types::{
         ExecutableToolInvocation, PreparedToolApproval, PreparedToolDisposition,
         PreparedToolInvocation, ToolExecutionOutcome,
@@ -26,6 +30,16 @@ use crate::{
     turn_publish::TurnEvents,
     turn_stages::TurnState,
 };
+
+enum SingleApprovalOutcome {
+    Allowed,
+    Denied { reason: String },
+}
+
+struct SandboxDenialSignal {
+    summary: String,
+    is_network: bool,
+}
 
 #[derive(Default)]
 struct PendingParallelBatch {
@@ -129,9 +143,27 @@ impl ToolCalls {
                     None
                 },
                 PreparedToolDisposition::Execute => {
+                    let explicit_sandbox = call
+                        .escalated_sandbox
+                        .then(|| SandboxPolicy::full_access(&self.turn.shared.working_dir));
                     let outcome = self
-                        .execute_single_tool(call.to_executable(), Arc::clone(&tools))
+                        .execute_single_tool_with_sandbox(
+                            call.to_executable(),
+                            Arc::clone(&tools),
+                            explicit_sandbox,
+                        )
                         .await;
+                    let outcome = if call.escalated_sandbox {
+                        outcome
+                    } else {
+                        self.maybe_escalate_sandbox_denial(
+                            call,
+                            outcome,
+                            Arc::clone(&tools),
+                            publisher,
+                        )
+                        .await?
+                    };
                     Some(outcome)
                 },
             };
@@ -218,111 +250,211 @@ impl ToolCalls {
         tools: Arc<[ToolDefinition]>,
         publisher: &TurnEvents,
     ) -> Result<ToolExecutionOutcome, TurnError> {
-        for PreparedToolApproval {
-            prompt,
-            rule_key,
-            source,
-        } in approvals
-        {
-            // 同批次前置调用可能刚刚记录了 AllowAlways / DenyAlways，需在弹窗前复查记忆。
-            match self.turn.shared.approval_history.resolve_requirement(
-                rule_key.as_deref(),
-                self.turn.shared.approval_mode,
-                None,
-            ) {
-                RequirementMemoryDecision::Deny { reason } => {
-                    return Ok(ToolExecutionOutcome::failed(reason));
-                },
-                RequirementMemoryDecision::Allow => continue,
-                RequirementMemoryDecision::Ask => {},
-            }
-
-            let (tx, rx) = oneshot::channel();
-            let runtime = self.session.runtime();
-            let _pending_approval =
-                runtime.register_pending_approval(ToolCallId::from(call.call_id.as_str()), tx)?;
-            publisher
-                .durable(DurableEventPayload::ToolApprovalRequested {
-                    call_id: call.call_id.clone().into(),
-                    tool_name: call.name.clone(),
-                    prompt: prompt.clone(),
-                    rule_key: rule_key.clone(),
-                    source: *source,
-                    arguments: call.tool_input.clone(),
-                })
-                .await?;
-            crate::turn_context::emit_lifecycle_best_effort(
-                self.extension_runner.as_ref(),
-                astrcode_core::hooks::LifecycleEvent::ToolApprovalRequested,
-                self.turn
-                    .shared
-                    .lifecycle_ctx_with_metadata(serde_json::json!({
-                        "callId": call.call_id,
-                        "toolName": call.name,
-                        "prompt": prompt,
-                        "ruleKey": rule_key,
-                        "source": source,
-                    })),
-            )
-            .await;
-
-            let (decision, resolution_detail) = tokio::select! {
-                biased;
-                _ = self.cancellation_token().cancelled() => {
-                    let _ = self
-                        .emit_approval_resolved(
-                            publisher,
-                            call,
-                            ApprovalDecision::DenyOnce,
-                            Some("turn aborted while awaiting approval"),
-                            true,
-                        )
-                        .await;
-                    return Err(TurnError::Aborted);
-                }
-                result = tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx) => {
-                    match result {
-                        Ok(Ok(decision)) => (decision, None),
-                        Ok(Err(_)) => (
-                            ApprovalDecision::DenyOnce,
-                            Some("approval receiver dropped".into()),
-                        ),
-                        Err(_) => (
-                            ApprovalDecision::DenyOnce,
-                            Some(format!("approval timed out after {APPROVAL_TIMEOUT_SECS}s")),
-                        ),
-                    }
-                }
-            };
-            self.emit_approval_resolved(
-                publisher,
-                call,
-                decision,
-                resolution_detail.as_deref(),
-                false,
-            )
-            .await?;
-            if matches!(
-                decision,
-                ApprovalDecision::AllowAlways | ApprovalDecision::DenyAlways
-            ) {
-                self.turn
-                    .shared
-                    .approval_history
-                    .record_decision(rule_key.as_deref(), decision)
-                    .await
-                    .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
-            }
-            if !decision.allows() {
-                let reason = resolution_detail
-                    .map(|detail| format!("Tool execution denied ({detail}, {source:?}): {prompt}"))
-                    .unwrap_or_else(|| {
-                        format!("Tool execution denied by user ({source:?}): {prompt}")
-                    });
+        for approval in approvals {
+            if let SingleApprovalOutcome::Denied { reason } = self
+                .await_single_approval(call, approval, publisher)
+                .await?
+            {
                 return Ok(ToolExecutionOutcome::failed(reason));
             }
         }
-        Ok(self.execute_single_tool(call.to_executable(), tools).await)
+        let explicit_sandbox = call
+            .escalated_sandbox
+            .then(|| SandboxPolicy::full_access(&self.turn.shared.working_dir));
+        let outcome = self
+            .execute_single_tool_with_sandbox(
+                call.to_executable(),
+                Arc::clone(&tools),
+                explicit_sandbox,
+            )
+            .await;
+        if call.escalated_sandbox {
+            Ok(outcome)
+        } else {
+            self.maybe_escalate_sandbox_denial(call, outcome, tools, publisher)
+                .await
+        }
+    }
+
+    async fn await_single_approval(
+        &self,
+        call: &PreparedToolInvocation,
+        approval: &PreparedToolApproval,
+        publisher: &TurnEvents,
+    ) -> Result<SingleApprovalOutcome, TurnError> {
+        let PreparedToolApproval {
+            prompt,
+            rule_key,
+            source,
+        } = approval;
+        // 同批次前置调用可能刚刚记录了 AllowAlways / DenyAlways，需在弹窗前复查记忆。
+        match self.turn.shared.approval_history.resolve_requirement(
+            rule_key.as_deref(),
+            self.turn.shared.approval_mode,
+            None,
+        ) {
+            RequirementMemoryDecision::Deny { reason } => {
+                return Ok(SingleApprovalOutcome::Denied { reason });
+            },
+            RequirementMemoryDecision::Allow => return Ok(SingleApprovalOutcome::Allowed),
+            RequirementMemoryDecision::Ask => {},
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let runtime = self.session.runtime();
+        let _pending_approval =
+            runtime.register_pending_approval(ToolCallId::from(call.call_id.as_str()), tx)?;
+        publisher
+            .durable(DurableEventPayload::ToolApprovalRequested {
+                call_id: call.call_id.clone().into(),
+                tool_name: call.name.clone(),
+                prompt: prompt.clone(),
+                rule_key: rule_key.clone(),
+                source: *source,
+                arguments: call.tool_input.clone(),
+            })
+            .await?;
+        crate::turn_context::emit_lifecycle_best_effort(
+            self.extension_runner.as_ref(),
+            astrcode_core::hooks::LifecycleEvent::ToolApprovalRequested,
+            self.turn
+                .shared
+                .lifecycle_ctx_with_metadata(serde_json::json!({
+                    "callId": call.call_id,
+                    "toolName": call.name,
+                    "prompt": prompt,
+                    "ruleKey": rule_key,
+                    "source": source,
+                })),
+        )
+        .await;
+
+        let (decision, resolution_detail) = tokio::select! {
+            biased;
+            _ = self.cancellation_token().cancelled() => {
+                let _ = self
+                    .emit_approval_resolved(
+                        publisher,
+                        call,
+                        ApprovalDecision::DenyOnce,
+                        Some("turn aborted while awaiting approval"),
+                        true,
+                    )
+                    .await;
+                return Err(TurnError::Aborted);
+            }
+            result = tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx) => {
+                match result {
+                    Ok(Ok(decision)) => (decision, None),
+                    Ok(Err(_)) => (
+                        ApprovalDecision::DenyOnce,
+                        Some("approval receiver dropped".into()),
+                    ),
+                    Err(_) => (
+                        ApprovalDecision::DenyOnce,
+                        Some(format!("approval timed out after {APPROVAL_TIMEOUT_SECS}s")),
+                    ),
+                }
+            }
+        };
+        self.emit_approval_resolved(
+            publisher,
+            call,
+            decision,
+            resolution_detail.as_deref(),
+            false,
+        )
+        .await?;
+        if matches!(
+            decision,
+            ApprovalDecision::AllowAlways | ApprovalDecision::DenyAlways
+        ) {
+            self.turn
+                .shared
+                .approval_history
+                .record_decision(rule_key.as_deref(), decision)
+                .await
+                .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
+        }
+        if !decision.allows() {
+            let reason = resolution_detail
+                .map(|detail| format!("Tool execution denied ({detail}, {source:?}): {prompt}"))
+                .unwrap_or_else(|| format!("Tool execution denied by user ({source:?}): {prompt}"));
+            return Ok(SingleApprovalOutcome::Denied { reason });
+        }
+        Ok(SingleApprovalOutcome::Allowed)
+    }
+
+    /// Codex 风格沙箱受阻后交互式提权：仅当当前策略处于受限模式、提权策略非 `Never`、
+    /// 且本次结果明确表现为沙箱拒绝或 OS 权限拦截时，通过既有审批通道确认并单次提权重试。
+    async fn maybe_escalate_sandbox_denial(
+        &self,
+        call: &PreparedToolInvocation,
+        outcome: ToolExecutionOutcome,
+        tools: Arc<[ToolDefinition]>,
+        publisher: &TurnEvents,
+    ) -> Result<ToolExecutionOutcome, TurnError> {
+        if self.cancellation_token().is_cancelled() {
+            return Ok(outcome);
+        }
+        let policy = self.resolve_sandbox_policy();
+        if !policy.is_confined() || policy.escalation == EscalationPolicy::Never {
+            return Ok(outcome);
+        }
+        let Some(signal) = detect_sandbox_denial(&outcome, &call.name) else {
+            return Ok(outcome);
+        };
+
+        let (prompt, retry_policy, escalation_kind) = if signal.is_network {
+            (
+                format!(
+                    "Tool `{}` was blocked because outbound network access is disabled by the \
+                     `{}` sandbox. Allow outbound network access for this call?\nReason: {}",
+                    call.name, policy.mode, signal.summary
+                ),
+                policy.with_unrestricted_network(),
+                "network_unrestricted",
+            )
+        } else {
+            (
+                format!(
+                    "Tool `{}` was blocked by the `{}` sandbox (network={}). Retry this call once \
+                     with full access?\nReason: {}",
+                    call.name, policy.mode, policy.network, signal.summary
+                ),
+                SandboxPolicy::full_access(&self.turn.shared.working_dir),
+                "full_access",
+            )
+        };
+        let approval = PreparedToolApproval {
+            prompt,
+            rule_key: sandbox_escalation_rule_key(call, &signal),
+            source: ApprovalSource::Sandbox,
+        };
+        match self
+            .await_single_approval(call, &approval, publisher)
+            .await?
+        {
+            SingleApprovalOutcome::Allowed => {
+                tracing::info!(
+                    call_id = %call.call_id,
+                    tool = %call.name,
+                    mode = %policy.mode,
+                    escalation = escalation_kind,
+                    "retrying tool call once after sandbox escalation approval"
+                );
+                Ok(self
+                    .execute_single_tool_with_sandbox(
+                        call.to_executable(),
+                        tools,
+                        Some(retry_policy),
+                    )
+                    .await)
+            },
+            SingleApprovalOutcome::Denied { reason } => {
+                Ok(annotate_declined_sandbox_escalation(outcome, &reason))
+            },
+        }
     }
 
     async fn emit_approval_resolved(
@@ -392,17 +524,30 @@ impl ToolCalls {
         // `calls[batch_start..batch_end]` 与批次条目一一对应，可按下标回填 outcome。
         let mut outcomes = HashMap::new();
 
-        self.flush_parallel_batch(&mut pending.calls, tools, &mut outcomes)
+        self.flush_parallel_batch(&mut pending.calls, Arc::clone(&tools), &mut outcomes)
             .await?;
 
-        self.commit_tool_outcomes(
-            &batch[batch_start..batch_end],
-            outcomes,
-            uncommitted_calls,
-            state,
-            publisher,
-        )
-        .await
+        // 并行只读批次落盘前按原始顺序处理可能触发的沙箱提权（如 web-search/fetch-url 被禁网，
+        // 或 read 命中敏感路径），确保交互式确认串行弹出且顺序确定。
+        let batch_slice = &batch[batch_start..batch_end];
+        for call in batch_slice {
+            if self.cancellation_token().is_cancelled() {
+                break;
+            }
+            if call.escalated_sandbox {
+                continue;
+            }
+            let Some(outcome) = outcomes.remove(&call.index) else {
+                continue;
+            };
+            let resolved = self
+                .maybe_escalate_sandbox_denial(call, outcome, Arc::clone(&tools), publisher)
+                .await?;
+            outcomes.insert(call.index, resolved);
+        }
+
+        self.commit_tool_outcomes(batch_slice, outcomes, uncommitted_calls, state, publisher)
+            .await
     }
 
     async fn flush_parallel_batch(
@@ -458,19 +603,22 @@ impl ToolCalls {
             tool_registry,
             ctx,
             call,
+            None,
             "parallel",
         ));
     }
 
-    async fn execute_single_tool(
+    async fn execute_single_tool_with_sandbox(
         &self,
         call: ExecutableToolInvocation,
         tools: Arc<[ToolDefinition]>,
+        explicit_sandbox: Option<SandboxPolicy>,
     ) -> ToolExecutionOutcome {
         run_tool_call_catch_unwind(
             Arc::clone(&self.tool_registry),
             self.make_runtime_context(tools),
             call,
+            explicit_sandbox,
             "sequential",
         )
         .await
@@ -478,17 +626,128 @@ impl ToolCalls {
     }
 }
 
+fn detect_sandbox_denial(
+    outcome: &ToolExecutionOutcome,
+    tool_name: &str,
+) -> Option<SandboxDenialSignal> {
+    match outcome {
+        ToolExecutionOutcome::Failed { error, .. } if error.contains(SANDBOX_DENIED_PREFIX) => {
+            Some(SandboxDenialSignal {
+                summary: summarize_denial_text(error),
+                is_network: error.contains("Outbound network access is disabled"),
+            })
+        },
+        ToolExecutionOutcome::Completed(commit) if commit.is_error => {
+            if commit.content.contains(SANDBOX_DENIED_PREFIX) {
+                return Some(SandboxDenialSignal {
+                    summary: summarize_denial_text(&commit.content),
+                    is_network: commit
+                        .content
+                        .contains("Outbound network access is disabled"),
+                });
+            }
+            let exit_code = commit
+                .metadata
+                .get("exitCode")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok());
+            let is_nonzero_process = exit_code.is_some_and(|code| code != 0)
+                || (tool_name == "shell" && exit_code != Some(0));
+            if is_nonzero_process && looks_like_sandbox_denial(&commit.content, exit_code) {
+                return Some(SandboxDenialSignal {
+                    summary: summarize_denial_text(&commit.content),
+                    is_network: false,
+                });
+            }
+            None
+        },
+        _ => None,
+    }
+}
+
+fn sandbox_escalation_rule_key(
+    call: &PreparedToolInvocation,
+    signal: &SandboxDenialSignal,
+) -> Option<String> {
+    if signal.is_network
+        || call
+            .plan
+            .resources()
+            .iter()
+            .any(|access| matches!(access, ResourceAccess::Host(HostResource::Network)))
+    {
+        return Some(format!("sandbox-escalate:network:{}", call.name));
+    }
+    // `shell` / `shell_poll` 每次提权都需要显式确认，避免一次 AllowAlways
+    // 让整个会话失去进程沙箱保护。
+    if call.name == "shell" || call.name == "shell_poll" {
+        return None;
+    }
+    if call
+        .plan
+        .resources()
+        .iter()
+        .any(|access| matches!(access, ResourceAccess::File { .. }))
+    {
+        return Some(format!("sandbox-escalate:fs:{}", call.name));
+    }
+    if call
+        .plan
+        .resources()
+        .iter()
+        .any(|access| matches!(access, ResourceAccess::Host(HostResource::Process)))
+    {
+        return Some(format!("sandbox-escalate:process:{}", call.name));
+    }
+    None
+}
+
+fn summarize_denial_text(text: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let preferred = text
+        .lines()
+        .find(|line| line.contains(SANDBOX_DENIED_PREFIX))
+        .or_else(|| text.lines().find(|line| !line.trim().is_empty()))
+        .unwrap_or(text)
+        .trim();
+    if preferred.chars().count() <= MAX_CHARS {
+        preferred.to_owned()
+    } else {
+        let truncated: String = preferred.chars().take(MAX_CHARS).collect();
+        format!("{truncated}...")
+    }
+}
+
+fn annotate_declined_sandbox_escalation(
+    mut outcome: ToolExecutionOutcome,
+    reason: &str,
+) -> ToolExecutionOutcome {
+    let suffix = format!("\nSandbox escalation was not granted: {reason}");
+    match &mut outcome {
+        ToolExecutionOutcome::Failed { error, .. } => error.push_str(&suffix),
+        ToolExecutionOutcome::Completed(commit) => commit.append_content(&suffix),
+        ToolExecutionOutcome::Cancelled { .. } => {},
+    }
+    outcome
+}
+
 async fn run_tool_call_catch_unwind(
     tool_registry: Arc<crate::tool_registry::ToolRegistry>,
     ctx: crate::tool_exec::ToolCallRuntimeContext,
     call: ExecutableToolInvocation,
+    explicit_sandbox: Option<SandboxPolicy>,
     mode_label: &'static str,
 ) -> (usize, ToolExecutionOutcome) {
     let index = call.index;
     let tool_name = call.name.clone();
-    match AssertUnwindSafe(execute_tool_call(tool_registry, ctx, call))
-        .catch_unwind()
-        .await
+    match AssertUnwindSafe(execute_tool_call_with_sandbox(
+        tool_registry,
+        ctx,
+        call,
+        explicit_sandbox,
+    ))
+    .catch_unwind()
+    .await
     {
         Ok(result) => result,
         Err(panic_payload) => {

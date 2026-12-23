@@ -145,7 +145,10 @@ fn resolve_host_invoke_context(
     }
 }
 
-pub(super) async fn drain_stderr(mut stderr: tokio::process::ChildStderr, extension_id: String) {
+pub(super) async fn drain_stderr<R>(mut stderr: R, extension_id: String)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt as _;
 
     let mut tail = Vec::new();

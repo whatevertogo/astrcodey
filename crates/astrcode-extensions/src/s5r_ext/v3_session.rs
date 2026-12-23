@@ -162,8 +162,14 @@ impl S5rV3Session {
         let mut child = SupervisedCommand::new(command)
             .spawn()
             .map_err(|error| format!("spawn S5R 3.0 extension {program}: {error}"))?;
-        let stdin = child.take_stdin().ok_or("S5R 3.0 child missing stdin")?;
-        let stdout = child.take_stdout().ok_or("S5R 3.0 child missing stdout")?;
+        let stdin = child
+            .take_stdin()
+            .and_then(crate::process_supervision::ChildInput::into_pipe)
+            .ok_or("S5R 3.0 child missing stdin")?;
+        let stdout = child
+            .take_stdout()
+            .and_then(crate::process_supervision::ChildOutput::into_stdout)
+            .ok_or("S5R 3.0 child missing stdout")?;
         let stderr = child.take_stderr().ok_or("S5R 3.0 child missing stderr")?;
         let stderr_task = tokio::spawn(drain_stderr(stderr, extension_id.to_owned()));
 

@@ -69,7 +69,8 @@ map_enum!(fn extension_capability_to_dto(ExtensionCapability) -> ExtensionCapabi
     SessionControl, SessionInspect, PublicHttp, AuthenticatedHttp, PublicHttpDispatch,
     Model, SessionHistory, WorkspaceRead,
     WorkspaceWrite, WorkspaceSensitivePaths, ToolResultRead, ProcessSpawn, NetworkClient,
-    ProviderRequest, InputDelivery, ToolIntercept, TurnContinuationControl, LiveConversation
+    ProviderRequest, InputDelivery, ToolIntercept, TurnContinuationControl, LiveConversation,
+    SandboxControl
 });
 
 map_enum!(fn transport_feature_to_dto(TransportFeature) -> TransportFeatureDto {

@@ -85,6 +85,7 @@ mod tests {
             },
             workspace: Default::default(),
             permissions: Default::default(),
+            sandbox: Default::default(),
             extensions: ExtensionSettings::default(),
         }
     }

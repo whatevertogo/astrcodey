@@ -8,6 +8,7 @@ mod network;
 mod path;
 mod process;
 mod process_handles;
+mod sandbox;
 mod session;
 mod session_inspect;
 mod storage;
@@ -29,6 +30,7 @@ use std::{
 
 use astrcode_core::{
     llm::{LlmProvider, ModelProviderResolver},
+    sandbox::SandboxSettings,
     tool::{
         FileObservationStore, SessionOperations, ToolResultArtifactReader,
         access::{HostResource, ResourceAccess, ResourceLease},
@@ -54,6 +56,8 @@ use extension_http::ExtensionHttpGroup;
 use llm::LlmGroup;
 use network::NetworkGroup;
 use process::ProcessGroup;
+use sandbox::SandboxGroup;
+pub use sandbox::SessionSandboxStore;
 use serde_json::Value;
 use session::SessionGroup;
 use tokio::time::{Instant, timeout_at};
@@ -444,6 +448,7 @@ pub struct HostRouter {
     process: ProcessGroup,
     network: NetworkGroup,
     extension_http: ExtensionHttpGroup,
+    sandbox: SandboxGroup,
 }
 
 impl HostRouter {
@@ -457,16 +462,26 @@ impl HostRouter {
             global_store_dir,
             outbound_network,
         } = backends;
+        let sandbox_store = Arc::new(SessionSandboxStore::default());
         Self {
             llm: LlmGroup::new(default_llm, model_resolver),
             session: SessionGroup::new(event_reader, session_reader),
             global_store_dir,
             session_state_writes: context::SessionStateWriteGates::default(),
             workspace: WorkspaceGroup::new(default_working_dir.clone()),
-            process: ProcessGroup::new(default_working_dir),
+            process: ProcessGroup::new(default_working_dir.clone()),
             network: NetworkGroup::new(outbound_network),
             extension_http: ExtensionHttpGroup::default(),
+            sandbox: SandboxGroup::new(sandbox_store, default_working_dir),
         }
+    }
+
+    pub fn sandbox_store(&self) -> Arc<SessionSandboxStore> {
+        self.sandbox.store()
+    }
+
+    pub fn update_sandbox_settings(&self, settings: SandboxSettings) {
+        self.sandbox.store().update_settings(settings);
     }
 
     fn with_public_http_dispatcher(mut self, dispatcher: Arc<dyn PublicHttpDispatcher>) -> Self {
@@ -487,6 +502,7 @@ impl HostRouter {
     /// Drops all transient Host resources owned by a durable session.
     pub(crate) fn cleanup_session_resources(&self, session_id: &str) {
         self.process.cleanup_session(session_id);
+        self.sandbox.cleanup_session(session_id);
     }
 
     /// Drops all transient Host resources owned by one extension instance.
@@ -530,11 +546,8 @@ impl HostRouter {
             HostOperationGroup::Workspace => self.workspace.invoke(operation, input, context).await,
             HostOperationGroup::ToolResult => tool_result::invoke(operation, input, context).await,
             HostOperationGroup::Process => self.process.invoke(operation, input, context).await,
-            HostOperationGroup::Network => {
-                self.network
-                    .invoke(operation, input, context.cancel_token.as_ref())
-                    .await
-            },
+            HostOperationGroup::Network => self.network.invoke(operation, input, context).await,
+            HostOperationGroup::Sandbox => self.sandbox.invoke(operation, input, context).await,
             HostOperationGroup::Service => {
                 route_ops!(
                     operation,
@@ -749,6 +762,9 @@ fn enforce_static_resource_lease(
         HostOperationGroup::Network => HostResource::Network,
         HostOperationGroup::ExtensionHttp => HostResource::ExtensionHttp,
         HostOperationGroup::Context => HostResource::Session,
+        // Sandbox operations are gated by `capability::authorize` (`SandboxStatus` is read-only
+        // metadata; `SandboxSetPolicy` requires `ExtensionCapability::SandboxControl`).
+        HostOperationGroup::Sandbox => return Ok(()),
     };
     enforce_resource_lease(operation, ctx, &[ResourceAccess::host(resource)])
 }

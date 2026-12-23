@@ -210,6 +210,7 @@ macro_rules! bounded_usize_deserializer {
 pub mod llm;
 pub mod network;
 pub mod process;
+pub mod sandbox;
 pub mod session;
 pub mod session_state;
 pub mod storage;
@@ -231,6 +232,10 @@ pub use process::{
     HostProcessInputRequest, HostProcessLifetime, HostProcessListOutput, HostProcessOutput,
     HostProcessReadOutput, HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
     HostProcessState, HostProcessStatusOutput, HostProcessTargetRequest,
+};
+pub use sandbox::{
+    HostSandboxPolicyOutput, HostSandboxProbeOutput, HostSandboxSetPolicyRequest,
+    HostSandboxStatusOutput,
 };
 pub use session::{
     HostConfigureSessionModelOutput, HostConfigureSessionModelRequest,
@@ -597,6 +602,35 @@ mod tests {
             },
             HostConfigureSessionToolsOutput {
                 selection: SessionToolSelectionDto::no_tools(),
+            },
+            HostSandboxStatusOutput {
+                policy: HostSandboxPolicyOutput {
+                    mode: astrcode_core::sandbox::SandboxMode::WorkspaceWrite,
+                    network: astrcode_core::sandbox::NetworkPolicy::Disabled,
+                    escalation: astrcode_core::sandbox::EscalationPolicy::OnRequest,
+                    working_dir: Some("/workspace".into()),
+                    extra_writable_roots: vec!["/tmp/extra".into()],
+                    protected_readonly_subpaths: vec!["/workspace/.git/hooks".into()],
+                    denied_read_paths: vec!["/home/user/.ssh".into()],
+                    fail_closed: true,
+                    fingerprint: Some("0123456789abcdef".into()),
+                },
+                probe: HostSandboxProbeOutput {
+                    available: true,
+                    backend: Some("windows_restricted_token".into()),
+                    enforces_filesystem_writes: true,
+                    enforces_protected_subpaths: true,
+                    enforces_network_isolation: false,
+                    detail: "ok".into(),
+                },
+                session_override_active: true,
+            },
+            HostSandboxSetPolicyRequest {
+                mode: Some(astrcode_core::sandbox::SandboxMode::ReadOnly),
+                network: Some(astrcode_core::sandbox::NetworkPolicy::Disabled),
+                escalation: Some(astrcode_core::sandbox::EscalationPolicy::Never),
+                extra_writable_roots: vec!["/tmp/extra".into()],
+                reset: false,
             },
         );
     }

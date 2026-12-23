@@ -67,6 +67,7 @@ fn backend_available(
         HostBackendRequirement::PublicHttpDispatcher => router
             .extension_http
             .is_available(ctx.public_http_dispatcher.as_ref()),
+        HostBackendRequirement::Sandbox => true,
     }
 }
 

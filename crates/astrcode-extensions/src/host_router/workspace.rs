@@ -14,7 +14,7 @@ use astrcode_core::{
     },
     tool::{
         FileObservation, FileObservationStore,
-        access::{ResourceAccess, ResourceLease},
+        access::{FileOperation, ResourceAccess, ResourceLease},
     },
 };
 use astrcode_extension_sdk::{
@@ -198,6 +198,31 @@ impl WorkspaceAccessGuard {
         allow_sensitive_canonical: bool,
         build_access: impl Fn(&Path) -> ResourceAccess,
     ) -> Result<(), ErrorPayload> {
+        if let Some(lease) = &self.lease
+            && lease.sandbox().is_confined()
+        {
+            let normalized = strip_windows_verbatim_prefix(canonical_path);
+            let required = build_access(&normalized);
+            let sandbox_result = match &required {
+                ResourceAccess::File { operation, .. } => match operation {
+                    FileOperation::Read | FileOperation::Search => {
+                        lease.sandbox().check_read(&normalized)
+                    },
+                    FileOperation::Write => lease.sandbox().check_write(&normalized),
+                    FileOperation::ReadWrite => lease
+                        .sandbox()
+                        .check_read(&normalized)
+                        .and_then(|()| lease.sandbox().check_write(&normalized)),
+                },
+                _ => Ok(()),
+            };
+            if let Err(denial) = sandbox_result {
+                return Err(ErrorPayload::new(
+                    WireErrorCode::SandboxDenied,
+                    denial.format_llm_error(),
+                ));
+            }
+        }
         if !allow_sensitive_canonical {
             let check_path = if Path::new(raw_path).is_absolute() {
                 canonical_path

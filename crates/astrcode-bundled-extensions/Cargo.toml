@@ -8,7 +8,7 @@ publish.workspace = true
 description = "First-party bundled extension registration"
 
 [features]
-default = ["agent-tools", "future-tasks", "coding", "lsp", "mcp", "skill", "todo-tool", "mode", "goal", "memory", "channels", "web-tools"]
+default = ["agent-tools", "future-tasks", "coding", "lsp", "mcp", "skill", "todo-tool", "mode", "goal", "memory", "channels", "sandbox", "web-tools"]
 agent-tools = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/agent-tools"]
 future-tasks = ["dep:astrcode-extension-future-tasks"]
 coding = ["dep:astrcode-extension-coding"]
@@ -20,6 +20,7 @@ mode = ["dep:astrcode-extension-mode"]
 goal = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/goal"]
 memory = ["dep:astrcode-extension-memory"]
 channels = ["dep:astrcode-extension-channels"]
+sandbox = ["dep:astrcode-extension-sandbox"]
 web-tools = ["dep:astrcode-extension-web-tools"]
 
 [dependencies]
@@ -34,6 +35,7 @@ astrcode-extension-mcp = { path = "../astrcode-extension-mcp", optional = true, 
 astrcode-extension-memory = { path = "../astrcode-extension-memory", optional = true, default-features = false }
 astrcode-extension-mode = { path = "../astrcode-extension-mode", optional = true, default-features = false }
 astrcode-extension-channels = { path = "../astrcode-extension-channels", optional = true, default-features = false }
+astrcode-extension-sandbox = { path = "../astrcode-extension-sandbox", optional = true, default-features = false }
 astrcode-extension-web-tools = { path = "../astrcode-extension-web-tools", optional = true, default-features = false }
 serde_json = { workspace = true }
 

@@ -337,6 +337,7 @@ pub(crate) fn bind_extension_host_router(
         },
         runner.public_http_dispatcher(),
     );
+    host_router.update_sandbox_settings(runtime_services.read_effective().sandbox.clone());
     runner.bind_host_router(Arc::clone(&host_router));
 }
 

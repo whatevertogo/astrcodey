@@ -2,11 +2,11 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
 
+use astrcode_core::sandbox::SandboxPolicy;
 use astrcode_extension_sdk::{
     host::{
         HOST_PROCESS_MAX_WAIT_MS, HostProcessHandleOutput, HostProcessInputAction,
@@ -25,9 +25,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ExtensionInstanceId,
-    process::{resolve_cwd, spawn_supervised, take_pipe, validated_timeout},
+    process::{resolve_cwd, spawn_for_sandbox, take_pipe, validated_timeout},
 };
-use crate::process_supervision::SupervisedChild;
+use crate::process_supervision::{ChildInput, ChildOutput, SupervisedChild};
 
 const MAX_SESSION_PROCESSES: usize = 8;
 const MAX_SESSION_PROCESS_HANDLES: usize = 64;
@@ -172,7 +172,7 @@ struct ProcessOutputState {
 }
 
 struct ProcessController {
-    stdin: Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>,
+    stdin: Arc<AsyncMutex<Option<ChildInput>>>,
     cancel: CancellationToken,
 }
 
@@ -185,6 +185,7 @@ struct ProcessEntry {
     id: String,
     session_id: String,
     extension_instance_id: ExtensionInstanceId,
+    sandbox_fingerprint: Option<u64>,
     output: Mutex<ProcessOutputState>,
     output_changed: Notify,
     requested_termination: Mutex<Option<ProcessTermination>>,
@@ -396,6 +397,7 @@ impl ProcessHandleStore {
         &self,
         request: HostProcessStartRequest,
         working_dir: Option<&str>,
+        sandbox: Option<&SandboxPolicy>,
         session_id: &str,
         extension_instance_id: ExtensionInstanceId,
         call_cancellation: Option<&CancellationToken>,
@@ -420,6 +422,14 @@ impl ProcessHandleStore {
             resolve_cwd(working_dir.as_deref(), relative_cwd.as_deref())
         })
         .await?;
+        if let Some(policy) = sandbox
+            && let Err(denial) = policy.check_read(&cwd)
+        {
+            return Err(ErrorPayload::new(
+                WireErrorCode::SandboxDenied,
+                denial.format_llm_error(),
+            ));
+        }
         let handle_semaphore = self
             .session_handle_permits
             .lock()
@@ -443,14 +453,8 @@ impl ProcessHandleStore {
             .clone()
             .try_acquire_owned()
             .map_err(|_| process_limit_error())?;
-        let mut command = tokio::process::Command::new(&request.command);
-        command
-            .args(&request.args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = spawn_supervised(command)?;
+        let mut child =
+            spawn_for_sandbox(&request.command, &request.args, &cwd, true, sandbox).await?;
         let stdin = take_pipe(child.take_stdin(), "stdin")?;
         let stdout = take_pipe(child.take_stdout(), "stdout")?;
         let stderr = take_pipe(child.take_stderr(), "stderr")?;
@@ -461,6 +465,7 @@ impl ProcessHandleStore {
             id: id.clone(),
             session_id: session_id.to_owned(),
             extension_instance_id,
+            sandbox_fingerprint: sandbox.map(SandboxPolicy::fingerprint),
             output: Mutex::new(ProcessOutputState {
                 running: true,
                 ..Default::default()
@@ -497,6 +502,7 @@ impl ProcessHandleStore {
         request: HostProcessReadRequest,
         session_id: &str,
         extension_instance_id: ExtensionInstanceId,
+        expected_sandbox_fingerprint: Option<u64>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<HostProcessReadOutput, ErrorPayload> {
         let wait_ms = request.wait_ms.unwrap_or(0);
@@ -507,6 +513,7 @@ impl ProcessHandleStore {
             ));
         }
         let entry = self.owned_entry(&request.id, session_id, extension_instance_id)?;
+        ensure_sandbox_fingerprint_matches(&entry, expected_sandbox_fingerprint)?;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(self.cancel_read(&request.id, &entry));
         }
@@ -550,9 +557,11 @@ impl ProcessHandleStore {
         request: HostProcessInputRequest,
         session_id: &str,
         extension_instance_id: ExtensionInstanceId,
+        expected_sandbox_fingerprint: Option<u64>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), ErrorPayload> {
         let entry = self.owned_entry(&request.id, session_id, extension_instance_id)?;
+        ensure_sandbox_fingerprint_matches(&entry, expected_sandbox_fingerprint)?;
         let deadline = tokio::time::Instant::now() + super::HOST_INVOKE_TIMEOUT;
         let operation = async {
             match request.action {
@@ -600,8 +609,10 @@ impl ProcessHandleStore {
         request: HostProcessTargetRequest,
         session_id: &str,
         extension_instance_id: ExtensionInstanceId,
+        expected_sandbox_fingerprint: Option<u64>,
     ) -> Result<(), ErrorPayload> {
         let entry = self.owned_entry(&request.id, session_id, extension_instance_id)?;
+        ensure_sandbox_fingerprint_matches(&entry, expected_sandbox_fingerprint)?;
         if let Err(error) = entry.promote() {
             self.remove_entry_if_same(&request.id, &entry);
             entry.cancel(ProcessTermination::Cancelled);
@@ -780,9 +791,9 @@ impl Drop for ProcessHandleStore {
 async fn run_pipe_process(
     entry: Arc<ProcessEntry>,
     mut child: SupervisedChild,
-    stdout: tokio::process::ChildStdout,
-    stderr: tokio::process::ChildStderr,
-    stdin: Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>,
+    stdout: ChildOutput,
+    stderr: ChildOutput,
+    stdin: Arc<AsyncMutex<Option<ChildInput>>>,
     cancellation: CancellationToken,
     timeout: Option<Duration>,
 ) {
@@ -925,6 +936,25 @@ fn validate_start_request(
         .transpose()
 }
 
+fn ensure_sandbox_fingerprint_matches(
+    entry: &ProcessEntry,
+    expected: Option<u64>,
+) -> Result<(), ErrorPayload> {
+    if let (Some(actual), Some(expected)) = (entry.sandbox_fingerprint, expected)
+        && actual != expected
+    {
+        return Err(ErrorPayload::new(
+            WireErrorCode::SandboxDenied,
+            format!(
+                "[SANDBOX_DENIED] Process handle `{}` was started under a different sandbox \
+                 policy; kill it and start a new process under the current policy.",
+                entry.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn unknown_process(id: &str) -> ErrorPayload {
     ErrorPayload::new(
         WireErrorCode::InvalidInput,
@@ -1006,6 +1036,7 @@ mod tests {
                 id: id.into(),
                 session_id: "session-lru".into(),
                 extension_instance_id: owner,
+                sandbox_fingerprint: None,
                 output: Mutex::new(ProcessOutputState {
                     running,
                     finished_at,
@@ -1066,7 +1097,7 @@ mod tests {
         let mut request = HostProcessStartRequest::new("unused");
         request.lifetime = HostProcessLifetime::Call;
         let error = store
-            .start(request, None, "session-a", owner, None)
+            .start(request, None, None, "session-a", owner, None)
             .await
             .expect_err("call-owned process requires cancellation ownership");
         assert_eq!(error.code_enum(), Some(WireErrorCode::ContextUnavailable));
@@ -1087,6 +1118,7 @@ mod tests {
                 .start(
                     request,
                     workspace.path().to_str(),
+                    None,
                     "session",
                     owner,
                     Some(&cancellation),
@@ -1097,7 +1129,12 @@ mod tests {
             cancellation.cancel();
             let error = if promote {
                 store
-                    .promote(HostProcessTargetRequest { id: handle.id }, "session", owner)
+                    .promote(
+                        HostProcessTargetRequest { id: handle.id },
+                        "session",
+                        owner,
+                        None,
+                    )
                     .unwrap_err()
             } else {
                 store
@@ -1108,6 +1145,7 @@ mod tests {
                         },
                         "session",
                         owner,
+                        None,
                         Some(&cancellation),
                     )
                     .await
@@ -1149,7 +1187,14 @@ mod tests {
             "printf first; sleep 0.05; printf second".into(),
         ];
         let started = store
-            .start(request, workspace.path().to_str(), "session-a", owner, None)
+            .start(
+                request,
+                workspace.path().to_str(),
+                None,
+                "session-a",
+                owner,
+                None,
+            )
             .await
             .expect("start process");
 
@@ -1187,6 +1232,7 @@ mod tests {
                     "session-a",
                     owner,
                     None,
+                    None,
                 )
                 .await
                 .expect("read process output");
@@ -1213,6 +1259,7 @@ mod tests {
             .start(
                 promoted_request,
                 workspace.path().to_str(),
+                None,
                 "session-a",
                 owner,
                 Some(&call_cancellation),
@@ -1226,6 +1273,7 @@ mod tests {
                 },
                 "session-a",
                 owner,
+                None,
             )
             .expect("promote process");
         call_cancellation.cancel();
@@ -1241,6 +1289,7 @@ mod tests {
                     },
                     "session-a",
                     owner,
+                    None,
                     None,
                 )
                 .await
@@ -1260,6 +1309,7 @@ mod tests {
             .start(
                 stdin_request,
                 workspace.path().to_str(),
+                None,
                 "session-a",
                 owner,
                 None,
@@ -1272,6 +1322,7 @@ mod tests {
                 "session-a",
                 owner,
                 None,
+                None,
             )
             .await
             .expect("write stdin");
@@ -1280,6 +1331,7 @@ mod tests {
                 HostProcessInputRequest::close(&stdin_process.id),
                 "session-a",
                 owner,
+                None,
                 None,
             )
             .await
@@ -1295,6 +1347,7 @@ mod tests {
                     },
                     "session-a",
                     owner,
+                    None,
                     None,
                 )
                 .await
@@ -1316,6 +1369,7 @@ mod tests {
             .start(
                 cancelled_request,
                 workspace.path().to_str(),
+                None,
                 "session-a",
                 owner,
                 Some(&owner_cancellation),
@@ -1332,6 +1386,7 @@ mod tests {
                 },
                 "session-a",
                 owner,
+                None,
                 Some(&read_cancellation),
             )
             .await
@@ -1348,6 +1403,7 @@ mod tests {
             .start(
                 old_generation_request,
                 workspace.path().to_str(),
+                None,
                 "session-a",
                 owner,
                 None,
@@ -1360,6 +1416,7 @@ mod tests {
             .start(
                 replacement_request,
                 workspace.path().to_str(),
+                None,
                 "session-a",
                 replacement_owner,
                 None,
@@ -1395,6 +1452,7 @@ mod tests {
             .start(
                 timeout_request,
                 workspace.path().to_str(),
+                None,
                 "session-a",
                 owner,
                 None,
@@ -1410,6 +1468,7 @@ mod tests {
                 "session-a",
                 owner,
                 None,
+                None,
             )
             .await
             .expect("read direct child output");
@@ -1423,6 +1482,7 @@ mod tests {
                     },
                     "session-a",
                     owner,
+                    None,
                     None,
                 )
                 .await

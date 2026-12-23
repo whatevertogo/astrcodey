@@ -87,6 +87,7 @@ provider = "duckduckgo"
 | `activeModel` | string | 当前模型 `id`（须存在于该 profile 的 `models`） |
 | `runtime` | object | 超时、compact、Agent、审批模式、工作区、扩展开关，见 §4 |
 | `permissions` | object | Tool Gate DSL，见 §5 |
+| `sandbox` | object | 宿主机 OS 进程/路径/网络沙箱与交互式提权策略，见 §5.1 |
 | `profiles` | array | LLM 提供者列表，见 §6 |
 | `extensions` | object | 扩展 id → 扩展自定义配置，见 §8 |
 
@@ -140,7 +141,42 @@ allow = [{ tool = "read" }]
 | 规则.`pattern` | 可选，对序列化后的工具输入 JSON 做**字面子串**匹配（非 glob） |
 | 规则.`path` | 可选，对路径型资源做 **glob** 匹配（非法 glob 模式会 fail-closed 拒绝） |
 
-默认权限链顺序：`deny` → `SessionToolSelection` → `YoloMode` → `allow` → `ask` → 敏感文件 / 进程 / Opaque 资源询问 → `FallbackAllow`。也就是说，常规非敏感工具若未命中 `deny`/`ask` 且未触发资源保护策略，默认放行；只有非法 `path` glob 或显式规则才会 fail-closed 拒绝。
+默认权限链顺序：`deny` → `SessionToolSelection` → `YoloMode` → `allow` → `ask` → 敏感文件 / 进程（仅无 OS 沙箱兜底时） / Opaque 资源询问 → `FallbackAllow`。也就是说，默认保持 `sandbox.mode = "full_access"`（未开启 OS 沙箱），行为与原版完全一致；一旦在 `[sandbox]` 或 `/sandbox mode workspace_write` 开启受限 OS 沙箱，`shell`/`shell_poll` 由内核沙箱兜底，不再每次前置弹窗打扰；常规非敏感工具若未命中 `deny`/`ask` 且未触发资源保护策略，默认放行；只有非法 `path` glob 或显式规则才会 fail-closed 拒绝。
+
+### 5.1 `sandbox`（宿主机 OS 沙箱与交互式提权）
+
+AstrCode 内置 Codex 风格的 **OS 级进程与宿主边界沙箱**（`astrcode-core::sandbox` + `astrcode-infra::sandbox` + `HostRouter`），**默认不开启**（`mode = "full_access"`）。显式切到 `"workspace_write"` 或 `"read_only"` 后即进入 **Sandbox-First** 模式：工具直接在受限沙箱内运行，仅在真正触碰沙箱边界时按 `escalation` 策略请求交互式提权并单次重试（纯网络受阻时仅放开本次出站网络，保持文件系统隔离不变）。
+
+```toml
+[sandbox]
+mode = "full_access" # "full_access"（默认关闭） | "workspace_write" | "read_only"
+network = "disabled"
+escalation = "on_request"
+writableRoots = []
+protectedSubpaths = [".git/hooks", ".git/config", ".astrcode"]
+deniedReadPaths = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.astrcode/config.toml"]
+failClosed = true
+```
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `mode` | `"full_access"` | 隔离级别：`"full_access"`（默认关闭沙箱隔离，保留原有 `ProcessResourceAskPolicy` 手动确认）、`"workspace_write"`（开启工作区沙箱：仅允许写当前工作区、`writableRoots` 与私有临时目录，保护敏感子路径，并跳过 `shell` 前置弹窗）、`"read_only"`（禁止一切写入） |
+| `network` | `"disabled"` | 在受限模式（`workspace_write` / `read_only`）下生效的出站网络策略：`"disabled"`（拦截 `HostRouter` 网络工具并在 Linux/macOS 启用子进程断网）或 `"unrestricted"`；`full_access` 模式下始终放行 |
+| `escalation` | `"on_request"` | 沙箱受阻时的提权策略：`"never"`（直接向模型返回 `[SANDBOX_DENIED]`）、`"on_failure"`（先在沙箱内执行，受阻后经审批通道请求单次提权重试——网络受阻仅放开本次网络、文件/进程受阻单次放开 `full_access`）、`"on_request"`（除失败后提权外，也允许声明了 `sandboxPermissions: "require_escalated"` 的工具在执行前主动申请提权） |
+| `writableRoots` | `[]` | `workspace_write` 模式下除工作区外额外允许写入的目录（须为绝对路径或 `~` 前缀路径） |
+| `protectedSubpaths` | `[".git/hooks", ".git/config", ".astrcode"]` | `workspace_write` 模式下强制只读的工作区相对子路径（防止通过 git hooks 或配置篡改逃逸） |
+| `deniedReadPaths` | `["~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.astrcode/config.toml"]` | 非 `full_access` 模式下禁止读取的宿主机敏感路径（支持 `~` 展开） |
+| `failClosed` | `true` | 当宿主机缺少可用 OS 沙箱后端时是否拒绝拉起子进程；设为 `false` 且无后端时回退为非隔离执行并自动恢复手动进程审批 |
+
+**各平台 OS 进程沙箱后端**：
+
+| 平台 | 内核机制 | 文件系统写隔离 | 受保护子路径只读 | 子进程网络隔离 |
+|------|----------|----------------|------------------|----------------|
+| macOS | Seatbelt（`sandbox-exec`） | 支持 | 支持 | 支持 |
+| Linux / WSL2 | bubblewrap（`bwrap`） | 支持 | 支持 | 支持（`--unshare-net`） |
+| Windows | Restricted Token + 每工作区 Capability SID ACL + Job Object | 支持 | 支持（显式 Deny ACE） | `HostRouter::network` 强制拦截；子进程原生 socket 需配合容器沙箱（`astrcode-sandbox`） |
+
+> **会话级动态覆盖**：除 `config.toml` 全局/项目配置外，授权扩展（声明 `sandbox_control` 能力）可通过 `astrcode.sandbox.set_policy` 或 `/sandbox` 命令在单会话内临时切换 `mode` / `network` / `escalation` / `extra_writable_roots` 或 `reset` 恢复默认；持久 `shell_session` 会按策略指纹隔离，策略变更后自动失效重建。
 
 ---
 
@@ -246,7 +282,7 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 
 ## 7. 扩展启停（`runtime.extensionStates`）
 
-全部 12 个第一方内置扩展的默认开关如下（与 `BUNDLED_EXTENSION_CATALOG` 及 [`extension-system.md`](extension-system.md) 一致；`/compact` 与 `/recap` 为宿主内置会话命令，不再由单独扩展承载）：
+全部 13 个第一方内置扩展的默认开关如下（与 `BUNDLED_EXTENSION_CATALOG` 及 [`extension-system.md`](extension-system.md) 一致；`/compact` 与 `/recap` 为宿主内置会话命令，不再由单独扩展承载）：
 
 | 扩展 ID | 默认 | 说明 |
 |---------|------|------|
@@ -262,6 +298,7 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 | `astrcode-future-tasks` | 启用 | 定时（5 字段 cron）与一次性 Future Tasks 调度器 |
 | `astrcode.memory` | **关闭** | 多用户 SQLite 持久化记忆底座与 `memory.*@1` 服务 |
 | `astrcode-channels` | **关闭** | Telegram、QQ（OneBot v11）与 QQ 官方机器人通道 |
+| `astrcode-sandbox` | **关闭** | 容器沙箱工具（`sandbox_exec` / `sandbox_python` / `sandbox_files`）、`sandbox.*@1` 服务、`/sandbox` 命令与 Workbench 面板 |
 
 ```toml
 [runtime.extensionStates]
@@ -540,11 +577,61 @@ extensions = ["rs"]
 | `args` | 否（默认 `[]`） | 启动参数数组 |
 | `extensions` | 否（默认 `[]`） | 关联的文件扩展名（不含点号） |
 
-### 8.6 `astrcode-future-tasks` 与其他无配置内置扩展
+### 8.6 `astrcode-sandbox`
+
+`astrcode-sandbox` 为纯 SDK 内置容器沙箱扩展，**默认关闭**，需在 `[runtime.extensionStates]` 中启用 `"astrcode-sandbox" = true`。采用工具级双世界分流（不改动宿主机 `read`/`write`/`shell`）：
+
+- **模型工具（`strict: true`）**：`sandbox_exec`、`sandbox_python`、`sandbox_files`（`read` / `write` / `list`），在会话绑定的隔离容器内运行并在会话退出/删除时自动清理；
+- **斜杠命令**：`/sandbox [status]`、`/sandbox mode <read_only|workspace_write|full_access>`、`/sandbox network <disabled|unrestricted>`、`/sandbox escalation <never|on_failure|on_request>`、`/sandbox reset`、`/sandbox container status|destroy`；
+- **可复用生态服务**：`sandbox.status@1`、`sandbox.session.bind@1`、`sandbox.container.ensure@1`、`sandbox.container.exec@1`、`sandbox.container.files@1`、`sandbox.container.destroy@1`；
+- **Workbench 面板与配置 API**：右侧 Dock 提供 `Sandbox` 视图（认证路由 `GET /api/extensions/astrcode-sandbox/status`），配置同样支持 `GET`/`POST /api/extensions/astrcode-sandbox/config`（`shipyard.token` 自动脱敏，传 `clearToken = true` 可清除内联密钥）。
+
+```toml
+[runtime.extensionStates]
+"astrcode-sandbox" = true
+
+[extensions.astrcode-sandbox]
+backend = "docker" # "none" | "docker" | "shipyard"
+
+[extensions.astrcode-sandbox.docker]
+binary = "docker"
+image = "python:3.12-slim"
+memoryMb = 512
+cpuCount = 1.0
+pidsLimit = 256
+networkDisabled = true
+mountWorkspace = false
+containerWorkdir = "/workspace"
+ttlSecs = 1800
+timeoutSecs = 60
+
+[extensions.astrcode-sandbox.shipyard]
+baseUrl = "http://127.0.0.1:8123"
+tokenEnv = "SHIPYARD_TOKEN"
+bayProfile = "python-default"
+ttlSecs = 1800
+timeoutSecs = 60
+```
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `backend` | `"none"` | 容器后端：`"none"`（仅启用 `/sandbox` 与宿主机 OS 沙箱控制面，不启动容器）、`"docker"`（本地 Docker/Podman CLI）、`"shipyard"`（远程 AstrBot Shipyard Bay HTTP API） |
+| `docker.binary` / `docker.image` | `"docker"` / `"python:3.12-slim"` | 容器 CLI 路径与镜像名（启动时默认附加 `--cap-drop=ALL`、`--security-opt=no-new-privileges`、`--init`） |
+| `docker.memoryMb` / `docker.cpuCount` / `docker.pidsLimit` | `512` / `1.0` / `256` | 容器资源硬限（内存 64–65536 MiB、CPU 0.1–64.0、PID 16–8192） |
+| `docker.networkDisabled` | `true` | 是否附加 `--network=none` 禁用容器出站网络 |
+| `docker.mountWorkspace` | `false` | 是否把宿主机工作区 bind-mount 进 `containerWorkdir`（默认隔离不挂载） |
+| `docker.containerWorkdir` | `"/workspace"` | 容器内默认工作目录（规范化 POSIX 绝对路径，禁止 `..`） |
+| `docker.ttlSecs` / `docker.timeoutSecs` | `1800` / `60` | 容器空闲回收 TTL（30–86400 秒，后台每 60 秒自动巡检回收）与单次命令超时（1–600 秒） |
+| `shipyard.baseUrl` | 省略 | Shipyard Bay 服务 HTTP/HTTPS 根地址（`backend = "shipyard"` 时必填） |
+| `shipyard.token` / `shipyard.tokenEnv` | 省略 | Bearer 鉴权密钥或环境变量名（`config_view` 自动脱敏，推荐使用 `tokenEnv`） |
+| `shipyard.bayProfile` | `"python-default"` | 创建 Bay 时请求的运行时 profile |
+| `shipyard.ttlSecs` / `shipyard.timeoutSecs` | `1800` / `60` | Bay 空闲 TTL（30–86400 秒）与单次命令超时（1–600 秒） |
+
+### 8.7 `astrcode-future-tasks` 与其他无配置内置扩展
 
 `astrcode-future-tasks`（数据保存在 `~/.astrcode/extension_data/astrcode-future-tasks/future_tasks.db`）以及 `astrcode-agent-tools`、`astrcode-mcp`、`astrcode-skill`、`astrcode-todo-tool`、`astrcode-mode`、`astrcode-goal` 不接受 `[extensions.<id>]` 下的配置字段，写入任何非空字段都会在配置校验期被拒绝。
 
-### 8.7 MCP（**不在** `extensions` 内）
+### 8.8 MCP（**不在** `extensions` 内）
 
 MCP 服务器仅通过 `mcp.json` 配置，由 `astrcode-mcp` 扩展加载。全局配置 `~/.astrcode/mcp.json` 默认启用；项目级配置 `<workspace>/.astrcode/mcp.json` 默认关闭，需显式设置环境变量 `ASTRCODE_ENABLE_PROJECT_MCP=1` 后才会加载。
 
@@ -606,6 +693,7 @@ braveApiKeyEnv = "BRAVE_API_KEY"
 | `profiles` | **整体替换**列表（非按 name 合并） |
 | `runtime` | **按字段**合并；`extensionStates` 同 key 覆盖 |
 | `permissions` | **整体替换** |
+| `sandbox` | **按字段**合并（未指定的字段继承全局 `[sandbox]`） |
 | `extensions` | 同扩展 id：双方均为 object 时**递归合并**配置字段；类型冲突时以覆盖层为准；异 id 保留 |
 
 ---

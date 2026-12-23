@@ -32,6 +32,7 @@ pub mod llm;
 pub mod message_attachment;
 pub mod permission;
 pub mod runtime_ports;
+pub mod sandbox;
 pub mod shell;
 pub mod time;
 pub mod tool;

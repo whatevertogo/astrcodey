@@ -66,6 +66,7 @@ fn fallback_default_effective() -> EffectiveConfig {
         agent: AgentSettings::default(),
         workspace: WorkspaceSettings::default(),
         permissions: Default::default(),
+        sandbox: Default::default(),
         extensions: ExtensionSettings::default(),
     }
 }

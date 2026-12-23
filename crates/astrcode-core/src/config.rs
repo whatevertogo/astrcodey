@@ -65,6 +65,8 @@ pub use resolve::{
     resolve_profile_connection_api_key,
 };
 
+pub use crate::sandbox::{SandboxSection, SandboxSettings};
+
 /// 配置持久化 trait。
 ///
 /// 实现类（如 `FileConfigStore`）负责 IO；`ConfigManager` 加载原始配置后调用

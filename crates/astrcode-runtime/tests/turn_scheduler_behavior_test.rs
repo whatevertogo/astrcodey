@@ -190,6 +190,7 @@ fn build_scheduler_with_runtime(
         agent: Default::default(),
         workspace: Default::default(),
         permissions: Default::default(),
+        sandbox: Default::default(),
         extensions: ExtensionSettings::default(),
     };
     let capabilities = astrcode_runtime::test_support::assemble_session_runtime_services_for_test(
