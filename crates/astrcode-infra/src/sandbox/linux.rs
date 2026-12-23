@@ -480,8 +480,11 @@ mod tests {
                 env: Vec::new(),
                 stdin_piped: false,
             };
-            let (prog, args) = build_invocation(policy, &spec).unwrap();
-            Command::new(prog).args(args).output().unwrap()
+            let invocation = build_invocation(policy, &spec).unwrap();
+            Command::new(invocation.program)
+                .args(invocation.args)
+                .output()
+                .unwrap()
         };
 
         // 1. ReadOnly blocks writes inside workspace (even under /tmp) while permitting reads.
