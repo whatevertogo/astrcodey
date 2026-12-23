@@ -11,6 +11,8 @@ pub mod seatbelt;
 #[cfg(all(windows, feature = "sandbox"))]
 pub mod windows;
 
+#[cfg(unix)]
+use std::path::Path;
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
 /// Filesystem confinement level enforced by the OS sandbox backend.
@@ -167,13 +169,74 @@ pub fn probe_os_sandbox() -> OsSandboxProbe {
     }
 }
 
-/// Build a wrapped `(program, args)` pair on Unix platforms that execute commands through a
-/// confinement launcher (`sandbox-exec` on macOS, `bwrap` on Linux).
+/// Dedicated per-invocation sandbox temporary directory cleaned up when the child exits.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SandboxTempDir {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl SandboxTempDir {
+    /// Create a fresh `0o700` temporary directory strictly under `parent` (ignoring ambient
+    /// `TMPDIR` so a broad host `TMPDIR` never expands sandbox write scope).
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn create_under(parent: &Path) -> Result<Self, OsSandboxError> {
+        use std::{
+            os::unix::fs::DirBuilderExt,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!("astrcode-sandbox-{pid}-{seq}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(OsSandboxError::Io(err)),
+            }
+        }
+        Err(OsSandboxError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "failed to allocate unique sandbox temp dir under {}",
+                parent.display()
+            ),
+        )))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SandboxTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Prepared Unix sandbox invocation, including mandatory environment overrides and optional
+/// per-invocation temporary directory guard.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UnixConfinedInvocation {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub env_overrides: Vec<(OsString, OsString)>,
+    pub temp_dir: Option<SandboxTempDir>,
+}
+
+/// Build a wrapped invocation on Unix platforms that executes commands through a confinement
+/// launcher (`sandbox-exec` on macOS, `bwrap` on Linux).
 #[cfg(unix)]
 pub fn build_unix_confined_invocation(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
-) -> Result<(OsString, Vec<OsString>), OsSandboxError> {
+) -> Result<UnixConfinedInvocation, OsSandboxError> {
     #[cfg(target_os = "macos")]
     {
         seatbelt::build_invocation(policy, spec)
@@ -214,4 +277,72 @@ pub fn looks_like_sandbox_denial(stderr: &str, exit_code: Option<i32>) -> bool {
     }
     let _ = exit_code;
     false
+}
+
+/// Heuristically detect whether a non-zero child exit looks like an isolated-network failure
+/// (such as `Network is unreachable` or DNS resolution failure inside `bwrap --unshare-net`).
+///
+/// Callers should only treat this as a sandbox denial when the active sandbox policy disabled
+/// outbound networking, so ordinary offline failures under `network=unrestricted` do not trigger
+/// spurious escalation prompts.
+pub fn looks_like_network_sandbox_denial(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("network is unreachable")
+        || lower.contains("network unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("could not resolve host")
+        || lower.contains("unable to resolve host")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname provided")
+        || lower.contains("failed to lookup address information")
+        || lower.contains("getaddrinfo enotfound")
+        || lower.contains("enetunreach")
+        || lower.contains("eai_again")
+        || lower.contains("eai_noname")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_sandbox_denial_matcher_detects_unreachable_and_dns_failures() {
+        assert!(looks_like_network_sandbox_denial(
+            "curl: (7) Failed to connect to 1.1.1.1 port 443: Network is unreachable"
+        ));
+        assert!(looks_like_network_sandbox_denial(
+            "curl: (6) Could not resolve host: example.com"
+        ));
+        assert!(looks_like_network_sandbox_denial(
+            "urllib.error.URLError: <urlopen error [Errno -3] Temporary failure in name \
+             resolution>"
+        ));
+        assert!(looks_like_network_sandbox_denial(
+            "Error: getaddrinfo EAI_AGAIN api.github.com"
+        ));
+        assert!(!looks_like_network_sandbox_denial(
+            "HTTP 404 Not Found: resource missing"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_temp_dir_creates_private_directory_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().expect("create parent tempdir");
+        let dir = SandboxTempDir::create_under(parent.path()).expect("create sandbox tempdir");
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir());
+        assert_eq!(path.parent(), Some(parent.path()));
+        let mode = std::fs::metadata(&path)
+            .expect("stat sandbox tempdir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(dir);
+        assert!(!path.exists());
+    }
 }

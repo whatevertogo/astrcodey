@@ -8,7 +8,10 @@ use std::{
 use astrcode_core::{
     event::DurableEventPayload,
     permission::{ApprovalDecision, ApprovalSource},
-    sandbox::{EscalationPolicy, SANDBOX_DENIED_PREFIX, SandboxPolicy, looks_like_sandbox_denial},
+    sandbox::{
+        EscalationPolicy, NetworkPolicy, SANDBOX_DENIED_PREFIX, SandboxPolicy,
+        looks_like_network_sandbox_denial, looks_like_sandbox_denial,
+    },
     tool::{
         ExecutionMode, ToolDefinition,
         access::{HostResource, ResourceAccess},
@@ -407,7 +410,7 @@ impl ToolCalls {
         if !policy.is_confined() || policy.escalation == EscalationPolicy::Never {
             return Ok(outcome);
         }
-        let Some(signal) = detect_sandbox_denial(&outcome, &call.name) else {
+        let Some(signal) = detect_sandbox_denial(&outcome, &call.name, &policy) else {
             return Ok(outcome);
         };
 
@@ -635,6 +638,7 @@ impl ToolCalls {
 fn detect_sandbox_denial(
     outcome: &ToolExecutionOutcome,
     tool_name: &str,
+    policy: &SandboxPolicy,
 ) -> Option<SandboxDenialSignal> {
     match outcome {
         ToolExecutionOutcome::Failed { error, .. } if error.contains(SANDBOX_DENIED_PREFIX) => {
@@ -659,11 +663,21 @@ fn detect_sandbox_denial(
                 .and_then(|code| i32::try_from(code).ok());
             let is_nonzero_process = exit_code.is_some_and(|code| code != 0)
                 || (tool_name == "shell" && exit_code != Some(0));
-            if is_nonzero_process && looks_like_sandbox_denial(&commit.content, exit_code) {
-                return Some(SandboxDenialSignal {
-                    summary: summarize_denial_text(&commit.content),
-                    is_network: false,
-                });
+            if is_nonzero_process {
+                if policy.network == NetworkPolicy::Disabled
+                    && looks_like_network_sandbox_denial(&commit.content)
+                {
+                    return Some(SandboxDenialSignal {
+                        summary: summarize_denial_text(&commit.content),
+                        is_network: true,
+                    });
+                }
+                if looks_like_sandbox_denial(&commit.content, exit_code) {
+                    return Some(SandboxDenialSignal {
+                        summary: summarize_denial_text(&commit.content),
+                        is_network: false,
+                    });
+                }
             }
             None
         },

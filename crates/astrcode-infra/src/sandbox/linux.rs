@@ -11,7 +11,7 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use super::{OsSandboxBackendKind, OsSandboxProbe};
+use super::{OsSandboxBackendKind, OsSandboxProbe, UnixConfinedInvocation};
 use super::{OsSandboxError, OsSandboxMode, OsSandboxNetwork, OsSandboxPolicy, SandboxCommandSpec};
 
 fn resolve_existing_path(path: &Path) -> Option<PathBuf> {
@@ -251,7 +251,7 @@ pub(super) fn probe() -> OsSandboxProbe {
 pub(super) fn build_invocation(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
-) -> Result<(OsString, Vec<OsString>), OsSandboxError> {
+) -> Result<UnixConfinedInvocation, OsSandboxError> {
     let probed = probe();
     if !probed.available {
         return Err(OsSandboxError::Unavailable(probed.detail));
@@ -270,7 +270,12 @@ pub(super) fn build_invocation(
         )
     })?;
     let args = build_bwrap_args(policy, spec)?;
-    Ok((bwrap.into_os_string(), args))
+    Ok(UnixConfinedInvocation {
+        program: bwrap.into_os_string(),
+        args,
+        env_overrides: Vec::new(),
+        temp_dir: None,
+    })
 }
 
 #[cfg(test)]

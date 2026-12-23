@@ -11,7 +11,9 @@ use std::{
 };
 
 use astrcode_infra::sandbox::{OsSandboxMode, OsSandboxNetwork, OsSandboxPolicy};
-pub use astrcode_infra::sandbox::{looks_like_sandbox_denial, probe_os_sandbox};
+pub use astrcode_infra::sandbox::{
+    looks_like_network_sandbox_denial, looks_like_sandbox_denial, probe_os_sandbox,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{

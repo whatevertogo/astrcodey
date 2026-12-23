@@ -8,7 +8,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
-use super::{OsSandboxBackendKind, OsSandboxProbe, SandboxCommandSpec};
+use super::{
+    OsSandboxBackendKind, OsSandboxProbe, SandboxCommandSpec, SandboxTempDir,
+    UnixConfinedInvocation,
+};
 use super::{OsSandboxError, OsSandboxMode, OsSandboxNetwork, OsSandboxPolicy};
 
 pub const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
@@ -99,12 +102,17 @@ pub fn render_seatbelt_profile(
             ));
         }
 
-        // Protected subpaths are emitted AFTER writable roots so last-match-wins locks them RO.
-        let mut protected = Vec::new();
+        // Protected subpaths and denied sensitive paths are emitted AFTER writable roots so
+        // last-match-wins blocks writes even when a denied path (e.g. `~/.ssh`) lives under a
+        // writable root (e.g. `$HOME`).
+        let mut write_denied = Vec::new();
         for path in &policy.protected_readonly_subpaths {
-            push_unique_paths(&mut protected, path);
+            push_unique_paths(&mut write_denied, path);
         }
-        for path in &protected {
+        for path in &policy.denied_read_paths {
+            push_unique_paths(&mut write_denied, path);
+        }
+        for path in &write_denied {
             let escaped = sbpl_escape(path)?;
             profile.push_str(&format!(
                 "(deny file-write* (subpath \"{escaped}\") (literal \"{escaped}\"))\n"
@@ -137,18 +145,25 @@ pub(super) fn probe() -> OsSandboxProbe {
 pub(super) fn build_invocation(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
-) -> Result<(OsString, Vec<OsString>), OsSandboxError> {
+) -> Result<UnixConfinedInvocation, OsSandboxError> {
     if !Path::new(SEATBELT_EXECUTABLE).is_file() {
         return Err(OsSandboxError::Unavailable(format!(
             "{SEATBELT_EXECUTABLE} is missing"
         )));
     }
-    let mut temp_roots = vec![std::env::temp_dir()];
-    if let Ok(tmpdir) = std::env::var("TMPDIR")
-        && !tmpdir.is_empty()
-    {
-        temp_roots.push(PathBuf::from(tmpdir));
-    }
+    // Never grant ambient `TMPDIR` as a writable root (launching with `TMPDIR=$HOME` would open
+    // the entire home directory). Allocate a private `0o700` temp directory under `/tmp` and
+    // point the child's `TMPDIR` exclusively to it.
+    let (temp_dir, temp_roots, env_overrides) = if policy.mode == OsSandboxMode::WorkspaceWrite {
+        let dir = SandboxTempDir::create_under(Path::new("/tmp"))?;
+        let effective_tmp =
+            std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
+        let roots = vec![dir.path().to_path_buf()];
+        let overrides = vec![(OsString::from("TMPDIR"), effective_tmp.into_os_string())];
+        (Some(dir), roots, overrides)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
     let profile = render_seatbelt_profile(policy, &temp_roots)?;
     let mut args = Vec::with_capacity(spec.args.len() + 4);
     args.push(OsString::from("-p"));
@@ -156,7 +171,12 @@ pub(super) fn build_invocation(
     args.push(OsString::from("--"));
     args.push(spec.program.clone());
     args.extend(spec.args.iter().cloned());
-    Ok((OsString::from(SEATBELT_EXECUTABLE), args))
+    Ok(UnixConfinedInvocation {
+        program: OsString::from(SEATBELT_EXECUTABLE),
+        args,
+        env_overrides,
+        temp_dir,
+    })
 }
 
 #[cfg(test)]
@@ -196,6 +216,14 @@ mod tests {
             .find("(deny file-read* (subpath \"/Users/dev/.ssh\")")
             .expect("ssh deny rule");
         assert!(deny_ssh > allow_read);
+        let deny_ssh_write = profile
+            .find("(deny file-write* (subpath \"/Users/dev/.ssh\")")
+            .expect("ssh write-deny rule");
+        assert!(
+            deny_ssh_write > allow_ws,
+            "denied sensitive path write-deny must follow workspace allow for Seatbelt \
+             last-match-wins"
+        );
     }
 
     #[test]

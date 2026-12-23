@@ -176,6 +176,8 @@ impl SupervisedCommand {
                 inner,
                 #[cfg(unix)]
                 process_group_id,
+                #[cfg(unix)]
+                _sandbox_temp_dir: None,
             })
         }
     }
@@ -198,11 +200,10 @@ impl SupervisedCommand {
         {
             use std::process::Stdio;
 
-            let (program, args) =
-                astrcode_infra::sandbox::build_unix_confined_invocation(policy, spec)?;
-            let mut command = Command::new(program);
+            let invocation = astrcode_infra::sandbox::build_unix_confined_invocation(policy, spec)?;
+            let mut command = Command::new(invocation.program);
             command
-                .args(args)
+                .args(invocation.args)
                 .current_dir(&spec.cwd)
                 .env_clear()
                 .stdin(if spec.stdin_piped {
@@ -215,7 +216,12 @@ impl SupervisedCommand {
             for (key, value) in &spec.env {
                 command.env(key, value);
             }
-            Self::new(command).spawn().map_err(OsSandboxError::Io)
+            for (key, value) in &invocation.env_overrides {
+                command.env(key, value);
+            }
+            let mut child = Self::new(command).spawn().map_err(OsSandboxError::Io)?;
+            child._sandbox_temp_dir = invocation.temp_dir;
+            Ok(child)
         }
 
         #[cfg(not(any(windows, unix)))]
@@ -243,6 +249,8 @@ pub(crate) struct SupervisedChild {
     inner: tokio::process::Child,
     #[cfg(unix)]
     process_group_id: Option<libc::pid_t>,
+    #[cfg(unix)]
+    _sandbox_temp_dir: Option<astrcode_infra::sandbox::SandboxTempDir>,
 }
 
 impl SupervisedChild {

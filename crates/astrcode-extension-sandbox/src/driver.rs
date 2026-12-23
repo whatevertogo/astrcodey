@@ -26,7 +26,44 @@ use crate::config::{DockerConfig, SandboxBackendKind, SandboxExtensionConfig, Sh
 
 const MAX_EXEC_STREAM_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound on raw HTTP bytes buffered for JSON-wrapped Shipyard file responses
+/// (permits worst-case JSON string escaping + envelope overhead while bounding host memory).
+const MAX_SHIPYARD_JSON_FILE_RESPONSE_BYTES: usize = MAX_CONTAINER_FILE_BYTES * 6 + 4096;
+const MAX_SHIPYARD_ERROR_BODY_BYTES: usize = 64 * 1024;
 const HEALTH_TIMEOUT_SECS: u64 = 5;
+
+enum BoundedResponseBody {
+    Text(String),
+    Exceeded,
+}
+
+async fn read_bounded_response_text(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<BoundedResponseBody, ContainerError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Ok(BoundedResponseBody::Exceeded);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|error| ContainerError::Http(error.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Ok(BoundedResponseBody::Exceeded);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    Ok(BoundedResponseBody::Text(text))
+}
 
 /// Errors surfaced by container drivers and [`ContainerPool`].
 #[derive(Debug, thiserror::Error)]
@@ -1113,22 +1150,44 @@ impl ShipyardDriver {
         let mut url = Url::parse(&format!("{}/v1/bays/{}/files", self.base_url, handle.id))
             .map_err(|error| ContainerError::Http(error.to_string()))?;
         url.query_pairs_mut().append_pair("path", path);
-        let resp = self
+        let mut resp = self
             .apply_auth(self.client.get(url))
             .send()
             .await
             .map_err(|error| ContainerError::Http(error.to_string()))?;
         let status = resp.status();
-        let raw_text = resp
-            .text()
-            .await
-            .map_err(|error| ContainerError::Http(error.to_string()))?;
         if !status.is_success() {
+            let raw_text =
+                match read_bounded_response_text(&mut resp, MAX_SHIPYARD_ERROR_BODY_BYTES).await? {
+                    BoundedResponseBody::Text(text) => text,
+                    BoundedResponseBody::Exceeded => {
+                        format!("<error body exceeded {MAX_SHIPYARD_ERROR_BODY_BYTES} bytes>")
+                    },
+                };
             return Err(ContainerError::Http(format!(
                 "GET /v1/bays/{}/files failed ({status}): {raw_text}",
                 handle.id
             )));
         }
+        let may_be_json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|ct| ct.to_ascii_lowercase().contains("json"));
+        let max_wire_bytes = if may_be_json {
+            MAX_SHIPYARD_JSON_FILE_RESPONSE_BYTES
+        } else {
+            MAX_CONTAINER_FILE_BYTES
+        };
+        let raw_text = match read_bounded_response_text(&mut resp, max_wire_bytes).await? {
+            BoundedResponseBody::Text(text) => text,
+            BoundedResponseBody::Exceeded => {
+                return Err(ContainerError::InvalidInput(format!(
+                    "file `{path}` inside container exceeds maximum readable size of \
+                     {MAX_CONTAINER_FILE_BYTES} bytes"
+                )));
+            },
+        };
         let content = if let Ok(json_body) = serde_json::from_str::<Value>(&raw_text)
             && let Some(content) = json_body.get("content").and_then(Value::as_str)
         {
@@ -1995,6 +2054,58 @@ mod tests {
             .read_file(&handle, "/workspace/huge.bin")
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, ContainerError::InvalidInput(_)),
+            "got {err:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shipyard_read_file_aborts_oversized_chunked_stream_before_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: \
+                              chunked\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+                let chunk_data = vec![b'a'; 65_536];
+                for _ in 0..33 {
+                    if socket.write_all(b"10000\r\n").await.is_err()
+                        || socket.write_all(&chunk_data).await.is_err()
+                        || socket.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                // Deliberately hold the stream open without terminating the chunked body;
+                // bounded reading must reject as soon as the byte cap is crossed.
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let driver = ShipyardDriver::new(ShipyardConfig {
+            base_url: Some(format!("http://{addr}")),
+            token: Some("test-token".into()),
+            ..ShipyardConfig::default()
+        })
+        .unwrap();
+        let handle = ContainerHandle {
+            id: "bay-1".into(),
+            backend: SandboxBackendKind::Shipyard,
+            workdir: "/workspace".into(),
+            created_at_ms: 0,
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.read_file(&handle, "/workspace/stream.bin"),
+        )
+        .await
+        .expect("read_file must abort oversized stream without waiting for EOF")
+        .unwrap_err();
         assert!(
             matches!(err, ContainerError::InvalidInput(_)),
             "got {err:?}"
