@@ -800,6 +800,9 @@ impl ConfigManager {
         self.runtime_services
             .publish_runtime_providers_preserving_extension(prepared.effective, prepared.llm, pool);
         *self.raw_config.write() = raw;
+        if let Some(event_bus) = self.event_bus.read().upgrade() {
+            event_bus.notify_config_changed();
+        }
         Ok(result)
     }
 
