@@ -76,6 +76,7 @@ export interface AppState {
   sessionStreamStatus: SessionStreamStatus
   sessionStreamError: string | null
   modelRefreshKey: number
+  configRefreshKey: number
   agentSessions: AgentSessionLink[]
   keybindings: KeybindingInfo[]
   slashCommands: SlashCommandInfo[]
@@ -94,6 +95,14 @@ export interface AppState {
   ) => Promise<boolean>
   setDraftModelOverride: (selection: DraftSessionModelSelection | null) => void
   deleteSession: (sessionId: string) => Promise<void>
+  handleSessionDeleted: (
+    sessionId: string,
+    options?: { notifyUser?: boolean }
+  ) => void
+  handleGlobalRuntimeEvent: (
+    event: import('../services/types').GlobalRuntimeEvent
+  ) => void
+  reconcileRemoteState: () => void
   forkSession: (sourceSessionId: string, storageSeq?: number) => Promise<void>
   deleteProject: (workingDir: string) => Promise<void>
   bumpModelRefreshKey: () => void

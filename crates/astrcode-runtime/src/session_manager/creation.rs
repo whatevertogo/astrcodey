@@ -96,6 +96,7 @@ impl SessionManager {
             .as_ref()
             .map(|ov| ov.model_id.clone())
             .unwrap_or_else(|| self.runtime_services.read_effective().llm.model_id.clone());
+        let created_working_dir = working_dir.clone();
         let (session, creation, publication) = self
             .create_session_with_guards(&sid, "root session", |runtime, runtime_services| {
                 SessionCreateParams {
@@ -113,7 +114,13 @@ impl SessionManager {
             })
             .await?;
 
-        self.finalize_session_creation(session, creation, publication, "root session")
-            .await
+        self.finalize_session_creation(
+            session,
+            created_working_dir,
+            creation,
+            publication,
+            "root session",
+        )
+        .await
     }
 }

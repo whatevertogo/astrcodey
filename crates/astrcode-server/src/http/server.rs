@@ -107,6 +107,7 @@ pub fn router_with_daemon(
         ]);
 
     let management_api = Router::new()
+        .route("/api/events", get(stream::global_events_stream))
         .route(
             "/api/sessions",
             post(sessions::create_session).get(sessions::list_sessions),

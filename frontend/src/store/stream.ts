@@ -1,5 +1,9 @@
-import { consumeSseStream } from '../services/sse-stream'
+import {
+  consumeGlobalEventsStream,
+  consumeSseStream,
+} from '../services/sse-stream'
 import { applyDeltasToState } from './delta/applyDelta'
+import { GlobalEventsController } from './globalEventsController'
 import {
   SessionStreamController,
   type SessionStreamScheduler,
@@ -116,6 +120,10 @@ export function startSessionStream(
         if (get().activeSessionId !== sessionId) return
         set({ sessionStreamStatus, sessionStreamError })
       },
+      onSessionDeleted: () => {
+        if (get().activeSessionId !== sessionId) return
+        get().handleSessionDeleted(sessionId, { notifyUser: true })
+      },
     },
   })
 
@@ -124,6 +132,30 @@ export function startSessionStream(
     stop: () => {
       clearFlushSchedule()
       frameBuffer.clear()
+      controller.stop()
+    },
+  }
+}
+
+export function startGlobalEventsStream(
+  get: () => AppState
+): ActiveSessionStream {
+  const controller = new GlobalEventsController({
+    consume: consumeGlobalEventsStream,
+    scheduler: browserScheduler,
+    host: {
+      onEvent: (event) => {
+        get().handleGlobalRuntimeEvent(event)
+      },
+      onReconnectResync: () => {
+        get().reconcileRemoteState()
+      },
+    },
+  })
+
+  controller.start()
+  return {
+    stop: () => {
       controller.stop()
     },
   }

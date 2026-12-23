@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import {
   SessionStreamController,
+  SessionStreamNotFoundError,
   SessionStreamProtocolError,
 } from '../../target/frontend-session-stream/sessionStreamController.js'
+import { GlobalEventsController } from '../../target/frontend-session-stream/globalEventsController.js'
 import {
   applyPromptSubmitResponse,
   PendingQueueFlusher,
@@ -350,6 +352,95 @@ async function flushMicrotasks() {
     followUp
   )
   assert.equal(state.transientHint, 'blocked by policy hook')
+}
+
+{
+  // SessionStreamController stops immediately without scheduling reconnect on 404 session_not_found.
+  const scheduler = testScheduler()
+  let deletedCallbacks = 0
+  let consumeCalls = 0
+  const controller = new SessionStreamController({
+    sessionId: 'deleted-session',
+    initialCursor: '1',
+    consume: async () => {
+      consumeCalls += 1
+      throw new SessionStreamNotFoundError('Session not found')
+    },
+    host: {
+      isActive: () => true,
+      applyEnvelope: () => undefined,
+      rehydrate: async () => '1',
+      updateStatus: () => undefined,
+      onSessionDeleted: () => {
+        deletedCallbacks += 1
+      },
+    },
+    scheduler: scheduler.scheduler,
+  })
+
+  controller.start()
+  await flushMicrotasks()
+  assert.equal(consumeCalls, 1)
+  assert.equal(deletedCallbacks, 1)
+  assert.equal(
+    scheduler.timers.length,
+    0,
+    'deleted session stream must not schedule reconnects'
+  )
+}
+
+{
+  // GlobalEventsController delivers live events and triggers resync only on reconnect after drop.
+  const scheduler = testScheduler()
+  const firstConn = deferred()
+  const secondConn = deferred()
+  const received = []
+  let resyncCount = 0
+  let attempts = 0
+
+  const controller = new GlobalEventsController({
+    consume: async (onEvent, signal, onOpen) => {
+      attempts += 1
+      onOpen()
+      if (attempts === 1) {
+        onEvent({ kind: 'sessionDeleted', sessionId: 'sess-42' })
+        return firstConn.promise
+      }
+      onEvent({ kind: 'configChanged' })
+      signal.addEventListener('abort', () => secondConn.resolve('aborted'), {
+        once: true,
+      })
+      return secondConn.promise
+    },
+    host: {
+      onEvent: (event) => received.push(event),
+      onReconnectResync: () => {
+        resyncCount += 1
+      },
+    },
+    scheduler: scheduler.scheduler,
+  })
+
+  controller.start()
+  await flushMicrotasks()
+  assert.equal(attempts, 1)
+  assert.equal(resyncCount, 0, 'initial connect should not trigger resync')
+  assert.deepEqual(received, [{ kind: 'sessionDeleted', sessionId: 'sess-42' }])
+
+  firstConn.resolve('ended')
+  await flushMicrotasks()
+  assert.equal(scheduler.timers.length, 1)
+
+  scheduler.runNext()
+  await flushMicrotasks()
+  assert.equal(attempts, 2)
+  assert.equal(resyncCount, 1, 'reconnect after drop must trigger full resync')
+  assert.deepEqual(received, [
+    { kind: 'sessionDeleted', sessionId: 'sess-42' },
+    { kind: 'configChanged' },
+  ])
+
+  controller.stop()
 }
 
 console.log('session stream controller contract tests passed')

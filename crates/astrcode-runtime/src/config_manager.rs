@@ -656,6 +656,9 @@ impl ConfigManager {
         ));
         self.runtime_services
             .publish_runtime_providers_preserving_extension(effective, llm, pool);
+        if let Some(event_bus) = self.event_bus.read().upgrade() {
+            event_bus.notify_config_changed();
+        }
     }
 
     fn spawn_remote_model_limit_refresh(self: &Arc<Self>, only_unprobed: bool) {
@@ -758,8 +761,12 @@ impl ConfigManager {
             .await
             .map_err(ConfigUpdateError::Mutation)?;
         let prepared = self.prepare(candidate)?;
-        let publication =
-            self.start_publication_transaction(update_guard, prepared, ConfigPersistence::Save)?;
+        let publication = self.start_publication_transaction(
+            update_guard,
+            prepared,
+            ConfigPersistence::Save,
+            true,
+        )?;
         Self::await_publication(publication).await?;
         Ok(result)
     }
@@ -801,6 +808,7 @@ impl ConfigManager {
         update: tokio::sync::OwnedMutexGuard<()>,
         prepared: PreparedConfig,
         persistence: ConfigPersistence,
+        notify_config_changed: bool,
     ) -> Result<oneshot::Receiver<Result<(), ConfigPublicationError>>, ConfigTransactionError> {
         let admission = self
             .transactions
@@ -892,11 +900,14 @@ impl ConfigManager {
                     && let Some(event_bus) = event_bus.upgrade()
                     && std::panic::catch_unwind(AssertUnwindSafe(|| {
                         event_bus.notify_extension_registry_changed();
+                        if notify_config_changed {
+                            event_bus.notify_config_changed();
+                        }
                     }))
                     .is_err()
                 {
                     tracing::error!(
-                        "extension registry listener panicked after config publication succeeded"
+                        "runtime event bus listener panicked after config publication succeeded"
                     );
                 }
                 Self::report_publication_result(result_tx, publication);
@@ -944,6 +955,7 @@ impl ConfigManager {
 
     async fn publish_already_persisted(
         &self,
+        notify_config_changed: bool,
         prepare: impl FnOnce(&Self) -> Result<PreparedConfig, PreparedConfigError>,
     ) -> Result<(), PreparedConfigError> {
         let update = Arc::clone(&self.update_lock).lock_owned().await;
@@ -952,19 +964,20 @@ impl ConfigManager {
             update,
             prepared,
             ConfigPersistence::AlreadyPersisted,
+            notify_config_changed,
         )?;
         Self::await_publication(publication).await
     }
 
     pub async fn apply_loaded_config(&self, config: Config) -> Result<(), PreparedConfigError> {
-        self.publish_already_persisted(|this| this.prepare(config))
+        self.publish_already_persisted(true, |this| this.prepare(config))
             .await
     }
 
     pub(crate) async fn initialize_extensions_from_effective(
         &self,
     ) -> Result<(), PreparedConfigError> {
-        self.publish_already_persisted(|this| {
+        self.publish_already_persisted(false, |this| {
             Ok(PreparedConfig {
                 raw: (*this.raw_config_snapshot()).clone(),
                 effective: (*this.read_effective()).clone(),
@@ -975,8 +988,10 @@ impl ConfigManager {
     }
 
     pub(crate) async fn reload_extensions(&self) -> Result<(), PreparedConfigError> {
-        self.publish_already_persisted(|this| this.prepare((*this.raw_config_snapshot()).clone()))
-            .await
+        self.publish_already_persisted(false, |this| {
+            this.prepare((*this.raw_config_snapshot()).clone())
+        })
+        .await
     }
 
     async fn prepare_extension_candidate(

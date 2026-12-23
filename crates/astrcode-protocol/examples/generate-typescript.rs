@@ -207,6 +207,7 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         WorkspaceChangesResponseDto,
         WorkspaceFileDiffResponseDto,
         WorkbenchPlacementDto,
+        GlobalRuntimeEventDto,
     );
     Ok(())
 }
