@@ -7,6 +7,7 @@ import {
   decodeConversationItemsPage,
   decodeConversationState,
   decodeConversationStreamEnvelope,
+  decodeGlobalRuntimeEvent,
 } from '../../target/frontend-contract/services/protocol.js'
 
 const fixturePath = new URL(
@@ -361,3 +362,69 @@ for (const [description, decode] of [
 ]) {
   assert.throws(decode, ProtocolDecodeError, description)
 }
+
+assert.deepEqual(decodeConversationDelta({ kind: 'sessionDeleted' }), {
+  kind: 'sessionDeleted',
+})
+
+assert.deepEqual(
+  decodeGlobalRuntimeEvent({
+    kind: 'sessionCreated',
+    sessionId: 'sess-1',
+    workingDir: '/repo',
+  }),
+  {
+    kind: 'sessionCreated',
+    sessionId: 'sess-1',
+    workingDir: '/repo',
+  }
+)
+assert.deepEqual(
+  decodeGlobalRuntimeEvent({
+    kind: 'sessionCreated',
+    sessionId: 'sess-child',
+    workingDir: '/repo',
+    parentSessionId: 'sess-1',
+  }),
+  {
+    kind: 'sessionCreated',
+    sessionId: 'sess-child',
+    workingDir: '/repo',
+    parentSessionId: 'sess-1',
+  }
+)
+assert.deepEqual(
+  decodeGlobalRuntimeEvent({ kind: 'sessionDeleted', sessionId: 'sess-1' }),
+  { kind: 'sessionDeleted', sessionId: 'sess-1' }
+)
+assert.deepEqual(
+  decodeGlobalRuntimeEvent({
+    kind: 'sessionUpdated',
+    sessionId: 'sess-1',
+    modelChanged: true,
+  }),
+  {
+    kind: 'sessionUpdated',
+    sessionId: 'sess-1',
+    modelChanged: true,
+  }
+)
+for (const kind of [
+  'configChanged',
+  'extensionRegistryChanged',
+  'resyncRequired',
+]) {
+  assert.deepEqual(decodeGlobalRuntimeEvent({ kind }), { kind })
+}
+assert.throws(
+  () => decodeGlobalRuntimeEvent({ kind: 'unknownEvent' }),
+  ProtocolDecodeError
+)
+assert.throws(
+  () =>
+    decodeGlobalRuntimeEvent({
+      kind: 'sessionUpdated',
+      sessionId: 'sess-1',
+    }),
+  ProtocolDecodeError
+)

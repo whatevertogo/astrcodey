@@ -197,6 +197,7 @@ export function reduceConversationDeltas(
       case 'agentSessionUpdated':
       case 'agentSessionRemoved':
       case 'extensionRegistryChanged':
+      case 'sessionDeleted':
         break
       default:
         flushBlockDeltas()
@@ -407,6 +408,7 @@ export function reduceConversationDeltas(
         break
 
       case 'rehydrateRequired':
+      case 'sessionDeleted':
         break
 
       case 'patchBlock':

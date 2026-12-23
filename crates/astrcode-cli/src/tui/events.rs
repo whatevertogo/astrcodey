@@ -66,6 +66,24 @@ pub(crate) fn apply_runtime_event(state: &mut AppState, event: &RuntimeStreamEve
                 state.needs_extension_refresh = true;
                 state.status_text = "Reloading commands…".to_string();
             },
+            RuntimeNotification::SessionDeleted { session_id } => {
+                state
+                    .available_sessions
+                    .retain(|entry| entry.session_id != session_id.as_str());
+                if state.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    state.active_session_id = None;
+                    state.is_streaming = false;
+                    state.status_text = "Session deleted".to_string();
+                    state.transcript.push_notice(
+                        "Session Deleted".to_string(),
+                        "Current session was deleted.".to_string(),
+                        NoticeTone::Info,
+                    );
+                }
+            },
+            RuntimeNotification::SessionCreated { .. }
+            | RuntimeNotification::SessionUpdated { .. }
+            | RuntimeNotification::ConfigChanged => {},
         },
     }
 }

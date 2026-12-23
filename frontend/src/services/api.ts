@@ -70,11 +70,31 @@ export function initBaseUrl(): void {
   }
 }
 
-export class WorkspaceConflictError extends Error {
+export class ApiHttpError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'ApiHttpError'
+    this.status = status
+    this.code = code
+  }
+}
+
+export function isSessionNotFoundError(err: unknown): boolean {
+  return (
+    err instanceof ApiHttpError &&
+    err.status === 404 &&
+    err.code === 'session_not_found'
+  )
+}
+
+export class WorkspaceConflictError extends ApiHttpError {
   readonly currentEtag?: string
 
   constructor(message: string, currentEtag?: string) {
-    super(message)
+    super(message, 409, 'workspace_etag_conflict')
     this.name = 'WorkspaceConflictError'
     this.currentEtag = currentEtag
   }
@@ -94,24 +114,42 @@ function parseRequestError(response: Response, body: string): Error {
       )
     }
     if (parsed.code === 'no_active_turn') {
-      return new Error('当前 turn 已结束，无法 inject（消息会保留在 queue 中）')
+      return new ApiHttpError(
+        '当前 turn 已结束，无法 inject（消息会保留在 queue 中）',
+        response.status,
+        parsed.code
+      )
     }
     if (parsed.code === 'unsupported_session_log_format') {
-      return new Error('此会话的日志格式与当前版本不兼容，请使用兼容版本打开。')
+      return new ApiHttpError(
+        '此会话的日志格式与当前版本不兼容，请使用兼容版本打开。',
+        response.status,
+        parsed.code
+      )
     }
     if (parsed.code === 'session_log_corrupt') {
-      return new Error('此会话的日志已损坏，无法打开。')
+      return new ApiHttpError(
+        '此会话的日志已损坏，无法打开。',
+        response.status,
+        parsed.code
+      )
     }
     if (parsed.message) {
-      return new Error(parsed.message)
+      return new ApiHttpError(parsed.message, response.status, parsed.code)
     }
   } catch {
     // ignore JSON parse errors
   }
   if (response.status === 404 && !body.trim()) {
-    return new Error('接口不存在，请重新编译并重启 astrcode 服务')
+    return new ApiHttpError(
+      '接口不存在，请重新编译并重启 astrcode 服务',
+      response.status
+    )
   }
-  return new Error(`${response.status} ${response.statusText}: ${body}`)
+  return new ApiHttpError(
+    `${response.status} ${response.statusText}: ${body}`,
+    response.status
+  )
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -231,6 +269,16 @@ export function openConversationStream(
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
   const url = `${baseUrl}${sessionPath(sessionId, '/stream')}${params}`
   return window.fetch(url, {
+    headers: {
+      Accept: 'text/event-stream',
+      'Cache-Control': 'no-cache',
+    },
+    signal,
+  })
+}
+
+export function openGlobalEventsStream(signal: AbortSignal): Promise<Response> {
+  return window.fetch(`${baseUrl}/api/events`, {
     headers: {
       Accept: 'text/event-stream',
       'Cache-Control': 'no-cache',

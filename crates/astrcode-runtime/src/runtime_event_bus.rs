@@ -33,6 +33,24 @@ pub enum RuntimeNotification {
         session_id: SessionId,
         state: Arc<SessionReadModel>,
     },
+    /// Root or child session was created (new, fork, channel, extension, etc.).
+    SessionCreated {
+        session_id: SessionId,
+        working_dir: String,
+        parent_session_id: Option<SessionId>,
+    },
+    /// Session was permanently deleted (single delete or project delete).
+    SessionDeleted {
+        session_id: SessionId,
+    },
+    /// Session catalog metadata or session-scoped model override changed.
+    SessionUpdated {
+        session_id: SessionId,
+        model_changed: bool,
+    },
+    /// Host global configuration changed (profiles, active model, approval mode, workspace,
+    /// reload, or remote model limits).
+    ConfigChanged,
     ExtensionCommandResult {
         command_name: String,
         content: String,
@@ -147,6 +165,34 @@ impl RuntimeEventBus {
         self.send_notification(RuntimeNotification::ExtensionRegistryChanged);
     }
 
+    pub(crate) fn notify_session_created(
+        &self,
+        session_id: SessionId,
+        working_dir: String,
+        parent_session_id: Option<SessionId>,
+    ) {
+        self.send_notification(RuntimeNotification::SessionCreated {
+            session_id,
+            working_dir,
+            parent_session_id,
+        });
+    }
+
+    pub(crate) fn notify_session_deleted(&self, session_id: SessionId) {
+        self.send_notification(RuntimeNotification::SessionDeleted { session_id });
+    }
+
+    pub(crate) fn notify_session_updated(&self, session_id: SessionId, model_changed: bool) {
+        self.send_notification(RuntimeNotification::SessionUpdated {
+            session_id,
+            model_changed,
+        });
+    }
+
+    pub(crate) fn notify_config_changed(&self) {
+        self.send_notification(RuntimeNotification::ConfigChanged);
+    }
+
     pub fn send_notification(&self, notification: RuntimeNotification) {
         match notification {
             RuntimeNotification::Event(event) => self.publish_event(event),
@@ -155,7 +201,7 @@ impl RuntimeEventBus {
     }
 
     pub fn publish_event(&self, event: Arc<Event>) {
-        let forward_root = self.resolve_and_remember_event_route(&event);
+        let (forward_root, is_child_session) = self.resolve_and_remember_event_route(&event);
         self.update_streaming_snapshot(&event);
         self.send_to_existing_conversation_fanout(&event.session_id, Arc::clone(&event));
         if let Some(root_session_id) = forward_root {
@@ -167,6 +213,18 @@ impl RuntimeEventBus {
                 .all_notifications
                 .send(Arc::new(RuntimeNotification::Event(Arc::clone(&event))));
         }
+
+        if !is_child_session
+            && self.global_notifications.receiver_count() > 0
+            && is_catalog_milestone_event(&event.payload)
+        {
+            let _ = self
+                .global_notifications
+                .send(Arc::new(RuntimeNotification::SessionUpdated {
+                    session_id: event.session_id.clone(),
+                    model_changed: false,
+                }));
+        }
     }
 
     fn broadcast_notification(&self, notification: Arc<RuntimeNotification>) {
@@ -177,6 +235,10 @@ impl RuntimeEventBus {
                 }
             },
             RuntimeNotification::SessionResumed { .. }
+            | RuntimeNotification::SessionCreated { .. }
+            | RuntimeNotification::SessionDeleted { .. }
+            | RuntimeNotification::SessionUpdated { .. }
+            | RuntimeNotification::ConfigChanged
             | RuntimeNotification::ExtensionCommandResult { .. }
             | RuntimeNotification::ExtensionRegistryChanged => {
                 let send_global = self.global_notifications.receiver_count() > 0;
@@ -288,27 +350,29 @@ impl RuntimeEventBus {
         }
     }
 
-    fn resolve_and_remember_event_route(&self, event: &Event) -> Option<SessionId> {
+    /// Returns `(forward_root_session_id, is_child_session)`.
+    fn resolve_and_remember_event_route(&self, event: &Event) -> (Option<SessionId>, bool) {
         let mut routes = self.session_routes.lock();
         match &event.payload {
             EventPayload::Durable(DurableEventPayload::SessionStarted(started)) => {
                 match &started.parent {
                     None => {
                         routes.remove(&event.session_id);
-                        None
+                        (None, false)
                     },
                     Some(parent) => {
                         let root_id = routes
                             .get(&parent.session_id)
                             .cloned()
                             .unwrap_or_else(|| parent.session_id.clone());
-                        let forward_root = (root_id != event.session_id
+                        let is_child = root_id != event.session_id;
+                        let forward_root = (is_child
                             && agent_session_progress(&event.payload).is_some())
                         .then(|| root_id.clone());
-                        if root_id != event.session_id {
+                        if is_child {
                             routes.insert(event.session_id.clone(), root_id);
                         }
-                        forward_root
+                        (forward_root, is_child)
                     },
                 }
             },
@@ -316,6 +380,7 @@ impl RuntimeEventBus {
                 child_session_id,
                 ..
             }) => {
+                let is_child = routes.contains_key(&event.session_id);
                 let root_id = routes
                     .get(&event.session_id)
                     .cloned()
@@ -323,21 +388,24 @@ impl RuntimeEventBus {
                 if child_session_id != &root_id {
                     routes.insert(child_session_id.clone(), root_id);
                 }
-                None
+                (None, is_child)
             },
             EventPayload::Durable(DurableEventPayload::AgentSessionRecycled {
                 child_session_id,
             }) => {
+                let is_child = routes.contains_key(&event.session_id);
                 routes.remove(child_session_id);
-                None
+                (None, is_child)
             },
-            _ => routes
-                .get(&event.session_id)
-                .filter(|root_id| {
-                    *root_id != &event.session_id
-                        && agent_session_progress(&event.payload).is_some()
-                })
-                .cloned(),
+            _ => match routes.get(&event.session_id) {
+                Some(root_id) if *root_id != event.session_id => {
+                    let forward_root = agent_session_progress(&event.payload)
+                        .is_some()
+                        .then(|| root_id.clone());
+                    (forward_root, true)
+                },
+                _ => (None, false),
+            },
         }
     }
 
@@ -379,6 +447,19 @@ impl SessionEventObserver for RuntimeEventBus {
     fn publish(&self, event: Arc<Event>) {
         self.publish_event(event);
     }
+}
+
+/// Whether a root session event updates sidebar catalog metadata (title, updated_at, phase).
+fn is_catalog_milestone_event(payload: &EventPayload) -> bool {
+    matches!(
+        payload,
+        EventPayload::Durable(
+            DurableEventPayload::UserMessage { .. }
+                | DurableEventPayload::TurnStarted
+                | DurableEventPayload::TurnEnded { .. }
+                | DurableEventPayload::ErrorOccurred { .. }
+        )
+    )
 }
 
 pub fn agent_session_progress(payload: &EventPayload) -> Option<AgentSessionProgressView> {
@@ -639,13 +720,47 @@ mod tests {
     fn broadcast_channels_route_all_and_global_notifications() {
         let bus = RuntimeEventBus::new();
         let session_id = SessionId::new("session-1");
+        let child_id = SessionId::new("child-1");
         let mut all_rx = bus.subscribe_all_notifications();
         let mut global_rx = bus.subscribe_global_notifications();
 
+        // Streaming live deltas stay on `all_notifications` and do not spam `global_notifications`.
+        let delta_event = Arc::new(Event::from(LiveEvent::session(
+            session_id.clone(),
+            LiveEventPayload::AssistantMessageDelta {
+                message_id: MessageId::from("m1"),
+                delta: AssistantDelta::Text("hi".into()),
+            },
+        )));
+        bus.publish_event(delta_event);
+        assert!(matches!(
+            all_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::Event(ev)) if ev.session_id == session_id
+        ));
+        assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // Root catalog milestones emit `SessionUpdated` on `global_notifications` without
+        // duplicating on `all_notifications`.
         bus.publish_event(turn_started(&session_id));
         assert!(matches!(
             all_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::Event(ev)) if ev.session_id == session_id
+        ));
+        assert!(matches!(all_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            global_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::SessionUpdated {
+                session_id: sid,
+                model_changed: false,
+            }) if sid == &session_id
+        ));
+
+        // Child session milestones do not emit root-catalog `SessionUpdated` notifications.
+        bus.register_conversation_children(&session_id, std::slice::from_ref(&child_id));
+        bus.publish_event(turn_started(&child_id));
+        assert!(matches!(
+            all_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::Event(ev)) if ev.session_id == child_id
         ));
         assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
 
@@ -657,6 +772,26 @@ mod tests {
         assert!(matches!(
             global_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::ExtensionRegistryChanged)
+        ));
+
+        bus.notify_session_deleted(session_id.clone());
+        assert!(matches!(
+            all_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::SessionDeleted { session_id: sid }) if sid == &session_id
+        ));
+        assert!(matches!(
+            global_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::SessionDeleted { session_id: sid }) if sid == &session_id
+        ));
+
+        bus.notify_config_changed();
+        assert!(matches!(
+            all_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::ConfigChanged)
+        ));
+        assert!(matches!(
+            global_rx.try_recv().as_deref(),
+            Ok(RuntimeNotification::ConfigChanged)
         ));
     }
 

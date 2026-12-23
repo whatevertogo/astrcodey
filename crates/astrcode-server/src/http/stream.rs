@@ -6,6 +6,7 @@
 //! 3. `live_stream`：订阅当前 conversation 的事件广播与全局非事件通知。
 
 mod child_sessions;
+mod global;
 mod replay;
 
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use axum::{
 };
 use child_sessions::ChildSessionTracker;
 use futures_util::{StreamExt, stream};
+pub(in crate::http) use global::global_events_stream;
 use replay::{ReplayedSettlements, parse_replay_cursor, replay_after_cursor};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -324,7 +326,20 @@ async fn recv_live_input(state: &mut LiveStreamState) -> Option<LiveInput> {
                 );
                 Some(LiveInput::Lagged)
             },
-            Err(broadcast::error::RecvError::Closed) => None,
+            Err(broadcast::error::RecvError::Closed) => {
+                // `detach()` closes `event_rx` right after `notify_session_deleted()`, so drain
+                // any queued `SessionDeleted` for this session before ending the SSE stream.
+                while let Ok(notification) = state.notification_rx.try_recv() {
+                    if matches!(
+                        notification.as_ref(),
+                        RuntimeNotification::SessionDeleted { session_id }
+                            if *session_id == state.session_id
+                    ) {
+                        return Some(LiveInput::Notification(notification));
+                    }
+                }
+                None
+            },
         },
         notification = state.notification_rx.recv() => match notification {
             Ok(notification) => Some(LiveInput::Notification(notification)),
@@ -348,6 +363,7 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
         return;
     };
     let mut buffered = Vec::new();
+    let mut channel_closed = false;
     loop {
         match state.event_rx.try_recv() {
             Ok(event) => {
@@ -369,8 +385,8 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
             },
             Err(broadcast::error::TryRecvError::Empty) => break,
             Err(broadcast::error::TryRecvError::Closed) => {
-                state.closing = true;
-                return;
+                channel_closed = true;
+                break;
             },
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                 tracing::warn!(
@@ -391,12 +407,17 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
                 | RuntimeNotification::ExtensionCommandResult { .. } => {
                     buffered.push(LiveInput::Notification(notification));
                 },
+                RuntimeNotification::SessionDeleted { session_id }
+                    if *session_id == state.session_id =>
+                {
+                    buffered.push(LiveInput::Notification(notification));
+                },
                 _ => {},
             },
             Err(broadcast::error::TryRecvError::Empty) => break,
             Err(broadcast::error::TryRecvError::Closed) => {
-                state.closing = true;
-                return;
+                channel_closed = true;
+                break;
             },
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                 tracing::warn!(
@@ -412,6 +433,9 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
     }
     for input in buffered {
         push_live_input_sse_items(state, input).await;
+    }
+    if channel_closed {
+        state.closing = true;
     }
 }
 
@@ -481,7 +505,24 @@ async fn push_event_sse_items(state: &mut LiveStreamState, event: Arc<Event>) {
 
 fn push_notification_sse_items(state: &mut LiveStreamState, notification: &RuntimeNotification) {
     let delta = match notification {
-        RuntimeNotification::Event(_) | RuntimeNotification::SessionResumed { .. } => {
+        RuntimeNotification::Event(_)
+        | RuntimeNotification::SessionResumed { .. }
+        | RuntimeNotification::SessionCreated { .. }
+        | RuntimeNotification::SessionUpdated { .. }
+        | RuntimeNotification::ConfigChanged => {
+            return;
+        },
+        RuntimeNotification::SessionDeleted { session_id } => {
+            if *session_id != state.session_id {
+                return;
+            }
+            state.pending.clear();
+            state.pending.push_back(conversation_sse_item(
+                &state.session_id,
+                state.cursor.as_str(),
+                &ConversationDeltaDto::SessionDeleted,
+            ));
+            state.closing = true;
             return;
         },
         RuntimeNotification::ExtensionRegistryChanged => {

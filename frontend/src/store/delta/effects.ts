@@ -8,15 +8,26 @@ export function applyConversationDeltaEffects(
   let refreshSessions = false
   let refreshExtensions = false
   let rehydrate = false
+  let sessionDeleted = false
 
   for (const delta of deltas) {
-    if (delta.kind === 'appendBlock' && delta.block.kind === 'user') {
+    if (delta.kind === 'sessionDeleted') {
+      sessionDeleted = true
+    } else if (delta.kind === 'appendBlock' && delta.block.kind === 'user') {
       refreshSessions = true
     } else if (delta.kind === 'rehydrateRequired') {
       rehydrate = true
     } else if (delta.kind === 'extensionRegistryChanged') {
       refreshExtensions = true
     }
+  }
+
+  if (sessionDeleted) {
+    const activeSessionId = get().activeSessionId
+    if (activeSessionId) {
+      get().handleSessionDeleted(activeSessionId, { notifyUser: true })
+    }
+    return
   }
 
   if (refreshSessions) {

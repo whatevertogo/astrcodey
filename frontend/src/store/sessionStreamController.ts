@@ -1,8 +1,14 @@
 import { errorMessage } from '../lib/utils'
 import type { ConversationStreamEnvelope } from '../services/types'
-import { SessionStreamProtocolError } from '../services/streamErrors'
+import {
+  SessionStreamNotFoundError,
+  SessionStreamProtocolError,
+} from '../services/streamErrors'
 
-export { SessionStreamProtocolError } from '../services/streamErrors'
+export {
+  SessionStreamNotFoundError,
+  SessionStreamProtocolError,
+} from '../services/streamErrors'
 
 export type SessionStreamStatus =
   | 'disconnected'
@@ -24,6 +30,7 @@ export interface SessionStreamHost {
   applyEnvelope: (envelope: ConversationStreamEnvelope) => void
   rehydrate: () => Promise<string | null>
   updateStatus: (status: SessionStreamStatus, error: string | null) => void
+  onSessionDeleted?: () => void
 }
 
 export interface SessionStreamScheduler {
@@ -112,6 +119,11 @@ export class SessionStreamController {
       }
     } catch (error) {
       if (abortController.signal.aborted || !this.canContinue()) return
+      if (error instanceof SessionStreamNotFoundError) {
+        this.stop()
+        this.host.onSessionDeleted?.()
+        return
+      }
       const protocolError = error instanceof SessionStreamProtocolError
       const requiresRehydrate = opened || protocolError
       this.host.updateStatus(

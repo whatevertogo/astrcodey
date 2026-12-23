@@ -216,6 +216,7 @@ impl SessionManager {
     pub(super) async fn finalize_session_creation(
         &self,
         session: Session,
+        working_dir: String,
         creation: astrcode_session::SessionCreationGuard,
         publication: astrcode_session::SessionEventPublicationGuard,
         label: &'static str,
@@ -243,6 +244,8 @@ impl SessionManager {
 
         creation.commit();
         publication.commit();
+        self.event_bus
+            .notify_session_created(sid, working_dir, None);
         Ok(session)
     }
 
@@ -314,6 +317,8 @@ impl SessionManager {
 
         session.configure_model_override(override_value).await?;
         self.sync_durable_events(session_id).await;
+        self.event_bus
+            .notify_session_updated(session_id.clone(), true);
         Ok((selection, is_override))
     }
 
@@ -707,6 +712,11 @@ impl SessionManager {
         if let Err(error) = storage_result {
             self.reactivate_after_close_failure(session_id);
             return Err(error.into());
+        }
+        // Publish `SessionDeleted` before detaching the per-session event fanout so active
+        // `/stream` subscribers observe the terminal notification before `event_rx` closes.
+        if matches!(action, CloseSessionAction::Delete) && emit_shutdown {
+            self.event_bus.notify_session_deleted(session_id.clone());
         }
         self.event_bus.detach(session_id);
         self.runtime_services

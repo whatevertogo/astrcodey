@@ -7,7 +7,11 @@ import {
 import { resolveHostBridge, shouldExpectTauriHost } from '../lib/hostBridge'
 import { errorMessage } from '../lib/utils'
 import { isSameWorkspaceDir } from '../lib/workspacePaths'
-import type { ConversationDelta, PromptAttachment } from '../services/types'
+import type {
+  ConversationDelta,
+  GlobalRuntimeEvent,
+  PromptAttachment,
+} from '../services/types'
 import { applyDeltaToState } from './delta/applyDelta'
 import { isRegisteredSlashCommand } from '../lib/keybindings'
 import {
@@ -20,8 +24,9 @@ import {
   PendingQueueFlusher,
   type PromptSubmitFollowUp,
 } from './pendingQueue'
-import { startSessionStream } from './stream'
+import { startGlobalEventsStream, startSessionStream } from './stream'
 import { useWorkspaceStore } from './workspace'
+import { useNavigationStore } from './navigation'
 import {
   canInjectMidTurn,
   effectiveConversationPhase,
@@ -44,10 +49,40 @@ let conversationRefreshGeneration = 0
 let conversationRehydrateGeneration = 0
 let pendingQueueFlusher: PendingQueueFlusher | null = null
 let webDaemonLease: ActiveDaemonLease | null = null
+let globalEventsStream: { stop: () => void } | null = null
 let desktopDaemonEventUnlisten: (() => void) | null = null
 let initServerPromise: Promise<void> | null = null
 let serverInitialized = false
 const injectingPendingIds = new Set<string>()
+const locallyDeletingSessionIds = new Set<string>()
+const LOCAL_DELETE_ECHO_GRACE_MS = 2000
+const GLOBAL_SYNC_DEBOUNCE_MS = 120
+
+let sessionsRefreshTimer: number | null = null
+let configRefreshTimer: number | null = null
+let extensionsRefreshTimer: number | null = null
+
+function markLocallyDeletingSessions(sessionIds: readonly string[]): void {
+  for (const id of sessionIds) {
+    locallyDeletingSessionIds.add(id)
+  }
+}
+
+function unmarkLocallyDeletingSessionsLater(
+  sessionIds: readonly string[]
+): void {
+  if (typeof window === 'undefined') {
+    for (const id of sessionIds) {
+      locallyDeletingSessionIds.delete(id)
+    }
+    return
+  }
+  window.setTimeout(() => {
+    for (const id of sessionIds) {
+      locallyDeletingSessionIds.delete(id)
+    }
+  }, LOCAL_DELETE_ECHO_GRACE_MS)
+}
 
 const DAEMON_RECONNECTED_EVENT = 'astrcode://daemon-reconnected'
 
@@ -134,6 +169,51 @@ export const useAppStore = create<AppState>((set, get) => {
     return true
   }
 
+  const restartGlobalEventsStream = () => {
+    globalEventsStream?.stop()
+    globalEventsStream = startGlobalEventsStream(get)
+  }
+
+  const scheduleRefreshSessions = () => {
+    if (typeof window === 'undefined') {
+      void get().refreshSessions()
+      return
+    }
+    if (sessionsRefreshTimer !== null) return
+    sessionsRefreshTimer = window.setTimeout(() => {
+      sessionsRefreshTimer = null
+      void get().refreshSessions()
+    }, GLOBAL_SYNC_DEBOUNCE_MS)
+  }
+
+  const scheduleRefreshConfig = () => {
+    if (typeof window === 'undefined') {
+      void get().refreshWorkspaceConfig()
+      get().bumpModelRefreshKey()
+      return
+    }
+    if (configRefreshTimer !== null) return
+    configRefreshTimer = window.setTimeout(() => {
+      configRefreshTimer = null
+      void get().refreshWorkspaceConfig()
+      get().bumpModelRefreshKey()
+    }, GLOBAL_SYNC_DEBOUNCE_MS)
+  }
+
+  const scheduleRefreshExtensions = () => {
+    if (typeof window === 'undefined') {
+      void get().refreshExtensionData()
+      void get().refreshCommands()
+      return
+    }
+    if (extensionsRefreshTimer !== null) return
+    extensionsRefreshTimer = window.setTimeout(() => {
+      extensionsRefreshTimer = null
+      void get().refreshExtensionData()
+      void get().refreshCommands()
+    }, GLOBAL_SYNC_DEBOUNCE_MS)
+  }
+
   const enqueuePendingMessage = (
     text: string,
     attachments: PromptAttachment[],
@@ -203,6 +283,8 @@ export const useAppStore = create<AppState>((set, get) => {
                     void get().refreshExtensionData()
                     void get().refreshWorkspaceConfig()
                     void get().refreshSessions()
+                    get().bumpModelRefreshKey()
+                    restartGlobalEventsStream()
                     const activeSessionId = get().activeSessionId
                     if (activeSessionId) {
                       void get().switchSession(activeSessionId)
@@ -248,6 +330,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
         serverInitialized = true
         set({ connectionStatus: 'connected', connectionError: null })
+        restartGlobalEventsStream()
         void get().refreshExtensionData()
         await Promise.all([
           get().refreshWorkspaceConfig(),
@@ -267,12 +350,23 @@ export const useAppStore = create<AppState>((set, get) => {
         const sortedSessions = [...response.sessions].sort(
           compareSessionsByLastUsed
         )
+        let externallyDeletedActiveSessionId: string | null = null
         set((current) => {
-          const activeItem = current.activeSessionId
-            ? sortedSessions.find(
-                (s) => s.sessionId === current.activeSessionId
-              )
+          const activeId = current.activeSessionId
+          const hadActiveRootBefore = Boolean(
+            activeId && current.sessions.some((s) => s.sessionId === activeId)
+          )
+          const activeItem = activeId
+            ? sortedSessions.find((s) => s.sessionId === activeId)
             : undefined
+          if (
+            activeId &&
+            hadActiveRootBefore &&
+            !response.hasMore &&
+            !activeItem
+          ) {
+            externallyDeletedActiveSessionId = activeId
+          }
           return {
             sessions: sortedSessions,
             unsupportedLogCount: response.unsupportedLogCount ?? 0,
@@ -287,6 +381,11 @@ export const useAppStore = create<AppState>((set, get) => {
                   ),
           }
         })
+        if (externallyDeletedActiveSessionId) {
+          get().handleSessionDeleted(externallyDeletedActiveSessionId, {
+            notifyUser: true,
+          })
+        }
       } catch (err) {
         console.error('Failed to refresh sessions:', err)
         set({
@@ -358,22 +457,94 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     deleteSession: async (sessionId: string) => {
+      markLocallyDeletingSessions([sessionId])
       try {
         await api.deleteSession(sessionId)
       } catch (err) {
-        console.error('Failed to delete session:', err)
-        set({
-          transientHint:
-            err instanceof Error ? err.message : '删除会话失败，请重试',
-        })
-        return
+        if (!api.isSessionNotFoundError(err)) {
+          locallyDeletingSessionIds.delete(sessionId)
+          console.error('Failed to delete session:', err)
+          set({
+            transientHint:
+              err instanceof Error ? err.message : '删除会话失败，请重试',
+          })
+          return
+        }
       }
-      const state = get()
-      useWorkspaceStore.getState().disposeSessionWorkspace(sessionId)
-      if (state.activeSessionId === sessionId) {
-        teardownActiveSession()
-      }
+      get().handleSessionDeleted(sessionId, { notifyUser: false })
+      unmarkLocallyDeletingSessionsLater([sessionId])
       await get().refreshSessions()
+    },
+
+    handleSessionDeleted: (
+      sessionId: string,
+      options?: { notifyUser?: boolean }
+    ) => {
+      const isLocalDelete = locallyDeletingSessionIds.has(sessionId)
+      const state = get()
+      const hadSessionInList = state.sessions.some(
+        (s) => s.sessionId === sessionId
+      )
+      useWorkspaceStore.getState().disposeSessionWorkspace(sessionId)
+      useNavigationStore.getState().pruneDeletedSession(sessionId)
+
+      if (hadSessionInList) {
+        set((current) => {
+          const nextSessions = current.sessions.filter(
+            (s) => s.sessionId !== sessionId
+          )
+          return {
+            sessions: nextSessions,
+            projectFolderOrder: syncProjectFolderOrder(
+              current.projectFolderOrder,
+              nextSessions
+            ),
+          }
+        })
+      }
+
+      if (get().activeSessionId === sessionId) {
+        const shouldNotify = Boolean(options?.notifyUser && !isLocalDelete)
+        teardownActiveSession(
+          shouldNotify ? { transientHint: '当前会话已在其他端删除' } : undefined
+        )
+      }
+
+      scheduleRefreshSessions()
+    },
+
+    handleGlobalRuntimeEvent: (event: GlobalRuntimeEvent) => {
+      switch (event.kind) {
+        case 'sessionCreated':
+          if (!event.parentSessionId) {
+            scheduleRefreshSessions()
+          }
+          break
+        case 'sessionDeleted':
+          get().handleSessionDeleted(event.sessionId, { notifyUser: true })
+          break
+        case 'sessionUpdated':
+          scheduleRefreshSessions()
+          if (event.modelChanged && get().activeSessionId === event.sessionId) {
+            get().bumpModelRefreshKey()
+          }
+          break
+        case 'configChanged':
+          scheduleRefreshConfig()
+          break
+        case 'extensionRegistryChanged':
+          scheduleRefreshExtensions()
+          break
+        case 'resyncRequired':
+          get().reconcileRemoteState()
+          break
+      }
+    },
+
+    reconcileRemoteState: () => {
+      scheduleRefreshSessions()
+      scheduleRefreshConfig()
+      scheduleRefreshExtensions()
     },
 
     forkSession: async (sourceSessionId: string, storageSeq?: number) => {
@@ -391,9 +562,24 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     deleteProject: async (workingDir: string) => {
+      const preDeleteSessions = get().sessions.filter(
+        (s) => s.workingDir === workingDir
+      )
+      const preDeleteIds = preDeleteSessions.map((s) => s.sessionId)
+      if (
+        get().activeSessionId &&
+        get().workingDir === workingDir &&
+        !preDeleteIds.includes(get().activeSessionId!)
+      ) {
+        preDeleteIds.push(get().activeSessionId!)
+      }
+      markLocallyDeletingSessions(preDeleteIds)
       try {
         await api.deleteProject(workingDir)
       } catch (err) {
+        for (const id of preDeleteIds) {
+          locallyDeletingSessionIds.delete(id)
+        }
         console.error('Failed to delete project:', err)
         set({
           transientHint:
@@ -426,6 +612,7 @@ export const useAppStore = create<AppState>((set, get) => {
       ) {
         teardownActiveSession()
       }
+      unmarkLocallyDeletingSessionsLater(preDeleteIds)
       await get().refreshSessions()
     },
 
@@ -480,6 +667,10 @@ export const useAppStore = create<AppState>((set, get) => {
         ) {
           return
         }
+        if (api.isSessionNotFoundError(err)) {
+          get().handleSessionDeleted(sessionId, { notifyUser: true })
+          return
+        }
         set({
           sessionStreamStatus: 'degraded',
           sessionStreamError: errorMessage(err),
@@ -517,6 +708,10 @@ export const useAppStore = create<AppState>((set, get) => {
           switchGeneration !== sessionSwitchGeneration ||
           refreshGeneration !== conversationRefreshGeneration
         ) {
+          return null
+        }
+        if (api.isSessionNotFoundError(err)) {
+          get().handleSessionDeleted(activeSessionId, { notifyUser: true })
           return null
         }
         set({

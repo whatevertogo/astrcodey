@@ -1,43 +1,30 @@
 import { errorMessage } from '../lib/utils'
-import { openConversationStream } from './api'
-import { decodeConversationStreamEnvelope } from './protocol'
-import { SessionStreamProtocolError } from './streamErrors'
-import type { ConversationStreamEnvelope } from './types'
+import { openConversationStream, openGlobalEventsStream } from './api'
+import {
+  decodeConversationStreamEnvelope,
+  decodeGlobalRuntimeEvent,
+} from './protocol'
+import {
+  GlobalEventStreamProtocolError,
+  SessionStreamNotFoundError,
+  SessionStreamProtocolError,
+} from './streamErrors'
+import type { ConversationStreamEnvelope, GlobalRuntimeEvent } from './types'
 
 export type SseEventHandler = (envelope: ConversationStreamEnvelope) => void
+export type GlobalRuntimeEventHandler = (event: GlobalRuntimeEvent) => void
 export type SseOpenHandler = () => void
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError'
 }
 
-export async function consumeSseStream(
-  sessionId: string,
-  cursor: string | null,
-  onEnvelope: SseEventHandler,
+async function readSseStream(
+  response: Response,
   signal: AbortSignal,
-  onOpen: SseOpenHandler
+  onOpen: SseOpenHandler,
+  onRawEvent: (eventType: string, payload: string) => void
 ): Promise<'ended' | 'aborted'> {
-  let response: Response
-  try {
-    response = await openConversationStream(sessionId, cursor, signal)
-  } catch (err) {
-    if (signal.aborted || isAbortError(err)) {
-      return 'aborted'
-    }
-    console.error('[sse] fetch failed', err)
-    throw err
-  }
-
-  if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    console.error('[sse] non-ok response', {
-      status: response.status,
-      body: text,
-    })
-    throw new Error(`SSE ${response.status}: ${text}`)
-  }
-
   if (!response.body) {
     throw new Error('SSE response has no body')
   }
@@ -56,22 +43,10 @@ export async function consumeSseStream(
       return
     }
     const payload = dataLines.length === 1 ? dataLines[0] : dataLines.join('\n')
+    const currentType = eventType
     dataLines = []
-
-    if (eventType === 'conversation') {
-      try {
-        const envelope = decodeConversationStreamEnvelope(JSON.parse(payload))
-        if (envelope.sessionId !== sessionId) {
-          throw new Error(
-            `SSE session mismatch: expected ${sessionId}, received ${envelope.sessionId}`
-          )
-        }
-        onEnvelope(envelope)
-      } catch (err) {
-        throw new SessionStreamProtocolError(errorMessage(err))
-      }
-    }
     eventType = 'message'
+    onRawEvent(currentType, payload)
   }
 
   const stripSingleLeadingSpace = (value: string): string =>
@@ -142,4 +117,96 @@ export async function consumeSseStream(
   } finally {
     reader.releaseLock()
   }
+}
+
+export async function consumeSseStream(
+  sessionId: string,
+  cursor: string | null,
+  onEnvelope: SseEventHandler,
+  signal: AbortSignal,
+  onOpen: SseOpenHandler
+): Promise<'ended' | 'aborted'> {
+  let response: Response
+  try {
+    response = await openConversationStream(sessionId, cursor, signal)
+  } catch (err) {
+    if (signal.aborted || isAbortError(err)) {
+      return 'aborted'
+    }
+    console.error('[sse] fetch failed', err)
+    throw err
+  }
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    if (response.status === 404) {
+      try {
+        const parsed = JSON.parse(text) as { code?: string; message?: string }
+        if (parsed.code === 'session_not_found') {
+          throw new SessionStreamNotFoundError(
+            parsed.message || 'Session not found'
+          )
+        }
+      } catch (err) {
+        if (err instanceof SessionStreamNotFoundError) {
+          throw err
+        }
+      }
+    }
+    console.error('[sse] non-ok response', {
+      status: response.status,
+      body: text,
+    })
+    throw new Error(`SSE ${response.status}: ${text}`)
+  }
+
+  return readSseStream(response, signal, onOpen, (eventType, payload) => {
+    if (eventType !== 'conversation') return
+    try {
+      const envelope = decodeConversationStreamEnvelope(JSON.parse(payload))
+      if (envelope.sessionId !== sessionId) {
+        throw new Error(
+          `SSE session mismatch: expected ${sessionId}, received ${envelope.sessionId}`
+        )
+      }
+      onEnvelope(envelope)
+    } catch (err) {
+      throw new SessionStreamProtocolError(errorMessage(err))
+    }
+  })
+}
+
+export async function consumeGlobalEventsStream(
+  onEvent: GlobalRuntimeEventHandler,
+  signal: AbortSignal,
+  onOpen: SseOpenHandler
+): Promise<'ended' | 'aborted'> {
+  let response: Response
+  try {
+    response = await openGlobalEventsStream(signal)
+  } catch (err) {
+    if (signal.aborted || isAbortError(err)) {
+      return 'aborted'
+    }
+    console.error('[global-sse] fetch failed', err)
+    throw err
+  }
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    console.error('[global-sse] non-ok response', {
+      status: response.status,
+      body: text,
+    })
+    throw new Error(`Global SSE ${response.status}: ${text}`)
+  }
+
+  return readSseStream(response, signal, onOpen, (eventType, payload) => {
+    if (eventType !== 'runtime') return
+    try {
+      onEvent(decodeGlobalRuntimeEvent(JSON.parse(payload)))
+    } catch (err) {
+      throw new GlobalEventStreamProtocolError(errorMessage(err))
+    }
+  })
 }

@@ -666,6 +666,8 @@ pub enum ConversationDeltaDto {
     },
     /// 扩展注册表发生变化，客户端应重新拉取命令与快捷键快照。
     ExtensionRegistryChanged,
+    /// 当前会话已被删除，客户端应停止重连并退出该会话。
+    SessionDeleted,
     ToolApprovalRequested {
         approval: ToolApprovalDto,
     },
@@ -673,6 +675,36 @@ pub enum ConversationDeltaDto {
         call_id: String,
         decision: ApprovalDecisionDto,
     },
+}
+
+/// 应用级全局实时事件（由 `GET /api/events` SSE 推送给所有已连接端）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum GlobalRuntimeEventDto {
+    /// 会话已创建或 Fork（含其他端、消息渠道、后台扩展创建的会话）。
+    #[serde(rename_all = "camelCase")]
+    SessionCreated {
+        session_id: String,
+        working_dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
+    },
+    /// 会话已被永久删除；若某端正打开该会话应立即关闭并清理。
+    #[serde(rename_all = "camelCase")]
+    SessionDeleted { session_id: String },
+    /// 会话摘要元数据或会话模型覆写变更。
+    #[serde(rename_all = "camelCase")]
+    SessionUpdated {
+        session_id: String,
+        model_changed: bool,
+    },
+    /// 全局配置已更新（模型/Provider、审批模式、工作区配置或重载）。
+    ConfigChanged,
+    /// 扩展注册表已变更（插件启停、重载或扩展配置更新）。
+    ExtensionRegistryChanged,
+    /// 服务端广播通道滞后，客户端应执行一次全量状态对账。
+    ResyncRequired,
 }
 
 /// HTTP 错误响应。
