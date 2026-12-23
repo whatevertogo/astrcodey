@@ -386,15 +386,12 @@ export function decodeGlobalRuntimeEvent(value: unknown): GlobalRuntimeEvent {
   const object = decodeObject(value, 'global runtime event')
   const kind = requiredString(object, 'kind')
   switch (kind) {
-    case 'sessionCreated': {
-      const parentSessionId = optionalString(object, 'parentSessionId')
+    case 'sessionCreated':
       return {
         kind,
         sessionId: requiredString(object, 'sessionId'),
         workingDir: requiredString(object, 'workingDir'),
-        ...(parentSessionId ? { parentSessionId } : {}),
       }
-    }
     case 'sessionDeleted':
       return {
         kind,

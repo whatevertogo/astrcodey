@@ -105,11 +105,9 @@ pub(super) fn notification_to_global_event_dto(
         RuntimeNotification::SessionCreated {
             session_id,
             working_dir,
-            parent_session_id,
         } => Some(GlobalRuntimeEventDto::SessionCreated {
             session_id: session_id.as_str().to_owned(),
             working_dir: working_dir.clone(),
-            parent_session_id: parent_session_id.as_ref().map(|id| id.as_str().to_owned()),
         }),
         RuntimeNotification::SessionDeleted { session_id } => {
             Some(GlobalRuntimeEventDto::SessionDeleted {

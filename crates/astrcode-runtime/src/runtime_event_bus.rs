@@ -33,11 +33,10 @@ pub enum RuntimeNotification {
         session_id: SessionId,
         state: Arc<SessionReadModel>,
     },
-    /// Root or child session was created (new, fork, channel, extension, etc.).
+    /// Root or forked session was created (HTTP, channel, extension, CLI, etc.).
     SessionCreated {
         session_id: SessionId,
         working_dir: String,
-        parent_session_id: Option<SessionId>,
     },
     /// Session was permanently deleted (single delete or project delete).
     SessionDeleted {
@@ -165,16 +164,10 @@ impl RuntimeEventBus {
         self.send_notification(RuntimeNotification::ExtensionRegistryChanged);
     }
 
-    pub(crate) fn notify_session_created(
-        &self,
-        session_id: SessionId,
-        working_dir: String,
-        parent_session_id: Option<SessionId>,
-    ) {
+    pub(crate) fn notify_session_created(&self, session_id: SessionId, working_dir: String) {
         self.send_notification(RuntimeNotification::SessionCreated {
             session_id,
             working_dir,
-            parent_session_id,
         });
     }
 

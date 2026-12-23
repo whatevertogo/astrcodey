@@ -330,11 +330,7 @@ async fn recv_live_input(state: &mut LiveStreamState) -> Option<LiveInput> {
                 // `detach()` closes `event_rx` right after `notify_session_deleted()`, so drain
                 // any queued `SessionDeleted` for this session before ending the SSE stream.
                 while let Ok(notification) = state.notification_rx.try_recv() {
-                    if matches!(
-                        notification.as_ref(),
-                        RuntimeNotification::SessionDeleted { session_id }
-                            if *session_id == state.session_id
-                    ) {
+                    if is_session_deleted_for(notification.as_ref(), &state.session_id) {
                         return Some(LiveInput::Notification(notification));
                     }
                 }
@@ -407,9 +403,7 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
                 | RuntimeNotification::ExtensionCommandResult { .. } => {
                     buffered.push(LiveInput::Notification(notification));
                 },
-                RuntimeNotification::SessionDeleted { session_id }
-                    if *session_id == state.session_id =>
-                {
+                other if is_session_deleted_for(other, &state.session_id) => {
                     buffered.push(LiveInput::Notification(notification));
                 },
                 _ => {},
@@ -437,6 +431,13 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
     if channel_closed {
         state.closing = true;
     }
+}
+
+fn is_session_deleted_for(notification: &RuntimeNotification, target: &SessionId) -> bool {
+    matches!(
+        notification,
+        RuntimeNotification::SessionDeleted { session_id } if session_id == target
+    )
 }
 
 fn queue_lagged_rehydrate_and_close(state: &mut LiveStreamState) {

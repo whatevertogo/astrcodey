@@ -3,4 +3,4 @@
 /**
  * 应用级全局实时事件（由 `GET /api/events` SSE 推送给所有已连接端）。
  */
-export type GlobalRuntimeEventDto = { "kind": "sessionCreated", sessionId: string, workingDir: string, parentSessionId?: string | null, } | { "kind": "sessionDeleted", sessionId: string, } | { "kind": "sessionUpdated", sessionId: string, modelChanged: boolean, } | { "kind": "configChanged" } | { "kind": "extensionRegistryChanged" } | { "kind": "resyncRequired" };
+export type GlobalRuntimeEventDto = { "kind": "sessionCreated", sessionId: string, workingDir: string, } | { "kind": "sessionDeleted", sessionId: string, } | { "kind": "sessionUpdated", sessionId: string, modelChanged: boolean, } | { "kind": "configChanged" } | { "kind": "extensionRegistryChanged" } | { "kind": "resyncRequired" };

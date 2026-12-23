@@ -682,13 +682,11 @@ pub enum ConversationDeltaDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum GlobalRuntimeEventDto {
-    /// 会话已创建或 Fork（含其他端、消息渠道、后台扩展创建的会话）。
+    /// 顶层或 Fork 会话已创建（含其他端、消息渠道、后台扩展创建的会话）。
     #[serde(rename_all = "camelCase")]
     SessionCreated {
         session_id: String,
         working_dir: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parent_session_id: Option<String>,
     },
     /// 会话已被永久删除；若某端正打开该会话应立即关闭并清理。
     #[serde(rename_all = "camelCase")]

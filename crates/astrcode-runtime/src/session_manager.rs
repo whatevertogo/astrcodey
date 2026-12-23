@@ -244,8 +244,7 @@ impl SessionManager {
 
         creation.commit();
         publication.commit();
-        self.event_bus
-            .notify_session_created(sid, working_dir, None);
+        self.event_bus.notify_session_created(sid, working_dir);
         Ok(session)
     }
 

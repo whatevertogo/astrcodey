@@ -282,7 +282,6 @@ export type GlobalRuntimeEvent =
       kind: 'sessionCreated'
       sessionId: string
       workingDir: string
-      parentSessionId?: string
     }
   | { kind: 'sessionDeleted'; sessionId: string }
   | { kind: 'sessionUpdated'; sessionId: string; modelChanged: boolean }

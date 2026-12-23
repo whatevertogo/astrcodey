@@ -380,20 +380,6 @@ assert.deepEqual(
   }
 )
 assert.deepEqual(
-  decodeGlobalRuntimeEvent({
-    kind: 'sessionCreated',
-    sessionId: 'sess-child',
-    workingDir: '/repo',
-    parentSessionId: 'sess-1',
-  }),
-  {
-    kind: 'sessionCreated',
-    sessionId: 'sess-child',
-    workingDir: '/repo',
-    parentSessionId: 'sess-1',
-  }
-)
-assert.deepEqual(
   decodeGlobalRuntimeEvent({ kind: 'sessionDeleted', sessionId: 'sess-1' }),
   { kind: 'sessionDeleted', sessionId: 'sess-1' }
 )

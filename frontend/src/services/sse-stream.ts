@@ -19,6 +19,22 @@ function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError'
 }
 
+async function fetchSseResponse(
+  open: (signal: AbortSignal) => Promise<Response>,
+  logTag: string,
+  signal: AbortSignal
+): Promise<Response | 'aborted'> {
+  try {
+    return await open(signal)
+  } catch (err) {
+    if (signal.aborted || isAbortError(err)) {
+      return 'aborted'
+    }
+    console.error(`[${logTag}] fetch failed`, err)
+    throw err
+  }
+}
+
 async function readSseStream(
   response: Response,
   signal: AbortSignal,
@@ -119,6 +135,18 @@ async function readSseStream(
   }
 }
 
+function parseSessionNotFoundMessage(text: string): string | null {
+  try {
+    const parsed = JSON.parse(text) as { code?: string; message?: string }
+    if (parsed.code === 'session_not_found') {
+      return parsed.message || 'Session not found'
+    }
+  } catch {
+    // Non-JSON error body; fall back to generic SSE error.
+  }
+  return null
+}
+
 export async function consumeSseStream(
   sessionId: string,
   cursor: string | null,
@@ -126,31 +154,21 @@ export async function consumeSseStream(
   signal: AbortSignal,
   onOpen: SseOpenHandler
 ): Promise<'ended' | 'aborted'> {
-  let response: Response
-  try {
-    response = await openConversationStream(sessionId, cursor, signal)
-  } catch (err) {
-    if (signal.aborted || isAbortError(err)) {
-      return 'aborted'
-    }
-    console.error('[sse] fetch failed', err)
-    throw err
+  const response = await fetchSseResponse(
+    (abortSignal) => openConversationStream(sessionId, cursor, abortSignal),
+    'sse',
+    signal
+  )
+  if (response === 'aborted') {
+    return 'aborted'
   }
 
   if (!response.ok) {
     const text = await response.text().catch(() => '')
     if (response.status === 404) {
-      try {
-        const parsed = JSON.parse(text) as { code?: string; message?: string }
-        if (parsed.code === 'session_not_found') {
-          throw new SessionStreamNotFoundError(
-            parsed.message || 'Session not found'
-          )
-        }
-      } catch (err) {
-        if (err instanceof SessionStreamNotFoundError) {
-          throw err
-        }
+      const notFoundMessage = parseSessionNotFoundMessage(text)
+      if (notFoundMessage !== null) {
+        throw new SessionStreamNotFoundError(notFoundMessage)
       }
     }
     console.error('[sse] non-ok response', {
@@ -181,15 +199,13 @@ export async function consumeGlobalEventsStream(
   signal: AbortSignal,
   onOpen: SseOpenHandler
 ): Promise<'ended' | 'aborted'> {
-  let response: Response
-  try {
-    response = await openGlobalEventsStream(signal)
-  } catch (err) {
-    if (signal.aborted || isAbortError(err)) {
-      return 'aborted'
-    }
-    console.error('[global-sse] fetch failed', err)
-    throw err
+  const response = await fetchSseResponse(
+    openGlobalEventsStream,
+    'global-sse',
+    signal
+  )
+  if (response === 'aborted') {
+    return 'aborted'
   }
 
   if (!response.ok) {

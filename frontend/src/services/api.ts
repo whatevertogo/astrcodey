@@ -261,14 +261,8 @@ export async function getConversationItems(
  *
  * URL、鉴权和平台差异由 service 边界统一管理，store 不接触这些细节。
  */
-export function openConversationStream(
-  sessionId: string,
-  cursor: string | null,
-  signal: AbortSignal
-): Promise<Response> {
-  const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
-  const url = `${baseUrl}${sessionPath(sessionId, '/stream')}${params}`
-  return window.fetch(url, {
+function openSseStream(path: string, signal: AbortSignal): Promise<Response> {
+  return window.fetch(`${baseUrl}${path}`, {
     headers: {
       Accept: 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -277,14 +271,17 @@ export function openConversationStream(
   })
 }
 
+export function openConversationStream(
+  sessionId: string,
+  cursor: string | null,
+  signal: AbortSignal
+): Promise<Response> {
+  const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+  return openSseStream(`${sessionPath(sessionId, '/stream')}${params}`, signal)
+}
+
 export function openGlobalEventsStream(signal: AbortSignal): Promise<Response> {
-  return window.fetch(`${baseUrl}/api/events`, {
-    headers: {
-      Accept: 'text/event-stream',
-      'Cache-Control': 'no-cache',
-    },
-    signal,
-  })
+  return openSseStream('/api/events', signal)
 }
 
 /** Mid-turn steer: requires an active turn (unlike `submitPrompt`, which queues while busy). */
