@@ -382,6 +382,52 @@ pub trait SessionOperationsProvider: Send + Sync {
     }
 }
 
+/// Supplies per-session sandbox policy overrides without coupling `astrcode-session`
+/// to `astrcode-extensions`.
+pub trait SessionSandboxProvider: Send + Sync {
+    fn sandbox_override(&self, _session_id: &str) -> Option<crate::sandbox::SandboxPolicyOverride> {
+        None
+    }
+}
+
+/// Snapshot of persisted host global sandbox and approval settings exposed to authorized
+/// `SandboxControl` extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSandboxConfigSnapshot {
+    pub approval_mode: crate::permission::ApprovalMode,
+    pub mode: crate::sandbox::SandboxMode,
+    pub network: crate::sandbox::NetworkPolicy,
+    pub escalation: crate::sandbox::EscalationPolicy,
+    pub writable_roots: Vec<String>,
+    pub protected_subpaths: Vec<String>,
+    pub denied_read_paths: Vec<String>,
+    pub fail_closed: bool,
+}
+
+/// Partial patch applied atomically to host `config.toml` `[sandbox]` and `runtime.approvalMode`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostSandboxConfigUpdate {
+    pub approval_mode: Option<crate::permission::ApprovalMode>,
+    pub mode: Option<crate::sandbox::SandboxMode>,
+    pub network: Option<crate::sandbox::NetworkPolicy>,
+    pub escalation: Option<crate::sandbox::EscalationPolicy>,
+    pub writable_roots: Option<Vec<String>>,
+    pub protected_subpaths: Option<Vec<String>>,
+    pub denied_read_paths: Option<Vec<String>>,
+    pub fail_closed: Option<bool>,
+}
+
+/// Persists host global `[sandbox]` and `runtime.approvalMode` changes without coupling
+/// `astrcode-extensions` to `astrcode-runtime::ConfigManager`.
+#[async_trait::async_trait]
+pub trait HostSandboxConfigPort: Send + Sync {
+    async fn snapshot(&self) -> Option<HostSandboxConfigSnapshot>;
+    async fn update(
+        &self,
+        patch: HostSandboxConfigUpdate,
+    ) -> Result<HostSandboxConfigSnapshot, String>;
+}
+
 /// Empty extension runtime for sessions that do not use extensions.
 pub struct NoopRuntimePorts;
 
@@ -428,3 +474,5 @@ impl TurnExtensionViewProvider for NoopRuntimePorts {
 }
 
 impl SessionOperationsProvider for NoopRuntimePorts {}
+
+impl SessionSandboxProvider for NoopRuntimePorts {}

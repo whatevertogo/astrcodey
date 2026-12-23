@@ -15,7 +15,7 @@ use astrcode_core::{
     runtime_ports::{
         PromptContributor, ProviderRequestAcknowledgements, ProviderRequestPreparation,
         RuntimePortError, RuntimeSnapshotProvider, RuntimeSnapshotState, SessionOperationsProvider,
-        ToolCatalogProvider, TurnExtensionView as RuntimeTurnExtensionView,
+        SessionSandboxProvider, ToolCatalogProvider, TurnExtensionView as RuntimeTurnExtensionView,
         TurnExtensionViewProvider, TurnHooks,
     },
     tool::SessionOperations,
@@ -2454,6 +2454,23 @@ impl SessionOperationsProvider for ExtensionRunner {
     fn session_ops(&self) -> Option<Arc<dyn SessionOperations>> {
         let ops_ref = self.session_ops_ref();
         ops_ref.read().clone()
+    }
+}
+
+impl SessionSandboxProvider for ExtensionRunner {
+    fn sandbox_override(
+        &self,
+        session_id: &str,
+    ) -> Option<astrcode_core::sandbox::SandboxPolicyOverride> {
+        self.host_router()
+            .sandbox_store()
+            .sandbox_override(session_id)
+    }
+}
+
+impl ExtensionRunner {
+    pub fn update_sandbox_settings(&self, settings: astrcode_core::sandbox::SandboxSettings) {
+        self.host_router().update_sandbox_settings(settings);
     }
 }
 

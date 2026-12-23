@@ -393,6 +393,13 @@ impl SessionRuntimeServices {
         self.extension_ports.session_operations().session_ops()
     }
 
+    /// 获取会话级沙箱策略覆写提供者。
+    pub fn sandbox_provider(
+        &self,
+    ) -> Arc<dyn astrcode_core::runtime_ports::SessionSandboxProvider> {
+        self.extension_ports.sandbox_provider()
+    }
+
     pub fn session_resources(&self) -> &SessionResourceStore {
         &self.session_resources
     }
@@ -490,7 +497,7 @@ mod tests {
         llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, ModelLimits, testing::NeverLlm},
         runtime_ports::{
             NoopRuntimePorts, RuntimeSnapshotProvider, SessionOperationsProvider,
-            TurnExtensionView, TurnExtensionViewProvider,
+            SessionSandboxProvider, TurnExtensionView, TurnExtensionViewProvider,
         },
     };
     use tokio::sync::{Notify, mpsc};
@@ -532,6 +539,7 @@ mod tests {
     }
 
     impl SessionOperationsProvider for StabilizingRuntime {}
+    impl SessionSandboxProvider for StabilizingRuntime {}
 
     struct CoordinatedRuntime {
         updating: AtomicBool,
@@ -563,6 +571,7 @@ mod tests {
     }
 
     impl SessionOperationsProvider for CoordinatedRuntime {}
+    impl SessionSandboxProvider for CoordinatedRuntime {}
 
     #[async_trait::async_trait]
     impl LlmProvider for TaggedLlm {

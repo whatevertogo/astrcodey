@@ -11,7 +11,8 @@ use crate::{
         HostLlmChatRequest, HostNetworkRequest, HostNetworkResponse, HostOperation,
         HostProcessHandleOutput, HostProcessInputRequest, HostProcessListOutput, HostProcessOutput,
         HostProcessReadOutput, HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
-        HostProcessStatusOutput, HostProcessTargetRequest, HostSessionCancelOutput,
+        HostProcessStatusOutput, HostProcessTargetRequest, HostSandboxSetPolicyRequest,
+        HostSandboxStatusOutput, HostSandboxUpdateGlobalConfigRequest, HostSessionCancelOutput,
         HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
         HostSessionProviderMessagesOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
         HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionTokenUsageOutput,
@@ -69,6 +70,7 @@ domain_client!(ProcessClient);
 domain_client!(NetworkClient);
 domain_client!(ExtensionHttpClient);
 domain_client!(ServiceClient);
+domain_client!(SandboxClient);
 macro_rules! host_op_method {
     ($(#[$meta:meta])* $fn_name:ident() -> $res:ty, $op:path) => {
         $(#[$meta])*
@@ -337,6 +339,18 @@ host_op_methods!(NetworkClient {
 host_op_methods!(ExtensionHttpClient {
     dispatch_public(ExtensionHttpDispatchRequest) -> ExtensionHttpResponse => operations::ExtensionHttpPublic,
 });
+
+host_op_methods!(SandboxClient {
+    status() -> HostSandboxStatusOutput => operations::SandboxStatus,
+    set_policy(HostSandboxSetPolicyRequest) -> HostSandboxStatusOutput => operations::SandboxSetPolicy,
+    update_config(HostSandboxUpdateGlobalConfigRequest) -> HostSandboxStatusOutput => operations::SandboxUpdateConfig,
+});
+
+pub(super) async fn invoke_sandbox_status(
+    transport: &ExtensionHost,
+) -> Result<HostSandboxStatusOutput, HostError> {
+    invoke::<operations::SandboxStatus>(transport, EmptyRequest::default()).await
+}
 
 pub(super) async fn invoke_list_models(
     transport: &ExtensionHost,

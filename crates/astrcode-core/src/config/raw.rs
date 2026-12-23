@@ -54,6 +54,9 @@ pub struct Config {
     /// 用户权限规则（Tool Gate DSL）。
     #[serde(default)]
     pub permissions: Option<crate::permission::PermissionsSection>,
+    /// 全局本地沙箱配置（仅由全局 config.toml 控制，不接受项目级 overlay 放宽）。
+    #[serde(default)]
+    pub sandbox: Option<crate::sandbox::SandboxSection>,
 }
 
 impl Default for Config {
@@ -66,6 +69,7 @@ impl Default for Config {
             profiles: Vec::new(),
             extensions: None,
             permissions: None,
+            sandbox: None,
         }
     }
 }

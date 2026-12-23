@@ -713,6 +713,36 @@ host_operations! {
         response: crate::wire::host::HostStorageListOutput,
         description: "List keys in extension-scoped persistent KV storage",
     }
+    SandboxStatus {
+        name: "astrcode.sandbox.status",
+        required: None,
+        context: None,
+        group: Sandbox,
+        backend: Sandbox,
+        request: crate::wire::host::EmptyRequest,
+        response: crate::wire::host::HostSandboxStatusOutput,
+        description: "Inspect active sandbox policy and host OS sandbox backend capabilities",
+    }
+    SandboxSetPolicy {
+        name: "astrcode.sandbox.set_policy",
+        required: Some(ExtensionCapability::SandboxControl),
+        context: Session,
+        group: Sandbox,
+        backend: Sandbox,
+        request: crate::wire::host::HostSandboxSetPolicyRequest,
+        response: crate::wire::host::HostSandboxStatusOutput,
+        description: "Update or reset the sandbox policy override for the current session",
+    }
+    SandboxUpdateConfig {
+        name: "astrcode.sandbox.update_config",
+        required: Some(ExtensionCapability::SandboxControl),
+        context: None,
+        group: Sandbox,
+        backend: Sandbox,
+        request: crate::wire::host::HostSandboxUpdateGlobalConfigRequest,
+        response: crate::wire::host::HostSandboxStatusOutput,
+        description: "Persist host global sandbox and approval settings to config.toml",
+    }
 }
 
 /// Session/workspace context an operation requires the host to resolve before dispatch.
@@ -736,6 +766,7 @@ pub enum HostOperationGroup {
     Network,
     ExtensionHttp,
     Service,
+    Sandbox,
 }
 
 /// Backend availability predicate for an operation: the concrete host-side dependency the
@@ -758,6 +789,7 @@ pub enum HostBackendRequirement {
     NetworkService,
     PublicHttpDispatcher,
     ServiceDispatcher,
+    Sandbox,
 }
 
 /// Canonical metadata shared by authorization, host dispatch, and the S5R operation catalog.

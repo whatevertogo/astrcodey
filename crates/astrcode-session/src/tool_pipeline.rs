@@ -79,4 +79,18 @@ impl ToolCalls {
             tool_result_reader: Some(Arc::clone(&self.tool_result_reader)),
         }
     }
+
+    /// 解析当前会话生效的沙箱策略（合并全局配置与会话级动态覆写）。
+    pub(crate) fn resolve_sandbox_policy(&self) -> astrcode_core::sandbox::SandboxPolicy {
+        let sandbox_override = self
+            .turn
+            .capabilities
+            .sandbox_provider
+            .sandbox_override(self.turn.shared.session_id.as_str());
+        astrcode_core::sandbox::SandboxPolicy::resolve(
+            &self.turn.capabilities.sandbox_settings,
+            &self.turn.shared.working_dir,
+            sandbox_override.as_ref(),
+        )
+    }
 }

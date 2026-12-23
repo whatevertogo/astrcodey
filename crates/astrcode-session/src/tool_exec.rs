@@ -3,6 +3,8 @@
 use std::{sync::Arc, time::Instant};
 
 use astrcode_core::{
+    runtime_ports::SessionSandboxProvider,
+    sandbox::{SANDBOX_DENIED_PREFIX, SandboxPolicy, SandboxSettings},
     tool::{
         FileObservation, FileObservationStore, ToolCapabilities, ToolDefinition, ToolError,
         ToolExecutionContext, ToolResultArtifactReader, access::ResourceLease,
@@ -59,7 +61,7 @@ impl TurnToolContext {
             approval_history,
             cancellation_token,
         };
-        let capabilities = ToolRuntimeCapabilities::from_session(session);
+        let capabilities = ToolRuntimeCapabilities::from_session(session, effective);
         Self {
             shared,
             capabilities,
@@ -74,13 +76,19 @@ pub(crate) struct ToolRuntimeCapabilities {
     pub file_observation_store: Option<Arc<dyn FileObservationStore>>,
     /// 会话原子操作能力，供 agent 工具使用。
     pub session_ops: Option<Arc<dyn astrcode_core::tool::SessionOperations>>,
+    /// 当前运行代的全局沙箱配置。
+    pub sandbox_settings: SandboxSettings,
+    /// 会话级沙箱覆写提供者（允许会话内动态调整沙箱策略）。
+    pub sandbox_provider: Arc<dyn SessionSandboxProvider>,
 }
 
 impl ToolRuntimeCapabilities {
-    fn from_session(session: &Session) -> Self {
+    fn from_session(session: &Session, effective: &astrcode_core::config::EffectiveConfig) -> Self {
         Self {
             file_observation_store: Some(session.runtime.file_observation_store()),
             session_ops: session.runtime_services().session_ops(),
+            sandbox_settings: effective.sandbox.clone(),
+            sandbox_provider: session.runtime_services().sandbox_provider(),
         }
     }
 }
@@ -132,6 +140,12 @@ fn tool_failure_outcome(
              the same arguments."
                 .to_string(),
         ),
+        ToolError::Execution(detail) if detail.contains(SANDBOX_DENIED_PREFIX) => (
+            format!("`{tool_name}` failed: {detail}"),
+            "Adjust arguments to stay within the sandbox boundary, or ask the user to relax the \
+             session sandbox policy."
+                .to_string(),
+        ),
         ToolError::Execution(detail) => (
             format!("`{tool_name}` failed: {detail}"),
             "Inspect the error above. Adjust arguments or pick a different approach. Do not retry \
@@ -161,6 +175,11 @@ fn tool_failure_outcome(
     ]);
     if let ToolError::Timeout(ms) = &err {
         metadata.insert("timeoutMs".into(), serde_json::json!(ms));
+    }
+    if let ToolError::Execution(detail) = &err
+        && detail.contains(SANDBOX_DENIED_PREFIX)
+    {
+        metadata.insert("sandboxDenied".into(), serde_json::json!(true));
     }
 
     ToolExecutionOutcome::Failed {
@@ -202,10 +221,21 @@ fn tool_capabilities_from_runtime(
 }
 
 /// 执行单个工具调用并保留完成、失败、取消三种终态。
+#[cfg(test)]
 pub(crate) async fn execute_tool_call(
     tool_registry: Arc<ToolRegistry>,
     runtime: ToolCallRuntimeContext,
     call: ExecutableToolInvocation,
+) -> (usize, ToolExecutionOutcome) {
+    execute_tool_call_with_sandbox(tool_registry, runtime, call, None).await
+}
+
+/// 执行单个工具调用，允许在交互式沙箱提权通过后传入单次覆写的 [`SandboxPolicy`]。
+pub(crate) async fn execute_tool_call_with_sandbox(
+    tool_registry: Arc<ToolRegistry>,
+    runtime: ToolCallRuntimeContext,
+    call: ExecutableToolInvocation,
+    explicit_sandbox: Option<SandboxPolicy>,
 ) -> (usize, ToolExecutionOutcome) {
     let cancellation_token = runtime.turn.shared.cancellation_token.clone();
     if cancellation_token.is_cancelled() {
@@ -230,6 +260,17 @@ pub(crate) async fn execute_tool_call(
     } = runtime;
     let capabilities =
         tool_capabilities_from_runtime(&turn, Arc::clone(&tools), tool_result_reader);
+    let sandbox_policy = explicit_sandbox.unwrap_or_else(|| {
+        let sandbox_override = turn
+            .capabilities
+            .sandbox_provider
+            .sandbox_override(turn.shared.session_id.as_str());
+        SandboxPolicy::resolve(
+            &turn.capabilities.sandbox_settings,
+            &turn.shared.working_dir,
+            sandbox_override.as_ref(),
+        )
+    });
     let tool_ctx = ToolExecutionContext::new(
         turn.shared.session_id.clone(),
         turn.shared.working_dir.clone(),
@@ -237,7 +278,7 @@ pub(crate) async fn execute_tool_call(
         turn.shared.turn_event_tx(),
         capabilities,
     )
-    .with_resource_lease(ResourceLease::from_plan(&plan))
+    .with_resource_lease(ResourceLease::with_sandbox(&plan, sandbox_policy))
     .with_cancellation(cancellation_token.clone())
     .with_turn_id(turn.shared.turn_id.clone());
 
@@ -443,6 +484,8 @@ mod tests {
                 capabilities: ToolRuntimeCapabilities {
                     file_observation_store: None,
                     session_ops: None,
+                    sandbox_settings: SandboxSettings::default(),
+                    sandbox_provider: Arc::new(astrcode_core::runtime_ports::NoopRuntimePorts),
                 },
             },
             tools: Arc::from([definition]),
@@ -472,6 +515,107 @@ mod tests {
                 tool_call_id: "call-source".into(),
                 working_dir: "/workspace".into(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_call_applies_session_sandbox_override_to_resource_lease() {
+        use astrcode_core::sandbox::{NetworkPolicy, SandboxMode, SandboxPolicyOverride};
+
+        struct FixedOverrideProvider;
+        impl SessionSandboxProvider for FixedOverrideProvider {
+            fn sandbox_override(&self, session_id: &str) -> Option<SandboxPolicyOverride> {
+                (session_id == "session-override").then_some(SandboxPolicyOverride {
+                    mode: Some(SandboxMode::ReadOnly),
+                    network: Some(NetworkPolicy::Unrestricted),
+                    ..Default::default()
+                })
+            }
+        }
+
+        struct SandboxCaptureTool(Arc<Mutex<Option<(SandboxMode, NetworkPolicy)>>>);
+        #[async_trait::async_trait]
+        impl astrcode_core::tool::Tool for SandboxCaptureTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "capture_sandbox".into(),
+                    description: "capture sandbox".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    strict: false,
+                    origin: ToolOrigin::Bundled,
+                }
+            }
+
+            async fn plan(
+                &self,
+                _arguments: &serde_json::Value,
+                _ctx: &astrcode_core::tool::ToolPlanningContext,
+            ) -> Result<astrcode_core::tool::access::ToolPlan, ToolError> {
+                Ok(astrcode_core::tool::access::ToolPlan::default())
+            }
+
+            async fn execute(
+                &self,
+                _arguments: serde_json::Value,
+                ctx: &ToolExecutionContext,
+            ) -> Result<astrcode_core::tool::ToolExecutionResult, ToolError> {
+                let policy = ctx
+                    .resource_lease()
+                    .expect("resource lease attached")
+                    .sandbox();
+                *self.0.lock() = Some((policy.mode, policy.network));
+                Ok(ToolResult::success("ok").into())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let tool = Arc::new(SandboxCaptureTool(Arc::clone(&captured)));
+        let definition = tool.definition();
+        let mut registry = ToolRegistry::new();
+        registry.register(tool).unwrap();
+        let runtime = ToolCallRuntimeContext {
+            turn: TurnToolContext {
+                shared: SharedTurnContext {
+                    session_id: SessionId::new("session-override"),
+                    turn_id: TurnId::new("turn-1"),
+                    working_dir: "/workspace".into(),
+                    model_selection: astrcode_core::config::ModelSelection::simple("model"),
+                    llm_provider: Arc::new(NeverLlm::new("unused")),
+                    session_store_dir: None,
+                    turn_event_sender: None,
+                    approval_mode: ApprovalMode::default(),
+                    tool_selection: SessionToolSelection::default(),
+                    permission_chain: Arc::new(PermissionChain::new(Vec::new())),
+                    approval_history: Arc::new(ApprovalHistoryStore::default()),
+                    cancellation_token: CancellationToken::new(),
+                },
+                capabilities: ToolRuntimeCapabilities {
+                    file_observation_store: None,
+                    session_ops: None,
+                    sandbox_settings: SandboxSettings::default(),
+                    sandbox_provider: Arc::new(FixedOverrideProvider),
+                },
+            },
+            tools: Arc::from([definition]),
+            tool_result_reader: None,
+        };
+
+        let (_, outcome) = execute_tool_call(
+            Arc::new(registry),
+            runtime,
+            ExecutableToolInvocation {
+                index: 0,
+                call_id: "call-1".into(),
+                name: "capture_sandbox".into(),
+                tool_input: serde_json::json!({}),
+                plan: astrcode_core::tool::access::ToolPlan::default(),
+            },
+        )
+        .await;
+        assert!(matches!(outcome, ToolExecutionOutcome::Completed(_)));
+        assert_eq!(
+            *captured.lock(),
+            Some((SandboxMode::ReadOnly, NetworkPolicy::Unrestricted))
         );
     }
 

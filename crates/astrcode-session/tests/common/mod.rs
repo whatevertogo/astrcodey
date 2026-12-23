@@ -11,6 +11,7 @@ use astrcode_core::{
     event::{Event, PersistedSystemPrompt},
     llm::{LlmProvider, ModelProviderResolver},
     runtime_ports::{NoopRuntimePorts, PromptContributor, ToolCatalogProvider, TurnHooks},
+    sandbox::SandboxSettings,
     tool::SessionToolSelection,
     types::{SessionId, new_session_id},
 };
@@ -61,6 +62,7 @@ impl Deref for TestSession {
 pub struct TestSessionBuilder {
     llm: Arc<dyn LlmProvider>,
     context: ContextSettings,
+    sandbox: SandboxSettings,
     store: Option<Arc<InMemoryEventStore>>,
     services: Option<Arc<SessionRuntimeServices>>,
     provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
@@ -81,6 +83,7 @@ impl TestSessionBuilder {
         Self {
             llm,
             context: ContextSettings::default(),
+            sandbox: SandboxSettings::default(),
             store: None,
             services: None,
             provider_resolver: None,
@@ -99,6 +102,11 @@ impl TestSessionBuilder {
 
     pub fn context(mut self, context: ContextSettings) -> Self {
         self.context = context;
+        self
+    }
+
+    pub fn sandbox(mut self, sandbox: SandboxSettings) -> Self {
+        self.sandbox = sandbox;
         self
     }
 
@@ -188,7 +196,7 @@ impl TestSessionBuilder {
                 } else {
                     SessionExtensionPorts::default()
                 };
-                let config = effective_config(self.context);
+                let config = effective_config(self.context, self.sandbox);
                 match self.provider_resolver {
                     Some(resolver) => Arc::new(SessionRuntimeServices::new_with_resolver(
                         self.llm,
@@ -255,7 +263,7 @@ impl TestSessionBuilder {
     }
 }
 
-fn effective_config(context: ContextSettings) -> EffectiveConfig {
+fn effective_config(context: ContextSettings, sandbox: SandboxSettings) -> EffectiveConfig {
     let llm = LlmSettings {
         provider_kind: "mock".into(),
         base_url: String::new(),
@@ -283,6 +291,7 @@ fn effective_config(context: ContextSettings) -> EffectiveConfig {
         agent: AgentSettings::default(),
         workspace: Default::default(),
         permissions: Default::default(),
+        sandbox,
         extensions: ExtensionSettings::default(),
     }
 }

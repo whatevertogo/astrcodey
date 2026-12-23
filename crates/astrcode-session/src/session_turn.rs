@@ -817,6 +817,7 @@ mod tests {
     }
 
     impl SessionOperationsProvider for SwitchingRuntime {}
+    impl astrcode_core::runtime_ports::SessionSandboxProvider for SwitchingRuntime {}
 
     #[tokio::test]
     async fn turn_pins_extension_and_model_generations_before_first_hook() {

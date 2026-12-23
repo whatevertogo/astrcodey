@@ -26,7 +26,13 @@ pub fn bind_extension_host_router_for_test(
     session_store: Arc<dyn SessionStore>,
     cwd: &std::path::Path,
 ) {
-    crate::bootstrap::bind_extension_host_router(runner, runtime_services, session_store, cwd);
+    crate::bootstrap::bind_extension_host_router(
+        runner,
+        runtime_services,
+        session_store,
+        cwd,
+        None,
+    );
 }
 
 /// Wires [`ConfigManager`] to the session manager's [`RuntimeEventBus`] for integration tests

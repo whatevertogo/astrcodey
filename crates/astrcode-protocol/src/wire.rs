@@ -287,6 +287,7 @@ pub enum ExtensionCapabilityDto {
     ToolIntercept,
     TurnContinuationControl,
     LiveConversation,
+    SandboxControl,
 }
 
 impl_wire_values!(ExtensionCapabilityDto {
@@ -308,6 +309,7 @@ impl_wire_values!(ExtensionCapabilityDto {
     ToolIntercept,
     TurnContinuationControl,
     LiveConversation,
+    SandboxControl,
 });
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -403,6 +405,7 @@ mod tests {
                 "tool_intercept",
                 "turn_continuation_control",
                 "live_conversation",
+                "sandbox_control",
             ],
         );
     }

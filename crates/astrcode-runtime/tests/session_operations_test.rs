@@ -513,6 +513,7 @@ fn mock_effective_config() -> EffectiveConfig {
         agent: Default::default(),
         workspace: Default::default(),
         permissions: Default::default(),
+        sandbox: Default::default(),
         extensions: ExtensionSettings::default(),
     }
 }

@@ -8,7 +8,7 @@ mod workspace_patch;
 use std::{any::Any, sync::Arc};
 
 pub use domain_client::{
-    ExtensionHttpClient, ModelClient, NetworkClient, ProcessClient, ServiceClient,
+    ExtensionHttpClient, ModelClient, NetworkClient, ProcessClient, SandboxClient, ServiceClient,
     SessionControlClient, SessionHistoryClient, SessionInspectClient, SessionStateClient,
     StorageClient, ToolResultClient, WorkspaceClient,
 };
@@ -207,6 +207,26 @@ impl ExtensionHost {
             .scope
             .preflight(HostOperation::ExtensionHttpPublic)?;
         Ok(ExtensionHttpClient::new(self.clone()))
+    }
+
+    /// Inspect active sandbox policy and host OS sandbox backend capabilities without requiring
+    /// [`ExtensionCapability::SandboxControl`].
+    pub async fn sandbox_status(&self) -> Result<HostSandboxStatusOutput, HostError> {
+        domain_client::invoke_sandbox_status(self).await
+    }
+
+    /// Access the sandbox domain (`status` requires no capability; `set_policy` and
+    /// `update_config` require [`ExtensionCapability::SandboxControl`]).
+    pub fn sandbox(&self) -> Result<SandboxClient, HostError> {
+        self.inner.scope.preflight_any_operation(
+            &[
+                HostOperation::SandboxStatus,
+                HostOperation::SandboxSetPolicy,
+                HostOperation::SandboxUpdateConfig,
+            ],
+            "sandbox",
+        )?;
+        Ok(SandboxClient::new(self.clone()))
     }
 
     pub(super) fn operation_available(&self, operation: HostOperation) -> Result<bool, HostError> {

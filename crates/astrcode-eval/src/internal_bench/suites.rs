@@ -1260,6 +1260,7 @@ fn bench_effective_config(tools_per_turn: usize) -> EffectiveConfig {
         },
         workspace: Default::default(),
         permissions: Default::default(),
+        sandbox: Default::default(),
         extensions: ExtensionSettings::default(),
     }
 }

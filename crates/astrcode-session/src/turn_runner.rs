@@ -31,6 +31,7 @@ use astrcode_core::{
         provider_visible_shared_messages,
     },
     runtime_ports::{ProviderRequestAcknowledgements, TurnHooks},
+    sandbox::EscalationPolicy,
     tool::ToolDefinition,
     types::*,
 };
@@ -219,7 +220,7 @@ impl TurnLoop {
         user_message_id: Option<MessageId>,
         step_count: &mut u32,
     ) -> Result<TurnOutput, TurnError> {
-        let all_tools = self.tools.list_tool_snapshots();
+        let mut all_tools = self.tools.list_tool_snapshots();
         let lifecycle_ctx = self.shared().lifecycle_ctx();
         // TurnStart 与 UserPromptSubmit 均允许 Blocking，必须按序串行派发，确保 TurnStart
         // 先完成初始化。
@@ -229,6 +230,12 @@ impl TurnLoop {
         self.extension_hooks
             .emit_lifecycle(LifecycleEvent::UserPromptSubmit, lifecycle_ctx.clone())
             .await?;
+
+        let sandbox_policy = self.tools.resolve_sandbox_policy();
+        if sandbox_policy.is_confined() && sandbox_policy.escalation == EscalationPolicy::OnRequest
+        {
+            inject_shell_escalation_schema(&mut all_tools);
+        }
 
         let mut state = {
             let initial_model = publisher.snapshot_model().await?;
@@ -1426,6 +1433,35 @@ fn cache_policy_for_prefix(durable_prefix_len: usize, total_len: usize) -> LlmCa
         }
     } else {
         LlmCachePolicy::FullConversation
+    }
+}
+
+/// Expose `sandboxPermissions` on the `shell` tool schema only when the turn is confined with
+/// `escalation = "on_request"`, keeping default `full_access` schemas unchanged and preserving
+/// Anthropic's strict coding-tool parameter budget.
+fn inject_shell_escalation_schema(tools: &mut [crate::deferred_tools::ToolSnapshot]) {
+    for snapshot in tools {
+        if snapshot.definition.name != "shell" {
+            continue;
+        }
+        let Some(props) = snapshot
+            .definition
+            .parameters
+            .as_object_mut()
+            .and_then(|root| root.get_mut("properties"))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        props
+            .entry("sandboxPermissions".to_owned())
+            .or_insert_with(|| {
+                serde_json::json!({
+                    "type": "string",
+                    "enum": ["use_default", "require_escalated"],
+                    "description": "Optional sandbox override request. Set to 'require_escalated' when the session sandbox is confined and this command requires full host access (explain why in `intent`; subject to user approval when escalation='on_request')."
+                })
+            });
     }
 }
 

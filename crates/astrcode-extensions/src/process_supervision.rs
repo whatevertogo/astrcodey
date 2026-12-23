@@ -1,10 +1,103 @@
-//! Cross-platform ownership of a spawned child process tree.
+//! Cross-platform ownership of a spawned child process tree (both unconfined and OS-sandboxed).
 
-use std::{future::Future, io, process::ExitStatus, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    process::ExitStatus,
+    task::{Context, Poll},
+    time::Duration,
+};
 
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use astrcode_infra::sandbox::{OsSandboxError, OsSandboxPolicy, SandboxCommandSpec};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    process::{ChildStderr, ChildStdin, ChildStdout, Command},
+};
 
 const FORCE_KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Unified async writer for a supervised child's stdin (standard pipe or Windows sandbox named
+/// pipe).
+pub(crate) enum ChildInput {
+    Pipe(ChildStdin),
+    #[cfg(windows)]
+    Sandboxed(tokio::net::windows::named_pipe::NamedPipeServer),
+}
+
+impl ChildInput {
+    pub(crate) fn into_pipe(self) -> Option<ChildStdin> {
+        match self {
+            Self::Pipe(pipe) => Some(pipe),
+            #[cfg(windows)]
+            Self::Sandboxed(_) => None,
+        }
+    }
+}
+
+impl AsyncWrite for ChildInput {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Pipe(pipe) => Pin::new(pipe).poll_write(cx, buf),
+            #[cfg(windows)]
+            Self::Sandboxed(pipe) => Pin::new(pipe).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Pipe(pipe) => Pin::new(pipe).poll_flush(cx),
+            #[cfg(windows)]
+            Self::Sandboxed(pipe) => Pin::new(pipe).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Pipe(pipe) => Pin::new(pipe).poll_shutdown(cx),
+            #[cfg(windows)]
+            Self::Sandboxed(pipe) => Pin::new(pipe).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Unified async reader for a supervised child's stdout or stderr.
+pub(crate) enum ChildOutput {
+    Stdout(ChildStdout),
+    Stderr(ChildStderr),
+    #[cfg(windows)]
+    Sandboxed(tokio::net::windows::named_pipe::NamedPipeServer),
+}
+
+impl ChildOutput {
+    pub(crate) fn into_stdout(self) -> Option<ChildStdout> {
+        match self {
+            Self::Stdout(pipe) => Some(pipe),
+            Self::Stderr(_) => None,
+            #[cfg(windows)]
+            Self::Sandboxed(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for ChildOutput {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Stdout(pipe) => Pin::new(pipe).poll_read(cx, buf),
+            Self::Stderr(pipe) => Pin::new(pipe).poll_read(cx, buf),
+            #[cfg(windows)]
+            Self::Sandboxed(pipe) => Pin::new(pipe).poll_read(cx, buf),
+        }
+    }
+}
 
 #[cfg(windows)]
 #[derive(Debug)]
@@ -64,7 +157,9 @@ impl SupervisedCommand {
         #[cfg(windows)]
         {
             let inner = self.inner.spawn()?;
-            Ok(SupervisedChild { inner })
+            Ok(SupervisedChild {
+                inner: SupervisedChildInner::ProcessWrap(inner),
+            })
         }
 
         #[cfg(not(windows))]
@@ -81,19 +176,81 @@ impl SupervisedCommand {
                 inner,
                 #[cfg(unix)]
                 process_group_id,
+                #[cfg(unix)]
+                _sandbox_temp_dir: None,
             })
         }
     }
+
+    /// Spawn a child confined under an OS-native sandbox (`sandbox-exec` on macOS, `bwrap` on
+    /// Linux, `CreateRestrictedToken` + NTFS ACL + JobObject on Windows).
+    pub(crate) async fn spawn_confined(
+        policy: &OsSandboxPolicy,
+        spec: &SandboxCommandSpec,
+    ) -> Result<SupervisedChild, OsSandboxError> {
+        #[cfg(windows)]
+        {
+            let child = astrcode_infra::sandbox::windows::spawn_sandboxed(policy, spec).await?;
+            Ok(SupervisedChild {
+                inner: SupervisedChildInner::Sandboxed(child),
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            use std::process::Stdio;
+
+            let invocation = astrcode_infra::sandbox::build_unix_confined_invocation(policy, spec)?;
+            let mut command = Command::new(invocation.program);
+            command
+                .args(invocation.args)
+                .current_dir(&spec.cwd)
+                .env_clear()
+                .stdin(if spec.stdin_piped {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (key, value) in &spec.env {
+                command.env(key, value);
+            }
+            for (key, value) in &invocation.env_overrides {
+                command.env(key, value);
+            }
+            let mut child = Self::new(command).spawn().map_err(OsSandboxError::Io)?;
+            child._sandbox_temp_dir = invocation.temp_dir;
+            Ok(child)
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (policy, spec);
+            Err(OsSandboxError::Unavailable(format!(
+                "no OS sandbox backend implemented for `{}`",
+                std::env::consts::OS
+            )))
+        }
+    }
+}
+
+#[cfg(windows)]
+enum SupervisedChildInner {
+    ProcessWrap(Box<dyn process_wrap::tokio::ChildWrapper>),
+    Sandboxed(astrcode_infra::sandbox::windows::WindowsSandboxedChild),
 }
 
 /// Owns the direct child and the platform process-tree primitive attached to it.
 pub(crate) struct SupervisedChild {
     #[cfg(windows)]
-    inner: Box<dyn process_wrap::tokio::ChildWrapper>,
+    inner: SupervisedChildInner,
     #[cfg(not(windows))]
     inner: tokio::process::Child,
     #[cfg(unix)]
     process_group_id: Option<libc::pid_t>,
+    #[cfg(unix)]
+    _sandbox_temp_dir: Option<astrcode_infra::sandbox::SandboxTempDir>,
 }
 
 impl SupervisedChild {
@@ -102,51 +259,84 @@ impl SupervisedChild {
         self.inner.id()
     }
 
-    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildInput> {
         #[cfg(windows)]
         {
-            self.inner.stdin().take()
+            match &mut self.inner {
+                SupervisedChildInner::ProcessWrap(child) => {
+                    child.stdin().take().map(ChildInput::Pipe)
+                },
+                SupervisedChildInner::Sandboxed(child) => {
+                    child.take_stdin().map(ChildInput::Sandboxed)
+                },
+            }
         }
 
         #[cfg(not(windows))]
         {
-            self.inner.stdin.take()
+            self.inner.stdin.take().map(ChildInput::Pipe)
         }
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildOutput> {
         #[cfg(windows)]
         {
-            self.inner.stdout().take()
+            match &mut self.inner {
+                SupervisedChildInner::ProcessWrap(child) => {
+                    child.stdout().take().map(ChildOutput::Stdout)
+                },
+                SupervisedChildInner::Sandboxed(child) => {
+                    child.take_stdout().map(ChildOutput::Sandboxed)
+                },
+            }
         }
 
         #[cfg(not(windows))]
         {
-            self.inner.stdout.take()
+            self.inner.stdout.take().map(ChildOutput::Stdout)
         }
     }
 
-    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
+    pub(crate) fn take_stderr(&mut self) -> Option<ChildOutput> {
         #[cfg(windows)]
         {
-            self.inner.stderr().take()
+            match &mut self.inner {
+                SupervisedChildInner::ProcessWrap(child) => {
+                    child.stderr().take().map(ChildOutput::Stderr)
+                },
+                SupervisedChildInner::Sandboxed(child) => {
+                    child.take_stderr().map(ChildOutput::Sandboxed)
+                },
+            }
         }
 
         #[cfg(not(windows))]
         {
-            self.inner.stderr.take()
+            self.inner.stderr.take().map(ChildOutput::Stderr)
         }
     }
 
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.inner.wait().await?;
-        // Once the direct child is reaped its PID/PGID may be recycled by the OS; clear
-        // `process_group_id` so subsequent `Drop` or `terminate` never signals an unrelated group.
-        #[cfg(unix)]
+        #[cfg(windows)]
         {
-            self.process_group_id = None;
+            match &mut self.inner {
+                SupervisedChildInner::ProcessWrap(child) => child.wait().await,
+                SupervisedChildInner::Sandboxed(child) => child.wait().await,
+            }
         }
-        Ok(status)
+
+        #[cfg(not(windows))]
+        {
+            let status = self.inner.wait().await?;
+            // Once the direct child is reaped its PID/PGID may be recycled by the OS; clear
+            // `process_group_id` so subsequent `Drop` or `terminate` never signals an unrelated
+            // group.
+            #[cfg(unix)]
+            {
+                self.process_group_id = None;
+            }
+            Ok(status)
+        }
     }
 
     /// Terminates the complete child process tree and waits for the direct child to be reaped.
@@ -156,7 +346,19 @@ impl SupervisedChild {
             self.terminate_unix(grace).await
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            match &mut self.inner {
+                SupervisedChildInner::ProcessWrap(child) => {
+                    let _ = grace;
+                    child.start_kill()?;
+                    wait_with_timeout(child.wait(), FORCE_KILL_WAIT).await
+                },
+                SupervisedChildInner::Sandboxed(child) => child.terminate(grace).await,
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = grace;
             self.inner.start_kill()?;
@@ -206,7 +408,19 @@ impl Drop for SupervisedChild {
             let _ = signal_process_group(process_group_id, libc::SIGKILL);
         }
 
-        let _ = self.inner.start_kill();
+        #[cfg(windows)]
+        match &mut self.inner {
+            SupervisedChildInner::ProcessWrap(child) => {
+                let _ = child.start_kill();
+            },
+            // `WindowsSandboxedChild::drop` terminates its owned JobObject automatically.
+            SupervisedChildInner::Sandboxed(_) => {},
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = self.inner.start_kill();
+        }
     }
 }
 

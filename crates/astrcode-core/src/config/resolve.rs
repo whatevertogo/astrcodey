@@ -482,6 +482,7 @@ impl Config {
         )?;
         let agent = build_agent_settings(&self.runtime)?;
         let workspace = build_workspace_settings(&self.runtime)?;
+        let sandbox = build_sandbox_settings(self.sandbox.as_ref())?;
 
         Ok(EffectiveConfig {
             llm,
@@ -489,6 +490,7 @@ impl Config {
             agent,
             workspace,
             permissions: self.permissions.clone().unwrap_or_default(),
+            sandbox,
             extensions: build_extension_settings(&self.runtime, self.extensions.as_ref()),
         })
     }
@@ -702,6 +704,94 @@ fn build_workspace_settings(runtime: &RuntimeSection) -> Result<WorkspaceSetting
         configured_default_workspace_dir,
         default_workspace_dir,
     })
+}
+
+fn build_sandbox_settings(
+    section: Option<&crate::sandbox::SandboxSection>,
+) -> Result<crate::sandbox::SandboxSettings, ResolveError> {
+    let mut settings = crate::sandbox::SandboxSettings::default();
+    let Some(section) = section else {
+        return Ok(settings);
+    };
+    if let Some(mode) = section.mode {
+        settings.mode = mode;
+    }
+    if let Some(network) = section.network {
+        settings.network = network;
+    }
+    if let Some(escalation) = section.escalation {
+        settings.escalation = escalation;
+    }
+    if let Some(fail_closed) = section.fail_closed {
+        settings.fail_closed = fail_closed;
+    }
+    if let Some(roots) = &section.writable_roots {
+        let mut parsed = Vec::with_capacity(roots.len());
+        for raw in roots {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "sandbox.writableRoots",
+                    value: raw.clone(),
+                    expected: "non-empty absolute or `~`-prefixed path without NUL bytes",
+                });
+            }
+            let expanded = crate::hostpaths::expand_home_dir(trimmed);
+            if !expanded.is_absolute() {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "sandbox.writableRoots",
+                    value: raw.clone(),
+                    expected: "an absolute path or `~`-prefixed path",
+                });
+            }
+            parsed.push(expanded);
+        }
+        settings.writable_roots = parsed;
+    }
+    if let Some(subpaths) = &section.protected_subpaths {
+        let mut parsed = Vec::with_capacity(subpaths.len());
+        for raw in subpaths {
+            let trimmed = raw.trim();
+            if trimmed.contains('\0')
+                || crate::hostpaths::validate_relative_path_components(std::path::Path::new(
+                    trimmed,
+                ))
+                .is_err()
+            {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "sandbox.protectedSubpaths",
+                    value: raw.clone(),
+                    expected: "non-empty relative path without `..` or NUL bytes",
+                });
+            }
+            parsed.push(trimmed.to_owned());
+        }
+        settings.protected_subpaths = parsed;
+    }
+    if let Some(denied) = &section.denied_read_paths {
+        let mut parsed = Vec::with_capacity(denied.len());
+        for raw in denied {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "sandbox.deniedReadPaths",
+                    value: raw.clone(),
+                    expected: "non-empty absolute or `~`-prefixed path without NUL bytes",
+                });
+            }
+            let expanded = crate::hostpaths::expand_home_dir(trimmed);
+            if !expanded.is_absolute() {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "sandbox.deniedReadPaths",
+                    value: raw.clone(),
+                    expected: "an absolute path or `~`-prefixed path",
+                });
+            }
+            parsed.push(expanded);
+        }
+        settings.denied_read_paths = parsed;
+    }
+    Ok(settings)
 }
 
 fn build_extension_settings(
@@ -1619,5 +1709,77 @@ mod tests {
             merged.runtime.default_workspace_dir.as_deref(),
             Some("~/base-space")
         );
+    }
+
+    #[test]
+    fn sandbox_settings_resolve_defaults_and_validate_paths() {
+        let default_effective = Config::default().into_effective().unwrap();
+        assert_eq!(
+            default_effective.sandbox.mode,
+            crate::sandbox::SandboxMode::FullAccess
+        );
+        assert_eq!(
+            default_effective.sandbox.network,
+            crate::sandbox::NetworkPolicy::Disabled
+        );
+        assert!(default_effective.sandbox.fail_closed);
+
+        let custom = Config {
+            sandbox: Some(crate::sandbox::SandboxSection {
+                mode: Some(crate::sandbox::SandboxMode::ReadOnly),
+                network: Some(crate::sandbox::NetworkPolicy::Unrestricted),
+                escalation: Some(crate::sandbox::EscalationPolicy::Never),
+                writable_roots: Some(vec!["~/sandbox-extra".into()]),
+                protected_subpaths: Some(vec![".git/hooks".into()]),
+                denied_read_paths: Some(vec!["~/.ssh".into()]),
+                fail_closed: Some(false),
+            }),
+            ..Config::default()
+        };
+        let resolved = custom.into_effective().unwrap();
+        assert_eq!(resolved.sandbox.mode, crate::sandbox::SandboxMode::ReadOnly);
+        assert_eq!(
+            resolved.sandbox.network,
+            crate::sandbox::NetworkPolicy::Unrestricted
+        );
+        assert!(!resolved.sandbox.fail_closed);
+        assert_eq!(
+            resolved.sandbox.writable_roots,
+            vec![defaults::user_home_dir().join("sandbox-extra")]
+        );
+        assert_eq!(
+            resolved.sandbox.denied_read_paths,
+            vec![defaults::user_home_dir().join(".ssh")]
+        );
+
+        let invalid_root = Config {
+            sandbox: Some(crate::sandbox::SandboxSection {
+                writable_roots: Some(vec!["relative/dir".into()]),
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        assert!(matches!(
+            invalid_root.into_effective(),
+            Err(ResolveError::InvalidFieldValue {
+                field: "sandbox.writableRoots",
+                ..
+            })
+        ));
+
+        let invalid_protected = Config {
+            sandbox: Some(crate::sandbox::SandboxSection {
+                protected_subpaths: Some(vec!["../escape".into()]),
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        assert!(matches!(
+            invalid_protected.into_effective(),
+            Err(ResolveError::InvalidFieldValue {
+                field: "sandbox.protectedSubpaths",
+                ..
+            })
+        ));
     }
 }

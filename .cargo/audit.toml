@@ -22,4 +22,6 @@ ignore = [
     "RUSTSEC-2025-0081",
     "RUSTSEC-2025-0098",
     "RUSTSEC-2025-0100",
+    # tao 0.35.3 via tauri-runtime-wry 2.11.4 (Linux X11 only; Tauri stack has not upgraded to tao >= 0.37.2)
+    "RUSTSEC-2026-0717",
 ]

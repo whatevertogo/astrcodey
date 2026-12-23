@@ -1,7 +1,8 @@
 //! 受并发、时间和输出上限约束的扩展子进程执行器。
 
-use std::{ffi::OsString, process::Stdio, time::Duration};
+use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 
+use astrcode_core::{sandbox::SandboxPolicy, tool::access::ResourceLease};
 use astrcode_extension_sdk::{
     host::{
         HOST_PROCESS_DEFAULT_TIMEOUT_MS, HOST_PROCESS_MAX_TIMEOUT_MS, HostOperation,
@@ -113,10 +114,12 @@ impl ProcessGroup {
             .working_dir
             .as_deref()
             .or(self.default_working_dir.as_deref());
+        let sandbox = context.resource_lease.as_ref().map(ResourceLease::sandbox);
+        let sandbox_fingerprint = sandbox.map(SandboxPolicy::fingerprint);
         if operation == HostOperation::ProcessSpawn {
             return super::dispatch_op::<operations::ProcessSpawn, _>(input, |request| {
                 self.runner
-                    .spawn(request, working_dir, context.cancel_token.as_ref())
+                    .spawn(request, working_dir, sandbox, context.cancel_token.as_ref())
             })
             .await;
         }
@@ -130,6 +133,7 @@ impl ProcessGroup {
                 self.handles.start(
                     request,
                     working_dir,
+                    sandbox,
                     session_id,
                     extension_instance_id,
                     context.cancel_token.as_ref(),
@@ -140,6 +144,7 @@ impl ProcessGroup {
                     request,
                     session_id,
                     extension_instance_id,
+                    sandbox_fingerprint,
                     context.cancel_token.as_ref(),
                 )
             },
@@ -149,6 +154,7 @@ impl ProcessGroup {
                         request,
                         session_id,
                         extension_instance_id,
+                        sandbox_fingerprint,
                         context.cancel_token.as_ref(),
                     )
                     .await?;
@@ -159,8 +165,12 @@ impl ProcessGroup {
                     .status(request, session_id, extension_instance_id)
             },
             ProcessPromote => operations::ProcessPromote => |request| async move {
-                self.handles
-                    .promote(request, session_id, extension_instance_id)?;
+                self.handles.promote(
+                    request,
+                    session_id,
+                    extension_instance_id,
+                    sandbox_fingerprint,
+                )?;
                 Ok(acknowledgement())
             },
             ProcessKill => operations::ProcessKill => |request| async move {
@@ -204,6 +214,7 @@ impl ProcessRunner {
         &self,
         request: HostProcessRequest,
         working_dir: Option<&str>,
+        sandbox: Option<&SandboxPolicy>,
         cancel_token: Option<&CancellationToken>,
     ) -> Result<HostProcessOutput, ErrorPayload> {
         let timeout = validated_timeout(request.timeout_ms)?;
@@ -226,21 +237,17 @@ impl ProcessRunner {
         let cwd =
             run_blocking_io(move || resolve_cwd(working_dir.as_deref(), relative_cwd.as_deref()))
                 .await?;
+        if let Some(policy) = sandbox
+            && let Err(denial) = policy.check_read(&cwd)
+        {
+            return Err(ErrorPayload::new(
+                WireErrorCode::SandboxDenied,
+                denial.format_llm_error(),
+            ));
+        }
         ensure_spawn_active(deadline, cancel_token)?;
 
-        let mut process = tokio::process::Command::new(command);
-        process
-            .args(args)
-            .current_dir(cwd)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = spawn_supervised(process)?;
+        let mut child = spawn_for_sandbox(&command, &args, &cwd, stdin.is_some(), sandbox).await?;
         let mut child_stdin = child.take_stdin();
         let mut stdout = take_pipe(child.take_stdout(), "stdout")?;
         let mut stderr = take_pipe(child.take_stderr(), "stderr")?;
@@ -450,12 +457,28 @@ fn safe_child_env() -> impl Iterator<Item = (OsString, OsString)> {
     filter_safe_child_env(std::env::vars_os())
 }
 
+fn build_safe_child_env_vec() -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = safe_child_env().collect();
+    for (key, value) in NONINTERACTIVE_ENV {
+        let existing = env.iter_mut().find(|(k, _)| {
+            if cfg!(windows) {
+                k.to_string_lossy().eq_ignore_ascii_case(key)
+            } else {
+                k.as_os_str() == *key
+            }
+        });
+        if let Some((_, val)) = existing {
+            *val = OsString::from(value);
+        } else {
+            env.push((OsString::from(key), OsString::from(value)));
+        }
+    }
+    env
+}
+
 pub(super) fn configure_process(command: &mut tokio::process::Command) {
     command.env_clear();
-    for (key, value) in safe_child_env() {
-        command.env(key, value);
-    }
-    for (key, value) in NONINTERACTIVE_ENV {
+    for (key, value) in build_safe_child_env_vec() {
         command.env(key, value);
     }
 }
@@ -469,6 +492,68 @@ pub(super) fn spawn_supervised(
     SupervisedCommand::new(command)
         .spawn()
         .map_err(|error| ErrorPayload::new(WireErrorCode::SpawnFailed, error.to_string()))
+}
+
+/// Spawns a child process under `sandbox` when confined, or unconfined when `sandbox` is `None` or
+/// `SandboxMode::FullAccess`. Enforces fail-closed semantics when `policy.fail_closed` is `true`.
+pub(super) async fn spawn_for_sandbox(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    stdin_piped: bool,
+    sandbox: Option<&SandboxPolicy>,
+) -> Result<SupervisedChild, ErrorPayload> {
+    if let Some(policy) = sandbox
+        && let Some(mut os_policy) = policy.to_os_policy()
+    {
+        if os_policy.working_dir.as_os_str().is_empty() {
+            os_policy.working_dir = cwd.to_path_buf();
+        }
+        let spec = astrcode_infra::sandbox::SandboxCommandSpec {
+            program: OsString::from(program),
+            args: args.iter().map(OsString::from).collect(),
+            cwd: cwd.to_path_buf(),
+            env: build_safe_child_env_vec(),
+            stdin_piped,
+        };
+        match SupervisedCommand::spawn_confined(&os_policy, &spec).await {
+            Ok(child) => return Ok(child),
+            Err(astrcode_infra::sandbox::OsSandboxError::Unavailable(message)) => {
+                if policy.fail_closed {
+                    return Err(ErrorPayload::new(
+                        WireErrorCode::SandboxUnavailable,
+                        format!("[SANDBOX_UNAVAILABLE] {message}"),
+                    ));
+                }
+                tracing::warn!(
+                    %message,
+                    "OS sandbox backend unavailable and fail_closed=false; falling back to unconfined spawn"
+                );
+            },
+            Err(astrcode_infra::sandbox::OsSandboxError::InvalidPolicy(message)) => {
+                return Err(ErrorPayload::new(WireErrorCode::SandboxDenied, message));
+            },
+            Err(astrcode_infra::sandbox::OsSandboxError::Io(error)) => {
+                return Err(ErrorPayload::new(
+                    WireErrorCode::SpawnFailed,
+                    error.to_string(),
+                ));
+            },
+        }
+    }
+
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(if stdin_piped {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_supervised(command)
 }
 
 pub(super) fn take_pipe<T>(pipe: Option<T>, stream: &str) -> Result<T, ErrorPayload> {
@@ -592,7 +677,7 @@ mod tests {
         request.stdin = Some("x".repeat(128 * 1024));
         request.timeout_ms = Some(5_000);
         let output = ProcessRunner::default()
-            .spawn(request, workspace.path().to_str(), None)
+            .spawn(request, workspace.path().to_str(), None, None)
             .await
             .expect("process should not deadlock on full stdin and stdout pipes");
 
@@ -607,7 +692,7 @@ mod tests {
         let mut request = HostProcessRequest::new("rustc");
         request.args = vec!["--version".into()];
         let output = runner
-            .spawn(request, workspace.path().to_str(), None)
+            .spawn(request, workspace.path().to_str(), None, None)
             .await
             .expect("rustc should run");
 
@@ -622,7 +707,7 @@ mod tests {
         let mut request = HostProcessRequest::new("rustc");
         request.cwd = Some("..".into());
         let error = runner
-            .spawn(request, workspace.path().to_str(), None)
+            .spawn(request, workspace.path().to_str(), None, None)
             .await
             .expect_err("parent cwd must be rejected");
 
@@ -639,7 +724,7 @@ mod tests {
         request.args = vec!["-c".into(), "pwd".into()];
         request.cwd = Some(outside.path().to_str().expect("utf-8 cwd").into());
         let output = runner
-            .spawn(request, workspace.path().to_str(), None)
+            .spawn(request, workspace.path().to_str(), None, None)
             .await
             .expect("absolute cwd outside the workspace must be allowed");
 

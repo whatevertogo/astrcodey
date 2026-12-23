@@ -3248,6 +3248,7 @@ async fn runtime_with_event_store(
         agent: astrcode_core::config::AgentSettings::default(),
         workspace: Default::default(),
         permissions: Default::default(),
+        sandbox: Default::default(),
         extensions: ExtensionSettings::default(),
     };
     // 测试自定义扩展随 runner 一次性装配;bundled extensions(含 astrcode-mode)

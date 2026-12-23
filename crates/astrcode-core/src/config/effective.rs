@@ -17,6 +17,8 @@ pub struct EffectiveConfig {
     pub workspace: WorkspaceSettings,
     /// 用户权限规则（Tool Gate DSL）。
     pub permissions: crate::permission::PermissionsSection,
+    /// 全局本地沙箱配置。
+    pub sandbox: crate::sandbox::SandboxSettings,
     /// 扩展加载设置。
     pub extensions: ExtensionSettings,
 }

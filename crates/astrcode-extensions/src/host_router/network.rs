@@ -34,7 +34,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{HostPayload, backend_unavailable, route_ops, wire_payload};
+use super::{HostPayload, InvokeContext, backend_unavailable, route_ops, wire_payload};
 
 const MAX_CONCURRENT_REQUESTS: usize = 64;
 const MAX_REDIRECTS: usize = 10;
@@ -57,13 +57,13 @@ impl NetworkGroup {
         &self,
         operation: HostOperation,
         input: HostPayload,
-        cancel_token: Option<&CancellationToken>,
+        context: &InvokeContext,
     ) -> Result<HostPayload, ErrorPayload> {
         route_ops!(
             operation,
             input,
             HostOperationGroup::Network,
-            NetworkClient => operations::NetworkClient => |request| self.request(request, cancel_token),
+            NetworkClient => operations::NetworkClient => |request| self.request(request, context),
         )
     }
 
@@ -78,8 +78,16 @@ impl NetworkGroup {
     async fn request(
         &self,
         request: HostNetworkRequest,
-        cancel_token: Option<&CancellationToken>,
+        context: &InvokeContext,
     ) -> Result<HostNetworkResponse, ErrorPayload> {
+        if let Some(lease) = context.resource_lease.as_ref()
+            && let Err(denial) = lease.sandbox().check_network()
+        {
+            return Err(ErrorPayload::new(
+                WireErrorCode::SandboxDenied,
+                denial.format_llm_error(),
+            ));
+        }
         if !(1..=HOST_NETWORK_MAX_TIMEOUT_MS).contains(&request.timeout_ms) {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
@@ -97,7 +105,7 @@ impl NetworkGroup {
             .as_ref()
             .ok_or_else(|| backend_unavailable("outbound network is not configured"))?;
         service
-            .request(request, cancel_token.cloned())
+            .request(request, context.cancel_token.clone())
             .await
             .map_err(wire_payload)
     }

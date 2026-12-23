@@ -109,6 +109,13 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
         factory: astrcode_extension_channels::extension,
         validate_config: astrcode_extension_channels::validate_config,
     },
+    #[cfg(feature = "sandbox")]
+    BundledExtensionSpec {
+        id: "astrcode-sandbox",
+        default_enabled: false,
+        factory: astrcode_extension_sandbox::extension,
+        validate_config: astrcode_extension_sandbox::validate_config,
+    },
     #[cfg(feature = "web-tools")]
     BundledExtensionSpec {
         id: "astrcode-web-tools",
@@ -266,6 +273,7 @@ mod tests {
         assert!(extension_enabled(&states, "astrcode.memory"));
         assert!(!extension_enabled(&states, "astrcode-mode"));
         assert!(!extension_enabled(&states, "astrcode-channels"));
+        assert!(!extension_enabled(&states, "astrcode-sandbox"));
         assert!(extension_enabled(&states, "external.extension"));
     }
 
@@ -346,6 +354,12 @@ mod tests {
                 "astrcode-channels",
                 serde_json::json!({ "telegram": {} }),
                 serde_json::json!({ "unexpected": true }),
+            ),
+            #[cfg(feature = "sandbox")]
+            (
+                "astrcode-sandbox",
+                serde_json::json!({ "backend": "docker", "docker": { "memoryMb": 512 } }),
+                serde_json::json!({ "backend": "shipyard" }),
             ),
             #[cfg(feature = "web-tools")]
             (

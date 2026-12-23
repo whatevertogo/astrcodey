@@ -85,6 +85,8 @@ class WireErrorCode:
     STORAGE_IO_ERROR = "storage_io_error"
     STORAGE_LOCK_ERROR = "storage_lock_error"
     CORRUPT_SESSION_DATA = "corrupt_session_data"
+    SANDBOX_DENIED = "sandbox_denied"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
 
 
 _ERROR_PAYLOAD_FIELDS = frozenset({"code", "message", "hint", "retryable", "details"})

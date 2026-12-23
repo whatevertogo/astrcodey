@@ -22,7 +22,6 @@ import { Button, Icon, IconButton } from '../ui'
 import { ProviderWorkbench } from './provider/ProviderWorkbench'
 import {
   AppearanceSettingsSection,
-  PermissionsSettingsSection,
   SettingsFeedbackView,
   WorkspaceSettingsSection,
 } from './SettingsPanels'
@@ -63,7 +62,6 @@ export default function SettingsPage({
   const [section, setSection] = useState<SettingsSection>('providers')
   const [configView, setConfigView] = useState<ConfigView | null>(null)
   const [providerCatalog, setProviderCatalog] = useState<ProviderSpecView[]>([])
-  const [yoloEnabled, setYoloEnabled] = useState(false)
   const [defaultWithoutProject, setDefaultWithoutProject] = useState(false)
   const [defaultWorkspaceDirInput, setDefaultWorkspaceDirInput] = useState('')
   const [themePreference, setThemePreference] =
@@ -76,7 +74,6 @@ export default function SettingsPage({
     (config: ConfigView) => {
       configRequestSeqRef.current += 1
       setConfigView(config)
-      setYoloEnabled(config.approvalMode === 'yolo')
       setDefaultWithoutProject(config.workspace.defaultWithoutProject)
       setDefaultWorkspaceDirInput(
         config.workspace.configuredDefaultWorkspaceDir ?? ''
@@ -176,25 +173,6 @@ export default function SettingsPage({
     },
     []
   )
-
-  const handleSavePermissions = useCallback(async () => {
-    if (!configView) return
-    await runOperation({ kind: 'save-permissions' }, async () => {
-      const res = await api.updateActiveSelection(
-        configView.activeProfile,
-        configView.activeModel,
-        yoloEnabled ? 'yolo' : 'manual'
-      )
-      const nextConfig = await api.getConfig()
-      applyConfig(nextConfig)
-      bumpModelRefreshKey()
-      setFeedback(
-        res.warning
-          ? { kind: 'warning', message: res.warning }
-          : { kind: 'success', message: '已保存权限设置' }
-      )
-    })
-  }, [applyConfig, bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
   const handleSelectWorkspaceDir = useCallback(async () => {
     if (!bridge.canSelectDirectory) return
@@ -297,18 +275,6 @@ export default function SettingsPage({
         }}
         onSelectDirectory={() => void handleSelectWorkspaceDir()}
         onSave={() => void handleSaveWorkspace()}
-      />
-    )
-  } else if (section === 'permissions') {
-    sectionContent = (
-      <PermissionsSettingsSection
-        yoloEnabled={yoloEnabled}
-        operation={operation}
-        onChange={(enabled) => {
-          setYoloEnabled(enabled)
-          setFeedback(null)
-        }}
-        onSave={() => void handleSavePermissions()}
       />
     )
   } else {

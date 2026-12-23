@@ -4,7 +4,12 @@
 //! [`ResourceLease`]；真正的 Host 操作必须再次用 lease 校验实际访问。这里仅定义
 //! 领域原语，不包含审批、锁或 Host 实现。
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crate::sandbox::SandboxPolicy;
 
 /// 文件操作类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,17 +120,27 @@ impl ToolPlan {
 #[derive(Debug, Clone)]
 pub struct ResourceLease {
     resources: Arc<[ResourceAccess]>,
+    sandbox: Arc<SandboxPolicy>,
 }
 
 impl ResourceLease {
     pub fn from_plan(plan: &ToolPlan) -> Self {
+        Self::with_sandbox(plan, SandboxPolicy::full_access(PathBuf::new()))
+    }
+
+    pub fn with_sandbox(plan: &ToolPlan, sandbox: SandboxPolicy) -> Self {
         Self {
             resources: Arc::from(plan.resources()),
+            sandbox: Arc::new(sandbox),
         }
     }
 
     pub fn resources(&self) -> &[ResourceAccess] {
         &self.resources
+    }
+
+    pub fn sandbox(&self) -> &SandboxPolicy {
+        &self.sandbox
     }
 
     pub fn permits(&self, required: &ResourceAccess) -> bool {

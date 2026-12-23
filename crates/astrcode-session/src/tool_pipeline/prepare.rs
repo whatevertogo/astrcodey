@@ -4,8 +4,13 @@ use astrcode_core::{
     event::TurnCompletionReason,
     hooks::{HookInput, PreToolUseAdmission, PreToolUsePayload},
     permission::ApprovalSource,
+    sandbox::EscalationPolicy,
     tool::{ExecutionMode, ToolDefinition, ToolError, ToolPlanningContext, access::ToolPlan},
 };
+
+const SANDBOX_PERMISSIONS_ARG: &str = "sandboxPermissions";
+const SANDBOX_PERMISSIONS_REQUIRE_ESCALATED: &str = "require_escalated";
+const SANDBOX_JUSTIFICATION_ARG: &str = "justification";
 
 use super::{ToolCalls, events::declare_tool_batch};
 use crate::{
@@ -140,6 +145,7 @@ impl ToolCalls {
             },
         };
 
+        let sandbox_policy = self.resolve_sandbox_policy();
         let permission_ctx = PermissionContext::new(
             &tc.name,
             &tool_input,
@@ -147,7 +153,8 @@ impl ToolCalls {
             plan.resources(),
             self.turn.shared.approval_mode,
             Some(&self.turn.shared.tool_selection),
-        );
+        )
+        .with_process_sandbox_enforced(sandbox_policy.enforces_process_sandbox());
 
         // 静态 `permissions.deny` 与会话工具选择边界必须先于 `PreToolUse` 钩子生效，
         // 避免已被静态拒绝的工具仍触发扩展副作用钩子。
@@ -234,8 +241,73 @@ impl ToolCalls {
             .shared
             .permission_chain
             .decide_post_hook(&permission_ctx, &self.turn.shared.approval_history);
+
+        // 主动提权（Codex 风格 `sandboxPermissions: "require_escalated"`）：
+        // 仅当沙箱处于受限模式且 `escalation == OnRequest` 时允许前置申请以 `FullAccess` 运行。
+        let mut escalated_sandbox = false;
+        let requested_escalation = tool_input
+            .get(SANDBOX_PERMISSIONS_ARG)
+            .and_then(serde_json::Value::as_str)
+            == Some(SANDBOX_PERMISSIONS_REQUIRE_ESCALATED);
+        if requested_escalation
+            && sandbox_policy.is_confined()
+            && sandbox_policy.escalation == EscalationPolicy::OnRequest
+            && !matches!(resolution, PermissionResolution::Deny { .. })
+        {
+            match self.turn.shared.approval_history.resolve_requirement(
+                None,
+                self.turn.shared.approval_mode,
+                Some("sandbox"),
+            ) {
+                RequirementMemoryDecision::Deny { reason } => {
+                    return Ok(self.build_prepared_invocation(
+                        tc,
+                        index,
+                        tool_input,
+                        plan,
+                        declared_mode,
+                        PreparedToolDisposition::Rejected { error: reason },
+                    ));
+                },
+                RequirementMemoryDecision::Allow => {
+                    escalated_sandbox = true;
+                },
+                RequirementMemoryDecision::Ask => {
+                    let justification = tool_input
+                        .get(SANDBOX_JUSTIFICATION_ARG)
+                        .or_else(|| tool_input.get("intent"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let prompt = match justification {
+                        Some(reason) => format!(
+                            "Allow `{}` to run outside the `{}` sandbox?\nJustification: {reason}",
+                            tc.name, sandbox_policy.mode
+                        ),
+                        None => format!(
+                            "Allow `{}` to run outside the `{}` sandbox (full access for this \
+                             call)?",
+                            tc.name, sandbox_policy.mode
+                        ),
+                    };
+                    approvals.push(PreparedToolApproval {
+                        prompt,
+                        rule_key: None,
+                        source: ApprovalSource::Sandbox,
+                    });
+                    escalated_sandbox = true;
+                },
+            }
+        }
+
         let disposition = compose_permission_resolution(approvals, resolution);
-        Ok(self.build_prepared_invocation(tc, index, tool_input, plan, declared_mode, disposition))
+        let mut prepared =
+            self.build_prepared_invocation(tc, index, tool_input, plan, declared_mode, disposition);
+        if escalated_sandbox {
+            prepared.escalated_sandbox = true;
+            prepared.mode = ExecutionMode::Sequential;
+        }
+        Ok(prepared)
     }
 
     fn build_prepared_invocation(
@@ -268,6 +340,7 @@ impl ToolCalls {
                 .find_prompt_metadata(&tc.name)
                 .and_then(|metadata| metadata.deferred_discovery_gate),
             disposition,
+            escalated_sandbox: false,
         }
     }
 
@@ -425,6 +498,7 @@ fn reject_prepared_tool_call(
         mode: ExecutionMode::Sequential,
         discovery_gate: None,
         disposition: PreparedToolDisposition::Rejected { error },
+        escalated_sandbox: false,
     }
 }
 

@@ -54,12 +54,13 @@ impl ApprovalDecision {
     }
 }
 
-/// 审批请求来源（扩展 PreToolUse::Ask 或 session 权限链）。
+/// 审批请求来源（扩展 `PreToolUse::Ask`、session 权限链或沙箱提权确认）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSource {
     Extension,
     Core,
+    Sandbox,
 }
 
 /// 用户配置的权限规则（第三期 DSL）。

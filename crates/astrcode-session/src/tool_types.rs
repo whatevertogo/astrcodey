@@ -30,6 +30,8 @@ pub(crate) struct PreparedToolInvocation {
     pub(crate) mode: ExecutionMode,
     pub(crate) discovery_gate: Option<String>,
     pub(crate) disposition: PreparedToolDisposition,
+    /// 本次调用是否在预处理阶段已申请（且通过/待确认）以 `FullAccess` 提权运行。
+    pub(crate) escalated_sandbox: bool,
 }
 
 #[derive(Clone)]

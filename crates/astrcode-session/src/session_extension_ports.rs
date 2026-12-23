@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use astrcode_core::runtime_ports::{
     NoopRuntimePorts, PromptContributor, RuntimeSnapshotProvider, RuntimeSnapshotState,
-    SessionOperationsProvider, ToolCatalogProvider, TurnExtensionView, TurnExtensionViewProvider,
-    TurnHooks,
+    SessionOperationsProvider, SessionSandboxProvider, ToolCatalogProvider, TurnExtensionView,
+    TurnExtensionViewProvider, TurnHooks,
 };
 
 struct FixedTurnExtensionViewProvider {
@@ -25,6 +25,7 @@ impl TurnExtensionViewProvider for FixedTurnExtensionViewProvider {
 pub struct SessionExtensionPorts {
     turn_view_provider: Arc<dyn TurnExtensionViewProvider>,
     session_operations: Arc<dyn SessionOperationsProvider>,
+    sandbox_provider: Arc<dyn SessionSandboxProvider>,
 }
 
 impl SessionExtensionPorts {
@@ -46,16 +47,18 @@ impl SessionExtensionPorts {
         Self {
             turn_view_provider: Arc::new(FixedTurnExtensionViewProvider { view }),
             session_operations,
+            sandbox_provider: Arc::new(NoopRuntimePorts),
         }
     }
 
     pub fn from_adapter<T>(adapter: Arc<T>) -> Self
     where
-        T: TurnExtensionViewProvider + SessionOperationsProvider + 'static,
+        T: TurnExtensionViewProvider + SessionOperationsProvider + SessionSandboxProvider + 'static,
     {
         Self {
             turn_view_provider: adapter.clone(),
-            session_operations: adapter,
+            session_operations: adapter.clone(),
+            sandbox_provider: adapter,
         }
     }
 
@@ -69,6 +72,10 @@ impl SessionExtensionPorts {
 
     pub(crate) fn session_operations(&self) -> &dyn SessionOperationsProvider {
         self.session_operations.as_ref()
+    }
+
+    pub(crate) fn sandbox_provider(&self) -> Arc<dyn SessionSandboxProvider> {
+        Arc::clone(&self.sandbox_provider)
     }
 }
 

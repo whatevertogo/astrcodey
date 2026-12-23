@@ -81,6 +81,7 @@ async fn test_server_app() -> Arc<RuntimeApp> {
         agent: astrcode_core::config::AgentSettings::default(),
         workspace: Default::default(),
         permissions: Default::default(),
+        sandbox: Default::default(),
         extensions: ExtensionSettings::default(),
     };
     let extension_runner = extension_runner_with_extensions(Duration::from_secs(1), None, vec![])
