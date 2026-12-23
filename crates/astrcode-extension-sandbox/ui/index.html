@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>沙箱与权限 · AstrCode</title>
+    <link rel="stylesheet" href="/api/ui-kit/astrcode-ui.css" />
+    <style>
+      .sb-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .sb-cap-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 12px;
+      }
+
+      .sb-probe-detail {
+        margin-top: 8px;
+        font-size: 12px;
+        color: var(--text-muted);
+        word-break: break-word;
+      }
+
+      .sb-presets {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      @media (max-width: 680px) {
+        .sb-presets {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .sb-preset-card {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 6px;
+        width: 100%;
+        padding: 13px 15px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text-primary);
+        text-align: left;
+        font-family: inherit;
+        cursor: pointer;
+        box-shadow: var(--shadow-soft);
+        transition: border-color 140ms ease, background-color 140ms ease;
+      }
+
+      .sb-preset-card:hover:not(:disabled) {
+        border-color: var(--border-strong);
+        background: var(--surface-soft);
+      }
+
+      .sb-preset-card[data-active='true'] {
+        border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+        background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+      }
+
+      .sb-preset-card:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .sb-preset-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+      }
+
+      .sb-preset-title {
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+
+      .sb-preset-desc {
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--text-secondary);
+      }
+
+      .sb-preset-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 2px;
+      }
+
+      .sb-textarea {
+        width: 100%;
+        min-height: 76px;
+        resize: vertical;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text-primary);
+        padding: 8px 11px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.55;
+        outline: none;
+        transition: border-color 140ms ease;
+      }
+
+      .sb-textarea:focus {
+        border-color: var(--border-strong);
+      }
+
+      .sb-textarea:disabled {
+        opacity: 0.55;
+      }
+
+      .sb-panel-block {
+        padding: 14px 16px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .sb-panel-block:first-child,
+      .astr-panel-head + .sb-panel-block {
+        border-top: none;
+      }
+
+      .sb-grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+
+      .sb-grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+      }
+
+      @media (max-width: 680px) {
+        .sb-grid-2,
+        .sb-grid-3 {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .sb-select-wide {
+        width: 220px;
+        max-width: 100%;
+      }
+
+      @media (max-width: 640px) {
+        .sb-select-wide {
+          width: 100%;
+        }
+      }
+
+      .sb-session-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      @media (max-width: 680px) {
+        .sb-session-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .sb-container-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 16px;
+        border-top: 1px solid var(--border);
+      }
+
+      .sb-container-item:first-child,
+      .astr-panel-head + .sb-container-item {
+        border-top: none;
+      }
+
+      .sb-cmd-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+
+      .sb-cmd-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 10px;
+      }
+
+      .sb-empty {
+        padding: 20px 16px;
+        font-size: 13px;
+        color: var(--text-muted);
+        text-align: center;
+      }
+
+      .sb-details summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-primary);
+        user-select: none;
+      }
+
+      .sb-token-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app" class="astr-page astr-page-narrow">
+      <div class="astr-card astr-loading-card">
+        <span class="astr-muted">正在加载沙箱与权限配置...</span>
+      </div>
+    </div>
+    <script src="/api/ui-kit/astrcode-bridge.js"></script>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

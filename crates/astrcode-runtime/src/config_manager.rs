@@ -764,6 +764,38 @@ impl ConfigManager {
         Ok(result)
     }
 
+    /// 原子更新仅影响宿主机运行时策略的配置段（如 `[sandbox]` 与 `runtime.approvalMode`）
+    /// 并落盘，但不重建扩展运行代，避免无谓重启扩展或销毁活跃沙箱容器。
+    pub async fn update_runtime_only_and_save<T, E>(
+        &self,
+        update: impl FnOnce(&mut Config) -> Result<T, E>,
+    ) -> Result<T, ConfigUpdateError<E>> {
+        let _update = Arc::clone(&self.update_lock).lock_owned().await;
+        let mut candidate = (*self.raw_config_snapshot()).clone();
+        let result = update(&mut candidate).map_err(ConfigUpdateError::Mutation)?;
+        let prepared = self.prepare(candidate)?;
+        self.config_store
+            .save(&prepared.raw)
+            .await
+            .map_err(ConfigUpdateError::Store)?;
+        self.remote_model_limits
+            .write()
+            .prune_stale_profiles(&prepared.raw);
+        let raw = Arc::new(prepared.raw);
+        let pool = Arc::new(GenerationProviderPool::new(
+            Arc::clone(&raw),
+            prepared.effective.clone(),
+            Arc::clone(&prepared.llm),
+            Arc::clone(&self.remote_model_limits),
+        ));
+        self.extension_runner
+            .update_sandbox_settings(prepared.effective.sandbox.clone());
+        self.runtime_services
+            .publish_runtime_providers_preserving_extension(prepared.effective, prepared.llm, pool);
+        *self.raw_config.write() = raw;
+        Ok(result)
+    }
+
     fn start_publication_transaction(
         &self,
         update: tokio::sync::OwnedMutexGuard<()>,

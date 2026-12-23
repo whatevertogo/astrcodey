@@ -85,6 +85,7 @@ class HostOperation:
     WORKSPACE_WRITE = "astrcode.workspace.write"
     SANDBOX_STATUS = "astrcode.sandbox.status"
     SANDBOX_SET_POLICY = "astrcode.sandbox.set_policy"
+    SANDBOX_UPDATE_CONFIG = "astrcode.sandbox.update_config"
 
 
 @dataclass
@@ -538,6 +539,9 @@ class SandboxClient:
 
     async def set_policy(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SANDBOX_SET_POLICY, request)
+
+    async def update_config(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SANDBOX_UPDATE_CONFIG, request)
 
 
 class BackgroundHost:

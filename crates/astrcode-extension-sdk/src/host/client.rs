@@ -6,10 +6,11 @@ use crate::{
         HostConfigureSessionModelRequest, HostConfigureSessionToolsRequest, HostError,
         HostNetworkRequest, HostOperation, HostProcessReadRequest, HostProcessRequest,
         HostProcessStartRequest, HostProcessTargetRequest, HostSandboxSetPolicyRequest,
-        HostSessionInputRequest, HostSessionStateReadRequest, HostSessionStateWriteRequest,
-        HostToolResultReadRequest, HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest,
-        HostWorkspaceGlobRequest, HostWorkspaceGrepMode, HostWorkspaceGrepRequest,
-        HostWorkspaceListRequest, HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
+        HostSandboxUpdateGlobalConfigRequest, HostSessionInputRequest, HostSessionStateReadRequest,
+        HostSessionStateWriteRequest, HostToolResultReadRequest, HostWorkspaceApplyPatchRequest,
+        HostWorkspaceEditRequest, HostWorkspaceGlobRequest, HostWorkspaceGrepMode,
+        HostWorkspaceGrepRequest, HostWorkspaceListRequest, HostWorkspaceReadRequest,
+        HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     wire::session::{
@@ -173,6 +174,7 @@ mod tests {
             HostOperation::SessionInspectProviderMessages,
             HostOperation::SandboxStatus,
             HostOperation::SandboxSetPolicy,
+            HostOperation::SandboxUpdateConfig,
         ];
         let covered = expected_operations.iter().copied().collect::<HashSet<_>>();
         let expected = crate::host::internal::HOST_OPERATION_SPECS
@@ -452,6 +454,12 @@ mod tests {
             host.sandbox()
                 .unwrap()
                 .set_policy(HostSandboxSetPolicyRequest::default()),
+        )
+        .await;
+        expect_backend_error(
+            host.sandbox()
+                .unwrap()
+                .update_config(HostSandboxUpdateGlobalConfigRequest::default()),
         )
         .await;
 

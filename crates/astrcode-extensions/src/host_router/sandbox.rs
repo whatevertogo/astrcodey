@@ -9,16 +9,20 @@ use std::{
 use arc_swap::ArcSwap;
 use astrcode_core::{
     hostpaths::expand_home_dir,
-    runtime_ports::SessionSandboxProvider,
+    runtime_ports::{
+        HostSandboxConfigPort, HostSandboxConfigSnapshot, HostSandboxConfigUpdate,
+        SessionSandboxProvider,
+    },
     sandbox::{SandboxPolicy, SandboxPolicyOverride, SandboxSettings},
 };
 use astrcode_extension_sdk::{
     host::{
-        HostOperation, HostSandboxPolicyOutput, HostSandboxProbeOutput,
-        HostSandboxSetPolicyRequest, HostSandboxStatusOutput,
+        HostOperation, HostSandboxGlobalConfigOutput, HostSandboxPolicyOutput,
+        HostSandboxProbeOutput, HostSandboxSetPolicyRequest, HostSandboxStatusOutput,
+        HostSandboxUpdateGlobalConfigRequest,
         internal::{HostOperationGroup, operations},
     },
-    wire::ErrorPayload,
+    wire::{ErrorPayload, WireErrorCode},
 };
 use astrcode_infra::sandbox::{OsSandboxProbe, probe_os_sandbox};
 use parking_lot::Mutex;
@@ -112,6 +116,7 @@ pub(super) struct SandboxGroup {
     store: Arc<SessionSandboxStore>,
     default_working_dir: Option<String>,
     probe_cache: OnceLock<OsSandboxProbe>,
+    config_port: OnceLock<Arc<dyn HostSandboxConfigPort>>,
 }
 
 impl SandboxGroup {
@@ -123,7 +128,12 @@ impl SandboxGroup {
             store,
             default_working_dir,
             probe_cache: OnceLock::new(),
+            config_port: OnceLock::new(),
         }
+    }
+
+    pub(super) fn bind_config_port(&self, port: Arc<dyn HostSandboxConfigPort>) {
+        let _ = self.config_port.set(port);
     }
 
     pub(super) fn store(&self) -> Arc<SessionSandboxStore> {
@@ -149,12 +159,43 @@ impl SandboxGroup {
             input,
             HostOperationGroup::Sandbox,
             SandboxStatus => operations::SandboxStatus => |_| async move {
-                Ok(self.build_status_output(context.session_id.as_deref(), working_dir))
+                Ok(self
+                    .build_status_output(context.session_id.as_deref(), working_dir)
+                    .await)
             },
             SandboxSetPolicy => operations::SandboxSetPolicy => |request| async move {
                 let session_id = context.require_session_id(operation)?;
                 self.store.apply_request(session_id, request);
-                Ok(self.build_status_output(Some(session_id), working_dir))
+                Ok(self
+                    .build_status_output(Some(session_id), working_dir)
+                    .await)
+            },
+            SandboxUpdateConfig => operations::SandboxUpdateConfig => |request: HostSandboxUpdateGlobalConfigRequest| async move {
+                let Some(port) = self.config_port.get() else {
+                    return Err(ErrorPayload::new(
+                        WireErrorCode::BackendUnavailable,
+                        "host global sandbox config persistence is unavailable in this runtime",
+                    ));
+                };
+                let patch = HostSandboxConfigUpdate {
+                    approval_mode: request.approval_mode,
+                    mode: request.mode,
+                    network: request.network,
+                    escalation: request.escalation,
+                    writable_roots: request.writable_roots,
+                    protected_subpaths: request.protected_subpaths,
+                    denied_read_paths: request.denied_read_paths,
+                    fail_closed: request.fail_closed,
+                };
+                let updated_snapshot = port.update(patch).await.map_err(|message| {
+                    ErrorPayload::new(WireErrorCode::InvalidInput, message)
+                })?;
+                Ok(self
+                    .build_status_output_with_global(
+                        context.session_id.as_deref(),
+                        working_dir,
+                        Some(updated_snapshot),
+                    ))
             },
         )
     }
@@ -163,10 +204,23 @@ impl SandboxGroup {
         self.probe_cache.get_or_init(probe_os_sandbox)
     }
 
-    fn build_status_output(
+    async fn build_status_output(
         &self,
         session_id: Option<&str>,
         working_dir: Option<&str>,
+    ) -> HostSandboxStatusOutput {
+        let global_snapshot = match self.config_port.get() {
+            Some(port) => port.snapshot().await,
+            None => None,
+        };
+        self.build_status_output_with_global(session_id, working_dir, global_snapshot)
+    }
+
+    fn build_status_output_with_global(
+        &self,
+        session_id: Option<&str>,
+        working_dir: Option<&str>,
+        global_snapshot: Option<HostSandboxConfigSnapshot>,
     ) -> HostSandboxStatusOutput {
         let settings = self.store.settings();
         let session_override = session_id.and_then(|id| self.store.sandbox_override(id));
@@ -186,7 +240,21 @@ impl SandboxGroup {
             policy: policy_output,
             probe: probe_to_wire(self.probe()),
             session_override_active,
+            global_config: global_snapshot.map(global_config_to_wire),
         }
+    }
+}
+
+fn global_config_to_wire(snapshot: HostSandboxConfigSnapshot) -> HostSandboxGlobalConfigOutput {
+    HostSandboxGlobalConfigOutput {
+        approval_mode: snapshot.approval_mode,
+        mode: snapshot.mode,
+        network: snapshot.network,
+        escalation: snapshot.escalation,
+        writable_roots: snapshot.writable_roots,
+        protected_subpaths: snapshot.protected_subpaths,
+        denied_read_paths: snapshot.denied_read_paths,
+        fail_closed: snapshot.fail_closed,
     }
 }
 
@@ -234,12 +302,15 @@ mod tests {
         sandbox::{EscalationPolicy, NetworkPolicy, SandboxMode, SandboxPolicy, SandboxSettings},
         tool::access::{HostResource, ResourceAccess, ResourceLease, ToolPlan},
     };
+    #[cfg(windows)]
+    use astrcode_extension_sdk::host::{
+        HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
+    };
     use astrcode_extension_sdk::{
         extension::{ExtensionCapability, internal::extension_tasks},
         host::{
-            HostNetworkRequest, HostOperation, HostProcessReadRequest, HostProcessRequest,
-            HostProcessStartRequest, HostSandboxSetPolicyRequest, HostSandboxStatusOutput,
-            HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
+            HostNetworkRequest, HostOperation, HostSandboxSetPolicyRequest,
+            HostSandboxStatusOutput, HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
             internal::{
                 OutboundNetworkError, OutboundNetworkRequest, OutboundNetworkResponse,
                 OutboundNetworkService,
@@ -373,6 +444,120 @@ mod tests {
                 .sandbox_override("session-1")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn sandbox_rpc_update_config_enforces_capability_and_uses_port() {
+        use std::sync::Mutex as StdMutex;
+
+        use astrcode_core::permission::ApprovalMode;
+
+        struct FakeConfigPort {
+            state: StdMutex<HostSandboxConfigSnapshot>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostSandboxConfigPort for FakeConfigPort {
+            async fn snapshot(&self) -> Option<HostSandboxConfigSnapshot> {
+                Some(self.state.lock().unwrap().clone())
+            }
+
+            async fn update(
+                &self,
+                patch: HostSandboxConfigUpdate,
+            ) -> Result<HostSandboxConfigSnapshot, String> {
+                let mut guard = self.state.lock().unwrap();
+                if let Some(approval_mode) = patch.approval_mode {
+                    guard.approval_mode = approval_mode;
+                }
+                if let Some(mode) = patch.mode {
+                    guard.mode = mode;
+                }
+                if let Some(network) = patch.network {
+                    guard.network = network;
+                }
+                if let Some(escalation) = patch.escalation {
+                    guard.escalation = escalation;
+                }
+                if let Some(fail_closed) = patch.fail_closed {
+                    guard.fail_closed = fail_closed;
+                }
+                Ok(guard.clone())
+            }
+        }
+
+        let workspace = tempdir().unwrap();
+        let router = HostRouter::from_backends(HostBackends::default());
+
+        // Without capability -> PermissionDenied.
+        let ctx_no_cap = base_context(workspace.path());
+        let denied = router
+            .invoke_operation(
+                HostOperation::SandboxUpdateConfig,
+                json!({ "mode": "workspace_write" }),
+                &ctx_no_cap,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code_enum(), Some(WireErrorCode::PermissionDenied));
+
+        // With capability but no bound config port -> BackendUnavailable.
+        let mut ctx_with_cap = base_context(workspace.path());
+        ctx_with_cap
+            .declared_capabilities
+            .push(ExtensionCapability::SandboxControl);
+        let unavailable = router
+            .invoke_operation(
+                HostOperation::SandboxUpdateConfig,
+                json!({ "mode": "workspace_write" }),
+                &ctx_with_cap,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unavailable.code_enum(),
+            Some(WireErrorCode::BackendUnavailable)
+        );
+
+        // Bind port -> update succeeds and status reflects persisted globalConfig.
+        router.bind_sandbox_config(Arc::new(FakeConfigPort {
+            state: StdMutex::new(HostSandboxConfigSnapshot {
+                approval_mode: ApprovalMode::Manual,
+                mode: SandboxMode::FullAccess,
+                network: NetworkPolicy::Disabled,
+                escalation: EscalationPolicy::OnRequest,
+                writable_roots: Vec::new(),
+                protected_subpaths: vec![".git/hooks".into()],
+                denied_read_paths: vec!["~/.ssh".into()],
+                fail_closed: true,
+            }),
+        }));
+
+        let updated: HostSandboxStatusOutput = serde_json::from_value(
+            router
+                .invoke_operation(
+                    HostOperation::SandboxUpdateConfig,
+                    json!({
+                        "approval_mode": "yolo",
+                        "mode": "workspace_write",
+                        "network": "unrestricted",
+                        "escalation": "never",
+                        "fail_closed": false
+                    }),
+                    &ctx_with_cap,
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let global = updated
+            .global_config
+            .expect("global_config should be populated when port is bound");
+        assert_eq!(global.approval_mode, ApprovalMode::Yolo);
+        assert_eq!(global.mode, SandboxMode::WorkspaceWrite);
+        assert_eq!(global.network, NetworkPolicy::Unrestricted);
+        assert_eq!(global.escalation, EscalationPolicy::Never);
+        assert!(!global.fail_closed);
     }
 
     #[tokio::test]

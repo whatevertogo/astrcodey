@@ -161,7 +161,8 @@ async fn astrcode_sandbox_is_disabled_by_default_and_controls_session_policy_whe
     assert_eq!(override_state.network, Some(NetworkPolicy::Unrestricted));
     assert_eq!(override_state.escalation, Some(EscalationPolicy::OnFailure));
 
-    // Authenticated Workbench `/status` route reflects live session sandbox policy.
+    // Authenticated Workbench `/status` route reflects live session sandbox policy + container
+    // pool.
     let http_result = runner
         .dispatch_authenticated_http_route(
             "astrcode-sandbox",
@@ -179,12 +180,63 @@ async fn astrcode_sandbox_is_disabled_by_default_and_controls_session_policy_whe
         panic!("expected Response from /status route");
     };
     assert_eq!(response.status, 200);
-    let spec = &response.body;
-    assert_eq!(spec["type"], "box");
-    assert_eq!(spec["title"], "Sandbox");
-    assert_eq!(spec["children"][0]["entries"][1]["value"], "read_only");
-    assert_eq!(spec["children"][0]["entries"][2]["value"], "unrestricted");
-    assert_eq!(spec["children"][0]["entries"][3]["value"], "on_failure");
+    let payload = &response.body;
+    assert_eq!(payload["hostStatus"]["policy"]["mode"], "read_only");
+    assert_eq!(payload["hostStatus"]["policy"]["network"], "unrestricted");
+    assert_eq!(payload["hostStatus"]["policy"]["escalation"], "on_failure");
+    assert_eq!(payload["hostStatus"]["sessionOverrideActive"], true);
+    assert_eq!(payload["containerPool"]["backend"], "none");
+
+    // Authenticated `/health` route reports `none` backend state cleanly.
+    let health_result = runner
+        .dispatch_authenticated_http_route(
+            "astrcode-sandbox",
+            None,
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/health"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let ExtensionHttpDispatchResult::Response(health_resp) = health_result else {
+        panic!("expected Response from /health route");
+    };
+    assert_eq!(health_resp.status, 200);
+    assert_eq!(health_resp.body["backend"], "none");
+    assert_eq!(health_resp.body["available"], false);
+
+    // Authenticated `/session-policy` route updates and resets session override directly.
+    let session_policy_body =
+        serde_json::to_vec(&json!({ "mode": "workspace_write", "network": "disabled" })).unwrap();
+    let session_policy_resp = runner
+        .dispatch_authenticated_http_route(
+            "astrcode-sandbox",
+            Some(ExtensionHttpSessionScope {
+                session_id: session_id.clone(),
+                working_dir: working_dir.clone().into(),
+                session_store_dir: None,
+            }),
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Post, "/session-policy"),
+            &session_policy_body,
+        )
+        .await
+        .unwrap();
+    let ExtensionHttpDispatchResult::Response(session_policy_resp) = session_policy_resp else {
+        panic!("expected Response from /session-policy route");
+    };
+    assert_eq!(session_policy_resp.status, 200);
+    assert_eq!(
+        session_policy_resp.body["hostStatus"]["policy"]["mode"],
+        "workspace_write"
+    );
+    assert_eq!(
+        session_policy_resp.body["hostStatus"]["policy"]["network"],
+        "disabled"
+    );
+    // Restore back to read_only for downstream service assertions below.
+    let _ = runner
+        .invoke_resolved_command_typed(&cmd, "mode read_only", &hook_ctx)
+        .await
+        .unwrap();
 
     // Downstream extension calls `sandbox.status@1` and `sandbox.session.bind@1` via services.
     let tools = runner.tool_catalog_snapshot_typed(&working_dir).await.tools;
@@ -505,4 +557,154 @@ async fn astrcode_sandbox_container_tools_services_command_and_session_shutdown_
     assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn sandbox_workbench_global_config_persists_without_reloading_extensions() {
+    use astrcode_core::{
+        config::ConfigStore, permission::ApprovalMode, runtime_ports::RuntimeSnapshotProvider,
+    };
+    use astrcode_runtime::bootstrap::{BootstrapOptions, bootstrap_with};
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let workspace = root.path().join("workspace");
+    let extra_root = root.path().join("extra-writable");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&extra_root).unwrap();
+    std::fs::write(
+        &config_path,
+        r#"version = "1"
+activeProfile = "test"
+activeModel = "test-model"
+
+[[profiles]]
+name = "test"
+providerKind = "openai"
+wireFormat = "openai_chat_completions"
+authScheme = "bearer"
+baseUrl = "https://example.com"
+apiKey = "test-key"
+
+[[profiles.models]]
+id = "test-model"
+
+[runtime.extensionStates]
+"astrcode-sandbox" = true
+"#,
+    )
+    .unwrap();
+
+    let runtime = bootstrap_with(BootstrapOptions {
+        config_path: Some(config_path.clone()),
+        working_dir: Some(workspace.clone()),
+        ..BootstrapOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let generation_before = runtime.extension_runner().runtime_snapshot_state();
+
+    // 1. Initial GET /status returns persisted globalConfig defaults.
+    let initial = runtime
+        .extension_runner()
+        .dispatch_authenticated_http_route(
+            "astrcode-sandbox",
+            None,
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/status"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let ExtensionHttpDispatchResult::Response(initial_resp) = initial else {
+        panic!("expected Response from /status");
+    };
+    assert_eq!(initial_resp.status, 200);
+    assert_eq!(
+        initial_resp.body["hostStatus"]["globalConfig"]["mode"],
+        "full_access"
+    );
+    assert_eq!(
+        initial_resp.body["hostStatus"]["globalConfig"]["approvalMode"],
+        "manual"
+    );
+
+    // 2. POST /global-config persists [sandbox] + runtime.approvalMode and hot-updates runtime
+    //    without bumping extension generation.
+    let global_config_body = serde_json::to_vec(&json!({
+        "approvalMode": "yolo",
+        "mode": "workspace_write",
+        "network": "unrestricted",
+        "escalation": "on_failure",
+        "failClosed": false,
+        "writableRoots": [extra_root.to_string_lossy().into_owned()],
+        "protectedSubpaths": [".git/hooks", ".git/config", ".astrcode"],
+        "deniedReadPaths": ["~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.astrcode/config.toml"]
+    }))
+    .unwrap();
+    let updated = runtime
+        .extension_runner()
+        .dispatch_authenticated_http_route(
+            "astrcode-sandbox",
+            None,
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Post, "/global-config"),
+            &global_config_body,
+        )
+        .await
+        .unwrap();
+    let ExtensionHttpDispatchResult::Response(updated_resp) = updated else {
+        panic!("expected Response from /global-config");
+    };
+    assert_eq!(updated_resp.status, 200, "{:?}", updated_resp.body);
+    assert_eq!(
+        updated_resp.body["hostStatus"]["globalConfig"]["approvalMode"],
+        "yolo"
+    );
+    assert_eq!(
+        updated_resp.body["hostStatus"]["globalConfig"]["mode"],
+        "workspace_write"
+    );
+    assert_eq!(
+        updated_resp.body["hostStatus"]["policy"]["mode"],
+        "workspace_write"
+    );
+    assert_eq!(
+        runtime.extension_runner().runtime_snapshot_state(),
+        generation_before,
+        "saving global sandbox config must not reload extensions or destroy containers"
+    );
+
+    let effective = runtime.config_manager().read_effective();
+    assert_eq!(effective.agent.approval_mode, ApprovalMode::Yolo);
+    assert_eq!(effective.sandbox.mode, SandboxMode::WorkspaceWrite);
+    assert_eq!(effective.sandbox.network, NetworkPolicy::Unrestricted);
+    assert_eq!(effective.sandbox.escalation, EscalationPolicy::OnFailure);
+    assert!(!effective.sandbox.fail_closed);
+
+    // 3. Reloading config.toml from disk confirms changes persisted cleanly.
+    let persisted = astrcode_storage::config_store::FileConfigStore::new(config_path)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(persisted.runtime.approval_mode.as_deref(), Some("yolo"));
+    let sandbox_section = persisted
+        .sandbox
+        .expect("[sandbox] section should be persisted");
+    assert_eq!(sandbox_section.mode, Some(SandboxMode::WorkspaceWrite));
+    assert_eq!(sandbox_section.network, Some(NetworkPolicy::Unrestricted));
+    assert_eq!(
+        sandbox_section.escalation,
+        Some(EscalationPolicy::OnFailure)
+    );
+    assert_eq!(sandbox_section.fail_closed, Some(false));
+    assert!(
+        sandbox_section.protected_subpaths.is_none(),
+        "default protected_subpaths should stay omitted from config.toml"
+    );
+    assert!(
+        sandbox_section.denied_read_paths.is_none(),
+        "default denied_read_paths should stay omitted from config.toml"
+    );
+
+    astrcode_runtime::test_support::shutdown_extensions_for_test(&runtime).await;
 }

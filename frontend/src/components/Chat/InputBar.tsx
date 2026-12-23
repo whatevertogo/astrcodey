@@ -908,10 +908,10 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const approvalMode = configView?.approvalMode ?? null
   const approvalLabel =
     approvalMode === 'yolo'
-      ? '完全访问'
+      ? '自动批准 (YOLO)'
       : approvalMode === 'manual'
-        ? '请求批准'
-        : '权限模式'
+        ? '手动确认'
+        : '审批模式'
   const isCompletionOpen = Boolean(
     hasTargetSession &&
     (slashTriggerVisible || (activeSessionId && argTrigger) || mentionTrigger)
@@ -1062,11 +1062,11 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                     )}
                     onClick={() => void toggleApprovalMode()}
                     disabled={!configView || approvalSaving}
-                    aria-label="切换工具权限模式"
+                    aria-label="切换工具审批模式"
                     title={
                       approvalMode === 'yolo'
-                        ? '当前为 YOLO / 完全访问，点击切换为手动确认'
-                        : '当前为手动确认，点击切换为 YOLO / 完全访问'
+                        ? '当前为自动批准 (YOLO)，点击切换为手动确认；完整沙箱隔离请在「沙箱与权限」配置'
+                        : '当前为手动确认，点击切换为自动批准 (YOLO)；完整沙箱隔离请在「沙箱与权限」配置'
                     }
                   >
                     <Icon name="shield" size={13} />

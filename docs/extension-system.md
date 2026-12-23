@@ -275,7 +275,7 @@ async fn bundled_extension_uses_the_real_authoring_boundaries() {
 | `astrcode-goal` | `astrcode-builtin-extensions`（`goal`） | 启用 | Codex-style session goal 与 `ContinueAfterStop` 自动续跑 |
 | `astrcode.memory` | `astrcode-extension-memory` | **关闭** | 多用户 SQLite 长期记忆底座、多视图混合检索、`memory.*@1` 服务与 6 页签 Workbench 控制台 |
 | `astrcode-channels` | `astrcode-extension-channels` | **关闭** | Telegram、QQ（OneBot v11）与 QQ 官方机器人通道桥接及 Workbench 面板 |
-| `astrcode-sandbox` | `astrcode-extension-sandbox` | **关闭** | 容器沙箱工具（`sandbox_exec`/`sandbox_python`/`sandbox_files`）、`sandbox.*@1` 服务、`/sandbox` 命令与 Workbench Dock 面板 |
+| `astrcode-sandbox` | `astrcode-extension-sandbox` | **关闭** | 「沙箱与权限」全页交互式 Workbench（统一 OS 沙箱、审批模式与容器管理）、容器沙箱工具（`sandbox_exec`/`sandbox_python`/`sandbox_files`）、`sandbox.*@1` 服务与 `/sandbox` 命令 |
 | `astrcode-web-tools` | `astrcode-extension-web-tools` | 启用 | `web-search` / `fetch-url` 内置 Web 工具 |
 | `astrcode-future-tasks` | `astrcode-extension-future-tasks` | 启用 | 定时/一次性 Future Tasks SQLite 调度器、`future_task` 工具与 PrimaryNav Workbench 面板 |
 

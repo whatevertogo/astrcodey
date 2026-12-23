@@ -234,8 +234,8 @@ pub use process::{
     HostProcessState, HostProcessStatusOutput, HostProcessTargetRequest,
 };
 pub use sandbox::{
-    HostSandboxPolicyOutput, HostSandboxProbeOutput, HostSandboxSetPolicyRequest,
-    HostSandboxStatusOutput,
+    HostSandboxGlobalConfigOutput, HostSandboxPolicyOutput, HostSandboxProbeOutput,
+    HostSandboxSetPolicyRequest, HostSandboxStatusOutput, HostSandboxUpdateGlobalConfigRequest,
 };
 pub use session::{
     HostConfigureSessionModelOutput, HostConfigureSessionModelRequest,
@@ -625,6 +625,16 @@ mod tests {
                     detail: "ok".into(),
                 },
                 session_override_active: true,
+                global_config: Some(HostSandboxGlobalConfigOutput {
+                    approval_mode: astrcode_core::permission::ApprovalMode::Manual,
+                    mode: astrcode_core::sandbox::SandboxMode::WorkspaceWrite,
+                    network: astrcode_core::sandbox::NetworkPolicy::Disabled,
+                    escalation: astrcode_core::sandbox::EscalationPolicy::OnRequest,
+                    writable_roots: vec!["/tmp/extra".into()],
+                    protected_subpaths: vec![".git/hooks".into()],
+                    denied_read_paths: vec!["~/.ssh".into()],
+                    fail_closed: true,
+                }),
             },
             HostSandboxSetPolicyRequest {
                 mode: Some(astrcode_core::sandbox::SandboxMode::ReadOnly),
@@ -632,6 +642,11 @@ mod tests {
                 escalation: Some(astrcode_core::sandbox::EscalationPolicy::Never),
                 extra_writable_roots: vec!["/tmp/extra".into()],
                 reset: false,
+            },
+            HostSandboxUpdateGlobalConfigRequest {
+                approval_mode: Some(astrcode_core::permission::ApprovalMode::Yolo),
+                mode: Some(astrcode_core::sandbox::SandboxMode::FullAccess),
+                ..Default::default()
             },
         );
     }

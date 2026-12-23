@@ -134,53 +134,6 @@ export function WorkspaceSettingsSection({
   )
 }
 
-interface PermissionsSettingsSectionProps {
-  yoloEnabled: boolean
-  operation: PendingOperation | null
-  onChange: (enabled: boolean) => void
-  onSave: () => void
-}
-
-export function PermissionsSettingsSection({
-  yoloEnabled,
-  operation,
-  onChange,
-  onSave,
-}: PermissionsSettingsSectionProps) {
-  const saving = operation?.kind === 'save-permissions'
-
-  return (
-    <div className="space-y-4">
-      <div className={cn(settingsPanelClass, settingsDividerClass)}>
-        <SettingsRadioOption
-          name="approvalMode"
-          title="手动确认"
-          hint="工具调用前请求批准"
-          checked={!yoloEnabled}
-          onSelect={() => onChange(false)}
-        />
-        <SettingsRadioOption
-          name="approvalMode"
-          title="完全访问"
-          hint="自动批准工具调用"
-          checked={yoloEnabled}
-          onSelect={() => onChange(true)}
-        />
-      </div>
-      <div className="flex flex-wrap justify-end gap-2.5">
-        <button
-          type="button"
-          className={settingsPrimaryButtonClass}
-          onClick={onSave}
-          disabled={operation !== null}
-        >
-          {saving ? '保存中...' : '保存权限'}
-        </button>
-      </div>
-    </div>
-  )
-}
-
 interface SettingsRadioOptionProps {
   name: string
   title: string

@@ -176,7 +176,7 @@ failClosed = true
 | Linux / WSL2 | bubblewrap（`bwrap`） | 支持 | 支持 | 支持（空 tmpfs / `/dev/null` 末层遮蔽） | 支持（`--unshare-net`） |
 | Windows | Restricted Token（`WRITE_RESTRICTED`）+ 每工作区 Capability SID ACL + Job Object | 支持（注：受限 token 需保留 `Everyone` 以允许 `\Device\Null` 与 `.NET CLR` 初始化；宿主外显式配置 `Everyone` 可写的目录需靠容器沙箱强隔离） | 支持（显式 Deny ACE，覆盖 `Everyone`） | `HostRouter::workspace` 工具层强制拦截；子进程读拦截上报 `enforces_denied_reads = false`（需容器沙箱） | `HostRouter::network` 强制拦截；子进程原生 socket 需配合容器沙箱（`astrcode-sandbox`） |
 
-> **会话级动态覆盖**：除 `config.toml` 全局/项目配置外，授权扩展（声明 `sandbox_control` 能力）可通过 `astrcode.sandbox.set_policy` 或 `/sandbox` 命令在单会话内临时切换 `mode` / `network` / `escalation` / `extra_writable_roots` 或 `reset` 恢复默认；持久 `shell_session` 会按策略指纹隔离，策略变更后自动失效重建。
+> **会话级动态覆盖与全局持久化控制**：除直接编辑 `config.toml` 外，授权扩展（声明 `sandbox_control` 能力）既可通过 `astrcode.sandbox.set_policy` 或 `/sandbox` 命令在单会话内临时切换 `mode` / `network` / `escalation` / `extra_writable_roots`（或 `reset` 恢复默认），也可通过 `astrcode.sandbox.update_config` 原子更新并持久化全局 `[sandbox]` 与 `runtime.approvalMode`（即时热生效、不重启扩展）；持久 `shell_session` 会按策略指纹隔离，策略变更后自动失效重建。
 
 ---
 
@@ -584,7 +584,7 @@ extensions = ["rs"]
 - **模型工具（`strict: true`）**：`sandbox_exec`、`sandbox_python`、`sandbox_files`（`read` / `write` / `list`），在会话绑定的隔离容器内运行并在会话退出/删除时自动清理；
 - **斜杠命令**：`/sandbox [status]`、`/sandbox mode <read_only|workspace_write|full_access>`、`/sandbox network <disabled|unrestricted>`、`/sandbox escalation <never|on_failure|on_request>`、`/sandbox reset`、`/sandbox container status|destroy`；
 - **可复用生态服务**：`sandbox.status@1`、`sandbox.session.bind@1`、`sandbox.container.ensure@1`、`sandbox.container.exec@1`、`sandbox.container.files@1`、`sandbox.container.destroy@1`；
-- **Workbench 面板与配置 API**：右侧 Dock 提供 `Sandbox` 视图（认证路由 `GET /api/extensions/astrcode-sandbox/status`），配置同样支持 `GET`/`POST /api/extensions/astrcode-sandbox/config`（`shipyard.token` 自动脱敏，传 `clearToken = true` 可清除内联密钥）。
+- **Workbench 面板与配置 API**：启用后在侧边栏提供「沙箱与权限」全页交互式 Webview（取代旧版设置→权限页），统一管理一键安全预设、全局 `[sandbox]` + `runtime.approvalMode` 持久化（`POST /api/extensions/astrcode-sandbox/global-config`）、当前会话实时覆写（`POST /api/extensions/astrcode-sandbox/session-policy`）、容器后端连通性检测（`GET /api/extensions/astrcode-sandbox/health`）及活跃容器清理（`POST /api/extensions/astrcode-sandbox/containers/destroy`）；容器扩展配置通过标准插件配置接口 `GET`/`POST /api/extensions/astrcode-sandbox/config` 管理（`shipyard.token` 自动脱敏，传 `clearToken = true` 可清除内联密钥）。
 
 ```toml
 [runtime.extensionStates]

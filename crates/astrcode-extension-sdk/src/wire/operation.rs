@@ -733,6 +733,16 @@ host_operations! {
         response: crate::wire::host::HostSandboxStatusOutput,
         description: "Update or reset the sandbox policy override for the current session",
     }
+    SandboxUpdateConfig {
+        name: "astrcode.sandbox.update_config",
+        required: Some(ExtensionCapability::SandboxControl),
+        context: None,
+        group: Sandbox,
+        backend: Sandbox,
+        request: crate::wire::host::HostSandboxUpdateGlobalConfigRequest,
+        response: crate::wire::host::HostSandboxStatusOutput,
+        description: "Persist host global sandbox and approval settings to config.toml",
+    }
 }
 
 /// Session/workspace context an operation requires the host to resolve before dispatch.

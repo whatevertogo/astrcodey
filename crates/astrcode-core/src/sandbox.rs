@@ -28,6 +28,15 @@ pub const SANDBOX_DENIED_PREFIX: &str = "[SANDBOX_DENIED]";
 /// 防止通过钩子注入或配置篡改逃逸沙箱。
 pub const DEFAULT_PROTECTED_SUBPATHS: &[&str] = &[".git/hooks", ".git/config", ".astrcode"];
 
+/// 默认禁止读取的宿主机敏感路径模板（与 [`default_denied_read_paths`] 语义一致，供配置展示复用）。
+pub const DEFAULT_DENIED_READ_PATH_SPECS: &[&str] = &[
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+    "~/.kube",
+    "~/.astrcode/config.toml",
+];
+
 /// 默认在非 `FullAccess` 模式下禁止工具读取的宿主机敏感路径。
 pub fn default_denied_read_paths() -> Vec<PathBuf> {
     let home = user_home_dir();

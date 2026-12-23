@@ -6,7 +6,9 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use astrcode_core::{
-    config::{ConfigStore, merge_overlay},
+    config::{Config, ConfigStore, EffectiveConfig, merge_overlay},
+    runtime_ports::{HostSandboxConfigPort, HostSandboxConfigSnapshot, HostSandboxConfigUpdate},
+    sandbox::{DEFAULT_DENIED_READ_PATH_SPECS, DEFAULT_PROTECTED_SUBPATHS, SandboxSection},
     tool::SessionOperations,
     transport::TransportProfile,
 };
@@ -225,11 +227,17 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
     extension_runner.bind_session_ops(Arc::clone(&session_ops));
 
     // 7. 加载扩展。
+    // Weak reference avoids an `ExtensionRunner -> HostRouter -> ConfigManager -> ExtensionRunner`
+    // Arc cycle during `RuntimeApp` shutdown.
+    let sandbox_config: Arc<dyn HostSandboxConfigPort> = Arc::new(
+        ConfigManagerSandboxConfigPort::new(Arc::downgrade(&config_manager)),
+    );
     bind_extension_host_router(
         &extension_runner,
         &runtime_services,
         Arc::clone(&event_store),
         &cwd,
+        Some(sandbox_config),
     );
     config_manager
         .initialize_extensions_from_effective()
@@ -318,6 +326,7 @@ pub(crate) fn bind_extension_host_router(
     runtime_services: &SessionRuntimeServices,
     session_store: Arc<dyn SessionStore>,
     cwd: &std::path::Path,
+    sandbox_config: Option<Arc<dyn HostSandboxConfigPort>>,
 ) {
     let working_dir = cwd.to_string_lossy().into_owned();
     let event_reader: Arc<dyn EventReader> = session_store.clone();
@@ -338,7 +347,126 @@ pub(crate) fn bind_extension_host_router(
         runner.public_http_dispatcher(),
     );
     host_router.update_sandbox_settings(runtime_services.read_effective().sandbox.clone());
+    if let Some(sandbox_config) = sandbox_config {
+        host_router.bind_sandbox_config(sandbox_config);
+    }
     runner.bind_host_router(Arc::clone(&host_router));
+}
+
+struct ConfigManagerSandboxConfigPort {
+    config_manager: std::sync::Weak<ConfigManager>,
+}
+
+impl ConfigManagerSandboxConfigPort {
+    fn new(config_manager: std::sync::Weak<ConfigManager>) -> Self {
+        Self { config_manager }
+    }
+}
+
+fn build_sandbox_config_snapshot(
+    raw: &Config,
+    effective: &EffectiveConfig,
+) -> HostSandboxConfigSnapshot {
+    let section = raw.sandbox.as_ref();
+    let writable_roots = section
+        .and_then(|s| s.writable_roots.clone())
+        .unwrap_or_default();
+    let protected_subpaths = section
+        .and_then(|s| s.protected_subpaths.clone())
+        .unwrap_or_else(|| effective.sandbox.protected_subpaths.clone());
+    let denied_read_paths = section
+        .and_then(|s| s.denied_read_paths.clone())
+        .unwrap_or_else(|| {
+            DEFAULT_DENIED_READ_PATH_SPECS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        });
+    HostSandboxConfigSnapshot {
+        approval_mode: effective.agent.approval_mode,
+        mode: effective.sandbox.mode,
+        network: effective.sandbox.network,
+        escalation: effective.sandbox.escalation,
+        writable_roots,
+        protected_subpaths,
+        denied_read_paths,
+        fail_closed: effective.sandbox.fail_closed,
+    }
+}
+
+fn matches_default_list(values: &[String], defaults: &[&str]) -> bool {
+    values.len() == defaults.len()
+        && values
+            .iter()
+            .zip(defaults.iter())
+            .all(|(actual, expected)| actual == expected)
+}
+
+#[async_trait::async_trait]
+impl HostSandboxConfigPort for ConfigManagerSandboxConfigPort {
+    async fn snapshot(&self) -> Option<HostSandboxConfigSnapshot> {
+        let config_manager = self.config_manager.upgrade()?;
+        let (raw, effective) = config_manager.config_snapshot().await;
+        Some(build_sandbox_config_snapshot(&raw, &effective))
+    }
+
+    async fn update(
+        &self,
+        patch: HostSandboxConfigUpdate,
+    ) -> Result<HostSandboxConfigSnapshot, String> {
+        let config_manager = self
+            .config_manager
+            .upgrade()
+            .ok_or_else(|| "config manager is unavailable during runtime shutdown".to_owned())?;
+        config_manager
+            .update_runtime_only_and_save::<(), std::convert::Infallible>(|candidate| {
+                if let Some(approval_mode) = patch.approval_mode {
+                    candidate.runtime.approval_mode = Some(approval_mode.as_str().to_owned());
+                }
+                let has_sandbox_patch = patch.mode.is_some()
+                    || patch.network.is_some()
+                    || patch.escalation.is_some()
+                    || patch.writable_roots.is_some()
+                    || patch.protected_subpaths.is_some()
+                    || patch.denied_read_paths.is_some()
+                    || patch.fail_closed.is_some();
+                if has_sandbox_patch {
+                    let section = candidate
+                        .sandbox
+                        .get_or_insert_with(SandboxSection::default);
+                    if let Some(mode) = patch.mode {
+                        section.mode = Some(mode);
+                    }
+                    if let Some(network) = patch.network {
+                        section.network = Some(network);
+                    }
+                    if let Some(escalation) = patch.escalation {
+                        section.escalation = Some(escalation);
+                    }
+                    if let Some(fail_closed) = patch.fail_closed {
+                        section.fail_closed = Some(fail_closed);
+                    }
+                    if let Some(roots) = patch.writable_roots {
+                        section.writable_roots = (!roots.is_empty()).then_some(roots);
+                    }
+                    if let Some(subpaths) = patch.protected_subpaths {
+                        section.protected_subpaths =
+                            (!matches_default_list(&subpaths, DEFAULT_PROTECTED_SUBPATHS))
+                                .then_some(subpaths);
+                    }
+                    if let Some(denied) = patch.denied_read_paths {
+                        section.denied_read_paths =
+                            (!matches_default_list(&denied, DEFAULT_DENIED_READ_PATH_SPECS))
+                                .then_some(denied);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let (raw, effective) = config_manager.config_snapshot().await;
+        Ok(build_sandbox_config_snapshot(&raw, &effective))
+    }
 }
 
 // ─── SessionResourceCleanup 实现 ────────────────────────────────────────

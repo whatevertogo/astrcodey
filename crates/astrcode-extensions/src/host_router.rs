@@ -30,6 +30,7 @@ use std::{
 
 use astrcode_core::{
     llm::{LlmProvider, ModelProviderResolver},
+    runtime_ports::HostSandboxConfigPort,
     sandbox::SandboxSettings,
     tool::{
         FileObservationStore, SessionOperations, ToolResultArtifactReader,
@@ -482,6 +483,10 @@ impl HostRouter {
 
     pub fn update_sandbox_settings(&self, settings: SandboxSettings) {
         self.sandbox.store().update_settings(settings);
+    }
+
+    pub fn bind_sandbox_config(&self, port: Arc<dyn HostSandboxConfigPort>) {
+        self.sandbox.bind_config_port(port);
     }
 
     fn with_public_http_dispatcher(mut self, dispatcher: Arc<dyn PublicHttpDispatcher>) -> Self {

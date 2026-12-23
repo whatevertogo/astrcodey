@@ -168,14 +168,56 @@ impl Extension for SandboxExtension {
         );
 
         reg.workbench_view(workbench::workbench_view());
+        for asset in workbench::workbench_assets() {
+            reg.workbench_asset(asset);
+        }
         reg.http_route(
             ExtensionHttpRoute::authenticated(
                 ExtensionHttpMethod::Get,
                 workbench::SANDBOX_STATUS_ROUTE,
             )
-            .description("Inspect host OS sandbox policy and active session containers"),
+            .description("Inspect host OS sandbox policy, global config, and active containers"),
             Arc::new(workbench::SandboxStatusHttpHandler {
-                config: Arc::clone(&self.config),
+                pool: Arc::clone(&self.pool),
+            }),
+        );
+        reg.http_route(
+            ExtensionHttpRoute::authenticated(
+                ExtensionHttpMethod::Post,
+                workbench::SANDBOX_GLOBAL_CONFIG_ROUTE,
+            )
+            .description("Persist global host [sandbox] and runtime.approvalMode settings"),
+            Arc::new(workbench::SandboxGlobalConfigHttpHandler {
+                pool: Arc::clone(&self.pool),
+            }),
+        );
+        reg.http_route(
+            ExtensionHttpRoute::authenticated(
+                ExtensionHttpMethod::Post,
+                workbench::SANDBOX_SESSION_POLICY_ROUTE,
+            )
+            .description("Apply or reset an in-memory sandbox override for the active session"),
+            Arc::new(workbench::SandboxSessionPolicyHttpHandler {
+                pool: Arc::clone(&self.pool),
+            }),
+        );
+        reg.http_route(
+            ExtensionHttpRoute::authenticated(
+                ExtensionHttpMethod::Get,
+                workbench::SANDBOX_HEALTH_ROUTE,
+            )
+            .description("Probe configured container sandbox backend health"),
+            Arc::new(workbench::SandboxHealthHttpHandler {
+                pool: Arc::clone(&self.pool),
+            }),
+        );
+        reg.http_route(
+            ExtensionHttpRoute::authenticated(
+                ExtensionHttpMethod::Post,
+                workbench::SANDBOX_CONTAINERS_DESTROY_ROUTE,
+            )
+            .description("Destroy one session container or all active session containers"),
+            Arc::new(workbench::SandboxContainersDestroyHttpHandler {
                 pool: Arc::clone(&self.pool),
             }),
         );
@@ -245,20 +287,20 @@ mod tests {
         assert_eq!(registrations.commands()[0].0.name, "sandbox");
         assert_eq!(registrations.workbench_views().len(), 1);
         assert_eq!(registrations.workbench_views()[0].id, "sandbox");
-        assert_eq!(registrations.http_routes().len(), 1);
+        assert_eq!(registrations.workbench_assets().len(), 2);
+        assert_eq!(registrations.http_routes().len(), 5);
     }
 
     #[test]
-    fn workbench_render_spec_handles_unbound_and_populated_states() {
-        let cfg = SandboxExtensionConfig::default();
+    fn workbench_status_payload_handles_unbound_and_populated_states() {
         let empty_pool = driver::ContainerPoolSnapshot {
             backend: config::SandboxBackendKind::None,
             active_count: 0,
             containers: Vec::new(),
         };
-        let unbound = workbench::build_status_render_spec(None, &cfg, &empty_pool);
-        assert_eq!(unbound["type"], "box");
-        assert_eq!(unbound["title"], "Sandbox");
+        let unbound = workbench::build_status_payload(None, &empty_pool);
+        assert!(unbound["hostStatus"].is_null());
+        assert_eq!(unbound["containerPool"]["backend"], "none");
 
         let host_status = astrcode_extension_sdk::host::HostSandboxStatusOutput {
             policy: astrcode_extension_sdk::host::HostSandboxPolicyOutput {
@@ -282,16 +324,29 @@ mod tests {
                 detail: "ok".into(),
             },
             session_override_active: true,
+            global_config: Some(
+                astrcode_extension_sdk::host::HostSandboxGlobalConfigOutput {
+                    approval_mode: astrcode_extension_sdk::permission::ApprovalMode::Manual,
+                    mode: astrcode_extension_sdk::sandbox::SandboxMode::WorkspaceWrite,
+                    network: astrcode_extension_sdk::sandbox::NetworkPolicy::Disabled,
+                    escalation: astrcode_extension_sdk::sandbox::EscalationPolicy::OnRequest,
+                    writable_roots: Vec::new(),
+                    protected_subpaths: vec![".git/hooks".into()],
+                    denied_read_paths: vec!["~/.ssh".into()],
+                    fail_closed: true,
+                },
+            ),
         };
-        let populated = workbench::build_status_render_spec(Some(&host_status), &cfg, &empty_pool);
+        let populated = workbench::build_status_payload(Some(&host_status), &empty_pool);
         assert_eq!(
-            populated["children"][0]["entries"][0]["value"],
+            populated["hostStatus"]["probe"]["backend"],
             "windows_restricted_token"
         );
+        assert_eq!(populated["hostStatus"]["policy"]["mode"], "workspace_write");
+        assert_eq!(populated["hostStatus"]["sessionOverrideActive"], true);
         assert_eq!(
-            populated["children"][0]["entries"][1]["value"],
-            "workspace_write"
+            populated["hostStatus"]["globalConfig"]["approvalMode"],
+            "manual"
         );
-        assert_eq!(populated["children"][0]["entries"][4]["value"], "已启用");
     }
 }

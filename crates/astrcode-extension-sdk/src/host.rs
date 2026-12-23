@@ -215,13 +215,14 @@ impl ExtensionHost {
         domain_client::invoke_sandbox_status(self).await
     }
 
-    /// Access the sandbox domain (`status` requires no capability; `set_policy` requires
-    /// [`ExtensionCapability::SandboxControl`] and a session context).
+    /// Access the sandbox domain (`status` requires no capability; `set_policy` and
+    /// `update_config` require [`ExtensionCapability::SandboxControl`]).
     pub fn sandbox(&self) -> Result<SandboxClient, HostError> {
         self.inner.scope.preflight_any_operation(
             &[
                 HostOperation::SandboxStatus,
                 HostOperation::SandboxSetPolicy,
+                HostOperation::SandboxUpdateConfig,
             ],
             "sandbox",
         )?;
