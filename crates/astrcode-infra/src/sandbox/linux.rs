@@ -3,6 +3,8 @@
 //! The argument builder is compiled on all platforms so unit tests verify the mount ordering and
 //! namespace flags regardless of host OS.
 
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -84,7 +86,11 @@ fn build_bwrap_args_with_resolver(
                 }
             }
 
-            // Overlay protected subpaths as read-only AFTER the writable bind mount.
+            // Overlay existing protected subpaths as read-only AFTER the writable bind mount.
+            // Absent paths are intentionally skipped rather than `--ro-bind /dev/null <path>`:
+            // bwrap creates missing mountpoints directly on the underlying host RW bind mount,
+            // which would pollute clean working trees with stray 0-byte files. Host workspace
+            // tools still enforce lexical protection on nonexistent subpaths.
             for protected in &policy.protected_readonly_subpaths {
                 if let Some((resolved, _)) = inspect(protected) {
                     args.push("--ro-bind".into());
@@ -154,25 +160,91 @@ pub(super) fn find_bwrap() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn probe() -> OsSandboxProbe {
-    match find_bwrap() {
-        Some(path) => OsSandboxProbe {
-            available: true,
-            backend: Some(OsSandboxBackendKind::LinuxBubblewrap),
-            enforces_filesystem_writes: true,
-            enforces_protected_subpaths: true,
-            enforces_network_isolation: true,
-            detail: format!("Linux bubblewrap ({})", path.display()),
-        },
-        None => OsSandboxProbe {
+fn run_bwrap_probe_uncached() -> OsSandboxProbe {
+    let Some(path) = find_bwrap() else {
+        return OsSandboxProbe {
             available: false,
             backend: None,
             enforces_filesystem_writes: false,
             enforces_protected_subpaths: false,
+            enforces_denied_reads: false,
             enforces_network_isolation: false,
             detail: "bubblewrap (bwrap) not found in PATH or /usr/bin/bwrap".into(),
+        };
+    };
+
+    let smoke = std::process::Command::new(&path)
+        .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+        .output();
+    let smoke = match smoke {
+        Ok(out) => out,
+        Err(err) => {
+            return OsSandboxProbe {
+                available: false,
+                backend: None,
+                enforces_filesystem_writes: false,
+                enforces_protected_subpaths: false,
+                enforces_denied_reads: false,
+                enforces_network_isolation: false,
+                detail: format!(
+                    "bubblewrap ({}) failed to launch probe: {err}",
+                    path.display()
+                ),
+            };
+        },
+    };
+    if !smoke.status.success() {
+        let stderr = String::from_utf8_lossy(&smoke.stderr);
+        let reason = stderr.trim();
+        return OsSandboxProbe {
+            available: false,
+            backend: None,
+            enforces_filesystem_writes: false,
+            enforces_protected_subpaths: false,
+            enforces_denied_reads: false,
+            enforces_network_isolation: false,
+            detail: if reason.is_empty() {
+                format!(
+                    "bubblewrap ({}) cannot create namespaces (exit {:?})",
+                    path.display(),
+                    smoke.status.code()
+                )
+            } else {
+                format!(
+                    "bubblewrap ({}) cannot create namespaces: {reason}",
+                    path.display()
+                )
+            },
+        };
+    }
+
+    let net_ok = std::process::Command::new(&path)
+        .args(["--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+
+    OsSandboxProbe {
+        available: true,
+        backend: Some(OsSandboxBackendKind::LinuxBubblewrap),
+        enforces_filesystem_writes: true,
+        enforces_protected_subpaths: true,
+        enforces_denied_reads: true,
+        enforces_network_isolation: net_ok,
+        detail: if net_ok {
+            format!("Linux bubblewrap ({})", path.display())
+        } else {
+            format!(
+                "Linux bubblewrap ({}; --unshare-net unavailable)",
+                path.display()
+            )
         },
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn probe() -> OsSandboxProbe {
+    static CACHE: OnceLock<OsSandboxProbe> = OnceLock::new();
+    CACHE.get_or_init(run_bwrap_probe_uncached).clone()
 }
 
 #[cfg(target_os = "linux")]
@@ -180,6 +252,16 @@ pub(super) fn build_invocation(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
 ) -> Result<(OsString, Vec<OsString>), OsSandboxError> {
+    let probed = probe();
+    if !probed.available {
+        return Err(OsSandboxError::Unavailable(probed.detail));
+    }
+    if policy.network == OsSandboxNetwork::Disabled && !probed.enforces_network_isolation {
+        return Err(OsSandboxError::Unavailable(format!(
+            "bubblewrap network isolation (`--unshare-net`) is unavailable on this host: {}",
+            probed.detail
+        )));
+    }
     let bwrap = find_bwrap().ok_or_else(|| {
         OsSandboxError::Unavailable(
             "bubblewrap (bwrap) not found in PATH; install bubblewrap to run confined Linux \
@@ -363,27 +445,21 @@ mod tests {
     fn real_bwrap_enforces_readonly_workspace_write_protected_subpaths_and_denied_reads() {
         use std::process::Command;
 
-        let Some(bwrap) = find_bwrap() else {
-            eprintln!("skipping real bwrap test: bwrap not installed");
-            return;
-        };
-        let smoke = Command::new(&bwrap)
-            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
-            .output();
-        let Ok(smoke) = smoke else {
-            eprintln!("skipping real bwrap test: failed to invoke bwrap");
-            return;
-        };
-        if !smoke.status.success() {
-            eprintln!(
-                "skipping real bwrap test: unprivileged userns restricted: {}",
-                String::from_utf8_lossy(&smoke.stderr)
-            );
+        let probed = probe();
+        if !probed.available || !probed.enforces_network_isolation {
+            eprintln!("skipping real bwrap test: {}", probed.detail);
             return;
         }
 
         let ws = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let outside_in_tmp = tempfile::tempdir().unwrap();
+        // `/var/tmp` is not hidden by `--tmpfs /tmp`, so writing there exercises the `--ro-bind /
+        // /` EROFS boundary directly; fall back to `/etc` if `/var/tmp` is absent or unwritable.
+        let outside_ro_dir = if Path::new("/var/tmp").is_dir() {
+            tempfile::tempdir_in("/var/tmp").ok()
+        } else {
+            None
+        };
         let hooks_dir = ws.path().join(".git").join("hooks");
         let secret_dir = ws.path().join(".secret-dir");
         std::fs::create_dir_all(&hooks_dir).unwrap();
@@ -424,8 +500,8 @@ mod tests {
         ));
         assert!(!ws.path().join("blocked.txt").exists());
 
-        // 2. WorkspaceWrite allows workspace writes, blocks outside & .git/hooks, and masks
-        //    denied_read_paths even when nested inside working_dir.
+        // 2. WorkspaceWrite allows workspace writes, isolates host `/tmp`, blocks visible RO paths
+        //    outside workspace with EROFS, blocks `.git/hooks`, and masks `denied_read_paths`.
         let ww_policy = OsSandboxPolicy {
             mode: OsSandboxMode::WorkspaceWrite,
             network: OsSandboxNetwork::Disabled,
@@ -441,17 +517,32 @@ mod tests {
         );
         assert!(ws.path().join("inside.txt").exists());
 
-        let outside_file = outside.path().join("escape.txt");
+        // Host `/tmp` outside `working_dir` is hidden behind a private `--tmpfs /tmp`.
+        let tmp_outside_file = outside_in_tmp.path().join("escape.txt");
+        let ww_tmp_outside = run_bwrap(
+            &ww_policy,
+            &format!("echo bad > '{}'", tmp_outside_file.display()),
+        );
+        assert!(!ww_tmp_outside.status.success());
+        assert!(!tmp_outside_file.exists());
+
+        // Visible host paths outside `working_dir` are mounted read-only (`EROFS`).
+        let ro_outside_file = outside_ro_dir.as_ref().map_or_else(
+            || PathBuf::from("/etc/.astrcode-sandbox-ro-probe"),
+            |dir| dir.path().join("escape.txt"),
+        );
         let ww_outside = run_bwrap(
             &ww_policy,
-            &format!("echo bad > '{}'", outside_file.display()),
+            &format!("echo bad > '{}'", ro_outside_file.display()),
         );
+        let ww_outside_stderr = String::from_utf8_lossy(&ww_outside.stderr);
         assert!(!ww_outside.status.success());
-        assert!(crate::sandbox::looks_like_sandbox_denial(
-            &String::from_utf8_lossy(&ww_outside.stderr),
-            ww_outside.status.code()
-        ));
-        assert!(!outside_file.exists());
+        assert!(
+            crate::sandbox::looks_like_sandbox_denial(&ww_outside_stderr, ww_outside.status.code()),
+            "expected EROFS/permission denial for {}, got stderr={ww_outside_stderr:?}",
+            ro_outside_file.display()
+        );
+        assert!(!ro_outside_file.exists());
 
         let hook_file = hooks_dir.join("pre-commit");
         let ww_hook = run_bwrap(

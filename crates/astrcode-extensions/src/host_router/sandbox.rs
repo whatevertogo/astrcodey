@@ -222,6 +222,7 @@ fn probe_to_wire(probe: &OsSandboxProbe) -> HostSandboxProbeOutput {
         backend: probe.backend.map(|kind| kind.as_str().to_owned()),
         enforces_filesystem_writes: probe.enforces_filesystem_writes,
         enforces_protected_subpaths: probe.enforces_protected_subpaths,
+        enforces_denied_reads: probe.enforces_denied_reads,
         enforces_network_isolation: probe.enforces_network_isolation,
         detail: probe.detail.clone(),
     }

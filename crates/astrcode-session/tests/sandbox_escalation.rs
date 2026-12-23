@@ -8,7 +8,7 @@ use std::{
 
 use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, ToolCallOutcome},
-    llm::{LlmEvent, testing::ScriptedLlm},
+    llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, testing::ScriptedLlm},
     permission::{ApprovalDecision, ApprovalSource},
     runtime_ports::{RuntimePortError, ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot},
     sandbox::{
@@ -590,4 +590,195 @@ async fn escalation_never_suppresses_prompt_and_os_denial_and_proactive_request_
             (SandboxMode::FullAccess, NetworkPolicy::Unrestricted),
         ]
     );
+}
+
+#[tokio::test]
+async fn shell_poll_sandbox_denial_does_not_prompt_or_retry_under_full_access() {
+    let poll_modes = Arc::new(Mutex::new(Vec::new()));
+    let poll_tool: Arc<dyn Tool> = Arc::new(SandboxAwareTool {
+        name: "shell_poll",
+        mode: ExecutionMode::Sequential,
+        plan_resources: vec![ResourceAccess::host(HostResource::Process)],
+        confined_failure: ConfinedFailureKind::OsSubprocessAccessDenied,
+        observed_policies: Arc::clone(&poll_modes),
+    });
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        vec![
+            LlmEvent::ToolCallStart {
+                call_id: "poll-1".into(),
+                name: "shell_poll".into(),
+                arguments: r#"{"shellId":"proc-1"}"#.into(),
+            },
+            LlmEvent::Done {
+                finish_reason: "tool_calls".into(),
+            },
+        ],
+        vec![
+            LlmEvent::ContentDelta {
+                delta: "handled poll denial".into(),
+            },
+            LlmEvent::Done {
+                finish_reason: "stop".into(),
+            },
+        ],
+    ]));
+
+    let test = TestSessionBuilder::new(llm)
+        .tool_catalog(Arc::new(StaticCatalog(vec![poll_tool])))
+        .sandbox(SandboxSettings {
+            mode: SandboxMode::WorkspaceWrite,
+            escalation: EscalationPolicy::OnRequest,
+            ..SandboxSettings::default()
+        })
+        .build()
+        .await;
+
+    let handle = test
+        .submit(
+            UserInput::text_only("poll background shell"),
+            new_turn_id(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(handle.wait().await.unwrap().output.is_ok());
+
+    assert_eq!(
+        *poll_modes.lock().unwrap(),
+        vec![(SandboxMode::WorkspaceWrite, NetworkPolicy::Disabled)],
+        "shell_poll must not be retried under FullAccess because the existing process handle is \
+         bound to the original sandbox fingerprint"
+    );
+    let events = test.store.replay_events(test.id()).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.payload, DurableEventPayload::ToolApprovalRequested { .. })),
+        "shell_poll denial must not prompt for a futile handle-poll escalation"
+    );
+}
+
+struct CapturingToolsLlm {
+    inner: ScriptedLlm,
+    captured_tools: Arc<Mutex<Vec<ToolDefinition>>>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for CapturingToolsLlm {
+    async fn generate_request(
+        &self,
+        request: LlmRequest,
+    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+        *self.captured_tools.lock().unwrap() = request.tools.to_vec();
+        self.inner.generate_request(request).await
+    }
+
+    fn model_limits(&self) -> astrcode_core::llm::ModelLimits {
+        self.inner.model_limits()
+    }
+}
+
+struct SchemaShellTool;
+
+#[async_trait::async_trait]
+impl Tool for SchemaShellTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell".into(),
+            description: String::new(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "intent": { "type": "string" }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+            strict: true,
+            origin: ToolOrigin::Bundled,
+        }
+    }
+
+    async fn plan(
+        &self,
+        _arguments: &serde_json::Value,
+        _ctx: &ToolPlanningContext,
+    ) -> Result<ToolPlan, ToolError> {
+        Ok(ToolPlan::new(vec![ResourceAccess::host(
+            HostResource::Process,
+        )]))
+    }
+
+    async fn execute(
+        &self,
+        _arguments: serde_json::Value,
+        _ctx: &ToolExecutionContext,
+    ) -> Result<ToolExecutionResult, ToolError> {
+        Ok(ToolExecutionResult::completed(ToolResult::success("ok")))
+    }
+}
+
+#[tokio::test]
+async fn shell_tool_schema_exposes_sandbox_permissions_only_when_confined_on_request() {
+    for (settings, expect_exposed) in [
+        (SandboxSettings::default(), false),
+        (
+            SandboxSettings {
+                mode: SandboxMode::WorkspaceWrite,
+                escalation: EscalationPolicy::OnFailure,
+                ..SandboxSettings::default()
+            },
+            false,
+        ),
+        (
+            SandboxSettings {
+                mode: SandboxMode::WorkspaceWrite,
+                escalation: EscalationPolicy::OnRequest,
+                ..SandboxSettings::default()
+            },
+            true,
+        ),
+    ] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let llm = Arc::new(CapturingToolsLlm {
+            inner: ScriptedLlm::new(vec![vec![
+                LlmEvent::ContentDelta { delta: "ok".into() },
+                LlmEvent::Done {
+                    finish_reason: "stop".into(),
+                },
+            ]]),
+            captured_tools: Arc::clone(&captured),
+        });
+        let test = TestSessionBuilder::new(llm)
+            .tool_catalog(Arc::new(StaticCatalog(vec![Arc::new(SchemaShellTool)])))
+            .sandbox(settings.clone())
+            .build()
+            .await;
+        let handle = test
+            .submit(UserInput::text_only("hi"), new_turn_id(), None)
+            .await
+            .unwrap();
+        assert!(handle.wait().await.unwrap().output.is_ok());
+
+        let tools = captured.lock().unwrap();
+        let shell = tools
+            .iter()
+            .find(|def| def.name == "shell")
+            .expect("shell tool definition");
+        let prop = shell.parameters["properties"].get("sandboxPermissions");
+        assert_eq!(
+            prop.is_some(),
+            expect_exposed,
+            "mode={} escalation={}",
+            settings.mode,
+            settings.escalation
+        );
+        if expect_exposed {
+            assert_eq!(
+                prop.unwrap()["enum"],
+                serde_json::json!(["use_default", "require_escalated"])
+            );
+        }
+    }
 }

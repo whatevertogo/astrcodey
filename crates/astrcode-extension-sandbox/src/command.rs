@@ -216,8 +216,8 @@ fn format_full_status(
     format!(
         "Host OS Sandbox:\n  backend: {backend} (available={})\n  mode: {} ({override_tag})\n  \
          network: {}\n  escalation: {}\n  fail_closed: {}\n  enforces: fs_writes={} \
-         protected_subpaths={} network={}\nContainer Sandbox:\n  backend: {}\n  active \
-         containers: {}",
+         protected_subpaths={} denied_reads={} network={}\nContainer Sandbox:\n  backend: {}\n  \
+         active containers: {}",
         status.probe.available,
         status.policy.mode,
         status.policy.network,
@@ -225,6 +225,7 @@ fn format_full_status(
         status.policy.fail_closed,
         status.probe.enforces_filesystem_writes,
         status.probe.enforces_protected_subpaths,
+        status.probe.enforces_denied_reads,
         status.probe.enforces_network_isolation,
         pool.backend.as_str(),
         pool.active_count

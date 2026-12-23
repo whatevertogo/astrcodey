@@ -123,6 +123,7 @@ pub(super) fn probe() -> OsSandboxProbe {
         backend: available.then_some(OsSandboxBackendKind::MacOsSeatbelt),
         enforces_filesystem_writes: available,
         enforces_protected_subpaths: available,
+        enforces_denied_reads: available,
         enforces_network_isolation: available,
         detail: if available {
             format!("macOS Seatbelt ({SEATBELT_EXECUTABLE})")

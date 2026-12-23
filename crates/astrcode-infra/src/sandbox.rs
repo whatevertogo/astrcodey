@@ -57,6 +57,7 @@ pub struct OsSandboxProbe {
     pub backend: Option<OsSandboxBackendKind>,
     pub enforces_filesystem_writes: bool,
     pub enforces_protected_subpaths: bool,
+    pub enforces_denied_reads: bool,
     pub enforces_network_isolation: bool,
     pub detail: String,
 }
@@ -141,6 +142,7 @@ pub fn probe_os_sandbox() -> OsSandboxProbe {
                 backend: None,
                 enforces_filesystem_writes: false,
                 enforces_protected_subpaths: false,
+                enforces_denied_reads: false,
                 enforces_network_isolation: false,
                 detail: "Windows OS sandbox disabled at compile time (enable \
                          `astrcode-infra/sandbox` feature)"
@@ -155,6 +157,7 @@ pub fn probe_os_sandbox() -> OsSandboxProbe {
             backend: None,
             enforces_filesystem_writes: false,
             enforces_protected_subpaths: false,
+            enforces_denied_reads: false,
             enforces_network_isolation: false,
             detail: format!(
                 "no OS process sandbox backend implemented for target OS `{}`",

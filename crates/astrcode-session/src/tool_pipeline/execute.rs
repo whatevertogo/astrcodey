@@ -397,6 +397,12 @@ impl ToolCalls {
         if self.cancellation_token().is_cancelled() {
             return Ok(outcome);
         }
+        // `shell_poll` targets an existing process handle pinned to the original sandbox
+        // fingerprint and cannot re-execute an exited process; surface the denial so the model
+        // can re-invoke `shell` directly instead of retrying `shell_poll` under `FullAccess`.
+        if call.name == "shell_poll" {
+            return Ok(outcome);
+        }
         let policy = self.resolve_sandbox_policy();
         if !policy.is_confined() || policy.escalation == EscalationPolicy::Never {
             return Ok(outcome);

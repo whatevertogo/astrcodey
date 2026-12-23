@@ -162,6 +162,10 @@ struct ShellStartArgs {
     run_in_background: bool,
     #[serde(default)]
     yield_time_ms: Option<u64>,
+    #[serde(default)]
+    sandbox_permissions: Option<String>,
+    #[serde(default)]
+    justification: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -441,6 +445,24 @@ fn validate_start(args: &ShellStartArgs) -> Result<(), ExtensionError> {
         return Err(invalid_input(
             format!("stdin must not exceed {HOST_PROCESS_MAX_STDIN_BYTES} bytes"),
             "pass a smaller stdin payload or write the input to a file",
+        ));
+    }
+    if let Some(mode) = args.sandbox_permissions.as_deref()
+        && !matches!(mode, "use_default" | "require_escalated")
+    {
+        return Err(invalid_input(
+            format!("unsupported sandboxPermissions `{mode}`"),
+            "set sandboxPermissions to 'use_default' or 'require_escalated'",
+        ));
+    }
+    if args
+        .justification
+        .as_ref()
+        .is_some_and(|text| text.len() > 2_000)
+    {
+        return Err(invalid_input(
+            "justification must not exceed 2000 bytes",
+            "provide a brief explanation for sandbox escalation",
         ));
     }
     Ok(())
@@ -1186,5 +1208,33 @@ mod tests {
             .into_iter()
             .all(|result| result.duration_ms.is_none())
         );
+    }
+
+    #[test]
+    fn shell_args_accept_proactive_sandbox_escalation_fields() {
+        // Static schema stays within Anthropic's strict coding-tool parameter budget;
+        // `astrcode-session` dynamically injects `sandboxPermissions` only when confined with
+        // `escalation = "on_request"`. `ShellStartArgs` always accepts and validates both fields.
+        let def = definition();
+        assert!(
+            def.parameters["properties"]
+                .get("sandboxPermissions")
+                .is_none()
+        );
+
+        let escalated: ShellStartArgs = serde_json::from_value(serde_json::json!({
+            "command": "docker ps",
+            "sandboxPermissions": "require_escalated",
+            "justification": "Query host Docker daemon"
+        }))
+        .expect("shell start args should accept sandboxPermissions and justification");
+        assert!(validate_start(&escalated).is_ok());
+
+        let invalid: ShellStartArgs = serde_json::from_value(serde_json::json!({
+            "command": "docker ps",
+            "sandboxPermissions": "root"
+        }))
+        .expect("deserializes unknown enum string for validation");
+        assert!(validate_start(&invalid).is_err());
     }
 }

@@ -17,13 +17,12 @@ log = [
     "dep:tracing-appender",
     "dep:tracing-subscriber",
 ]
-sandbox = ["dep:parking_lot", "dep:tokio"]
+sandbox = ["dep:tokio"]
 
 [dependencies]
 dirs = { workspace = true }
 futures-util = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
-parking_lot = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true }

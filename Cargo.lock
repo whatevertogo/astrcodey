@@ -596,7 +596,6 @@ dependencies = [
  "futures-util",
  "jiff 1.1.1",
  "libc",
- "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.11.3",

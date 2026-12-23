@@ -277,6 +277,7 @@ mod tests {
                 backend: Some("windows_restricted_token".into()),
                 enforces_filesystem_writes: true,
                 enforces_protected_subpaths: true,
+                enforces_denied_reads: false,
                 enforces_network_isolation: false,
                 detail: "ok".into(),
             },

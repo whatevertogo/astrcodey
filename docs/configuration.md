@@ -170,11 +170,11 @@ failClosed = true
 
 **各平台 OS 进程沙箱后端**：
 
-| 平台 | 内核机制 | 文件系统写隔离 | 受保护子路径只读 | 子进程网络隔离 |
-|------|----------|----------------|------------------|----------------|
-| macOS | Seatbelt（`sandbox-exec`） | 支持 | 支持 | 支持 |
-| Linux / WSL2 | bubblewrap（`bwrap`） | 支持 | 支持 | 支持（`--unshare-net`） |
-| Windows | Restricted Token + 每工作区 Capability SID ACL + Job Object | 支持 | 支持（显式 Deny ACE） | `HostRouter::network` 强制拦截；子进程原生 socket 需配合容器沙箱（`astrcode-sandbox`） |
+| 平台 | 内核机制 | 文件系统写隔离 | 受保护子路径只读 | 子进程敏感路径读拦截 | 子进程网络隔离 |
+|------|----------|----------------|------------------|----------------------|----------------|
+| macOS | Seatbelt（`sandbox-exec`） | 支持 | 支持 | 支持 | 支持 |
+| Linux / WSL2 | bubblewrap（`bwrap`） | 支持 | 支持 | 支持（空 tmpfs / `/dev/null` 末层遮蔽） | 支持（`--unshare-net`） |
+| Windows | Restricted Token（`WRITE_RESTRICTED`）+ 每工作区 Capability SID ACL + Job Object | 支持（注：受限 token 需保留 `Everyone` 以允许 `\Device\Null` 与 `.NET CLR` 初始化；宿主外显式配置 `Everyone` 可写的目录需靠容器沙箱强隔离） | 支持（显式 Deny ACE，覆盖 `Everyone`） | `HostRouter::workspace` 工具层强制拦截；子进程读拦截上报 `enforces_denied_reads = false`（需容器沙箱） | `HostRouter::network` 强制拦截；子进程原生 socket 需配合容器沙箱（`astrcode-sandbox`） |
 
 > **会话级动态覆盖**：除 `config.toml` 全局/项目配置外，授权扩展（声明 `sandbox_control` 能力）可通过 `astrcode.sandbox.set_policy` 或 `/sandbox` 命令在单会话内临时切换 `mode` / `network` / `escalation` / `extra_writable_roots` 或 `reset` 恢复默认；持久 `shell_session` 会按策略指纹隔离，策略变更后自动失效重建。
 

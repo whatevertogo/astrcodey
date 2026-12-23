@@ -10,7 +10,21 @@
 //!   LUA_TOKEN | WRITE_RESTRICTED)` whose `SidsToRestrict` contains the sandbox SID, `RESTRICTED`
 //!   (`S-1-5-12`), `Everyone` (`S-1-1-0`), and the caller's interactive Logon SID when present, and
 //!   updates `TokenDefaultDacl` to include the sandbox SID and Logon SID so child DLLs and newly
-//!   created kernel/filesystem objects initialize cleanly without leaking write rights.
+//!   created kernel/filesystem objects initialize cleanly. Invariant: `Everyone` (`S-1-1-0`) cannot
+//!   be omitted under `WRITE_RESTRICTED` because Windows `\Device\Null` (`NUL`, required by
+//!   `cmd.exe > NUL`, `Stdio::null()`, `git`, `cargo`) and `.NET CLR` (`powershell.exe`, which
+//!   fails startup with `HRESULT 0x80070005` without it) do not grant write access to `RESTRICTED`
+//!   or `LogonSid`. To harden against world-writable directories, `ReadOnly` installs an explicit
+//!   `DENY_ACCESS` write ACE for the read-only SID whenever `working_dir` grants write to
+//!   `Everyone`, and `WorkspaceWrite` installs explicit `DENY_ACCESS` write ACEs for the workspace
+//!   SID on `protected_readonly_subpaths` and nested `denied_read_paths` (explicit `DENY` overrides
+//!   `Everyone` in Windows `SeAccessCheck`). External host directories explicitly granted
+//!   `Everyone` write access remain a documented `WRITE_RESTRICTED` limitation; use the container
+//!   sandbox when stricter isolation is required.
+//! - Because Windows `WRITE_RESTRICTED` only evaluates `SidsToRestrict` on write access, this
+//!   backend enforces write confinement and protected subpaths (`enforces_denied_reads = false`,
+//!   `enforces_network_isolation = false`). Host workspace file tools still enforce
+//!   `denied_read_paths`.
 //! - In `WorkspaceWrite`, ensures the workspace SID has an inheritable `GRANT_ACCESS` write ACE on
 //!   `working_dir`, `extra_writable_roots`, and a per-workspace sandbox temp directory, and
 //!   installs explicit `DENY_ACCESS` write ACEs for that SID on existing
@@ -31,13 +45,12 @@ use std::{
     process::ExitStatus,
     ptr,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
@@ -47,20 +60,23 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
-        ACL, AllocateAndInitializeSid,
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        AllocateAndInitializeSid,
         Authorization::{
             DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT,
             SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
         CONTAINER_INHERIT_ACE, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
-        DISABLE_MAX_PRIVILEGE, FreeSid, GetTokenInformation, LUA_TOKEN, OBJECT_INHERIT_ACE,
-        SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SetTokenInformation,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
-        TOKEN_GROUPS, TOKEN_QUERY, TokenDefaultDacl, TokenGroups, TokenLogonSid, WRITE_RESTRICTED,
+        DISABLE_MAX_PRIVILEGE, EqualSid, FreeSid, GetAce, GetAclInformation, GetTokenInformation,
+        LUA_TOKEN, OBJECT_INHERIT_ACE, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+        SID_IDENTIFIER_AUTHORITY, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY, TokenDefaultDacl,
+        TokenGroups, TokenLogonSid, WRITE_RESTRICTED,
     },
     Storage::FileSystem::{
-        CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_WRITE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
+        CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+        FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_DATA, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -217,9 +233,10 @@ pub(super) fn probe() -> OsSandboxProbe {
             backend: Some(OsSandboxBackendKind::WindowsRestrictedToken),
             enforces_filesystem_writes: true,
             enforces_protected_subpaths: true,
+            enforces_denied_reads: false,
             enforces_network_isolation: false,
             detail: "Windows Restricted Token (WRITE_RESTRICTED + per-workspace capability SID \
-                     NTFS ACL + JobObject)"
+                     NTFS ACL + JobObject; write-confined only)"
                 .into(),
         },
         Err(err) => OsSandboxProbe {
@@ -227,6 +244,7 @@ pub(super) fn probe() -> OsSandboxProbe {
             backend: None,
             enforces_filesystem_writes: false,
             enforces_protected_subpaths: false,
+            enforces_denied_reads: false,
             enforces_network_isolation: false,
             detail: format!("Windows Restricted Token probe failed: {err}"),
         },
@@ -260,23 +278,56 @@ pub async fn spawn_sandboxed(
     };
     let capability_sid = allocate_capability_sid(sid_words)?;
 
-    if policy.mode == OsSandboxMode::WorkspaceWrite {
-        ensure_write_acl(&canonical_workspace, &capability_sid, sid_words)?;
-        if let Some(temp_dir) = &sandbox_temp_dir {
-            ensure_write_acl(temp_dir, &capability_sid, sid_words)?;
-        }
-        for extra in &policy.extra_writable_roots {
-            if extra.exists() {
-                let canon = canonicalize_strip_verbatim(extra)?;
-                ensure_write_acl(&canon, &capability_sid, sid_words)?;
+    match policy.mode {
+        OsSandboxMode::ReadOnly => {
+            // If `working_dir` itself grants write to `Everyone`, explicitly deny writes for the
+            // read-only SID so `Everyone` in `SidsToRestrict` cannot bypass `ReadOnly` inside the
+            // workspace.
+            let world_sid = allocate_world_sid()?;
+            if dacl_grants_sid_write(&canonical_workspace, &world_sid)? {
+                ensure_deny_write_acl(&canonical_workspace, &capability_sid, sid_words)?;
             }
-        }
-        for protected in &policy.protected_readonly_subpaths {
-            if protected.exists() {
-                let canon = canonicalize_strip_verbatim(protected)?;
-                ensure_deny_write_acl(&canon, &capability_sid, sid_words)?;
+            for protected in &policy.protected_readonly_subpaths {
+                if protected.exists() {
+                    let canon = canonicalize_strip_verbatim(protected)?;
+                    if dacl_grants_sid_write(&canon, &world_sid)? {
+                        ensure_deny_write_acl(&canon, &capability_sid, sid_words)?;
+                    }
+                }
             }
-        }
+        },
+        OsSandboxMode::WorkspaceWrite => {
+            let mut writable_roots = vec![canonical_workspace.clone()];
+            ensure_write_acl(&canonical_workspace, &capability_sid, sid_words)?;
+            if let Some(temp_dir) = &sandbox_temp_dir {
+                ensure_write_acl(temp_dir, &capability_sid, sid_words)?;
+            }
+            for extra in &policy.extra_writable_roots {
+                if extra.exists() {
+                    let canon = canonicalize_strip_verbatim(extra)?;
+                    ensure_write_acl(&canon, &capability_sid, sid_words)?;
+                    writable_roots.push(canon);
+                }
+            }
+            for protected in &policy.protected_readonly_subpaths {
+                if protected.exists() {
+                    let canon = canonicalize_strip_verbatim(protected)?;
+                    ensure_deny_write_acl(&canon, &capability_sid, sid_words)?;
+                }
+            }
+            // `WRITE_RESTRICTED` does not evaluate `SidsToRestrict` on pure reads
+            // (`enforces_denied_reads = false`), but if a sensitive path lives inside a writable
+            // root (e.g. `$HOME` workspace), explicitly deny writes so the sandboxed child cannot
+            // tamper with `~/.ssh` or `~/.aws`.
+            for denied in &policy.denied_read_paths {
+                if denied.exists() {
+                    let canon = canonicalize_strip_verbatim(denied)?;
+                    if writable_roots.iter().any(|root| canon.starts_with(root)) {
+                        ensure_deny_write_acl(&canon, &capability_sid, sid_words)?;
+                    }
+                }
+            }
+        },
     }
 
     let restricted_token = create_restricted_token_for_sid(&capability_sid)?;
@@ -465,6 +516,10 @@ fn create_restricted_token_for_sid(
     let restricted_code_sid = allocate_restricted_code_sid()?;
     let world_sid = allocate_world_sid()?;
     let logon_buf = query_logon_sid_buffer(current_token.raw());
+    // Invariant: `Everyone` (`S-1-1-0`) is required alongside `capability_sid`, `RESTRICTED`, and
+    // `LogonSid` under `WRITE_RESTRICTED`: without it, `\Device\Null` (`NUL`, used by
+    // `cmd.exe > NUL`, `Stdio::null()`, `git`, `cargo`) returns `ERROR_ACCESS_DENIED` and
+    // `powershell.exe` (.NET CLR) fails initialization with `HRESULT 0x80070005`.
     let mut sids_to_restrict = vec![
         SID_AND_ATTRIBUTES {
             Sid: capability_sid.0,
@@ -671,6 +726,92 @@ fn query_token_groups_logon_sid(
     Some((buf, sid))
 }
 
+const ACCESS_ALLOWED_ACE_TYPE_BYTE: u8 = 0;
+
+/// Returns `true` when `path`'s NTFS DACL contains an allow ACE granting any write/delete right to
+/// `sid` (or has a NULL DACL, which grants full access to everyone).
+fn dacl_grants_sid_write(path: &Path, sid: &OwnedSid) -> Result<bool, OsSandboxError> {
+    let wide = to_wide_null(path.as_os_str());
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sec_desc: *mut std::ffi::c_void = ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16; `sec_desc` is freed via `LocalFree` before return.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sec_desc,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(win32_status_err("GetNamedSecurityInfoW", status));
+    }
+
+    let write_mask = GENERIC_ALL
+        | GENERIC_WRITE
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_ADD_FILE
+        | FILE_ADD_SUBDIRECTORY
+        | DELETE
+        | FILE_DELETE_CHILD
+        | WRITE_DAC
+        | WRITE_OWNER;
+
+    let mut grants_write = false;
+    if dacl.is_null() {
+        grants_write = true;
+    } else {
+        // SAFETY: `dacl` belongs to live `sec_desc`; querying `AclSizeInformation` fills `info`.
+        let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok != 0 {
+            for idx in 0..info.AceCount {
+                let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
+                // SAFETY: `idx < info.AceCount` and `dacl` is valid.
+                if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: Every ACE starts with `ACE_HEADER`; when `AceType ==
+                // ACCESS_ALLOWED_ACE_TYPE` (`0`), the layout is `ACCESS_ALLOWED_ACE` with the
+                // trustee SID starting at `SidStart`.
+                let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+                if ace.Header.AceType == ACCESS_ALLOWED_ACE_TYPE_BYTE
+                    && (ace.Mask & write_mask) != 0
+                {
+                    let ace_sid = (&raw const ace.SidStart)
+                        .cast::<std::ffi::c_void>()
+                        .cast_mut();
+                    // SAFETY: Both `ace_sid` (inside live `sec_desc`) and `sid.0` are valid SIDs.
+                    if unsafe { EqualSid(ace_sid, sid.0) } != 0 {
+                        grants_write = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !sec_desc.is_null() {
+        // SAFETY: `sec_desc` was allocated by `GetNamedSecurityInfoW`.
+        unsafe {
+            LocalFree(sec_desc);
+        }
+    }
+    Ok(grants_write)
+}
+
 fn ensure_write_acl(
     path: &Path,
     sid: &OwnedSid,
@@ -681,7 +822,11 @@ fn ensure_write_acl(
         sid_words,
         deny: false,
     };
-    if acl_cache().lock().contains(&key) {
+    if acl_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+    {
         return Ok(());
     }
     apply_sid_ace(
@@ -691,7 +836,10 @@ fn ensure_write_acl(
         FILE_ALL_ACCESS,
         OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
     )?;
-    acl_cache().lock().insert(key);
+    acl_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
     Ok(())
 }
 
@@ -705,7 +853,11 @@ fn ensure_deny_write_acl(
         sid_words,
         deny: true,
     };
-    if acl_cache().lock().contains(&key) {
+    if acl_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+    {
         return Ok(());
     }
     let inheritance = if path.is_dir() {
@@ -720,7 +872,10 @@ fn ensure_deny_write_acl(
         FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER,
         inheritance,
     )?;
-    acl_cache().lock().insert(key);
+    acl_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
     Ok(())
 }
 
@@ -1470,5 +1625,107 @@ mod tests {
         .expect("terminate timed out")
         .expect("terminate sleeper");
         assert!(!killed.success(), "terminated process must exit non-zero");
+    }
+
+    #[tokio::test]
+    async fn windows_sandbox_hardens_everyone_writable_workspace_and_nested_denied_paths() {
+        let workspace = tempdir().unwrap();
+        let world_sid = allocate_world_sid().expect("allocate world sid");
+        // Simulate a workspace explicitly granted `Everyone` write access.
+        apply_sid_ace(
+            workspace.path(),
+            &world_sid,
+            GRANT_ACCESS,
+            FILE_ALL_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )
+        .expect("grant Everyone write on workspace");
+
+        let ro_policy = OsSandboxPolicy {
+            mode: OsSandboxMode::ReadOnly,
+            network: OsSandboxNetwork::Disabled,
+            working_dir: workspace.path().to_path_buf(),
+            extra_writable_roots: Vec::new(),
+            protected_readonly_subpaths: Vec::new(),
+            denied_read_paths: Vec::new(),
+        };
+
+        // 1. `cmd.exe > NUL` and `powershell.exe` both succeed cleanly.
+        let spec_nul = SandboxCommandSpec {
+            program: OsString::from("cmd.exe"),
+            args: vec![
+                OsString::from("/C"),
+                OsString::from("echo ok > NUL && echo nul-ok"),
+            ],
+            cwd: workspace.path().to_path_buf(),
+            env: std::env::vars_os().collect(),
+            stdin_piped: false,
+        };
+        let mut child = spawn_sandboxed(&ro_policy, &spec_nul)
+            .await
+            .expect("spawn cmd");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut op = child.take_stdout().unwrap();
+        let mut ep = child.take_stderr().unwrap();
+        let _ = tokio::try_join!(op.read_to_end(&mut out), ep.read_to_end(&mut err));
+        let st = child.wait().await.unwrap();
+        assert!(
+            st.success(),
+            "cmd NUL failed: code={:?} out={:?} err={:?}",
+            st.code(),
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+
+        // 2. Even though `workspace` carries an `Everyone: Full` ACE, `ReadOnly` installs an
+        //    explicit DENY ACE for the read-only SID and blocks writes.
+        let ro_target = workspace.path().join("everyone-bypass.txt");
+        let (status, _, stderr) = run_cmd(
+            &ro_policy,
+            &format!(
+                "Set-Content -Path '{}' -Value 'pwn' -ErrorAction Stop",
+                ro_target.display()
+            ),
+        )
+        .await;
+        assert!(
+            !status.success(),
+            "ReadOnly must block writes to Everyone-writable workspace: {stderr}"
+        );
+        assert!(!ro_target.exists());
+
+        // 3. In `WorkspaceWrite`, existing `denied_read_paths` nested inside `working_dir` (e.g.
+        //    `$HOME` workspace containing `.ssh`) are explicitly write-denied.
+        let ws2 = tempdir().unwrap();
+        let nested_secret = ws2.path().join(".ssh");
+        std::fs::create_dir_all(&nested_secret).unwrap();
+        let secret_file = nested_secret.join("authorized_keys");
+        std::fs::write(&secret_file, "trusted-key").unwrap();
+
+        let ww_policy = OsSandboxPolicy {
+            mode: OsSandboxMode::WorkspaceWrite,
+            network: OsSandboxNetwork::Disabled,
+            working_dir: ws2.path().to_path_buf(),
+            extra_writable_roots: Vec::new(),
+            protected_readonly_subpaths: Vec::new(),
+            denied_read_paths: vec![nested_secret.clone()],
+        };
+        let (status, _, stderr) = run_cmd(
+            &ww_policy,
+            &format!(
+                "Set-Content -Path '{}' -Value 'attacker-key' -ErrorAction Stop",
+                secret_file.display()
+            ),
+        )
+        .await;
+        assert!(
+            !status.success(),
+            "WorkspaceWrite must block writes to nested denied_read_paths: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&secret_file).unwrap(),
+            "trusted-key"
+        );
     }
 }

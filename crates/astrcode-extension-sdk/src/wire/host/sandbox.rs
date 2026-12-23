@@ -12,6 +12,7 @@ pub struct HostSandboxProbeOutput {
     pub backend: Option<String>,
     pub enforces_filesystem_writes: bool,
     pub enforces_protected_subpaths: bool,
+    pub enforces_denied_reads: bool,
     pub enforces_network_isolation: bool,
     pub detail: String,
 }

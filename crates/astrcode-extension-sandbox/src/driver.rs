@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     path::Path,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,9 +16,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{Mutex as AsyncMutex, watch},
+    sync::watch,
 };
 use url::Url;
 
@@ -203,11 +206,52 @@ struct PoolEntry {
     ttl: Duration,
 }
 
-/// Session-keyed container pool with lazy creation, TTL eviction, and explicit destruction.
+enum PoolSlot {
+    Ready(PoolEntry),
+    /// Single-flight reservation while backend I/O runs without holding any mutex across `.await`.
+    Creating {
+        done_tx: Arc<watch::Sender<bool>>,
+        generation: u64,
+    },
+}
+
+struct CreatingGuard<'a> {
+    entries: &'a Mutex<HashMap<String, PoolSlot>>,
+    session_id: String,
+    generation: u64,
+    done_tx: Arc<watch::Sender<bool>>,
+    armed: bool,
+}
+
+impl CreatingGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut entries = self.entries.lock();
+        if matches!(
+            entries.get(&self.session_id),
+            Some(PoolSlot::Creating { generation, .. }) if *generation == self.generation
+        ) {
+            entries.remove(&self.session_id);
+        }
+        drop(entries);
+        let _ = self.done_tx.send(true);
+    }
+}
+
+/// Session-keyed container pool with lazy creation, single-flight coalescing, TTL eviction, and
+/// explicit destruction.
 pub(crate) struct ContainerPool {
     config: Arc<RwLock<SandboxExtensionConfig>>,
-    entries: Mutex<HashMap<String, PoolEntry>>,
-    session_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    entries: Mutex<HashMap<String, PoolSlot>>,
+    next_generation: AtomicU64,
 }
 
 impl ContainerPool {
@@ -215,17 +259,8 @@ impl ContainerPool {
         Self {
             config,
             entries: Mutex::new(HashMap::new()),
-            session_locks: Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(1),
         }
-    }
-
-    fn session_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.session_locks.lock();
-        Arc::clone(
-            locks
-                .entry(session_id.to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
     }
 
     fn current_config(&self) -> SandboxExtensionConfig {
@@ -238,39 +273,115 @@ impl ContainerPool {
         host_workspace: Option<&Path>,
     ) -> Result<ContainerHandle, ContainerError> {
         let session_id = normalize_session_id(session_id)?;
-        let cfg = self.current_config();
-        let driver = ContainerDriver::from_config(&cfg)?;
-        let lock = self.session_lock(&session_id);
-        let _guard = lock.lock().await;
+        loop {
+            let cfg = self.current_config();
+            let driver = ContainerDriver::from_config(&cfg)?;
 
-        let stale = {
-            let mut entries = self.entries.lock();
-            if let Some(entry) = entries.get_mut(&session_id) {
-                if entry.handle.backend == cfg.backend && entry.last_used.elapsed() < entry.ttl {
-                    entry.last_used = Instant::now();
-                    return Ok(entry.handle.clone());
-                }
-                entries.remove(&session_id).map(|old| old.handle)
-            } else {
-                None
+            enum SlotAction {
+                Reuse(ContainerHandle),
+                Wait(watch::Receiver<bool>),
+                Create {
+                    stale: Option<ContainerHandle>,
+                    generation: u64,
+                    done_tx: Arc<watch::Sender<bool>>,
+                },
             }
-        };
 
-        if let Some(stale_handle) = stale {
-            self.destroy_handle_best_effort(&cfg, &stale_handle).await;
+            let action = {
+                let mut entries = self.entries.lock();
+                match entries.get_mut(&session_id) {
+                    Some(PoolSlot::Ready(entry))
+                        if entry.handle.backend == cfg.backend
+                            && entry.last_used.elapsed() < entry.ttl =>
+                    {
+                        entry.last_used = Instant::now();
+                        SlotAction::Reuse(entry.handle.clone())
+                    },
+                    Some(PoolSlot::Creating { done_tx, .. }) => {
+                        SlotAction::Wait(done_tx.subscribe())
+                    },
+                    _ => {
+                        let stale = match entries.remove(&session_id) {
+                            Some(PoolSlot::Ready(old)) => Some(old.handle),
+                            _ => None,
+                        };
+                        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                        let (done_tx, _rx) = watch::channel(false);
+                        let done_tx = Arc::new(done_tx);
+                        entries.insert(
+                            session_id.clone(),
+                            PoolSlot::Creating {
+                                done_tx: Arc::clone(&done_tx),
+                                generation,
+                            },
+                        );
+                        SlotAction::Create {
+                            stale,
+                            generation,
+                            done_tx,
+                        }
+                    },
+                }
+            };
+
+            match action {
+                SlotAction::Reuse(handle) => return Ok(handle),
+                SlotAction::Wait(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    continue;
+                },
+                SlotAction::Create {
+                    stale,
+                    generation,
+                    done_tx,
+                } => {
+                    let mut guard = CreatingGuard {
+                        entries: &self.entries,
+                        session_id: session_id.clone(),
+                        generation,
+                        done_tx: Arc::clone(&done_tx),
+                        armed: true,
+                    };
+
+                    if let Some(stale_handle) = stale {
+                        self.destroy_handle_best_effort(&cfg, &stale_handle).await;
+                    }
+
+                    let handle = driver.create_container(&session_id, host_workspace).await?;
+                    let ttl = Duration::from_secs(cfg.ttl_secs());
+                    let committed = {
+                        let mut entries = self.entries.lock();
+                        if matches!(
+                            entries.get(&session_id),
+                            Some(PoolSlot::Creating { generation: g, .. }) if *g == generation
+                        ) {
+                            entries.insert(
+                                session_id.clone(),
+                                PoolSlot::Ready(PoolEntry {
+                                    handle: handle.clone(),
+                                    last_used: Instant::now(),
+                                    ttl,
+                                }),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    guard.disarm();
+                    let _ = done_tx.send(true);
+                    if committed {
+                        return Ok(handle);
+                    }
+                    // Session was destroyed while creation was in flight; clean up the orphaned
+                    // container outside any lock.
+                    self.destroy_handle_best_effort(&cfg, &handle).await;
+                    return Err(ContainerError::CommandFailed(
+                        "sandbox session was destroyed while container was starting".into(),
+                    ));
+                },
+            }
         }
-
-        let handle = driver.create_container(&session_id, host_workspace).await?;
-        let ttl = Duration::from_secs(cfg.ttl_secs());
-        self.entries.lock().insert(
-            session_id,
-            PoolEntry {
-                handle: handle.clone(),
-                last_used: Instant::now(),
-                ttl,
-            },
-        );
-        Ok(handle)
     }
 
     pub(crate) async fn exec(
@@ -359,16 +470,21 @@ impl ContainerPool {
 
     pub(crate) async fn destroy_session(&self, session_id: &str) -> Result<bool, ContainerError> {
         let session_id = normalize_session_id(session_id)?;
-        let lock = self.session_lock(&session_id);
-        let _guard = lock.lock().await;
         let removed = self.entries.lock().remove(&session_id);
-        self.session_locks.lock().remove(&session_id);
-        let Some(entry) = removed else {
-            return Ok(false);
-        };
-        let cfg = self.current_config();
-        self.destroy_handle(&cfg, &entry.handle).await?;
-        Ok(true)
+        match removed {
+            Some(PoolSlot::Ready(entry)) => {
+                let cfg = self.current_config();
+                self.destroy_handle(&cfg, &entry.handle).await?;
+                Ok(true)
+            },
+            Some(PoolSlot::Creating { done_tx, .. }) => {
+                // Wake any concurrent waiters; the in-flight creator will observe its removed
+                // slot and destroy the orphaned container as soon as creation completes.
+                let _ = done_tx.send(true);
+                Ok(true)
+            },
+            None => Ok(false),
+        }
     }
 
     pub(crate) async fn evict_expired(&self) -> usize {
@@ -376,12 +492,19 @@ impl ContainerPool {
             let mut entries = self.entries.lock();
             let expired_keys: Vec<String> = entries
                 .iter()
-                .filter(|(_, entry)| entry.last_used.elapsed() >= entry.ttl)
-                .map(|(key, _)| key.clone())
+                .filter_map(|(key, slot)| match slot {
+                    PoolSlot::Ready(entry) if entry.last_used.elapsed() >= entry.ttl => {
+                        Some(key.clone())
+                    },
+                    _ => None,
+                })
                 .collect();
             expired_keys
                 .into_iter()
-                .filter_map(|key| entries.remove(&key).map(|entry| entry.handle))
+                .filter_map(|key| match entries.remove(&key) {
+                    Some(PoolSlot::Ready(entry)) => Some(entry.handle),
+                    _ => None,
+                })
                 .collect()
         };
         let count = expired.len();
@@ -427,11 +550,20 @@ impl ContainerPool {
     }
 
     pub(crate) async fn destroy_all(&self) {
-        let handles: Vec<ContainerHandle> = {
+        let mut handles = Vec::new();
+        let mut pending_notifies = Vec::new();
+        {
             let mut entries = self.entries.lock();
-            entries.drain().map(|(_, entry)| entry.handle).collect()
-        };
-        self.session_locks.lock().clear();
+            for (_, slot) in entries.drain() {
+                match slot {
+                    PoolSlot::Ready(entry) => handles.push(entry.handle),
+                    PoolSlot::Creating { done_tx, .. } => pending_notifies.push(done_tx),
+                }
+            }
+        }
+        for tx in pending_notifies {
+            let _ = tx.send(true);
+        }
         if handles.is_empty() {
             return;
         }
@@ -463,13 +595,16 @@ impl ContainerPool {
         let entries = self.entries.lock();
         let mut containers: Vec<ActiveContainerSummary> = entries
             .iter()
-            .map(|(session_id, entry)| ActiveContainerSummary {
-                session_id: session_id.clone(),
-                container_id: entry.handle.id.clone(),
-                backend: entry.handle.backend,
-                workdir: entry.handle.workdir.clone(),
-                idle_secs: entry.last_used.elapsed().as_secs(),
-                ttl_secs: entry.ttl.as_secs(),
+            .filter_map(|(session_id, slot)| match slot {
+                PoolSlot::Ready(entry) => Some(ActiveContainerSummary {
+                    session_id: session_id.clone(),
+                    container_id: entry.handle.id.clone(),
+                    backend: entry.handle.backend,
+                    workdir: entry.handle.workdir.clone(),
+                    idle_secs: entry.last_used.elapsed().as_secs(),
+                    ttl_secs: entry.ttl.as_secs(),
+                }),
+                PoolSlot::Creating { .. } => None,
             })
             .collect();
         containers.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -481,7 +616,7 @@ impl ContainerPool {
     }
 
     fn touch_session(&self, session_id: &str) {
-        if let Some(entry) = self.entries.lock().get_mut(session_id) {
+        if let Some(PoolSlot::Ready(entry)) = self.entries.lock().get_mut(session_id) {
             entry.last_used = Instant::now();
         }
     }
@@ -672,6 +807,12 @@ impl DockerDriver {
                 "failed to read `{path}` inside container (exit {}): {}",
                 out.exit_code,
                 out.stderr.trim()
+            )));
+        }
+        if out.truncated {
+            return Err(ContainerError::InvalidInput(format!(
+                "file `{path}` inside container exceeds maximum readable size of \
+                 {MAX_CONTAINER_FILE_BYTES} bytes"
             )));
         }
         Ok(out.stdout)
@@ -988,12 +1129,20 @@ impl ShipyardDriver {
                 handle.id
             )));
         }
-        if let Ok(json_body) = serde_json::from_str::<Value>(&raw_text)
+        let content = if let Ok(json_body) = serde_json::from_str::<Value>(&raw_text)
             && let Some(content) = json_body.get("content").and_then(Value::as_str)
         {
-            return Ok(content.to_owned());
+            content.to_owned()
+        } else {
+            raw_text
+        };
+        if content.len() > MAX_CONTAINER_FILE_BYTES {
+            return Err(ContainerError::InvalidInput(format!(
+                "file `{path}` inside container exceeds maximum readable size of \
+                 {MAX_CONTAINER_FILE_BYTES} bytes"
+            )));
         }
-        Ok(raw_text)
+        Ok(content)
     }
 
     async fn write_file(
@@ -1242,6 +1391,33 @@ async fn run_cli_command(
     run_cli_command_raw(program, args, stdin_bytes, timeout, MAX_EXEC_STREAM_BYTES).await
 }
 
+async fn read_stream_bounded<R>(mut reader: R, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut scratch = [0_u8; 8192];
+    loop {
+        let n = reader.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            if n <= remaining {
+                buf.extend_from_slice(&scratch[..n]);
+            } else {
+                buf.extend_from_slice(&scratch[..remaining]);
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
+}
+
 async fn run_cli_command_raw(
     program: &str,
     args: &[String],
@@ -1262,42 +1438,75 @@ async fn run_cli_command_raw(
     let mut child = cmd
         .spawn()
         .map_err(|error| ContainerError::CommandFailed(format!("spawn `{program}`: {error}")))?;
-    if let Some(bytes) = stdin_bytes
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(bytes)
-            .await
-            .map_err(|error| ContainerError::CommandFailed(format!("write stdin: {error}")))?;
-        drop(stdin);
-    }
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let (stdout, out_trunc) =
-                truncate_utf8(&String::from_utf8_lossy(&output.stdout), max_stdout_bytes);
-            let (stderr, err_trunc) = truncate_utf8(
-                &String::from_utf8_lossy(&output.stderr),
-                MAX_EXEC_STREAM_BYTES,
-            );
+    let run_fut = async {
+        let stdin_fut = async {
+            if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, stdin_pipe) {
+                if let Err(error) = stdin.write_all(bytes).await
+                    && error.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(ContainerError::CommandFailed(format!(
+                        "write stdin: {error}"
+                    )));
+                }
+                let _ = stdin.shutdown().await;
+            }
+            Ok::<(), ContainerError>(())
+        };
+        let stdout_fut = async {
+            match stdout_pipe {
+                Some(pipe) => read_stream_bounded(pipe, max_stdout_bytes).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let stderr_fut = async {
+            match stderr_pipe {
+                Some(pipe) => read_stream_bounded(pipe, MAX_EXEC_STREAM_BYTES).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let wait_fut = child.wait();
+
+        let (stdin_res, stdout_res, stderr_res, status_res) =
+            tokio::join!(stdin_fut, stdout_fut, stderr_fut, wait_fut);
+        let status = status_res
+            .map_err(|error| ContainerError::CommandFailed(format!("wait `{program}`: {error}")))?;
+        let (stdout_buf, out_trunc) = stdout_res.map_err(|error| {
+            ContainerError::CommandFailed(format!("read stdout `{program}`: {error}"))
+        })?;
+        let (stderr_buf, err_trunc) = stderr_res.map_err(|error| {
+            ContainerError::CommandFailed(format!("read stderr `{program}`: {error}"))
+        })?;
+        stdin_res?;
+
+        let (stdout, utf8_out_trunc) =
+            truncate_utf8(&String::from_utf8_lossy(&stdout_buf), max_stdout_bytes);
+        let (stderr, utf8_err_trunc) =
+            truncate_utf8(&String::from_utf8_lossy(&stderr_buf), MAX_EXEC_STREAM_BYTES);
+        Ok(ContainerExecOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+            timed_out: false,
+            truncated: out_trunc || err_trunc || utf8_out_trunc || utf8_err_trunc,
+        })
+    };
+
+    match tokio::time::timeout(timeout, run_fut).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.start_kill();
             Ok(ContainerExecOutput {
-                exit_code: output.status.code().unwrap_or(-1),
-                stdout,
-                stderr,
-                timed_out: false,
-                truncated: out_trunc || err_trunc,
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: format!("command timed out after {}s", timeout.as_secs()),
+                timed_out: true,
+                truncated: false,
             })
         },
-        Ok(Err(error)) => Err(ContainerError::CommandFailed(format!(
-            "wait `{program}`: {error}"
-        ))),
-        Err(_) => Ok(ContainerExecOutput {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: format!("command timed out after {}s", timeout.as_secs()),
-            timed_out: true,
-            truncated: false,
-        }),
     }
 }
 
@@ -1530,7 +1739,7 @@ mod tests {
         // Insert a synthetic already-expired entry to verify TTL eviction tears it down cleanly.
         pool.entries.lock().insert(
             "sess-expired".into(),
-            PoolEntry {
+            PoolSlot::Ready(PoolEntry {
                 handle: ContainerHandle {
                     id: "expired-1".into(),
                     backend: SandboxBackendKind::None,
@@ -1539,7 +1748,7 @@ mod tests {
                 },
                 last_used: Instant::now() - Duration::from_secs(120),
                 ttl: Duration::from_secs(30),
-            },
+            }),
         );
         assert_eq!(pool.snapshot().active_count, 1);
         assert_eq!(pool.evict_expired().await, 1);
@@ -1553,7 +1762,7 @@ mod tests {
         ))));
         pool.entries.lock().insert(
             "sess-idle".into(),
-            PoolEntry {
+            PoolSlot::Ready(PoolEntry {
                 handle: ContainerHandle {
                     id: "idle-1".into(),
                     backend: SandboxBackendKind::None,
@@ -1562,7 +1771,7 @@ mod tests {
                 },
                 last_used: Instant::now() - Duration::from_secs(90),
                 ttl: Duration::from_secs(30),
-            },
+            }),
         );
 
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1581,5 +1790,215 @@ mod tests {
             .await
             .expect("TTL sweeper must exit promptly on stop signal")
             .expect("sweeper task should not panic");
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_concurrent_creates_and_destroy_does_not_block() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let create_started = Arc::new(tokio::sync::Notify::new());
+        let create_release = Arc::new(tokio::sync::Notify::new());
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let delete_count = Arc::new(AtomicUsize::new(0));
+        let delete_done = Arc::new(tokio::sync::Notify::new());
+
+        let srv_started = Arc::clone(&create_started);
+        let srv_release = Arc::clone(&create_release);
+        let srv_creates = Arc::clone(&create_count);
+        let srv_deletes = Arc::clone(&delete_count);
+        let srv_delete_done = Arc::clone(&delete_done);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let started = Arc::clone(&srv_started);
+                let release = Arc::clone(&srv_release);
+                let creates = Arc::clone(&srv_creates);
+                let deletes = Arc::clone(&srv_deletes);
+                let delete_done = Arc::clone(&srv_delete_done);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or_default();
+                    let (status, resp_body) = if first_line.starts_with("POST /v1/bays ") {
+                        let seq = creates.fetch_add(1, Ordering::SeqCst) + 1;
+                        started.notify_one();
+                        release.notified().await;
+                        (
+                            "200 OK",
+                            json!({"id": format!("bay-{seq}"), "workdir": "/workspace"})
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("DELETE /v1/bays/") {
+                        deletes.fetch_add(1, Ordering::SeqCst);
+                        delete_done.notify_one();
+                        ("200 OK", json!({"deleted": true}).to_string())
+                    } else {
+                        ("404 Not Found", json!({"error": first_line}).to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let cfg = SandboxExtensionConfig {
+            backend: SandboxBackendKind::Shipyard,
+            shipyard: ShipyardConfig {
+                base_url: Some(format!("http://{addr}")),
+                token: Some("test-token".into()),
+                ..ShipyardConfig::default()
+            },
+            ..SandboxExtensionConfig::default()
+        };
+        let pool = Arc::new(ContainerPool::new(Arc::new(RwLock::new(cfg))));
+
+        // 1. Two concurrent `ensure_session` calls coalesce into a single backend create.
+        let p1 = Arc::clone(&pool);
+        let p2 = Arc::clone(&pool);
+        let t1 = tokio::spawn(async move { p1.ensure_session("sess-sf", None).await });
+        create_started.notified().await;
+        let t2 = tokio::spawn(async move { p2.ensure_session("sess-sf", None).await });
+        tokio::task::yield_now().await;
+        create_release.notify_one();
+        let h1 = t1.await.unwrap().unwrap();
+        let h2 = t2.await.unwrap().unwrap();
+        assert_eq!(h1.id, "bay-1");
+        assert_eq!(h1.id, h2.id);
+        assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
+        // 2. `destroy_session` does not block while a slow create is in flight, and the orphaned
+        //    bay is cleaned up automatically once creation completes.
+        let p3 = Arc::clone(&pool);
+        let t3 = tokio::spawn(async move { p3.ensure_session("sess-cancel", None).await });
+        create_started.notified().await;
+        let destroyed = tokio::time::timeout(
+            Duration::from_millis(500),
+            pool.destroy_session("sess-cancel"),
+        )
+        .await
+        .expect("destroy_session must not block on slow backend create")
+        .unwrap();
+        assert!(destroyed);
+        create_release.notify_one();
+        assert!(
+            t3.await.unwrap().is_err(),
+            "in-flight create for destroyed session must error"
+        );
+        tokio::time::timeout(Duration::from_secs(2), delete_done.notified())
+            .await
+            .expect("orphaned bay must be destroyed automatically");
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cli_command_bounds_output_streaming_and_times_out_during_blocked_stdin() {
+        #[cfg(windows)]
+        let (spam_prog, spam_args, sleep_prog, sleep_args) = (
+            "cmd.exe",
+            vec![
+                "/C".to_owned(),
+                "for /L %i in (1,1,50) do @echo 0123456789abcdef".to_owned(),
+            ],
+            "powershell.exe",
+            vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                "Start-Sleep -Seconds 5".to_owned(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (spam_prog, spam_args, sleep_prog, sleep_args) = (
+            "/bin/sh",
+            vec![
+                "-c".to_owned(),
+                "i=0; while [ $i -lt 50 ]; do echo 0123456789abcdef; i=$((i+1)); done".to_owned(),
+            ],
+            "/bin/sh",
+            vec!["-c".to_owned(), "sleep 5".to_owned()],
+        );
+
+        let bounded = run_cli_command_raw(spam_prog, &spam_args, None, Duration::from_secs(5), 64)
+            .await
+            .expect("bounded exec");
+        assert!(!bounded.timed_out);
+        assert_eq!(bounded.exit_code, 0);
+        assert!(bounded.truncated);
+        assert!(bounded.stdout.len() <= 64);
+
+        // Large stdin payload (> OS pipe buffer) sent to a command that ignores stdin must time
+        // out promptly instead of deadlocking before the timeout starts.
+        let big_stdin = vec![b'x'; 512 * 1024];
+        let timed = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_cli_command_raw(
+                sleep_prog,
+                &sleep_args,
+                Some(&big_stdin),
+                Duration::from_millis(250),
+                1024,
+            ),
+        )
+        .await
+        .expect("stdin timeout must not hang")
+        .expect("timed out exec result");
+        assert!(timed.timed_out);
+    }
+
+    #[tokio::test]
+    async fn shipyard_read_file_rejects_oversized_content() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let oversized = "a".repeat(MAX_CONTAINER_FILE_BYTES + 16);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{oversized}",
+                    oversized.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let driver = ShipyardDriver::new(ShipyardConfig {
+            base_url: Some(format!("http://{addr}")),
+            token: Some("test-token".into()),
+            ..ShipyardConfig::default()
+        })
+        .unwrap();
+        let handle = ContainerHandle {
+            id: "bay-1".into(),
+            backend: SandboxBackendKind::Shipyard,
+            workdir: "/workspace".into(),
+            created_at_ms: 0,
+        };
+        let err = driver
+            .read_file(&handle, "/workspace/huge.bin")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ContainerError::InvalidInput(_)),
+            "got {err:?}"
+        );
+        server.abort();
     }
 }
