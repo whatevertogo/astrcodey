@@ -265,7 +265,7 @@ export type ConversationDelta =
   | { kind: 'thinkingDelta'; blockId: string; delta: string }
   | { kind: 'agentSessionUpdated'; agentSession: AgentSessionUpdate }
   | { kind: 'agentSessionRemoved'; childSessionId: string }
-  | { kind: 'extensionRegistryChanged' }
+  | { kind: 'sessionDeleted' }
   | {
       kind: 'toolApprovalRequested'
       approval: ToolApproval
@@ -275,6 +275,18 @@ export type ConversationDelta =
       callId: string
       decision: ApprovalDecision
     }
+
+export type GlobalRuntimeEvent =
+  | {
+      kind: 'sessionCreated'
+      sessionId: string
+      workingDir: string
+    }
+  | { kind: 'sessionDeleted'; sessionId: string }
+  | { kind: 'sessionUpdated'; sessionId: string; modelChanged: boolean }
+  | { kind: 'configChanged' }
+  | { kind: 'extensionRegistryChanged' }
+  | { kind: 'resyncRequired' }
 
 // ── Config / Models ──
 

@@ -2166,7 +2166,7 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
 }
 
 #[tokio::test]
-async fn stream_preserves_global_updates_during_replay_drain() {
+async fn stream_preserves_session_deleted_during_replay_drain() {
     let rt = runtime(Arc::new(immediate_llm())).await;
     let app = rt.router();
     let session_id = create_session(&app).await;
@@ -2181,6 +2181,37 @@ async fn stream_preserves_global_updates_during_replay_drain() {
     .await;
 
     let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
+    let delete_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/sessions/{session_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
+
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(response.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("session stream should drain replay and close after deletion")
+    .unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(body.contains("missed while reconnecting"), "{body}");
+    assert!(body.contains("\"kind\":\"sessionDeleted\""), "{body}");
+}
+
+#[tokio::test]
+async fn extension_reload_emits_extension_registry_changed_on_global_stream() {
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+
+    let response = get_resp(&app, "/api/events").await;
     assert_eq!(
         post_json(&app, "/api/extensions/reload", "{}")
             .await
@@ -2189,24 +2220,94 @@ async fn stream_preserves_global_updates_during_replay_drain() {
     );
 
     let body = read_sse_until(response.into_body(), "extensionRegistryChanged").await;
-    assert!(body.contains("missed while reconnecting"));
-    assert!(body.contains("extensionRegistryChanged"));
+    assert!(
+        body.contains("\"kind\":\"extensionRegistryChanged\""),
+        "{body}"
+    );
 }
 
 #[tokio::test]
-async fn config_reload_emits_extension_registry_changed_on_stream() {
+async fn global_events_stream_broadcasts_session_lifecycle_and_config_changes() {
     let rt = runtime(Arc::new(immediate_llm())).await;
     let app = rt.router();
-    let session_id = create_session(&app).await;
 
-    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
+    let response = get_resp(&app, "/api/events").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let session_id = create_session(&app).await;
+    assert_eq!(
+        put_json_value(
+            &app,
+            &format!("/api/sessions/{session_id}/model"),
+            json!({ "inheritDefault": true }),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let delete_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/sessions/{session_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         post_json(&app, "/api/config/reload", "{}").await.status(),
         StatusCode::OK
     );
 
-    let body = read_sse_until(response.into_body(), "extensionRegistryChanged").await;
-    assert!(body.contains("extensionRegistryChanged"));
+    let body = read_sse_until(response.into_body(), "configChanged").await;
+    assert!(body.contains("event: runtime"), "{body}");
+    assert!(body.contains("\"kind\":\"sessionCreated\""), "{body}");
+    assert!(body.contains(&session_id), "{body}");
+    assert!(body.contains("\"kind\":\"sessionUpdated\""), "{body}");
+    assert!(body.contains("\"modelChanged\":true"), "{body}");
+    assert!(body.contains("\"kind\":\"sessionDeleted\""), "{body}");
+    assert!(
+        body.contains("\"kind\":\"extensionRegistryChanged\""),
+        "{body}"
+    );
+    assert!(body.contains("\"kind\":\"configChanged\""), "{body}");
+}
+
+#[tokio::test]
+async fn active_session_stream_emits_session_deleted_and_closes_when_deleted() {
+    let rt = runtime(Arc::new(immediate_llm())).await;
+    let app = rt.router();
+    let session_id = create_session(&app).await;
+
+    let response = get_resp(&app, &format!("/api/sessions/{session_id}/stream?cursor=0")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let delete_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/sessions/{session_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
+
+    // Stream must emit `sessionDeleted` AND close cleanly instead of hanging open.
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(response.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("session stream should close promptly after deletion")
+    .unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(body.contains("\"kind\":\"sessionDeleted\""), "{body}");
 }
 
 #[tokio::test]

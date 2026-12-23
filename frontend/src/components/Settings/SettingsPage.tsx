@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -53,9 +54,12 @@ export default function SettingsPage({
   onOpenPlugins,
 }: SettingsPageProps) {
   const bumpModelRefreshKey = useAppStore((state) => state.bumpModelRefreshKey)
+  const configRefreshKey = useAppStore((state) => state.configRefreshKey)
   const setWorkspaceConfig = useAppStore((state) => state.setWorkspaceConfig)
   const refreshSessions = useAppStore((state) => state.refreshSessions)
   const bridge = useMemo(() => getHostBridge(), [])
+  const lastConfigRefreshKeyRef = useRef(configRefreshKey)
+  const configRequestSeqRef = useRef(0)
   const [section, setSection] = useState<SettingsSection>('providers')
   const [configView, setConfigView] = useState<ConfigView | null>(null)
   const [providerCatalog, setProviderCatalog] = useState<ProviderSpecView[]>([])
@@ -70,6 +74,7 @@ export default function SettingsPage({
 
   const applyConfig = useCallback(
     (config: ConfigView) => {
+      configRequestSeqRef.current += 1
       setConfigView(config)
       setYoloEnabled(config.approvalMode === 'yolo')
       setDefaultWithoutProject(config.workspace.defaultWithoutProject)
@@ -83,6 +88,7 @@ export default function SettingsPage({
 
   useEffect(() => {
     let cancelled = false
+    const requestSeq = ++configRequestSeqRef.current
     const loadSettings = async () => {
       const [configResult, catalogResult] = await Promise.allSettled([
         api.getConfig(),
@@ -92,7 +98,9 @@ export default function SettingsPage({
 
       const errors: string[] = []
       if (configResult.status === 'fulfilled') {
-        applyConfig(configResult.value)
+        if (requestSeq === configRequestSeqRef.current) {
+          applyConfig(configResult.value)
+        }
       } else {
         errors.push(`加载配置失败：${String(configResult.reason)}`)
       }
@@ -112,6 +120,25 @@ export default function SettingsPage({
       cancelled = true
     }
   }, [applyConfig])
+
+  useEffect(() => {
+    if (configRefreshKey === lastConfigRefreshKeyRef.current) return
+    lastConfigRefreshKeyRef.current = configRefreshKey
+    let cancelled = false
+    const requestSeq = ++configRequestSeqRef.current
+    void api
+      .getConfig()
+      .then((nextConfig) => {
+        if (cancelled || requestSeq !== configRequestSeqRef.current) return
+        applyConfig(nextConfig)
+      })
+      .catch((error) => {
+        console.error('Failed to refresh settings config:', error)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [applyConfig, configRefreshKey])
 
   useEffect(() => {
     return subscribeTheme((preference) => {

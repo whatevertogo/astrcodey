@@ -35,6 +35,7 @@ export interface NavigationState {
 
   navigate: (view: MainView, sessionId: string | null) => void
   recordSessionVisit: (sessionId: string | null) => void
+  pruneDeletedSession: (sessionId: string) => void
   goBack: () => NavigationEntry | null
   goForward: () => NavigationEntry | null
   openCommandPalette: () => void
@@ -108,6 +109,18 @@ export const useNavigationStore = create<NavigationState>((set, get) => ({
         { view: { kind: 'chat' }, sessionId }
       )
       return { history, historyIndex }
+    })
+  },
+
+  pruneDeletedSession(sessionId) {
+    set((state) => {
+      if (!state.history.some((entry) => entry.sessionId === sessionId)) {
+        return state
+      }
+      const nextHistory = state.history.map((entry) =>
+        entry.sessionId === sessionId ? { ...entry, sessionId: null } : entry
+      )
+      return { history: nextHistory }
     })
   },
 

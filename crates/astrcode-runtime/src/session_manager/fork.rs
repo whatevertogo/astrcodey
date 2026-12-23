@@ -142,6 +142,7 @@ impl SessionManager {
             source_extension,
         } = input;
         let source_id = seed.source_session_id.clone();
+        let created_working_dir = working_dir.clone();
         let (session, creation, publication) = self
             .create_session_with_guards(&new_sid, "fork session", |runtime, runtime_services| {
                 SessionCreateParams {
@@ -172,7 +173,13 @@ impl SessionManager {
             return Err(error.into());
         }
 
-        self.finalize_session_creation(session, creation, publication, "fork session")
-            .await
+        self.finalize_session_creation(
+            session,
+            created_working_dir,
+            creation,
+            publication,
+            "fork session",
+        )
+        .await
     }
 }

@@ -1,4 +1,8 @@
-import type { ConversationBlockDto, ConversationDeltaDto } from './generated'
+import type {
+  ConversationBlockDto,
+  ConversationDeltaDto,
+  GlobalRuntimeEventDto,
+} from './generated'
 import {
   AGENT_SESSION_STATUSES,
   APPROVAL_DECISIONS,
@@ -17,6 +21,7 @@ import type {
   ConversationItemsPage,
   ConversationState,
   ConversationStreamEnvelope,
+  GlobalRuntimeEvent,
   PromptAttachmentWire,
   ToolApproval,
 } from './types'
@@ -35,6 +40,12 @@ export interface ConversationKindSyncCheck {
   >
   missingDelta: AssertNever<
     Exclude<ConversationDeltaDto['kind'], ConversationDelta['kind']>
+  >
+  extraGlobalEvent: AssertNever<
+    Exclude<GlobalRuntimeEvent['kind'], GlobalRuntimeEventDto['kind']>
+  >
+  missingGlobalEvent: AssertNever<
+    Exclude<GlobalRuntimeEventDto['kind'], GlobalRuntimeEvent['kind']>
   >
 }
 
@@ -341,7 +352,7 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
         kind,
         childSessionId: requiredString(object, 'childSessionId'),
       }
-    case 'extensionRegistryChanged':
+    case 'sessionDeleted':
       return { kind }
     case 'toolApprovalRequested':
       return {
@@ -367,6 +378,36 @@ export function decodeConversationStreamEnvelope(
     sessionId: requiredString(object, 'sessionId'),
     cursor: decodeConversationCursor(object.cursor),
     delta: decodeConversationDelta(object.delta),
+  }
+}
+
+export function decodeGlobalRuntimeEvent(value: unknown): GlobalRuntimeEvent {
+  const object = decodeObject(value, 'global runtime event')
+  const kind = requiredString(object, 'kind')
+  switch (kind) {
+    case 'sessionCreated':
+      return {
+        kind,
+        sessionId: requiredString(object, 'sessionId'),
+        workingDir: requiredString(object, 'workingDir'),
+      }
+    case 'sessionDeleted':
+      return {
+        kind,
+        sessionId: requiredString(object, 'sessionId'),
+      }
+    case 'sessionUpdated':
+      return {
+        kind,
+        sessionId: requiredString(object, 'sessionId'),
+        modelChanged: requiredBoolean(object, 'modelChanged'),
+      }
+    case 'configChanged':
+    case 'extensionRegistryChanged':
+    case 'resyncRequired':
+      return { kind }
+    default:
+      throw new ProtocolDecodeError(`invalid global runtime event kind ${kind}`)
   }
 }
 

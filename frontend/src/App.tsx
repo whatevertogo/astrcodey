@@ -54,6 +54,7 @@ export default function App() {
   const isIdle = useAppStore((s) => (s.control?.phase ?? 'idle') === 'idle')
   const switchSession = useAppStore((s) => s.switchSession)
   const startNewSession = useAppStore((s) => s.startNewSession)
+  const reconcileRemoteState = useAppStore((s) => s.reconcileRemoteState)
   const executeExtensionCommand = useAppStore((s) => s.executeExtensionCommand)
   const unsupportedLogCount = useAppStore((s) => s.unsupportedLogCount)
   const corruptLogCount = useAppStore((s) => s.corruptLogCount)
@@ -140,17 +141,30 @@ export default function App() {
   }, [activeSessionId, isIdle, settledMutationCount, scheduleWorkspaceRefresh])
 
   useEffect(() => {
-    if (!activeSessionId) return
+    if (connectionStatus !== 'connected') return
     let lastFocusRefreshAt = 0
-    const handleFocus = () => {
+    const handleReturnToForeground = () => {
+      if (document.visibilityState === 'hidden') return
       const now = Date.now()
       if (now - lastFocusRefreshAt < 3000) return
       lastFocusRefreshAt = now
-      scheduleWorkspaceRefresh(activeSessionId)
+      reconcileRemoteState()
+      if (activeSessionId) {
+        scheduleWorkspaceRefresh(activeSessionId)
+      }
     }
-    window.addEventListener('focus', handleFocus)
-    return () => window.removeEventListener('focus', handleFocus)
-  }, [activeSessionId, scheduleWorkspaceRefresh])
+    window.addEventListener('focus', handleReturnToForeground)
+    document.addEventListener('visibilitychange', handleReturnToForeground)
+    return () => {
+      window.removeEventListener('focus', handleReturnToForeground)
+      document.removeEventListener('visibilitychange', handleReturnToForeground)
+    }
+  }, [
+    activeSessionId,
+    connectionStatus,
+    reconcileRemoteState,
+    scheduleWorkspaceRefresh,
+  ])
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
