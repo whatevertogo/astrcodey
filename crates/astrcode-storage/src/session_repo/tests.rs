@@ -1449,7 +1449,8 @@ async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_unc
     // Touch s1 so s2 becomes the LRU victim when s3 opens.
     let _ = repo.session_read_model(&s1).await.unwrap();
     repo.create_session(started_event(&s3)).await.unwrap();
-    assert_eq!(repo.sessions.read().len(), 2);
+    assert_eq!(repo.diagnostics().hot_sessions, 2);
+    assert_eq!(repo.diagnostics().hot_session_evictions, 1);
     assert!(repo.sessions.read().contains_key(&s1));
     assert!(!repo.sessions.read().contains_key(&s2));
     assert!(repo.sessions.read().contains_key(&s3));
@@ -1521,9 +1522,12 @@ async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_unc
         Duration::ZERO,
     );
     let _ = ttl_repo.session_read_model(&s1).await.unwrap();
-    assert_eq!(ttl_repo.sessions.read().len(), 1);
+    assert_eq!(ttl_repo.diagnostics().hot_sessions, 1);
     ttl_repo.evict_cold_sessions(None).await;
-    assert_eq!(ttl_repo.sessions.read().len(), 0);
+    let ttl_diag = ttl_repo.diagnostics();
+    assert_eq!(ttl_diag.hot_sessions, 0);
+    assert_eq!(ttl_diag.hot_session_evictions, 1);
+    assert_eq!(ttl_diag.active_lifecycle_lanes, 0);
 
     let second_repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
     assert_eq!(
@@ -1570,7 +1574,8 @@ async fn query_session_catalog_steady_state_skips_disk_scans_and_heals_after_ind
     drop(repo);
 
     let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    assert_eq!(reopened.catalog_reconcile_run_count(), 0);
+    assert_eq!(reopened.diagnostics().catalog_reconcile_runs, 0);
+    assert_eq!(reopened.diagnostics().catalog_fast_path_hits, 0);
 
     // First query reconciles disk -> SQLite once.
     let initial = reopened
@@ -1578,7 +1583,8 @@ async fn query_session_catalog_steady_state_skips_disk_scans_and_heals_after_ind
         .await
         .unwrap();
     assert_eq!(initial.total_count, 3);
-    assert_eq!(reopened.catalog_reconcile_run_count(), 1);
+    assert_eq!(reopened.diagnostics().catalog_reconcile_runs, 1);
+    assert_eq!(reopened.diagnostics().catalog_fast_path_hits, 0);
 
     // Subsequent filtered, searched, and paginated queries stay on the SQLite fast path
     // with zero extra directory scans or cold `.jsonl` LogStamp opens.
@@ -1630,10 +1636,14 @@ async fn query_session_catalog_steady_state_skips_disk_scans_and_heals_after_ind
         .await
         .unwrap();
     assert_eq!(after_delete.total_count, 3);
+    let steady_diag = reopened.diagnostics();
     assert_eq!(
-        reopened.catalog_reconcile_run_count(),
-        1,
+        steady_diag.catalog_reconcile_runs, 1,
         "steady-state queries must not re-run full disk scans"
+    );
+    assert_eq!(
+        steady_diag.catalog_fast_path_hits, 4,
+        "steady-state queries must hit the SQLite fast path"
     );
 
     // External deletion of the SQLite index triggers automatic self-healing rebuild.
@@ -1649,7 +1659,8 @@ async fn query_session_catalog_steady_state_skips_disk_scans_and_heals_after_ind
         .unwrap();
     assert_eq!(healed.summaries.len(), 1);
     assert_eq!(healed.summaries[0].session_id, s1);
-    assert_eq!(reopened.catalog_reconcile_run_count(), 2);
+    assert_eq!(reopened.diagnostics().catalog_reconcile_runs, 2);
+    assert_eq!(reopened.diagnostics().catalog_fast_path_hits, 4);
 }
 
 #[tokio::test]
@@ -2018,7 +2029,7 @@ async fn recycle_session_invalidates_catalog_sync_when_index_move_affects_zero_r
     };
     let initial = reopened.query_session_catalog(&query).await.unwrap();
     assert_eq!(initial.total_count, 2);
-    assert_eq!(reopened.catalog_reconcile_run_count(), 1);
+    assert_eq!(reopened.diagnostics().catalog_reconcile_runs, 1);
 
     // Delete child's row from SQLite so recycle_session's move_subtree returns 0 rows.
     reopened.index.close_connection();
@@ -2036,7 +2047,7 @@ async fn recycle_session_invalidates_catalog_sync_when_index_move_affects_zero_r
     assert_eq!(after.total_count, 1);
     assert_eq!(after.summaries[0].session_id, root_id);
     assert_eq!(
-        reopened.catalog_reconcile_run_count(),
+        reopened.diagnostics().catalog_reconcile_runs,
         2,
         "zero-row recycle must invalidate catalog_sync and trigger reconcile"
     );

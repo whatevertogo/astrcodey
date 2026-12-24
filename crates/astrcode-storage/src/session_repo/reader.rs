@@ -16,7 +16,7 @@ use astrcode_core::{
 use astrcode_session_projection::{SessionReadModel, SessionSummary, replay};
 
 use super::{
-    FileSystemSessionRepository, SessionMeta, corrupt_projection,
+    ColdSummaryEntry, FileSystemSessionRepository, SessionMeta, corrupt_projection,
     dir_scan::{find_session_dir_blocking, is_subagent_dir},
     log_stamp::LogStamp,
     session_index::{ColdQueryPlan, FastColdQueryOutcome, IndexedSessionUpsert},
@@ -293,6 +293,7 @@ impl SessionReader for FileSystemSessionRepository {
             .await?;
 
             if let FastColdQueryOutcome::Hit(cold_result) = outcome {
+                self.diagnostics.record_catalog_fast_path_hit();
                 return Ok(finalize_cold_query(
                     query,
                     cold_result,
@@ -304,8 +305,7 @@ impl SessionReader for FileSystemSessionRepository {
             }
         }
 
-        #[cfg(test)]
-        self.catalog_reconcile_runs.fetch_add(1, Ordering::Relaxed);
+        self.diagnostics.record_catalog_reconcile_run();
 
         let locations = if root_only {
             self.list_root_session_locations().await?
@@ -620,8 +620,9 @@ impl FileSystemSessionRepository {
                 let inputs = cold_candidates
                     .into_iter()
                     .map(|(session_id, session_dir)| {
-                        let cached = cache.get(&session_id).and_then(|(dir, stamp, summary)| {
-                            (dir == &session_dir).then(|| (stamp.clone(), Arc::clone(summary)))
+                        let cached = cache.get(&session_id).and_then(|entry| {
+                            (entry.dir == session_dir)
+                                .then(|| (entry.stamp.clone(), Arc::clone(&entry.summary)))
                         });
                         if cached.is_none() {
                             has_miss = true;
@@ -754,7 +755,14 @@ impl FileSystemSessionRepository {
                             stamp,
                             summary,
                         } => {
-                            cache.insert(session_id, (dir, stamp, Arc::clone(&summary)));
+                            cache.insert(
+                                session_id,
+                                ColdSummaryEntry {
+                                    dir,
+                                    stamp,
+                                    summary: Arc::clone(&summary),
+                                },
+                            );
                             catalog.summaries.push(summary);
                         },
                         ColdSummaryOutcome::Scanned {
@@ -767,7 +775,11 @@ impl FileSystemSessionRepository {
                             if let Some(stamp) = stamp {
                                 cache.insert(
                                     session_id,
-                                    (dir.clone(), stamp.clone(), Arc::clone(&summary)),
+                                    ColdSummaryEntry {
+                                        dir: dir.clone(),
+                                        stamp: stamp.clone(),
+                                        summary: Arc::clone(&summary),
+                                    },
                                 );
                                 to_upsert.push(IndexedSessionUpsert {
                                     session_dir: dir,

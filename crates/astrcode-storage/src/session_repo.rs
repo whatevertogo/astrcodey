@@ -168,7 +168,114 @@ impl CatalogSyncState {
     }
 }
 
-type ColdSummaryEntry = (PathBuf, LogStamp, Arc<SessionSummary>);
+/// 单个冷会话的内存摘要缓存条目，以目录路径与 [`LogStamp`] 作为失效凭证。
+pub(super) struct ColdSummaryEntry {
+    pub(super) dir: PathBuf,
+    pub(super) stamp: LogStamp,
+    pub(super) summary: Arc<SessionSummary>,
+}
+
+/// [`FileSystemSessionRepository`] 的运行时诊断快照。
+///
+/// 反映当前内存缓存规模与累计查询/驱逐统计，供排障日志、监控采样与回归测试使用；
+/// 各字段为无锁或短临界区瞬时采样，不保证跨字段强一致性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRepositoryDiagnostics {
+    /// 当前驻留在热缓存中的已打开会话数（`sessions`）。
+    pub hot_sessions: usize,
+    /// 当前驻留在冷摘要缓存中的条目数（`cold_summaries`）。
+    pub cold_summary_entries: usize,
+    /// 当前活跃的会话生命周期串行通道数（`open_lanes`）。
+    pub active_lifecycle_lanes: usize,
+    /// `query_session_catalog()` 命中稳态 SQLite 快速路径的累计次数。
+    pub catalog_fast_path_hits: u64,
+    /// `query_session_catalog()` 回退执行全量磁盘对账的累计次数。
+    pub catalog_reconcile_runs: u64,
+    /// 热会话元数据缓存按容量或空闲 TTL 惰性驱逐的累计次数。
+    pub hot_session_evictions: u64,
+}
+
+/// 仓库运行时诊断计数器集合（无锁原子计数），通过 [`FileSystemSessionRepository::diagnostics`]
+/// 暴露快照。
+#[derive(Default)]
+pub(super) struct RepositoryDiagnostics {
+    catalog_fast_path_hits: AtomicU64,
+    catalog_reconcile_runs: AtomicU64,
+    hot_session_evictions: AtomicU64,
+}
+
+impl RepositoryDiagnostics {
+    pub(super) fn record_catalog_fast_path_hit(&self) {
+        self.catalog_fast_path_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_catalog_reconcile_run(&self) {
+        self.catalog_reconcile_runs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_hot_session_eviction(&self) {
+        self.hot_session_evictions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(
+        &self,
+        hot_sessions: usize,
+        cold_summary_entries: usize,
+        active_lifecycle_lanes: usize,
+    ) -> SessionRepositoryDiagnostics {
+        SessionRepositoryDiagnostics {
+            hot_sessions,
+            cold_summary_entries,
+            active_lifecycle_lanes,
+            catalog_fast_path_hits: self.catalog_fast_path_hits.load(Ordering::Relaxed),
+            catalog_reconcile_runs: self.catalog_reconcile_runs.load(Ordering::Relaxed),
+            hot_session_evictions: self.hot_session_evictions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 热会话元数据缓存的驱逐策略与无锁单调访问时钟。
+///
+/// 驱逐在打开/创建新会话时惰性触发，不启动额外后台线程；
+/// `access_clock` 提供无锁 LRU 顺序，`started_at` 作为相对毫秒时间戳基准用于判断空闲 TTL。
+struct HotSessionEviction {
+    /// 允许驻留的热会话上限（至少为 1）。
+    max_sessions: usize,
+    /// 空闲热会话超过该时长后在下一次惰性检查时被驱逐。
+    idle_ttl: Duration,
+    /// 单调递增访问序号，用于在读路径无锁更新热会话的新近程度。
+    access_clock: AtomicU64,
+    /// 仓库实例启动时刻，供 `SessionMeta::last_accessed_ms` 计算相对时间。
+    started_at: Instant,
+}
+
+impl HotSessionEviction {
+    fn new(max_sessions: usize, idle_ttl: Duration) -> Self {
+        Self {
+            max_sessions: max_sessions.max(1),
+            idle_ttl,
+            access_clock: AtomicU64::new(0),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn max_sessions(&self) -> usize {
+        self.max_sessions
+    }
+
+    fn idle_ttl_ms(&self) -> u64 {
+        u64::try_from(self.idle_ttl.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn next_access_stamp(&self) -> (u64, u64) {
+        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        (tick, self.elapsed_ms())
+    }
+}
 
 /// 基于文件系统的会话仓库。
 ///
@@ -177,28 +284,35 @@ type ColdSummaryEntry = (PathBuf, LogStamp, Arc<SessionSummary>);
 ///
 /// JSONL 为唯一事实源（SSOT），SQLite WAL 索引（`.astrcode-session-index.sqlite3`）
 /// 作为可重建派生层加速摘要枚举、路径定位与全文搜索。
+///
+/// 锁获取顺序不变式：`open_lanes` 仅用于短暂获取或 `Drop` 回收 lane 槽位，绝不跨越 `.await`；
+/// 异步 `SessionLifecycleLane` 可包裹同步锁（`sessions`、`cold_summaries`、`catalog_sync`），
+/// 反向禁止，且这些同步锁彼此互不嵌套。
 pub struct FileSystemSessionRepository {
+    /// 所有项目目录的父目录（`~/.astrcode/projects/`），承载 JSONL 日志与 SQLite 索引文件。
+    projects_base: PathBuf,
+    /// 本仓库实例的进程内所有权令牌；`SessionOwnerLease` 通过 `Arc::ptr_eq` 允许同实例重入，
+    /// 同时阻止其他仓库实例或进程并发写入同一会话目录。
     owner: Arc<()>,
-    /// 已打开的会话元数据缓存，按会话 ID 索引
+    /// 已打开的热会话元数据缓存（按会话 ID 索引），持有 `EventLog`、租约与内存读模型快照；
+    /// 超出容量或空闲超时后由 `hot_eviction` 惰性驱逐。
     sessions: RwLock<HashMap<SessionId, Arc<SessionMeta>>>,
-    /// 冷会话摘要内存缓存:按会话 ID 缓存目录、日志印记与摘要,避免列表重复查询。
-    cold_summaries: RwLock<HashMap<SessionId, ColdSummaryEntry>>,
-    /// 冷打开与删除/回收按会话串行，避免重复磁盘恢复或删除窗口期重开目录。
+    /// 热会话缓存的驱逐策略（容量上限、空闲 TTL）与无锁单调访问时钟。
+    hot_eviction: HotSessionEviction,
+    /// 按会话串行化生命周期操作（创建、冷打开、删除、回收、恢复、驱逐）的通道表；
     /// 使用 `Weak` 槽位并在最后一个 `SessionLifecycleLane` drop 时自回收，避免长寿命进程无界增长。
     open_lanes: Arc<Mutex<HashMap<SessionId, Weak<SessionLifecycleLane>>>>,
-    /// 可重建的 SQLite WAL 会话索引层。
+    /// 冷会话摘要二级内存缓存，按目录与 `LogStamp` 校验新鲜度；
+    /// 用于冷列表对账时跳过重复解析未变更的 `.jsonl` 日志，并在 SQLite 暂不可用时兜底命中。
+    cold_summaries: RwLock<HashMap<SessionId, ColdSummaryEntry>>,
+    /// 可重建的 SQLite WAL 会话索引层，加速摘要分页、路径定位与 FTS5 全文搜索。
     index: Arc<SessionIndex>,
-    /// `query_session_catalog()` 的全量磁盘对账状态。
+    /// `query_session_catalog()` 的全量磁盘对账状态（按 root/all 视图分别缓存已对齐的索引代数
+    /// 与坏日志诊断计数），用于判定稳态查询能否走 SQLite 快速路径。
     catalog_sync: RwLock<CatalogSyncState>,
-    #[cfg(test)]
-    catalog_reconcile_runs: std::sync::atomic::AtomicUsize,
-    /// 热会话驱逐策略与单调访问时钟。
-    max_hot_sessions: usize,
-    hot_session_idle_ttl: Duration,
-    access_clock: AtomicU64,
-    started_at: Instant,
-    /// 所有项目目录的父目录：`~/.astrcode/projects/`
-    projects_base: PathBuf,
+    /// 仓库运行时诊断计数器（快路径命中、全量对账与热会话驱逐次数），供 [`Self::diagnostics`]
+    /// 采样。
+    diagnostics: RepositoryDiagnostics,
 }
 
 pub(super) struct SessionLifecycleLane {
@@ -546,34 +660,29 @@ impl FileSystemSessionRepository {
         }
         let index = Arc::new(SessionIndex::new(&projects_base));
         Self {
+            projects_base,
             owner: Arc::new(()),
             sessions: RwLock::new(HashMap::new()),
-            cold_summaries: RwLock::new(HashMap::new()),
+            hot_eviction: HotSessionEviction::new(max_hot_sessions, hot_session_idle_ttl),
             open_lanes: Arc::new(Mutex::new(HashMap::new())),
+            cold_summaries: RwLock::new(HashMap::new()),
             index,
             catalog_sync: RwLock::new(CatalogSyncState::default()),
-            #[cfg(test)]
-            catalog_reconcile_runs: std::sync::atomic::AtomicUsize::new(0),
-            max_hot_sessions: max_hot_sessions.max(1),
-            hot_session_idle_ttl,
-            access_clock: AtomicU64::new(0),
-            started_at: Instant::now(),
-            projects_base,
+            diagnostics: RepositoryDiagnostics::default(),
         }
     }
 
+    /// 返回当前仓库的运行时诊断快照（内存缓存规模与累计查询/驱逐统计）。
+    pub fn diagnostics(&self) -> SessionRepositoryDiagnostics {
+        let hot_sessions = self.sessions.read().len();
+        let cold_summary_entries = self.cold_summaries.read().len();
+        let active_lifecycle_lanes = self.open_lanes.lock().len();
+        self.diagnostics
+            .snapshot(hot_sessions, cold_summary_entries, active_lifecycle_lanes)
+    }
+
     pub(super) fn next_access_stamp(&self) -> (u64, u64) {
-        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
-        (tick, self.elapsed_ms())
-    }
-
-    fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn catalog_reconcile_run_count(&self) -> usize {
-        self.catalog_reconcile_runs.load(Ordering::Relaxed)
+        self.hot_eviction.next_access_stamp()
     }
 
     /// 按容量上限（LRU）与空闲 TTL 驱逐已落盘且无活跃引用的冷 `SessionMeta`，释放内存与
@@ -583,12 +692,13 @@ impl FileSystemSessionRepository {
     /// 仅非阻塞 `try_lock` 其 lane，并在 `sessions` 写锁内二次校验 `Arc::strong_count == 1` 与
     /// `is_evictable()` 后再摘除并关闭。
     pub(super) async fn evict_cold_sessions(&self, protect: Option<&SessionId>) {
-        let now_ms = self.elapsed_ms();
-        let ttl_ms = u64::try_from(self.hot_session_idle_ttl.as_millis()).unwrap_or(u64::MAX);
+        let now_ms = self.hot_eviction.elapsed_ms();
+        let ttl_ms = self.hot_eviction.idle_ttl_ms();
+        let max_hot_sessions = self.hot_eviction.max_sessions();
 
         let candidates: Vec<(SessionId, bool)> = {
             let sessions = self.sessions.read();
-            let over_capacity = sessions.len() > self.max_hot_sessions;
+            let over_capacity = sessions.len() > max_hot_sessions;
             let mut expired = Vec::new();
             let mut active = Vec::new();
             for (id, meta) in sessions.iter() {
@@ -616,7 +726,7 @@ impl FileSystemSessionRepository {
         };
 
         for (candidate_id, is_expired) in candidates {
-            if !is_expired && self.sessions.read().len() <= self.max_hot_sessions {
+            if !is_expired && self.sessions.read().len() <= max_hot_sessions {
                 break;
             }
             let lane = self.session_lifecycle_lane(&candidate_id);
@@ -625,9 +735,10 @@ impl FileSystemSessionRepository {
             };
             let evicted = {
                 let mut sessions = self.sessions.write();
-                let still_over_capacity = sessions.len() > self.max_hot_sessions;
+                let still_over_capacity = sessions.len() > max_hot_sessions;
                 let should_remove = sessions.get(&candidate_id).is_some_and(|meta| {
                     let still_expired = self
+                        .hot_eviction
                         .elapsed_ms()
                         .saturating_sub(meta.last_accessed_ms.load(Ordering::Relaxed))
                         >= ttl_ms;
@@ -643,6 +754,7 @@ impl FileSystemSessionRepository {
             };
             if let Some(meta) = evicted {
                 meta.close_for_removal().await;
+                self.diagnostics.record_hot_session_eviction();
                 tracing::debug!(
                     session_id = %candidate_id,
                     expired = is_expired,

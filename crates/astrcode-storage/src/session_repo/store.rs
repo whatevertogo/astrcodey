@@ -63,7 +63,7 @@ impl FileSystemSessionRepository {
         };
         self.cold_summaries
             .write()
-            .retain(|_, (session_dir, _, _)| !session_dir.starts_with(dir));
+            .retain(|_, entry| !entry.dir.starts_with(dir));
         for meta in evicted {
             meta.close_for_removal().await;
         }
