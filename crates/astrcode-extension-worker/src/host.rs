@@ -2,7 +2,6 @@
 
 use std::{
     any::Any,
-    collections::HashSet,
     sync::{Arc, OnceLock},
 };
 
@@ -28,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 /// Subprocess host transport seam exposed for worker integration tests under `feature = "testing"`.
 #[async_trait]
 pub trait HostApi: Send + Sync {
+    #[cfg(any(test, feature = "testing"))]
     fn host_supports(&self, operation: HostOperation) -> bool;
 
     async fn call(&self, capability: &str, input: Value) -> Result<Value, ErrorPayload>;
@@ -57,6 +57,7 @@ impl V3PeerHostApi {
 
 #[async_trait]
 impl HostApi for V3PeerHostApi {
+    #[cfg(any(test, feature = "testing"))]
     fn host_supports(&self, operation: HostOperation) -> bool {
         self.peer.host_supports(operation.wire_name())
     }
@@ -82,18 +83,16 @@ impl HostApi for V3PeerHostApi {
     }
 }
 
-/// Host bridge held by `ExtensionStartContext`: pre-advertises supported operations during
-/// `Extension::start` and resolves to the root `PeerHandle` once `Activate` finishes and tasks run.
+/// Host bridge held by `ExtensionStartContext`: blocks host calls until `Activate` finishes
+/// and resolves to the root `PeerHandle` once startup tasks run.
 pub(crate) struct DeferredPeerHostApi {
     peer: OnceLock<PeerHandle>,
-    supported: HashSet<HostOperation>,
 }
 
 impl DeferredPeerHostApi {
-    pub(crate) fn new(supported: HashSet<HostOperation>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             peer: OnceLock::new(),
-            supported,
         }
     }
 
@@ -113,8 +112,11 @@ impl DeferredPeerHostApi {
 
 #[async_trait]
 impl HostApi for DeferredPeerHostApi {
+    #[cfg(any(test, feature = "testing"))]
     fn host_supports(&self, operation: HostOperation) -> bool {
-        self.supported.contains(&operation)
+        self.peer
+            .get()
+            .is_some_and(|peer| peer.host_supports(operation.wire_name()))
     }
 
     async fn call(&self, capability: &str, input: Value) -> Result<Value, ErrorPayload> {
@@ -276,9 +278,8 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_host_api_blocks_calls_until_activation_completes() {
-        let deferred = DeferredPeerHostApi::new(HashSet::from([HostOperation::StorageGet]));
-        assert!(deferred.host_supports(HostOperation::StorageGet));
-        assert!(!deferred.host_supports(HostOperation::WorkspaceRead));
+        let deferred = DeferredPeerHostApi::new();
+        assert!(!deferred.host_supports(HostOperation::StorageGet));
 
         let err = deferred
             .call("astrcode.storage.get", json!({ "key": "k" }))

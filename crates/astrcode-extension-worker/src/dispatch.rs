@@ -1,11 +1,6 @@
 //! S5R 3.0 transport driver and `PeerInvokeHandler` dispatcher for `impl Extension`.
 
-use std::{
-    collections::{BTreeSet, HashSet},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::{
     config::ModelSelection,
@@ -113,8 +108,7 @@ where
     .map_err(peer_error_to_payload)?;
 
     let available_operations = parse_host_operations(peer.host_operations());
-    let supported_set: HashSet<HostOperation> = available_operations.iter().copied().collect();
-    let deferred_host = Arc::new(DeferredPeerHostApi::new(supported_set));
+    let deferred_host = Arc::new(DeferredPeerHostApi::new());
     let tasks = suspended_extension_tasks(&compiled.extension_id);
 
     let start_ext = Arc::clone(&extension);
