@@ -5,6 +5,27 @@ All notable changes to AstrCode are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/) (while on `0.x.y`, breaking changes
 bump `minor` and backward-compatible changes bump `patch`).
+## [0.5.3] - 2026-12-25
+
+### ✨ Features
+
+- **sandbox**: 新增 Codex 风格 OS 沙箱、交互式提权与纯 SDK 容器沙箱插件 (#116) ([6d63b027](https://github.com/whatevertogo/astrcodey/commit/6d63b027b2d3ab8f6e6a70af833b832872a566dc))
+- **sync**: [**breaking**] 新增全局事件 SSE 通道与多端实时会话/配置同步 (#117) ([f77db6cc](https://github.com/whatevertogo/astrcodey/commit/f77db6cc63552e4f09c9c447a84c7b295e28bf3e))
+- Support lazy draft sessions, collapsible projects, and date fixes (#112) ([4e687fe2](https://github.com/whatevertogo/astrcodey/commit/4e687fe26e6dab8e3706035b72b922a28c9bda17))
+
+### 🐛 Bug Fixes
+
+- **extension-worker**: 消除默认特性下 HostApi 与 DeferredPeerHostApi 的 dead_code 警告 ([20ef163f](https://github.com/whatevertogo/astrcodey/commit/20ef163f602944a4eb013ba68e11a7630b8fab8a))
+
+### ⚡ Performance
+
+- **ci**: 隔离桌面端特性图、启用工作区缓存并跳过空 doctest (#114) ([bb90f658](https://github.com/whatevertogo/astrcodey/commit/bb90f65884cf0f48d32dbcd2f10c9943e0e20f21))
+
+### ♻️ Refactoring
+
+- **storage**: 升级会话仓库诊断指标并整理 FileSystemSessionRepository 结构 ([fce2fa9f](https://github.com/whatevertogo/astrcodey/commit/fce2fa9f1b4c207c84facac3e2a7fc0485d73dca))
+- Migrate src mod.rs to Rust 2018+ layout and deny mod_module_files (#113) ([415e812d](https://github.com/whatevertogo/astrcodey/commit/415e812da325e7744565bcebf164ecb9a030961d))
+
 ## [0.5.2] - 2026-12-21
 
 ### ✨ Features
