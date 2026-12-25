@@ -21,8 +21,9 @@ use astrcode_s5r_runtime::{
     HostInitialization, HostInitialized, InboundInvoke, InvocationResponse, InvokeError, Peer,
     PeerHandle, PeerInvokeHandler,
     wire::{
-        ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest, ConfigViewResponse,
-        ErrorPayload, FeatureName, HandlerId, HandlerResult, PeerInfo, StdioFrameTransport,
+        ClientWsTransport, ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest,
+        ConfigViewResponse, ErrorPayload, FeatureName, FrameTransport, HandlerId, HandlerResult,
+        PeerInfo, StdioFrameTransport, WsClientConfig, connect_ws,
         protocol::{
             CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK,
         },
@@ -48,6 +49,7 @@ const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_TERMINATION_GRACE: Duration = Duration::from_secs(2);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PARALLEL_INVOKES: u32 = 8;
 
 struct InvokeContextGuard<'a> {
@@ -107,14 +109,76 @@ impl PeerInvokeHandler for V3HostInvokeHandler {
     }
 }
 
-struct SessionResources {
-    child: SupervisedChild,
-    stderr_task: JoinHandle<()>,
+enum SessionResources {
+    Subprocess {
+        child: SupervisedChild,
+        stderr_task: JoinHandle<()>,
+    },
+    Remote {
+        transport: Arc<ClientWsTransport>,
+        keepalive_task: Option<JoinHandle<()>>,
+    },
+}
+
+impl SessionResources {
+    fn abort_background_tasks(&mut self) {
+        match self {
+            Self::Subprocess { stderr_task, .. } => stderr_task.abort(),
+            Self::Remote { keepalive_task, .. } => {
+                if let Some(task) = keepalive_task.take() {
+                    task.abort();
+                }
+            },
+        }
+    }
+
+    async fn shutdown(self, allow_voluntary_exit: bool) {
+        match self {
+            Self::Subprocess {
+                mut child,
+                stderr_task,
+            } => {
+                // stdin 随 peer/driver 结束而关闭;正常关停时先给 worker 一个窗口自愿退出
+                // (运行其 shutdown 钩子),超时后再 terminate 整个进程树。
+                let voluntary_exit = allow_voluntary_exit
+                    && matches!(
+                        tokio::time::timeout(PROCESS_TERMINATION_GRACE, child.wait()).await,
+                        Ok(Ok(_))
+                    );
+                if !voluntary_exit
+                    && let Err(error) = child.terminate(PROCESS_TERMINATION_GRACE).await
+                {
+                    tracing::warn!(%error, "failed to terminate S5R 3.0 process tree");
+                }
+                let mut stderr_task = StderrTaskGuard::new(Some(stderr_task));
+                stderr_task.wait().await;
+            },
+            Self::Remote {
+                transport,
+                keepalive_task,
+            } => {
+                if let Some(mut task) = keepalive_task {
+                    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) if !error.is_cancelled() => {
+                            tracing::warn!(%error, "S5R remote keepalive task failed");
+                        },
+                        Ok(Err(_)) => {},
+                        Err(_) => {
+                            task.abort();
+                            let _ = task.await;
+                        },
+                    }
+                }
+                transport.close().await;
+            },
+        }
+    }
 }
 
 enum SessionState {
     Initialized {
-        peer: Peer<StdioFrameTransport, HostInitialized>,
+        peer: Peer<Arc<dyn FrameTransport>, HostInitialized>,
         resources: SessionResources,
     },
     Activating {
@@ -128,7 +192,7 @@ enum SessionState {
     Stopped,
 }
 
-/// One S5R 3.0 process generation.
+/// One S5R 3.0 extension generation (local subprocess or remote WebSocket).
 pub(crate) struct S5rV3Session {
     state: Mutex<SessionState>,
     driver_shutdown: CancellationToken,
@@ -173,8 +237,36 @@ impl S5rV3Session {
         let stderr = child.take_stderr().ok_or("S5R 3.0 child missing stderr")?;
         let stderr_task = tokio::spawn(drain_stderr(stderr, extension_id.to_owned()));
 
+        let transport: Arc<dyn FrameTransport> = Arc::new(StdioFrameTransport::new(stdin, stdout));
+        let resources = SessionResources::Subprocess { child, stderr_task };
+        Self::initialize_peer(transport, resources, extension_id, router).await
+    }
+
+    pub(crate) async fn connect_ws(
+        config: &WsClientConfig,
+        extension_id: &str,
+        router: Arc<HostRouter>,
+    ) -> Result<Arc<Self>, String> {
+        let ws = connect_ws(config)
+            .await
+            .map_err(|error| format!("connect S5R 3.0 remote extension: {error}"))?;
+        let ws = Arc::new(ws);
+        let transport: Arc<dyn FrameTransport> = Arc::clone(&ws) as Arc<dyn FrameTransport>;
+        let resources = SessionResources::Remote {
+            transport: ws,
+            keepalive_task: None,
+        };
+        Self::initialize_peer(transport, resources, extension_id, router).await
+    }
+
+    async fn initialize_peer(
+        transport: Arc<dyn FrameTransport>,
+        resources: SessionResources,
+        extension_id: &str,
+        router: Arc<HostRouter>,
+    ) -> Result<Arc<Self>, String> {
         let peer = Peer::new(
-            StdioFrameTransport::new(stdin, stdout),
+            transport,
             PeerInfo {
                 name: "astrcode-host".into(),
                 version: Some(S5R_STACK.into()),
@@ -198,11 +290,11 @@ impl S5rV3Session {
             match tokio::time::timeout(INITIALIZE_TIMEOUT, peer.initialize(initialization)).await {
                 Ok(Ok(peer)) => peer,
                 Ok(Err(error)) => {
-                    terminate_failed_start(&mut child, stderr_task).await;
+                    resources.shutdown(false).await;
                     return Err(format!("S5R 3.0 initialize: {error}"));
                 },
                 Err(_) => {
-                    terminate_failed_start(&mut child, stderr_task).await;
+                    resources.shutdown(false).await;
                     return Err("S5R 3.0 initialize timed out".into());
                 },
             };
@@ -215,9 +307,9 @@ impl S5rV3Session {
             }) {
             Ok(registration) => registration,
             Err(error) => {
-                // Drop `peer` before terminating so child stdin/stdout pipes close promptly.
+                // Drop `peer` before cleanup so pipes/sockets close promptly.
                 drop(peer);
-                terminate_failed_start(&mut child, stderr_task).await;
+                resources.shutdown(false).await;
                 return Err(error);
             },
         };
@@ -230,10 +322,7 @@ impl S5rV3Session {
         let driver_shutdown = CancellationToken::new();
 
         Ok(Arc::new(Self {
-            state: Mutex::new(SessionState::Initialized {
-                peer,
-                resources: SessionResources { child, stderr_task },
-            }),
+            state: Mutex::new(SessionState::Initialized { peer, resources }),
             driver_shutdown,
             failure: tokio::sync::watch::channel(None).0,
             negotiated_features,
@@ -320,7 +409,7 @@ impl S5rV3Session {
             drop(active_peer);
             return Err(self.draining_error());
         }
-        let resources = match std::mem::replace(&mut *state, SessionState::Stopped) {
+        let mut resources = match std::mem::replace(&mut *state, SessionState::Stopped) {
             SessionState::Activating { resources } => resources,
             other => {
                 *state = other;
@@ -332,6 +421,17 @@ impl S5rV3Session {
         let host_state = Arc::clone(&self.host_invoke);
         let shutdown = self.driver_shutdown.clone();
         let failure = self.failure.clone();
+        if let SessionResources::Remote {
+            transport,
+            keepalive_task,
+        } = &mut resources
+        {
+            *keepalive_task = Some(spawn_ws_keepalive(
+                Arc::clone(transport),
+                shutdown.clone(),
+                self.host_invoke.registration.extension_id.clone(),
+            ));
+        }
         let driver_task = tokio::spawn(async move {
             let result = driver
                 .run_until(
@@ -608,21 +708,7 @@ impl S5rV3Session {
             },
             SessionState::Stopped => return,
         };
-        let SessionResources {
-            mut child,
-            stderr_task,
-        } = resources;
-        // stdin 随 peer/driver 结束而关闭;先给 worker 一个窗口自愿退出(运行其 shutdown
-        // 钩子),超时后再 terminate 整个进程树。
-        let voluntary_exit = matches!(
-            tokio::time::timeout(PROCESS_TERMINATION_GRACE, child.wait()).await,
-            Ok(Ok(_))
-        );
-        if !voluntary_exit && let Err(error) = child.terminate(PROCESS_TERMINATION_GRACE).await {
-            tracing::warn!(%error, "failed to terminate S5R 3.0 process tree");
-        }
-        let mut stderr_task = StderrTaskGuard::new(Some(stderr_task));
-        stderr_task.wait().await;
+        resources.shutdown(true).await;
     }
 }
 
@@ -639,24 +725,24 @@ impl Drop for S5rV3Session {
         self.driver_shutdown.cancel();
         let previous = std::mem::replace(&mut *self.state.lock(), SessionState::Stopped);
         match previous {
-            SessionState::Initialized { peer, resources } => {
+            SessionState::Initialized {
+                peer,
+                mut resources,
+            } => {
                 drop(peer);
-                drop(resources.child);
-                resources.stderr_task.abort();
+                resources.abort_background_tasks();
             },
-            SessionState::Activating { resources } => {
-                drop(resources.child);
-                resources.stderr_task.abort();
+            SessionState::Activating { mut resources } => {
+                resources.abort_background_tasks();
             },
             SessionState::Active {
                 handle,
                 driver_task,
-                resources,
+                mut resources,
             } => {
                 drop(handle);
                 driver_task.abort();
-                drop(resources.child);
-                resources.stderr_task.abort();
+                resources.abort_background_tasks();
             },
             SessionState::Stopped => {},
         }
@@ -720,10 +806,47 @@ fn map_config_hook_error(error: ExtensionError) -> ExtensionError {
     }
 }
 
-async fn terminate_failed_start(child: &mut SupervisedChild, stderr_task: JoinHandle<()>) {
-    let _ = child.terminate(PROCESS_TERMINATION_GRACE).await;
-    let mut stderr_task = StderrTaskGuard::new(Some(stderr_task));
-    stderr_task.wait().await;
+fn spawn_ws_keepalive(
+    transport: Arc<ClientWsTransport>,
+    shutdown: CancellationToken,
+    extension_id: String,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(WS_PING_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        let mut pending_ping_baseline: Option<u64> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let latest = transport.inbound_activity_count();
+                    if let Some(baseline) = pending_ping_baseline
+                        && latest <= baseline
+                    {
+                        tracing::warn!(
+                            %extension_id,
+                            "remote S5R WebSocket keepalive timed out; closing stale connection"
+                        );
+                        transport.close().await;
+                        break;
+                    }
+                    pending_ping_baseline = Some(latest);
+                    if let Err(error) = transport.send_ping().await {
+                        tracing::warn!(
+                            %extension_id,
+                            %error,
+                            "remote S5R WebSocket keepalive ping failed; closing connection"
+                        );
+                        transport.close().await;
+                        break;
+                    }
+                },
+            }
+        }
+    })
 }
 
 #[cfg(test)]

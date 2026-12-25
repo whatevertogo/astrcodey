@@ -30,6 +30,7 @@ libc = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+toml = { workspace = true }
 
 [lints]
 workspace = true

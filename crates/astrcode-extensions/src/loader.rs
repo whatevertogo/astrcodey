@@ -10,7 +10,7 @@ use std::{
 };
 
 use astrcode_core::{
-    config::defaults::astrcode_dir,
+    config::{RemoteExtensionSettings, defaults::astrcode_dir},
     transport::{TransportFeature, TransportProfile},
 };
 use astrcode_extension_sdk::{
@@ -19,7 +19,7 @@ use astrcode_extension_sdk::{
     },
     manifest::validate_extension_id,
 };
-use astrcode_s5r_runtime::wire::protocol::S5R_VERSION;
+use astrcode_s5r_runtime::wire::{WsClientConfig, protocol::S5R_VERSION};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -376,6 +376,106 @@ fn hash_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
             }
         },
     }
+}
+
+/// 远程 S5R WebSocket 扩展源（来自全局 `config.toml` 的 `[remoteExtensions.<id>]`）。
+pub struct RemoteExtensionSource {
+    remote_extensions: BTreeMap<String, RemoteExtensionSettings>,
+    extension_states: BTreeMap<String, bool>,
+}
+
+impl RemoteExtensionSource {
+    pub fn new(
+        remote_extensions: BTreeMap<String, RemoteExtensionSettings>,
+        extension_states: BTreeMap<String, bool>,
+    ) -> Self {
+        Self {
+            remote_extensions,
+            extension_states,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ExtensionSource for RemoteExtensionSource {
+    async fn discover(&self, ctx: &ExtensionLoadContext) -> DiscoverExtensionsResult {
+        let mut result = DiscoverExtensionsResult::default();
+        for (extension_id, settings) in &self.remote_extensions {
+            // 在解析 env: 凭据前过滤已禁用项，避免缺失的环境变量阻塞其他扩展加载。
+            if !self.is_enabled(extension_id) {
+                continue;
+            }
+            let source_key = format!("remote:{extension_id}");
+            let started = Instant::now();
+            let resolved_headers = match settings.resolve_headers(&|key| std::env::var(key).ok()) {
+                Ok(headers) => headers,
+                Err(message) => {
+                    result.failures.push(ExtensionLoadFailure {
+                        source_key: Some(source_key),
+                        extension_id: Some(extension_id.clone()),
+                        message,
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                    });
+                    continue;
+                },
+            };
+
+            let fingerprint = remote_source_fingerprint(settings, &resolved_headers);
+            let ws_config = WsClientConfig {
+                url: settings.url.clone(),
+                headers: resolved_headers,
+                connect_timeout: settings.connect_timeout,
+            };
+            let display_url = settings.display_url().to_owned();
+            let target_id = extension_id.clone();
+            let host_router = ctx.host_router.clone();
+
+            result.candidates.push(ExtensionCandidate::lazy(
+                source_key,
+                fingerprint,
+                extension_id.clone(),
+                move || async move {
+                    let router = host_router.ok_or_else(|| {
+                        format!(
+                            "{display_url}: ExtensionLoadContext.host_router is required for \
+                             remote extensions"
+                        )
+                    })?;
+                    crate::s5r_ext::S5rExtension::connect_remote(&target_id, &ws_config, router)
+                        .await
+                        .map(|extension| extension as Arc<dyn Extension>)
+                        .map_err(|error| format!("{display_url}: {error}"))
+                },
+            ));
+        }
+        result
+    }
+
+    fn is_enabled(&self, extension_id: &str) -> bool {
+        self.extension_states
+            .get(extension_id)
+            .copied()
+            .unwrap_or(true)
+    }
+}
+
+fn remote_source_fingerprint(
+    settings: &RemoteExtensionSettings,
+    resolved_headers: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hash_fingerprint_component(&mut hasher, b"remote-s5r-ws-v1");
+    hash_fingerprint_component(&mut hasher, settings.url.as_bytes());
+    hasher.update((settings.connect_timeout.as_millis() as u64).to_le_bytes());
+    hasher.update((resolved_headers.len() as u64).to_le_bytes());
+    for (name, value) in resolved_headers {
+        hash_fingerprint_component(&mut hasher, name.as_bytes());
+        hash_fingerprint_component(&mut hasher, value.as_bytes());
+    }
+    format!(
+        "sha256:{}",
+        astrcode_core::types::encode_lower_hex(&hasher.finalize())
+    )
 }
 
 /// 磁盘 s5r 扩展源（`~/.astrcode/extensions/` 与项目 `.astrcode/extensions/`）。

@@ -90,6 +90,7 @@ provider = "duckduckgo"
 | `sandbox` | object | 宿主机 OS 进程/路径/网络沙箱与交互式提权策略，见 §5.1 |
 | `profiles` | array | LLM 提供者列表，见 §6 |
 | `extensions` | object | 扩展 id → 扩展自定义配置，见 §8 |
+| `remoteExtensions` | object | 全局远程 S5R WebSocket 扩展配置（仅全局生效），见 §8.9 |
 
 > 说明：后台辅助模型请按扩展单独配置（例如 `[extensions."astrcode.memory".consolidationModel]` / `profileModel`）。
 
@@ -665,6 +666,39 @@ MCP 服务器仅通过 `mcp.json` 配置，由 `astrcode-mcp` 扩展加载。全
 ```
 
 `type` 省略时视为 `stdio`。项目级 `cwd` 必须在 workspace 内，否则该 server 被跳过并写入诊断信息。
+
+### 8.9 远程 S5R 扩展（`remoteExtensions`）
+
+在**全局** `~/.astrcode/config.toml` 的 `[remoteExtensions.<extension_id>]` 下声明通过 WebSocket 接入的远程 S5R 3.0 扩展（不接受项目级 `<workspace>/.astrcode/config.toml` 覆盖，避免不可信仓库静默注入远程服务）：
+
+```toml
+[remoteExtensions."my-remote-ext"]
+url = "wss://plugin.example.com/s5r"
+bearerToken = "env:MY_REMOTE_EXT_TOKEN"
+connectTimeoutSecs = 10
+allowInsecureWs = false
+
+[remoteExtensions."my-remote-ext".headers]
+X-Tenant = "team-a"
+
+# 启停复用 runtime.extensionStates（缺省为 true）
+[runtime.extensionStates]
+"my-remote-ext" = true
+
+# 扩展自身业务配置继续复用 extensions.<id>，通过 S5R Activate.config 下发
+[extensions."my-remote-ext"]
+mode = "strict"
+```
+
+| 字段 | 必填 | 默认 | 说明 |
+|------|------|------|------|
+| `url` | 是 | — | `ws://` 或 `wss://` 端点地址，禁止内嵌 `user:pass@` userinfo；非 loopback 主机默认必须使用 `wss://` |
+| `bearerToken` | 否 | 未设置 | Bearer 鉴权令牌，支持 `env:VAR_NAME` 引用环境变量；不能与 `headers.Authorization` 同时设置 |
+| `connectTimeoutSecs` | 否 | `10` | WebSocket 握手超时时间（秒），范围 `1..=120` |
+| `allowInsecureWs` | 否 | `false` | 显式设为 `true` 后才允许向非 loopback（非 `localhost` / `127.0.0.1` / `::1`）地址发起明文 `ws://` 连接 |
+| `headers` | 否 | `{}` | 附加到握手请求的自定义 HTTP 头，值支持 `env:VAR_NAME`；禁止覆盖 `Host`、`Upgrade`、`Connection`、`Sec-WebSocket-*` |
+
+> 说明：`bearerToken` 与 `headers` 中的 `env:VAR_NAME` 延迟到加载**已启用**扩展时解析；已禁用的远程扩展不会发起网络连接，也不会因缺少环境变量阻塞其他配置加载。远程连接断开或保活超时后，扩展会标记为 `Failed`，执行扩展重载即可重新建连。
 
 ---
 

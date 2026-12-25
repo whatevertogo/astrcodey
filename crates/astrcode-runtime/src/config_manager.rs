@@ -24,7 +24,10 @@ use astrcode_core::{
 };
 use astrcode_extension_sdk::transport::TransportProfile;
 use astrcode_extensions::{
-    loader::{DiskExtensionSource, ExtensionLoadContext, prepare_extension_generation},
+    loader::{
+        DiskExtensionSource, ExtensionLoadContext, RemoteExtensionSource,
+        prepare_extension_generation,
+    },
     runner::{ExtensionConfigValidationError, ExtensionRunner, PreparedExtensionGeneration},
 };
 use astrcode_session::{SessionExtensionPorts, SessionRuntimeServices};
@@ -1012,6 +1015,10 @@ impl ConfigManager {
         );
         let disk_source =
             DiskExtensionSource::new(prepared.effective.extensions.extension_states.clone());
+        let remote_source = RemoteExtensionSource::new(
+            prepared.effective.extensions.remote_extensions.clone(),
+            prepared.effective.extensions.extension_states.clone(),
+        );
         prepare_extension_generation(
             extension_runner,
             &ExtensionLoadContext {
@@ -1019,7 +1026,7 @@ impl ConfigManager {
                 host_router: Some(extension_runner.host_router()),
                 transport_profile: transport_profile.clone(),
             },
-            &[&bundled_source, &disk_source],
+            &[&bundled_source, &disk_source, &remote_source],
             &prepared.effective.extensions.extension_configs,
         )
         .await

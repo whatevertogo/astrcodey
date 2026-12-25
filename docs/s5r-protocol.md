@@ -12,10 +12,15 @@ S5R 3.0 不兼容 1.0/2.0 worker，也不提供双协议运行。旧 manifest �
 
 ## 传输与严格性
 
-- 当前实现只有子进程 stdio；stdout 只允许协议帧，日志写 stderr。DTO、校验和类型状态机不绑定
-  stdio；未来即使由 Worker 建立 WebSocket/反向连接，连接建立后仍由 Host 发送 Initialize。
-- 帧为 `"<decimal length>\n<JSON>"`，长度是 JSON body 的字节数。
-- frame body 硬上限 16 MiB，header 最多 32 bytes；空 header、符号、空格、超长和超限均拒绝。
+- 当前支持两种传输，共享同一套 DTO、校验与 `Peer<T>` / `PeerDriver<T>` 类型状态机，连接建立后均由 **Host 发送 `Initialize` → `Activate`**：
+  - **本地子进程 stdio**：stdout 只允许协议帧，日志写 stderr；帧格式为 `"<decimal length>\n<JSON>"`，长度是 JSON body 的字节数；header 最多 32 bytes，空 header、符号、空格、超长和超限均拒绝。
+  - **远程 WebSocket（`ws://` / `wss://`，`astrcode-s5r-runtime` `ws` feature）**：
+    - 握手须协商子协议 `Sec-WebSocket-Protocol: astrcode-s5r-v3`；
+    - WebSocket 本身已提供消息边界，每条 Text（UTF-8 JSON）或 Binary 消息直接承载一个完整 `WireMessage` JSON 负载（不再叠加 `<length>\n` 前缀）；
+    - 客户端与服务端底层 `WebSocketConfig` 同样强制 `max_message_size = max_frame_size = 16 MiB`；
+    - 入站 `Ping` 自动回复 `Pong`，Host 侧对活跃远程会话按 30 s 间隔发送 `Ping` 保活，连续无入站响应则关闭连接并触发 `runtime_failure`；
+    - `wss://` 为非 loopback 主机的默认要求，非 loopback 明文 `ws://` 需在配置中显式 `allowInsecureWs = true`。
+- frame body 硬上限 16 MiB。
 - envelope 与具体 payload 都严格解析；未知字段被拒绝。`InitializeManifest` 是 initialize
   output 的严格类型字段，不经过通用 `metadata`。只有明确声明为任意 JSON 的业务 input、
   output 与错误 `details` 不由 envelope 解析器限制。

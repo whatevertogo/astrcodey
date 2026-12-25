@@ -10,10 +10,11 @@
 | 层级 | 实现 | 说明 |
 |------|------|------|
 | **内置扩展** | `astrcode-bundled-extensions` + `astrcode-builtin-extensions` / 各 `astrcode-extension-*` | 进程内 Rust，实现 `Extension` trait，使用与 worker 同源的作用域化宿主 API |
-| **磁盘扩展** | s5r 子进程 | `~/.astrcode/extensions/`、`<project>/.astrcode/extensions/` |
+| **磁盘扩展** | s5r 子进程（stdio） | `~/.astrcode/extensions/`、`<project>/.astrcode/extensions/` |
+| **远程扩展** | s5r WebSocket（`ws://` / `wss://`） | 全局 `~/.astrcode/config.toml` 的 `[remoteExtensions.<id>]`（不接受项目级 overlay 注入） |
 | **MCP 桥接** | `astrcode-extension-mcp` | 本身作为内置扩展实现 `Extension` trait，并将外部 MCP stdio/HTTP server 工具动态发现并暴露为标准工具 |
 
-磁盘扩展使用 **s5r** 协议：stdio 长度前缀帧 + JSON `WireMessage`（非 JSON-RPC）。详见 [s5r-protocol.md](s5r-protocol.md)。
+磁盘与远程扩展共用 **s5r 3.0** 协议：子进程走 stdio 长度前缀帧，远程扩展走 WebSocket（子协议 `astrcode-s5r-v3`）承载同一套 JSON `WireMessage`（非 JSON-RPC）。详见 [s5r-protocol.md](s5r-protocol.md)。
 
 **插件作者入门**：[extension-author-guide.md](extension-author-guide.md)  
 **跨插件服务契约**：[architecture/extension-services.md](architecture/extension-services.md)
@@ -25,14 +26,14 @@
 | 模块 | 职责 |
 |------|------|
 | `astrcode-extension-sdk::extension` | `Extension` trait、能力、钩子、Registrar |
-| `astrcode-extensions::loader` | 发现 `extension.json`、启动 s5r 子进程 |
-| `astrcode-extensions::s5r_ext` | `S5rExtension`、Peer 会话、宿主 `invoke` 路由 |
+| `astrcode-extensions::loader` | 发现磁盘 `extension.json`（`DiskExtensionSource`）与全局远程 WebSocket 配置（`RemoteExtensionSource`） |
+| `astrcode-extensions::s5r_ext` | `S5rExtension`、stdio / WebSocket Peer 会话、宿主 `invoke` 路由 |
 | `astrcode-extensions::host_router` | 唯一 `astrcode.*` 宿主能力实现 |
 | `astrcode-extensions::runner` | 统一运行时 manifest、registration 校验、索引发布与生命周期 |
 | `astrcode-extensions::extension_manifest` | typed S5R manifest 规范化与能力/feature 校验 |
 | `astrcode-extension-sdk::wire` | 稳定错误码（`WireErrorCode`）、宿主操作 catalog 与跨边界命令/会话 DTO |
 | `astrcode-s5r-runtime` | S5R 3.0 线缆帧（`wire::frame`）、握手 manifest/协议消息与 hook/plan DTO（`wire`、`s5r`）、`Peer` 状态机、多路复用 I/O driver 与 `s5r-conformance` |
-| `astrcode-extension-worker` | `run_stdio` / `run_transport`、SDK `Extension` 到 S5R 3.0 线缆与宿主能力适配 |
+| `astrcode-extension-worker` | `run_stdio` / `run_transport` 与（启用 `ws` feature 后的）`serve_ws` / `serve_ws_listener`，把 SDK `Extension` 适配到 S5R 3.0 线缆与宿主能力 |
 
 参考实现：`crates/astrcode-extensions/tests/s5r-guest/`  
 E2E：`cargo test -p astrcode-extensions --test s5r_e2e_test`
@@ -331,6 +332,16 @@ S5R 消息和 host-operation DTO 的字段默认使用 `snake_case`（唯一例�
 handler 自行创建的脱离 Tokio task 不会持有请求级会话/工作区上下文；长期后台任务应通过
 `ExtensionStartContext::tasks().spawn(...)` 启动，在激活完成后通过 `ctx.host()` 发起
 detached root-scoped 宿主调用。
+
+## 4.4 远程 WebSocket s5r 扩展
+
+除磁盘子进程外，宿主还可通过 `RemoteExtensionSource` 从全局 `~/.astrcode/config.toml` 的
+`[remoteExtensions.<extension_id>]` 发现远程 S5R WebSocket 扩展（配置细节见
+[configuration.md](configuration.md#89-远程-s5r-扩展remoteextensions)）：
+
+- 仅全局 `config.toml` 生效，项目级 `ConfigOverlay` 拒绝 `remoteExtensions`，防止打开不可信仓库时被静默注入远程扩展；
+- `extension_id` 权威身份来自配置 key，启停开关沿用 `runtime.extensionStates`，业务配置沿用 `[extensions.<id>]`；
+- 与磁盘扩展共享同一套 `S5rExtension` / `S5rV3Session`、capability 校验（同样禁止 `workspace_sensitive_paths`）与 `runtime_failure()` 监督模型：网络意外断开或 30 s WebSocket Ping 保活超时后标记为 `Failed`，在用户重载扩展或更新配置后重新建立连接。
 
 ---
 

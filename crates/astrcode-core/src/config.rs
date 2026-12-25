@@ -47,7 +47,7 @@ pub mod resolve;
 
 pub use effective::{
     AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings,
-    WorkspaceSettings,
+    RemoteExtensionSettings, WorkspaceSettings,
 };
 pub use provider_catalog::{
     ProviderEndpointPreset, ProviderSpec, ProviderSpecCapabilities, builtin_provider_catalog,
@@ -55,8 +55,8 @@ pub use provider_catalog::{
 };
 pub use raw::{
     Config, ConfigOverlay, ExtensionRawConfig, ModelConfig, ModelOptionsConfig, ModelSelection,
-    Profile, ProviderAuthScheme, ProviderCapabilities, ProviderWireFormat, RuntimeSection,
-    SessionModelOverride, SessionModelTarget, parse_profile_model_spec,
+    Profile, ProviderAuthScheme, ProviderCapabilities, ProviderWireFormat, RemoteExtensionConfig,
+    RuntimeSection, SessionModelOverride, SessionModelTarget, parse_profile_model_spec,
 };
 pub use resolve::{
     ModelLimitHints, ModelLimitSource, ResolveError, ResolvedModelLimits, merge_overlay,

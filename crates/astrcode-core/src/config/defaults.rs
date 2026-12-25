@@ -71,6 +71,13 @@ pub const DEFAULT_AGENT_TOOL_MAX_PARALLEL_CALLS: usize = 5;
 /// 新建对话是否默认无需选择项目目录。
 pub const DEFAULT_WITHOUT_PROJECT: bool = false;
 
+// ── 远程扩展默认值 ──────────────────────────────────────────────────────
+
+/// 远程 S5R WebSocket 扩展默认握手超时时间（秒）。
+pub const DEFAULT_REMOTE_EXTENSION_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// 远程 S5R WebSocket 扩展握手超时上限（秒）。
+pub const MAX_REMOTE_EXTENSION_CONNECT_TIMEOUT_SECS: u64 = 120;
+
 // ── Serde 默认值函数 ──────────────────────────────────────────────────
 
 /// serde 用：返回默认配置版本号。

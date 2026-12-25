@@ -10,6 +10,7 @@ description = "S5R subprocess extension runtime: peer state machine, I/O driver,
 [features]
 default = []
 conformance = []
+ws = ["dep:ring", "dep:tokio-tungstenite", "tokio/net"]
 
 [[bin]]
 name = "s5r-conformance"
@@ -20,10 +21,12 @@ required-features = ["conformance"]
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
+ring = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"], optional = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 

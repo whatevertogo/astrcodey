@@ -10,6 +10,7 @@ description = "S5R worker-side runtime for AstrCode extensions"
 [features]
 default = []
 testing = ["dep:futures-util", "astrcode-s5r-runtime/conformance"]
+ws = ["astrcode-s5r-runtime/ws", "dep:tracing", "tokio/net"]
 
 [dependencies]
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
@@ -20,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "io-std", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 astrcode-s5r-runtime = { path = "../astrcode-s5r-runtime", features = ["conformance"] }

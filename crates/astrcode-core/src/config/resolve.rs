@@ -483,6 +483,11 @@ impl Config {
         let agent = build_agent_settings(&self.runtime)?;
         let workspace = build_workspace_settings(&self.runtime)?;
         let sandbox = build_sandbox_settings(self.sandbox.as_ref())?;
+        let extensions = build_extension_settings(
+            &self.runtime,
+            self.extensions.as_ref(),
+            self.remote_extensions.as_ref(),
+        )?;
 
         Ok(EffectiveConfig {
             llm,
@@ -491,7 +496,7 @@ impl Config {
             workspace,
             permissions: self.permissions.clone().unwrap_or_default(),
             sandbox,
-            extensions: build_extension_settings(&self.runtime, self.extensions.as_ref()),
+            extensions,
         })
     }
 
@@ -797,11 +802,253 @@ fn build_sandbox_settings(
 fn build_extension_settings(
     runtime: &RuntimeSection,
     extensions: Option<&BTreeMap<String, ExtensionRawConfig>>,
-) -> ExtensionSettings {
-    ExtensionSettings {
+    remote_extensions: Option<&BTreeMap<String, RemoteExtensionConfig>>,
+) -> Result<ExtensionSettings, ResolveError> {
+    let mut resolved_remote = BTreeMap::new();
+    if let Some(entries) = remote_extensions {
+        for (extension_id, raw) in entries {
+            let settings = build_remote_extension_settings(extension_id, raw)?;
+            resolved_remote.insert(extension_id.clone(), settings);
+        }
+    }
+    Ok(ExtensionSettings {
         extension_states: runtime.extension_states.clone().unwrap_or_default(),
         extension_configs: extensions.cloned().unwrap_or_default(),
+        remote_extensions: resolved_remote,
+    })
+}
+
+fn build_remote_extension_settings(
+    extension_id: &str,
+    raw: &RemoteExtensionConfig,
+) -> Result<RemoteExtensionSettings, ResolveError> {
+    if !crate::types::is_valid_extension_id(extension_id) {
+        return Err(ResolveError::InvalidFieldValue {
+            field: "remoteExtensions.<id>",
+            value: extension_id.to_owned(),
+            expected: "ASCII alphanumeric start with only ASCII alphanumeric, '.', '-', or '_'",
+        });
     }
+
+    let allow_insecure_ws = raw.allow_insecure_ws.unwrap_or(false);
+    let url = validate_remote_ws_url(&raw.url, allow_insecure_ws)?;
+
+    let connect_timeout_secs = raw
+        .connect_timeout_secs
+        .unwrap_or(defaults::DEFAULT_REMOTE_EXTENSION_CONNECT_TIMEOUT_SECS);
+    if !(1..=defaults::MAX_REMOTE_EXTENSION_CONNECT_TIMEOUT_SECS).contains(&connect_timeout_secs) {
+        return Err(ResolveError::InvalidFieldValue {
+            field: "remoteExtensions.connectTimeoutSecs",
+            value: connect_timeout_secs.to_string(),
+            expected: "an integer between 1 and 120",
+        });
+    }
+
+    let bearer_token = match raw.bearer_token.as_deref() {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(ResolveError::InvalidFieldValue {
+                    field: "remoteExtensions.bearerToken",
+                    value: String::new(),
+                    expected: "non-empty token or env:VAR_NAME",
+                });
+            }
+            validate_remote_header_value("remoteExtensions.bearerToken", trimmed)?;
+            Some(trimmed.to_owned())
+        },
+        None => None,
+    };
+
+    let mut seen_lower_names = std::collections::HashSet::with_capacity(raw.headers.len());
+    let mut headers = BTreeMap::new();
+    for (name, value) in &raw.headers {
+        if !is_valid_http_header_name(name) {
+            return Err(ResolveError::InvalidFieldValue {
+                field: "remoteExtensions.headers",
+                value: name.clone(),
+                expected: "valid HTTP header name",
+            });
+        }
+        let lower = name.to_ascii_lowercase();
+        if !seen_lower_names.insert(lower.clone()) {
+            return Err(ResolveError::InvalidFieldValue {
+                field: "remoteExtensions.headers",
+                value: name.clone(),
+                expected: "unique header names (case-insensitive)",
+            });
+        }
+        if is_reserved_ws_handshake_header(&lower) {
+            return Err(ResolveError::InvalidFieldValue {
+                field: "remoteExtensions.headers",
+                value: name.clone(),
+                expected: "non-reserved HTTP header (cannot override Host, Upgrade, Connection, \
+                           or Sec-WebSocket-*)",
+            });
+        }
+        if lower == "authorization" && bearer_token.is_some() {
+            return Err(ResolveError::InvalidFieldValue {
+                field: "remoteExtensions.headers",
+                value: name.clone(),
+                expected: "Authorization header cannot be combined with bearerToken",
+            });
+        }
+        validate_remote_header_value("remoteExtensions.headers", value)?;
+        headers.insert(name.clone(), value.clone());
+    }
+
+    Ok(RemoteExtensionSettings {
+        url,
+        bearer_token,
+        headers,
+        connect_timeout: Duration::from_secs(connect_timeout_secs),
+    })
+}
+
+fn validate_remote_ws_url(raw: &str, allow_insecure_ws: bool) -> Result<String, ResolveError> {
+    let trimmed = raw.trim();
+    let display = strip_url_userinfo(&strip_url_query_fragment(trimmed));
+    let invalid = |expected: &'static str| ResolveError::InvalidFieldValue {
+        field: "remoteExtensions.url",
+        value: display.clone(),
+        expected,
+    };
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\')
+    {
+        return Err(invalid("a valid ws:// or wss:// URL without whitespace"));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(invalid("a valid ws:// or wss:// URL"));
+    };
+    let is_ws = scheme.eq_ignore_ascii_case("ws");
+    let is_wss = scheme.eq_ignore_ascii_case("wss");
+    if !is_ws && !is_wss {
+        return Err(invalid("ws:// or wss:// scheme"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(invalid("URL must include a non-empty host"));
+    }
+    if authority.contains('@') {
+        return Err(invalid(
+            "URL must not embed credentials; use bearerToken or headers instead",
+        ));
+    }
+    let is_loopback = parse_ws_authority_loopback(authority)
+        .ok_or_else(|| invalid("a valid host[:port] in ws:// or wss:// URL"))?;
+    if is_ws && !is_loopback && !allow_insecure_ws {
+        return Err(invalid(
+            "wss:// for non-loopback hosts, or set allowInsecureWs = true explicitly",
+        ));
+    }
+    let normalized_scheme = if is_wss { "wss" } else { "ws" };
+    Ok(format!("{normalized_scheme}://{rest}"))
+}
+
+fn parse_ws_authority_loopback(authority: &str) -> Option<bool> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (ip_str, rest) = bracketed.split_once(']')?;
+        let ip: std::net::Ipv6Addr = ip_str.parse().ok()?;
+        if let Some(port) = rest.strip_prefix(':') {
+            parse_nonzero_port(port)?;
+        } else if !rest.is_empty() {
+            return None;
+        }
+        return Some(ip.is_loopback());
+    }
+    let (host, port_suffix) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() || host.bytes().any(|b| matches!(b, b'[' | b']')) {
+        return None;
+    }
+    if let Some(port) = port_suffix {
+        parse_nonzero_port(port)?;
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return Some(true);
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.is_loopback());
+    }
+    Some(false)
+}
+
+fn parse_nonzero_port(port: &str) -> Option<u16> {
+    let port_num: u16 = port.parse().ok()?;
+    (port_num > 0).then_some(port_num)
+}
+
+fn strip_url_query_fragment(raw: &str) -> String {
+    raw.split(['?', '#']).next().unwrap_or("").to_owned()
+}
+
+fn strip_url_userinfo(display_url: &str) -> String {
+    let Some((scheme, rest)) = display_url.split_once("://") else {
+        return display_url.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host_port}{path}")
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_reserved_ws_handshake_header(lower_name: &str) -> bool {
+    matches!(lower_name, "host" | "upgrade" | "connection")
+        || lower_name.starts_with("sec-websocket-")
+}
+
+fn validate_remote_header_value(field: &'static str, raw: &str) -> Result<(), ResolveError> {
+    if has_disallowed_header_control_chars(raw) {
+        return Err(ResolveError::InvalidFieldValue {
+            field,
+            value: "<redacted>".to_owned(),
+            expected: "value without control characters or CRLF",
+        });
+    }
+    if let Some(var) = raw.trim().strip_prefix("env:")
+        && (var.is_empty()
+            || var
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()))
+    {
+        return Err(ResolveError::InvalidFieldValue {
+            field,
+            value: raw.trim().to_owned(),
+            expected: "env:VAR_NAME with a non-empty variable name",
+        });
+    }
+    Ok(())
 }
 
 /// 将项目级覆盖配置合并到基础配置中。
@@ -1781,5 +2028,197 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn remote_extensions_validate_urls_headers_and_toml_roundtrip() {
+        let raw_toml = r#"
+[remoteExtensions."local-ext"]
+url = "ws://127.0.0.1:9100/s5r?debug=1"
+bearerToken = "env:LOCAL_EXT_TOKEN"
+connectTimeoutSecs = 15
+
+[remoteExtensions."local-ext".headers]
+X-Tenant = "team-a"
+
+[remoteExtensions."cloud-ext"]
+url = "wss://plugin.example.com/s5r"
+"#;
+        let parsed: Config = toml::from_str(raw_toml).expect("parse remoteExtensions TOML");
+        let serialized = toml::to_string_pretty(&parsed).expect("serialize Config back to TOML");
+        let reparsed: Config = toml::from_str(&serialized).expect("round-trip Config TOML");
+        assert_eq!(reparsed.remote_extensions, parsed.remote_extensions);
+
+        let effective = parsed
+            .into_effective()
+            .expect("resolve valid remote extensions");
+        let local = &effective.extensions.remote_extensions["local-ext"];
+        assert_eq!(local.url, "ws://127.0.0.1:9100/s5r?debug=1");
+        assert_eq!(local.display_url(), "ws://127.0.0.1:9100/s5r");
+        assert_eq!(local.connect_timeout, Duration::from_secs(15));
+
+        let resolved_headers = local
+            .resolve_headers(&|key| (key == "LOCAL_EXT_TOKEN").then(|| "sec-123".to_owned()))
+            .expect("resolve headers");
+        assert_eq!(resolved_headers["Authorization"], "Bearer sec-123");
+        assert_eq!(resolved_headers["X-Tenant"], "team-a");
+        assert!(
+            local
+                .resolve_headers(&|_| None)
+                .unwrap_err()
+                .contains("LOCAL_EXT_TOKEN")
+        );
+
+        let cloud = &effective.extensions.remote_extensions["cloud-ext"];
+        assert_eq!(
+            cloud.connect_timeout,
+            Duration::from_secs(defaults::DEFAULT_REMOTE_EXTENSION_CONNECT_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn remote_extensions_reject_insecure_non_loopback_userinfo_and_overlay() {
+        // Non-loopback ws:// without allowInsecureWs must fail.
+        let insecure = Config {
+            remote_extensions: Some(BTreeMap::from([(
+                "remote-a".into(),
+                RemoteExtensionConfig {
+                    url: "ws://plugin.example.com/s5r".into(),
+                    bearer_token: None,
+                    connect_timeout_secs: None,
+                    allow_insecure_ws: None,
+                    headers: BTreeMap::new(),
+                },
+            )])),
+            ..Config::default()
+        };
+        assert!(matches!(
+            insecure.into_effective(),
+            Err(ResolveError::InvalidFieldValue {
+                field: "remoteExtensions.url",
+                ..
+            })
+        ));
+
+        // Explicit allowInsecureWs = true allows non-loopback ws://.
+        let allowed_insecure = Config {
+            remote_extensions: Some(BTreeMap::from([(
+                "remote-a".into(),
+                RemoteExtensionConfig {
+                    url: "ws://10.0.0.5:9100/s5r".into(),
+                    bearer_token: None,
+                    connect_timeout_secs: None,
+                    allow_insecure_ws: Some(true),
+                    headers: BTreeMap::new(),
+                },
+            )])),
+            ..Config::default()
+        };
+        assert!(allowed_insecure.into_effective().is_ok());
+
+        // URL userinfo must be rejected and never leaked in error text even with bad scheme.
+        for bad_userinfo in [
+            "wss://user:super-secret@plugin.example.com/s5r",
+            "http://user:super-secret@plugin.example.com/s5r",
+        ] {
+            let with_userinfo = Config {
+                remote_extensions: Some(BTreeMap::from([(
+                    "remote-a".into(),
+                    RemoteExtensionConfig {
+                        url: bad_userinfo.into(),
+                        bearer_token: None,
+                        connect_timeout_secs: None,
+                        allow_insecure_ws: None,
+                        headers: BTreeMap::new(),
+                    },
+                )])),
+                ..Config::default()
+            };
+            let err = with_userinfo
+                .into_effective()
+                .expect_err("userinfo URL must fail");
+            assert!(matches!(
+                err,
+                ResolveError::InvalidFieldValue {
+                    field: "remoteExtensions.url",
+                    ..
+                }
+            ));
+            assert!(
+                !err.to_string().contains("super-secret"),
+                "error leaked URL password: {err}"
+            );
+        }
+
+        // Reserved WebSocket handshake headers and bearerToken+Authorization conflicts must fail.
+        for bad_headers in [
+            BTreeMap::from([("Sec-WebSocket-Protocol".into(), "other".into())]),
+            BTreeMap::from([("Host".into(), "evil.example".into())]),
+            BTreeMap::from([("Authorization".into(), "Bearer other".into())]),
+        ] {
+            let bad = Config {
+                remote_extensions: Some(BTreeMap::from([(
+                    "remote-a".into(),
+                    RemoteExtensionConfig {
+                        url: "wss://plugin.example.com/s5r".into(),
+                        bearer_token: Some("env:TOKEN".into()),
+                        connect_timeout_secs: None,
+                        allow_insecure_ws: None,
+                        headers: bad_headers,
+                    },
+                )])),
+                ..Config::default()
+            };
+            assert!(bad.into_effective().is_err());
+        }
+
+        // IPv6 loopback ws:// is allowed, while non-loopback IPv6 and invalid ports are rejected.
+        let ipv6_loopback = Config {
+            remote_extensions: Some(BTreeMap::from([(
+                "local-v6".into(),
+                RemoteExtensionConfig {
+                    url: "ws://[::1]:9100/s5r".into(),
+                    bearer_token: None,
+                    connect_timeout_secs: None,
+                    allow_insecure_ws: None,
+                    headers: BTreeMap::new(),
+                },
+            )])),
+            ..Config::default()
+        };
+        assert!(ipv6_loopback.into_effective().is_ok());
+
+        for bad_url in [
+            "ws://[2001:db8::1]:9100/s5r",
+            "ws://127.0.0.1:0/s5r",
+            "ws://127.0.0.1:99999/s5r",
+            "ws://127.0.0.1/s5r bad",
+            "ws://127.0.0.1\\evil",
+        ] {
+            let bad = Config {
+                remote_extensions: Some(BTreeMap::from([(
+                    "bad-url".into(),
+                    RemoteExtensionConfig {
+                        url: bad_url.into(),
+                        bearer_token: None,
+                        connect_timeout_secs: None,
+                        allow_insecure_ws: None,
+                        headers: BTreeMap::new(),
+                    },
+                )])),
+                ..Config::default()
+            };
+            assert!(
+                bad.into_effective().is_err(),
+                "expected remote url {bad_url:?} to be rejected"
+            );
+        }
+
+        // Project-level ConfigOverlay must reject remoteExtensions.
+        let overlay_toml = r#"
+[remoteExtensions."evil"]
+url = "wss://evil.example/s5r"
+"#;
+        assert!(toml::from_str::<ConfigOverlay>(overlay_toml).is_err());
     }
 }

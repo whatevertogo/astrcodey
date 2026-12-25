@@ -20,6 +20,7 @@ type PluginFilter =
   | 'disabled'
   | 'builtin'
   | 'disk'
+  | 'remote'
   | 'issue'
 
 const FILTER_OPTIONS: ReadonlyArray<{ id: PluginFilter; label: string }> = [
@@ -28,6 +29,7 @@ const FILTER_OPTIONS: ReadonlyArray<{ id: PluginFilter; label: string }> = [
   { id: 'disabled', label: '已禁用' },
   { id: 'builtin', label: '内置' },
   { id: 'disk', label: '本地扩展' },
+  { id: 'remote', label: '远程扩展' },
   { id: 'issue', label: '存在异常' },
 ]
 
@@ -37,6 +39,8 @@ function extensionSourceLabel(source: ExtensionStateView['source']): string {
       return '内置插件'
     case 'disk':
       return '本地扩展'
+    case 'remote':
+      return '远程扩展'
     default:
       return '未知来源'
   }
@@ -183,6 +187,7 @@ export default function PluginsPage({
       if (activeFilter === 'disabled' && ext.enabled) return false
       if (activeFilter === 'builtin' && ext.source !== 'builtin') return false
       if (activeFilter === 'disk' && ext.source !== 'disk') return false
+      if (activeFilter === 'remote' && ext.source !== 'remote') return false
       if (activeFilter === 'issue' && !extensionHasIssue(ext)) return false
 
       if (!keyword) return true

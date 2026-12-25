@@ -631,6 +631,7 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
 
     let mut ids: BTreeSet<String> = declarations.keys().cloned().collect();
     ids.extend(bundled_set.iter().cloned());
+    ids.extend(effective.extensions.remote_extensions.keys().cloned());
     ids.extend(effective.extensions.extension_states.keys().cloned());
     ids.extend(diagnostics.keys().cloned());
 
@@ -638,6 +639,12 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
         .map(|extension_id| {
             let source = if bundled_set.contains(&extension_id) {
                 ExtensionSourceDto::Builtin
+            } else if effective
+                .extensions
+                .remote_extensions
+                .contains_key(&extension_id)
+            {
+                ExtensionSourceDto::Remote
             } else if declarations.contains_key(&extension_id) {
                 ExtensionSourceDto::Disk
             } else {

@@ -85,6 +85,15 @@ impl S5rExtension {
         .await?;
         Ok(Arc::new(Self { session }))
     }
+
+    pub async fn connect_remote(
+        extension_id: &str,
+        config: &astrcode_s5r_runtime::wire::WsClientConfig,
+        host_router: Arc<HostRouter>,
+    ) -> Result<Arc<Self>, String> {
+        let session = S5rSession::connect_ws(config, extension_id, host_router).await?;
+        Ok(Arc::new(Self { session }))
+    }
 }
 
 pub(crate) fn parse_command(

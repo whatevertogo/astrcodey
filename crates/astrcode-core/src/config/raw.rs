@@ -57,6 +57,12 @@ pub struct Config {
     /// 全局本地沙箱配置（仅由全局 config.toml 控制，不接受项目级 overlay 放宽）。
     #[serde(default)]
     pub sandbox: Option<crate::sandbox::SandboxSection>,
+    /// 远程 S5R WebSocket 扩展配置（仅由全局 config.toml 控制，不接受项目级 overlay 注入）。
+    ///
+    /// key 为权威 `extension_id`，启停开关统一由 `runtime.extensionStates` 控制，
+    /// 扩展业务配置由 `extensions.<id>` 承载。
+    #[serde(default)]
+    pub remote_extensions: Option<BTreeMap<String, RemoteExtensionConfig>>,
 }
 
 impl Default for Config {
@@ -70,8 +76,32 @@ impl Default for Config {
             extensions: None,
             permissions: None,
             sandbox: None,
+            remote_extensions: None,
         }
     }
+}
+
+/// 远程 S5R WebSocket 扩展连接配置（位于全局 `config.toml` 的 `[remoteExtensions.<id>]`）。
+///
+/// 标量字段声明在 `headers` 之前，确保 `toml::to_string_pretty` 不会因表段顺序触发
+/// `ValueAfterTable` 错误。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteExtensionConfig {
+    /// 远程 S5R WebSocket 端点 URL（`ws://` 或 `wss://`，禁止内嵌 userinfo）。
+    pub url: String,
+    /// 可选 Bearer 鉴权令牌，支持 `env:VAR_NAME` 前缀引用环境变量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+    /// WebSocket 建连超时时间（秒），范围 `1..=120`，默认 `10`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    /// 是否显式允许非 loopback 主机的明文 `ws://` 连接（默认 `false`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_insecure_ws: Option<bool>,
+    /// 附加到 WebSocket 握手请求的自定义 HTTP 头，值支持 `env:VAR_NAME` 前缀引用环境变量。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 // ─── Profile ─────────────────────────────────────────────────────────────

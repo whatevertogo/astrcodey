@@ -131,13 +131,7 @@ pub fn validate_extension_id(id: &str) -> Result<(), ExtensionManifestError> {
     if id.trim().is_empty() {
         return Err(ExtensionManifestError::MissingId);
     }
-    let mut characters = id.chars();
-    let starts_with_alphanumeric = characters
-        .next()
-        .is_some_and(|character| character.is_ascii_alphanumeric());
-    let remaining_characters_are_valid = characters
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'));
-    if !starts_with_alphanumeric || !remaining_characters_are_valid {
+    if !astrcode_core::types::is_valid_extension_id(id) {
         return Err(ExtensionManifestError::InvalidId { id: id.to_owned() });
     }
     Ok(())

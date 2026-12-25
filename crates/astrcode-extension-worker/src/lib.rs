@@ -31,9 +31,13 @@ mod dispatch;
 mod error;
 mod host;
 mod manifest;
+#[cfg(feature = "ws")]
+mod ws;
 
 use astrcode_extension_sdk::extension::Extension;
 use astrcode_s5r_runtime::wire::{FrameTransport, ProcessStdioTransport, protocol::ErrorPayload};
+#[cfg(feature = "ws")]
+pub use ws::{WsServerOptions, serve_ws, serve_ws_listener};
 
 /// Runs an [`Extension`] over the S5R 3.0 stdio transport.
 pub async fn run_stdio<E: Extension + 'static>(extension: E) -> Result<(), ErrorPayload> {

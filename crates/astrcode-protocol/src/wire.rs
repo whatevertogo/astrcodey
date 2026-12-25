@@ -56,12 +56,14 @@ impl_wire_values!(CommandAvailabilityDto {
 pub enum ExtensionSourceDto {
     Builtin,
     Disk,
+    Remote,
     Unknown,
 }
 
 impl_wire_values!(ExtensionSourceDto {
     Builtin,
     Disk,
+    Remote,
     Unknown,
 });
 
@@ -367,7 +369,10 @@ mod tests {
             CommandAvailabilityDto::ALL,
             &["all_transports", "interactive_only"],
         );
-        assert_wire_values(ExtensionSourceDto::ALL, &["builtin", "disk", "unknown"]);
+        assert_wire_values(
+            ExtensionSourceDto::ALL,
+            &["builtin", "disk", "remote", "unknown"],
+        );
         assert_wire_values(
             ExtensionStageStatusDto::ALL,
             &["unknown", "running", "succeeded", "failed", "skipped"],

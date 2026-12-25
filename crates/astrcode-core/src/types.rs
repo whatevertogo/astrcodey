@@ -113,6 +113,20 @@ id_newtype! {
 /// 对客户端不透明；服务器用于分页和恢复。
 pub type Cursor = String;
 
+/// 判断扩展 ID 是否符合平台命名规范。
+///
+/// 规则：以 ASCII 字母或数字开头，其余字符仅允许 ASCII 字母、数字、`.`、`-` 或 `_`。
+pub fn is_valid_extension_id(id: &str) -> bool {
+    let mut characters = id.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+}
+
 /// 生成新的唯一会话 ID（基于 UUID v4）。
 pub fn new_session_id() -> SessionId {
     SessionId::new(uuid::Uuid::new_v4().to_string())

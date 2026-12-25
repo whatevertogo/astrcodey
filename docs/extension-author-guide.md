@@ -9,7 +9,8 @@
 | crate / 模块 | 用途 | 作者写法 |
 |---|---|---|
 | `astrcode_extension_sdk::{builder, extension, host, tool}` | 注册契约、宿主能力客户端与上下文类型 | 实现 `Extension` trait（`manifest()` + `register()` + 可选生命周期/配置回调）；handler 接收宿主管控的 `ToolContext` / `PreToolUseContext` / `CommandContext` 等，`ctx.host()` 返回 owned typed domain clients，返回 `ExtensionError` |
-| `astrcode_extension_worker::run_stdio` | 仅磁盘 S5R 可执行文件入口 | 在 `main()` 中把同一个 `impl Extension` 实例交给 `run_stdio(ext).await`，由 worker runtime 完成 S5R 3.0 握手与事件/调用转发 |
+| `astrcode_extension_worker::run_stdio` | 磁盘 S5R 可执行文件入口 | 在 `main()` 中把同一个 `impl Extension` 实例交给 `run_stdio(ext).await`，由 worker runtime 完成 S5R 3.0 握手与事件/调用转发 |
+| `astrcode_extension_worker::serve_ws`（需启用 `ws` feature） | 远程 S5R WebSocket 服务入口 | 绑定监听地址并以工厂闭包为每个宿主连接提供独立的 `impl Extension` 生命周期，供 `~/.astrcode/config.toml` 的 `[remoteExtensions.<id>]` 接入 |
 
 同一份 `impl Extension` 代码既可作为进程内插件编译，也可套一层 `astrcode_extension_worker::run_stdio(ext)` 作为独立 S5R 子进程运行，不依赖宿主内部 crate（Python 子进程作者另见 `sdks/python/` 下的 `s5r.Worker`）。
 
@@ -66,6 +67,32 @@ async fn main() {
   "command": ["./my-ext"]
 }
 ```
+
+## 作为远程 WebSocket S5R 服务运行
+
+启用 `astrcode-extension-worker` 的 `ws` feature 后，同一份 `impl Extension` 代码可以直接作为常驻 WebSocket 服务端运行：
+
+```rust
+use std::net::SocketAddr;
+use astrcode_extension_worker::{WsServerOptions, serve_ws};
+use tokio_util::sync::CancellationToken;
+
+#[tokio::main]
+async fn main() {
+    let addr: SocketAddr = "127.0.0.1:9100".parse().expect("valid bind addr");
+    let options = WsServerOptions::default()
+        .with_path("/s5r")
+        .with_bearer_token(std::env::var("MY_EXT_TOKEN").expect("MY_EXT_TOKEN"));
+    let shutdown = CancellationToken::new();
+
+    if let Err(error) = serve_ws(addr, options, shutdown, || MyExtension).await {
+        eprintln!("remote worker failed: {} ({})", error.message, error.code);
+        std::process::exit(1);
+    }
+}
+```
+
+每个宿主的 WebSocket 连接（含重载重连）都会调用一次工厂闭包构造独立的 `Extension` 实例，并完整走完 `Initialize -> validate_config/start -> Ready -> stop(Shutdown)`；跨连接共享资源（如连接池）通过外部 `Arc` 捕获进闭包即可。宿主的 `[remoteExtensions.<id>]` 配置见 [configuration.md](configuration.md#89-远程-s5r-扩展remoteextensions)。
 
 ## 为什么 manifest 与 handler 要一起注册？
 

@@ -66,6 +66,23 @@ where
     T: FrameTransport + 'static,
     E: Extension + 'static,
 {
+    run_transport_until(
+        transport,
+        extension,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+pub(crate) async fn run_transport_until<T, E>(
+    transport: T,
+    extension: E,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<(), ErrorPayload>
+where
+    T: FrameTransport + 'static,
+    E: Extension + 'static,
+{
     let compiled = Arc::new(compile_extension(&extension)?);
     let supported_features = BTreeSet::from([
         FeatureName::nested_invoke_v1(),
@@ -96,16 +113,18 @@ where
     }
 
     let extension = Arc::new(extension);
-    let peer = V3Peer::new(
-        transport,
-        V3PeerInfo {
-            name: compiled.extension_id.clone(),
-            version: Some(compiled.version.clone()),
-        },
-    )
-    .accept(initialization)
-    .await
-    .map_err(peer_error_to_payload)?;
+    let peer = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        result = V3Peer::new(
+            transport,
+            V3PeerInfo {
+                name: compiled.extension_id.clone(),
+                version: Some(compiled.version.clone()),
+            },
+        )
+        .accept(initialization) => result.map_err(peer_error_to_payload)?,
+    };
 
     let available_operations = parse_host_operations(peer.host_operations());
     let deferred_host = Arc::new(DeferredPeerHostApi::new());
@@ -119,38 +138,42 @@ where
     let start_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let start_entered_flag = Arc::clone(&start_entered);
 
-    let peer = match peer
-        .accept_activation(move |config| async move {
-            start_ext
-                .validate_config(&extension_config(
-                    &start_compiled.extension_id,
-                    config.clone(),
-                ))
-                .map_err(extension_error_to_payload)?;
-            let call = retain_call_cancellation(build_call_context(
-                &start_compiled,
-                &start_ops,
-                start_host,
-                start_tasks.cancellation(),
-                false,
-                false,
-            ));
-            let ctx = extension_start_context(
-                call,
-                start_tasks,
-                extension_config(&start_compiled.extension_id, config),
-                None,
-            );
-            start_entered_flag.store(true, std::sync::atomic::Ordering::Release);
-            start_ext
-                .start(ctx)
-                .await
-                .map_err(extension_error_to_payload)
-        })
-        .await
-    {
-        Ok(peer) => peer,
-        Err(error) => {
+    let activation = peer.accept_activation(move |config| async move {
+        start_ext
+            .validate_config(&extension_config(
+                &start_compiled.extension_id,
+                config.clone(),
+            ))
+            .map_err(extension_error_to_payload)?;
+        let call = retain_call_cancellation(build_call_context(
+            &start_compiled,
+            &start_ops,
+            start_host,
+            start_tasks.cancellation(),
+            false,
+            false,
+        ));
+        let ctx = extension_start_context(
+            call,
+            start_tasks,
+            extension_config(&start_compiled.extension_id, config),
+            None,
+        );
+        start_entered_flag.store(true, std::sync::atomic::Ordering::Release);
+        start_ext
+            .start(ctx)
+            .await
+            .map_err(extension_error_to_payload)
+    });
+
+    let activation_outcome = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(None),
+        result = activation => result.map(Some).map_err(peer_error_to_payload),
+    };
+    let peer = match activation_outcome {
+        Ok(Some(peer)) => peer,
+        Ok(None) | Err(_) => {
             cancel_extension_tasks(&tasks);
             let _ = wait_extension_tasks(&tasks, STARTUP_TASK_SHUTDOWN_GRACE).await;
             if start_entered.load(std::sync::atomic::Ordering::Acquire) {
@@ -158,7 +181,7 @@ where
                     .stop(extension_stop_context(StopReason::StartupFailed))
                     .await;
             }
-            return Err(peer_error_to_payload(error));
+            return activation_outcome.map(|_| ());
         },
     };
 
@@ -171,7 +194,7 @@ where
         compiled,
         available_operations,
     });
-    let driver_result = match driver.run(handler).await {
+    let driver_result = match driver.run_until(handler, shutdown).await {
         Ok(()) | Err(astrcode_s5r_runtime::PeerError::Frame(FrameError::Closed)) => Ok(()),
         Err(error) => Err(peer_error_to_payload(error)),
     };

@@ -125,6 +125,20 @@ pub trait FrameTransport: Send + Sync {
     async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError>;
 }
 
+#[async_trait::async_trait]
+impl<T> FrameTransport for Arc<T>
+where
+    T: FrameTransport + ?Sized,
+{
+    async fn read_frame(&self) -> Result<Vec<u8>, FrameError> {
+        (**self).read_frame().await
+    }
+
+    async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError> {
+        (**self).write_frame(payload).await
+    }
+}
+
 pub struct BufferedFrameTransport<R, W> {
     reader: Arc<Mutex<BufReader<R>>>,
     writer: Arc<Mutex<BufWriter<W>>>,

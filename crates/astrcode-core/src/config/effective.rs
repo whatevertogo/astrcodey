@@ -2,7 +2,7 @@
 //!
 //! 仅包含已实际接入实现的字段。新功能在接入时将其配置添加到此处。
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 /// 顶层已解析配置。
 #[derive(Debug, Clone)]
@@ -203,6 +203,78 @@ impl Default for WorkspaceSettings {
 
 // ─── Extension Settings ────────────────────────────────────────────────
 
+/// 已校验的远程 S5R WebSocket 扩展连接配置。
+///
+/// `bearer_token` 与 `headers` 中的 `env:VAR_NAME` 在配置解析阶段只做语法校验，
+/// 实际读取环境变量延迟到加载已启用扩展时执行，避免已禁用扩展因缺少环境变量阻塞启动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteExtensionSettings {
+    /// 校验后的完整 WebSocket URL（不含 userinfo）。
+    pub url: String,
+    /// 可选 Bearer 令牌原文或 `env:VAR_NAME`。
+    pub bearer_token: Option<String>,
+    /// 附加握手请求头（值可为原文或 `env:VAR_NAME`）。
+    pub headers: BTreeMap<String, String>,
+    /// WebSocket 建连超时。
+    pub connect_timeout: Duration,
+}
+
+impl RemoteExtensionSettings {
+    /// 返回去除 query 与 fragment 的脱敏展示 URL，用于日志与错误上下文。
+    pub fn display_url(&self) -> &str {
+        self.url.split(['?', '#']).next().unwrap_or(&self.url)
+    }
+
+    /// 解析 `bearer_token` 与 `headers` 中的 `env:VAR_NAME` 引用，返回最终发送给握手请求的头集合。
+    pub fn resolve_headers(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut resolved = BTreeMap::new();
+        for (name, raw_value) in &self.headers {
+            let value = resolve_remote_header_value(name, raw_value, lookup)?;
+            resolved.insert(name.clone(), value);
+        }
+        if let Some(raw_token) = &self.bearer_token {
+            let token = resolve_remote_header_value("Authorization", raw_token, lookup)?;
+            resolved.insert("Authorization".to_owned(), format!("Bearer {token}"));
+        }
+        Ok(resolved)
+    }
+}
+
+pub(crate) fn has_disallowed_header_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+fn resolve_remote_header_value(
+    header_name: &str,
+    raw: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let resolved = if let Some(var_name) = raw.trim().strip_prefix("env:") {
+        let var = var_name.trim();
+        let value = lookup(var)
+            .filter(|val| !val.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "remote extension header '{header_name}' references missing or empty env var \
+                     '{var}'"
+                )
+            })?;
+        value.trim().to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if has_disallowed_header_control_chars(&resolved) {
+        return Err(format!(
+            "remote extension header '{header_name}' resolved to a value containing control \
+             characters"
+        ));
+    }
+    Ok(resolved)
+}
+
 /// 已解析的扩展加载配置。
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionSettings {
@@ -213,4 +285,6 @@ pub struct ExtensionSettings {
     /// 解析自 `Config::extensions`，所有默认值已填充。
     /// 扩展在 `start()` 时通过 `ExtensionStartContext::config` 获取本段。
     pub extension_configs: BTreeMap<String, serde_json::Value>,
+    /// 全局配置的远程 S5R WebSocket 扩展，key 为权威 `extension_id`。
+    pub remote_extensions: BTreeMap<String, RemoteExtensionSettings>,
 }

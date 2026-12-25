@@ -313,6 +313,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "uuid",
 ]
@@ -551,6 +552,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -560,6 +562,7 @@ dependencies = [
  "arc-swap",
  "astrcode-core",
  "astrcode-extension-sdk",
+ "astrcode-extension-worker",
  "astrcode-extensions",
  "astrcode-infra",
  "astrcode-s5r-runtime",
@@ -656,10 +659,12 @@ dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
  "futures-util",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
 ]

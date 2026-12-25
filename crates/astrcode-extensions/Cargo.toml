@@ -13,7 +13,7 @@ astrcode-infra = { path = "../astrcode-infra", features = ["sandbox"] }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-storage = { path = "../astrcode-storage" }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
-astrcode-s5r-runtime = { path = "../astrcode-s5r-runtime" }
+astrcode-s5r-runtime = { path = "../astrcode-s5r-runtime", features = ["ws"] }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -48,6 +48,7 @@ astrcode-extensions = { path = ".", features = ["testing"] }
 # 启用 core 的 llm::testing 测试脚手架(ScriptedLlm)。
 astrcode-core = { path = "../astrcode-core", features = ["testing"] }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
+astrcode-extension-worker = { path = "../astrcode-extension-worker", features = ["ws"] }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros"] }
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }
