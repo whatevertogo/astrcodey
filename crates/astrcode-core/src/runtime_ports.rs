@@ -1,9 +1,15 @@
-//! Host integration interfaces injected into sessions by the composition root.
+//! Host integration ports wired by the composition root.
 //!
-//! These ports keep session execution independent of both the concrete extension
-//! runner (`astrcode-extensions`) and the extension author SDK (`astrcode-extension-sdk`).
+//! These traits keep session execution independent of the concrete extension runner
+//! (`astrcode-extensions`) and author SDK (`astrcode-extension-sdk`), and let the
+//! extension host router persist global sandbox settings without coupling to
+//! `astrcode-runtime::ConfigManager`.
 
-use std::{any::Any, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    sync::{Arc, LazyLock},
+};
 
 use crate::{
     hooks::{
@@ -16,15 +22,19 @@ use crate::{
         RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
         UserMessageEnvelopeResult,
     },
+    permission::ApprovalMode,
+    sandbox::{EscalationPolicy, NetworkPolicy, SandboxMode, SandboxPolicyOverride},
     tool::{SessionOperations, Tool},
 };
+
+// ─── Errors & Provider Settlement ────────────────────────────────────────
 
 /// Error surfaced across session runtime extension ports.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RuntimePortError {
     #[error("blocked by hook: {reason}")]
     Blocked { reason: String },
-    #[error("Hook timed out after {0}ms")]
+    #[error("hook timed out after {0}ms")]
     Timeout(u64),
     #[error("operation cancelled")]
     Cancelled,
@@ -38,22 +48,28 @@ impl RuntimePortError {
     }
 }
 
-/// Opaque acknowledgements paired with one prepared provider request.
+/// Opaque, one-shot acknowledgements paired with one prepared provider request.
 ///
 /// Session code may only carry this value from preparation to settlement. Handler identity stays
 /// inside the pinned extension generation, so a hot reload cannot redirect an acknowledgement to
 /// a replacement instance.
-#[doc(hidden)]
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct ProviderRequestAcknowledgements {
     entries: Vec<ProviderRequestAcknowledgement>,
 }
 
-#[derive(Clone)]
 struct ProviderRequestAcknowledgement {
     extension_id: String,
-    handler: Arc<dyn Any + Send + Sync>,
+    handler: Box<dyn Any + Send + Sync>,
     contribution_id: ProviderContributionId,
+}
+
+impl fmt::Debug for ProviderRequestAcknowledgements {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderRequestAcknowledgements")
+            .field("entries_len", &self.entries.len())
+            .finish()
+    }
 }
 
 impl ProviderRequestAcknowledgements {
@@ -65,7 +81,7 @@ impl ProviderRequestAcknowledgements {
     pub fn push_runtime(
         &mut self,
         extension_id: String,
-        handler: Arc<dyn Any + Send + Sync>,
+        handler: Box<dyn Any + Send + Sync>,
         contribution_id: ProviderContributionId,
     ) {
         self.entries.push(ProviderRequestAcknowledgement {
@@ -78,7 +94,7 @@ impl ProviderRequestAcknowledgements {
     #[doc(hidden)]
     pub fn into_runtime_entries(
         self,
-    ) -> impl Iterator<Item = (String, Arc<dyn Any + Send + Sync>, ProviderContributionId)> {
+    ) -> impl Iterator<Item = (String, Box<dyn Any + Send + Sync>, ProviderContributionId)> {
         self.entries
             .into_iter()
             .map(|entry| (entry.extension_id, entry.handler, entry.contribution_id))
@@ -86,8 +102,7 @@ impl ProviderRequestAcknowledgements {
 }
 
 /// Aggregated request-local message effect and its opaque success acknowledgements.
-#[doc(hidden)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ProviderRequestPreparation {
     chain: ProviderRequestChain,
     acknowledgements: ProviderRequestAcknowledgements,
@@ -115,6 +130,8 @@ impl ProviderRequestPreparation {
         (self.chain, self.acknowledgements)
     }
 }
+
+// ─── Snapshot & Tool Catalog ─────────────────────────────────────────────
 
 /// Publication state shared by all runtime ports used to prepare one turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +180,17 @@ pub struct ToolCatalogSnapshot {
     pub diagnostics: Vec<ToolCatalogDiagnostic>,
 }
 
+impl fmt::Debug for ToolCatalogSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolCatalogSnapshot")
+            .field("revision", &self.revision)
+            .field("tools_len", &self.tools.len())
+            .field("completeness", &self.completeness)
+            .field("diagnostics", &self.diagnostics)
+            .finish()
+    }
+}
+
 impl ToolCatalogSnapshot {
     pub fn complete(revision: u64, tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
@@ -189,6 +217,8 @@ pub trait ToolCatalogProvider: Send + Sync {
     }
 }
 
+// ─── Prompt & Turn Hooks ─────────────────────────────────────────────────
+
 /// Supplies prompt fragments contributed by extensions.
 #[async_trait::async_trait]
 pub trait PromptContributor: Send + Sync {
@@ -201,10 +231,14 @@ pub trait PromptContributor: Send + Sync {
 }
 
 /// Dispatches turn and session lifecycle hooks.
+///
+/// Hot paths that require expensive payload cloning expose a paired `has_*_hooks`
+/// probe; probes default to `true` so partial test doubles remain fail-safe.
 #[async_trait::async_trait]
 pub trait TurnHooks: Send + Sync {
+    // ── Tool pipeline ──
+
     /// 供调用方在无匹配 `ToolInputTransform` 钩子时跳过上下文克隆。
-    /// 默认返回 `true`，确保未覆写的自定义/测试实现始终被调用。
     fn has_tool_input_transform_hooks(&self, _tool_name: &str) -> bool {
         true
     }
@@ -217,7 +251,6 @@ pub trait TurnHooks: Send + Sync {
     }
 
     /// 供调用方在无匹配 `PreToolUse` 钩子时跳过输入与资源计划克隆。
-    /// 默认返回 `true`，确保未覆写的自定义/测试实现始终被调用。
     fn has_pre_tool_use_hooks(&self, _tool_name: &str) -> bool {
         true
     }
@@ -230,7 +263,6 @@ pub trait TurnHooks: Send + Sync {
     }
 
     /// 供调用方在无匹配 `PostToolUse` 钩子时跳过大载荷 `ToolResult` 克隆。
-    /// 默认返回 `true`，确保未覆写的自定义/测试实现始终被调用。
     fn has_post_tool_use_hooks(&self, _tool_name: &str) -> bool {
         true
     }
@@ -241,6 +273,8 @@ pub trait TurnHooks: Send + Sync {
     ) -> Result<PostToolUseResult, RuntimePortError> {
         Ok(PostToolUseResult::Allow)
     }
+
+    // ── Provider lifecycle ──
 
     /// 供调用方在无 `BeforeProviderRequest` 或 provider contribution
     /// 钩子时跳过消息表与候选模型构建。
@@ -282,6 +316,8 @@ pub trait TurnHooks: Send + Sync {
         Ok(())
     }
 
+    // ── Compaction ──
+
     /// 供调用方在无 `PreCompact` 钩子时跳过整段历史消息深拷贝。
     fn has_pre_compact_hooks(&self) -> bool {
         true
@@ -300,6 +336,8 @@ pub trait TurnHooks: Send + Sync {
     ) -> Result<(), RuntimePortError> {
         Ok(())
     }
+
+    // ── Turn control & lifecycle ──
 
     async fn emit_continue_after_stop(
         &self,
@@ -324,6 +362,8 @@ pub trait TurnHooks: Send + Sync {
     }
 }
 
+// ─── Extension View & Session Host Ports ─────────────────────────────────
+
 /// Immutable extension-runtime generation used by one turn or standalone operation.
 #[derive(Clone)]
 pub struct TurnExtensionView {
@@ -331,6 +371,14 @@ pub struct TurnExtensionView {
     tool_catalog: Arc<dyn ToolCatalogProvider>,
     prompt_contributor: Arc<dyn PromptContributor>,
     turn_hooks: Arc<dyn TurnHooks>,
+}
+
+impl fmt::Debug for TurnExtensionView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnExtensionView")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TurnExtensionView {
@@ -370,7 +418,7 @@ impl TurnExtensionView {
 }
 
 /// Captures one immutable extension view without exposing the concrete runner.
-pub trait TurnExtensionViewProvider: RuntimeSnapshotProvider + Send + Sync {
+pub trait TurnExtensionViewProvider: RuntimeSnapshotProvider {
     fn turn_extension_view(&self) -> TurnExtensionView;
 }
 
@@ -385,19 +433,21 @@ pub trait SessionOperationsProvider: Send + Sync {
 /// Supplies per-session sandbox policy overrides without coupling `astrcode-session`
 /// to `astrcode-extensions`.
 pub trait SessionSandboxProvider: Send + Sync {
-    fn sandbox_override(&self, _session_id: &str) -> Option<crate::sandbox::SandboxPolicyOverride> {
+    fn sandbox_override(&self, _session_id: &str) -> Option<SandboxPolicyOverride> {
         None
     }
 }
+
+// ─── Host Sandbox Config Port ────────────────────────────────────────────
 
 /// Snapshot of persisted host global sandbox and approval settings exposed to authorized
 /// `SandboxControl` extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSandboxConfigSnapshot {
-    pub approval_mode: crate::permission::ApprovalMode,
-    pub mode: crate::sandbox::SandboxMode,
-    pub network: crate::sandbox::NetworkPolicy,
-    pub escalation: crate::sandbox::EscalationPolicy,
+    pub approval_mode: ApprovalMode,
+    pub mode: SandboxMode,
+    pub network: NetworkPolicy,
+    pub escalation: EscalationPolicy,
     pub writable_roots: Vec<String>,
     pub protected_subpaths: Vec<String>,
     pub denied_read_paths: Vec<String>,
@@ -407,14 +457,27 @@ pub struct HostSandboxConfigSnapshot {
 /// Partial patch applied atomically to host `config.toml` `[sandbox]` and `runtime.approvalMode`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostSandboxConfigUpdate {
-    pub approval_mode: Option<crate::permission::ApprovalMode>,
-    pub mode: Option<crate::sandbox::SandboxMode>,
-    pub network: Option<crate::sandbox::NetworkPolicy>,
-    pub escalation: Option<crate::sandbox::EscalationPolicy>,
+    pub approval_mode: Option<ApprovalMode>,
+    pub mode: Option<SandboxMode>,
+    pub network: Option<NetworkPolicy>,
+    pub escalation: Option<EscalationPolicy>,
     pub writable_roots: Option<Vec<String>>,
     pub protected_subpaths: Option<Vec<String>>,
     pub denied_read_paths: Option<Vec<String>>,
     pub fail_closed: Option<bool>,
+}
+
+/// Error returned when persisting host global sandbox and approval settings.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HostSandboxConfigError {
+    #[error("host sandbox config unavailable: {0}")]
+    Unavailable(String),
+    #[error("invalid host sandbox config: {0}")]
+    InvalidInput(String),
+    #[error("failed to persist host sandbox config: {0}")]
+    Io(String),
+    #[error("host sandbox config update failed: {0}")]
+    Internal(String),
 }
 
 /// Persists host global `[sandbox]` and `runtime.approvalMode` changes without coupling
@@ -425,10 +488,13 @@ pub trait HostSandboxConfigPort: Send + Sync {
     async fn update(
         &self,
         patch: HostSandboxConfigUpdate,
-    ) -> Result<HostSandboxConfigSnapshot, String>;
+    ) -> Result<HostSandboxConfigSnapshot, HostSandboxConfigError>;
 }
 
+// ─── No-op Implementation ────────────────────────────────────────────────
+
 /// Empty extension runtime for sessions that do not use extensions.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NoopRuntimePorts;
 
 impl RuntimeSnapshotProvider for NoopRuntimePorts {}
@@ -468,8 +534,11 @@ impl TurnHooks for NoopRuntimePorts {
 
 impl TurnExtensionViewProvider for NoopRuntimePorts {
     fn turn_extension_view(&self) -> TurnExtensionView {
-        let noop = Arc::new(Self);
-        TurnExtensionView::new(0, noop.clone(), noop.clone(), noop)
+        static NOOP_VIEW: LazyLock<TurnExtensionView> = LazyLock::new(|| {
+            let noop = Arc::new(NoopRuntimePorts);
+            TurnExtensionView::new(0, noop.clone(), noop.clone(), noop)
+        });
+        NOOP_VIEW.clone()
     }
 }
 

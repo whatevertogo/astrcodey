@@ -2841,7 +2841,7 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
     let mut bad_acks = ProviderRequestAcknowledgements::default();
     bad_acks.push_runtime(
         "wrong-handler".into(),
-        Arc::new(42_usize),
+        Box::new(42_usize),
         ProviderContributionId::new("c1"),
     );
     let settlement_ctx = RuntimeProviderSettlementContext::new(

@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -73,7 +72,7 @@ impl TurnHooks for RecordingHooks {
         let mut acknowledgements = ProviderRequestAcknowledgements::default();
         acknowledgements.push_runtime(
             "test-contribution".into(),
-            Arc::new(Arc::clone(&ack_handler)) as Arc<dyn Any + Send + Sync>,
+            Box::new(Arc::clone(&ack_handler)),
             ProviderContributionId::new("pending-1"),
         );
         Ok(ProviderRequestPreparation::from_chain(

@@ -428,7 +428,7 @@ impl TurnLoop {
             &prepared.request_id,
             Some(message_id),
             &prepared.model,
-            &prepared.acknowledgements,
+            prepared.acknowledgements,
         )
         .await?;
 
@@ -854,7 +854,7 @@ impl TurnLoop {
         request_id: &ProviderRequestId,
         assistant_message_id: Option<MessageId>,
         effective_model: &ModelSelection,
-        acknowledgements: &ProviderRequestAcknowledgements,
+        acknowledgements: ProviderRequestAcknowledgements,
     ) -> Result<(), TurnError> {
         if acknowledgements.is_empty() {
             return Ok(());
@@ -868,7 +868,7 @@ impl TurnLoop {
         );
         if let Err(error) = self
             .extension_hooks
-            .acknowledge_provider_request(context, acknowledgements.clone())
+            .acknowledge_provider_request(context, acknowledgements)
             .await
         {
             tracing::warn!(
@@ -991,7 +991,7 @@ impl TurnLoop {
             &request_id,
             assistant_message_id,
             &model,
-            &acknowledgements,
+            acknowledgements,
         )
         .await?;
 

@@ -10,8 +10,8 @@ use arc_swap::ArcSwap;
 use astrcode_core::{
     hostpaths::expand_home_dir,
     runtime_ports::{
-        HostSandboxConfigPort, HostSandboxConfigSnapshot, HostSandboxConfigUpdate,
-        SessionSandboxProvider,
+        HostSandboxConfigError, HostSandboxConfigPort, HostSandboxConfigSnapshot,
+        HostSandboxConfigUpdate, SessionSandboxProvider,
     },
     sandbox::{SandboxPolicy, SandboxPolicyOverride, SandboxSettings},
 };
@@ -187,9 +187,10 @@ impl SandboxGroup {
                     denied_read_paths: request.denied_read_paths,
                     fail_closed: request.fail_closed,
                 };
-                let updated_snapshot = port.update(patch).await.map_err(|message| {
-                    ErrorPayload::new(WireErrorCode::InvalidInput, message)
-                })?;
+                let updated_snapshot = port
+                    .update(patch)
+                    .await
+                    .map_err(sandbox_config_error_to_wire)?;
                 Ok(self
                     .build_status_output_with_global(
                         context.session_id.as_deref(),
@@ -243,6 +244,16 @@ impl SandboxGroup {
             global_config: global_snapshot.map(global_config_to_wire),
         }
     }
+}
+
+fn sandbox_config_error_to_wire(error: HostSandboxConfigError) -> ErrorPayload {
+    let code = match &error {
+        HostSandboxConfigError::Unavailable(_) => WireErrorCode::BackendUnavailable,
+        HostSandboxConfigError::InvalidInput(_) => WireErrorCode::InvalidInput,
+        HostSandboxConfigError::Io(_) => WireErrorCode::IoError,
+        HostSandboxConfigError::Internal(_) => WireErrorCode::HostRuntimeFailed,
+    };
+    ErrorPayload::new(code, error.to_string())
 }
 
 fn global_config_to_wire(snapshot: HostSandboxConfigSnapshot) -> HostSandboxGlobalConfigOutput {
@@ -465,7 +476,7 @@ mod tests {
             async fn update(
                 &self,
                 patch: HostSandboxConfigUpdate,
-            ) -> Result<HostSandboxConfigSnapshot, String> {
+            ) -> Result<HostSandboxConfigSnapshot, HostSandboxConfigError> {
                 let mut guard = self.state.lock().unwrap();
                 if let Some(approval_mode) = patch.approval_mode {
                     guard.approval_mode = approval_mode;
@@ -558,6 +569,19 @@ mod tests {
         assert_eq!(global.network, NetworkPolicy::Unrestricted);
         assert_eq!(global.escalation, EscalationPolicy::Never);
         assert!(!global.fail_closed);
+
+        assert_eq!(
+            sandbox_config_error_to_wire(HostSandboxConfigError::Unavailable(
+                "shutting down".into()
+            ))
+            .code_enum(),
+            Some(WireErrorCode::BackendUnavailable)
+        );
+        assert_eq!(
+            sandbox_config_error_to_wire(HostSandboxConfigError::Io("disk full".into()))
+                .code_enum(),
+            Some(WireErrorCode::IoError)
+        );
     }
 
     #[tokio::test]

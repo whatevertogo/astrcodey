@@ -2113,11 +2113,7 @@ impl TurnHooks for ExtensionView {
             };
             let (contribution_id, effect) = contribution.into_parts();
             let handler: Arc<dyn ProviderContributionHandler> = Arc::clone(handler);
-            acknowledgements.push_runtime(
-                extension_id.clone(),
-                Arc::new(handler) as Arc<dyn std::any::Any + Send + Sync>,
-                contribution_id,
-            );
+            acknowledgements.push_runtime(extension_id.clone(), Box::new(handler), contribution_id);
             let effect = match effect {
                 PreparedProviderEffect::Unchanged => continue,
                 PreparedProviderEffect::ReplaceMessages(messages) => {

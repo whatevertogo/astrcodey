@@ -7,7 +7,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use astrcode_core::{
     config::{Config, ConfigStore, EffectiveConfig, merge_overlay},
-    runtime_ports::{HostSandboxConfigPort, HostSandboxConfigSnapshot, HostSandboxConfigUpdate},
+    runtime_ports::{
+        HostSandboxConfigError, HostSandboxConfigPort, HostSandboxConfigSnapshot,
+        HostSandboxConfigUpdate,
+    },
     sandbox::{DEFAULT_DENIED_READ_PATH_SPECS, DEFAULT_PROTECTED_SUBPATHS, SandboxSection},
     tool::SessionOperations,
     transport::TransportProfile,
@@ -59,8 +62,10 @@ pub async fn load_merged_config(
 }
 
 use crate::{
-    config_manager::ConfigManager, session_manager::SessionManager,
-    session_operations::ServerSessionOperations, turn_scheduler::TurnScheduler,
+    config_manager::{ConfigManager, ConfigUpdateError},
+    session_manager::SessionManager,
+    session_operations::ServerSessionOperations,
+    turn_scheduler::TurnScheduler,
 };
 
 // ─── ServerRuntime ───────────────────────────────────────────────────────
@@ -413,11 +418,12 @@ impl HostSandboxConfigPort for ConfigManagerSandboxConfigPort {
     async fn update(
         &self,
         patch: HostSandboxConfigUpdate,
-    ) -> Result<HostSandboxConfigSnapshot, String> {
-        let config_manager = self
-            .config_manager
-            .upgrade()
-            .ok_or_else(|| "config manager is unavailable during runtime shutdown".to_owned())?;
+    ) -> Result<HostSandboxConfigSnapshot, HostSandboxConfigError> {
+        let config_manager = self.config_manager.upgrade().ok_or_else(|| {
+            HostSandboxConfigError::Unavailable(
+                "config manager is unavailable during runtime shutdown".to_owned(),
+            )
+        })?;
         config_manager
             .update_runtime_only_and_save::<(), std::convert::Infallible>(|candidate| {
                 if let Some(approval_mode) = patch.approval_mode {
@@ -463,7 +469,18 @@ impl HostSandboxConfigPort for ConfigManagerSandboxConfigPort {
                 Ok(())
             })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                ConfigUpdateError::Mutation(infallible) => match infallible {},
+                ConfigUpdateError::Resolve(_) | ConfigUpdateError::ExtensionValidation(_) => {
+                    HostSandboxConfigError::InvalidInput(error.to_string())
+                },
+                ConfigUpdateError::Store(_) => HostSandboxConfigError::Io(error.to_string()),
+                ConfigUpdateError::Provider(_)
+                | ConfigUpdateError::ExtensionCandidate(_)
+                | ConfigUpdateError::Transaction(_) => {
+                    HostSandboxConfigError::Internal(error.to_string())
+                },
+            })?;
         let (raw, effective) = config_manager.config_snapshot().await;
         Ok(build_sandbox_config_snapshot(&raw, &effective))
     }
