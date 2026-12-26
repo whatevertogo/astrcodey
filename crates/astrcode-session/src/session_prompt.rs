@@ -42,7 +42,6 @@ fn normalize_extra_system_prompt(extra_system_prompt: Option<&str>) -> Option<St
 
 pub(crate) struct PreparedSystemPrompt {
     pub(crate) prompt: RenderedSystemPrompt,
-    pub(crate) fingerprint: String,
     pub(crate) resolved_extra: Option<String>,
     pub(crate) loaded_rule_paths: Vec<PathBuf>,
 }
@@ -156,7 +155,8 @@ impl Session {
         prepared: PreparedSystemPrompt,
         stored_fingerprint: Option<&str>,
     ) -> Result<bool, SessionError> {
-        if stored_fingerprint == Some(prepared.fingerprint.as_str()) {
+        let fingerprint = prepared.prompt.fingerprint();
+        if stored_fingerprint == Some(fingerprint.as_str()) {
             return Ok(false);
         }
 
@@ -220,7 +220,7 @@ async fn build_stable_system_prompt(
             &mut stability,
         )
         .await?;
-        let (prompt, fingerprint, loaded_rule_paths) = build_system_prompt(
+        let (prompt, loaded_rule_paths) = build_system_prompt(
             runtime_view.prompt_contributor(),
             hook_call.clone(),
             resolved_extra,
@@ -232,7 +232,6 @@ async fn build_stable_system_prompt(
             return Ok((
                 PreparedSystemPrompt {
                     prompt,
-                    fingerprint,
                     resolved_extra: resolved_extra.map(str::to_owned),
                     loaded_rule_paths,
                 },
@@ -271,7 +270,7 @@ async fn build_system_prompt(
     resolved_extra: Option<&str>,
     is_subagent: bool,
     tool_registry: &ToolRegistry,
-) -> Result<(RenderedSystemPrompt, String, Vec<PathBuf>), SessionError> {
+) -> Result<(RenderedSystemPrompt, Vec<PathBuf>), SessionError> {
     let working_dir = hook_call.working_dir().to_string_lossy().into_owned();
     let snapshots = tool_registry.list_tool_snapshots();
     let mut tools = Vec::with_capacity(snapshots.len());
@@ -310,8 +309,7 @@ async fn build_system_prompt(
     };
 
     let system_prompt = assemble_system_prompt(&prompt_input);
-    let fingerprint = system_prompt.fingerprint();
-    Ok((system_prompt, fingerprint, loaded_rule_paths))
+    Ok((system_prompt, loaded_rule_paths))
 }
 
 /// 单个 `git` 环境探测子进程的超时上限，避免在大型或网络文件系统仓库中无限期阻塞会话初始化。

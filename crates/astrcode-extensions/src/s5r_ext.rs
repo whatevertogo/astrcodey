@@ -930,6 +930,7 @@ s5r_hook_impl!(
         session_id: ctx.session_id().to_string(),
         working_dir: ctx.working_dir().display().to_string(),
         model: ctx.model().clone(),
+        tools: ctx.tools().to_vec(),
     }
 );
 

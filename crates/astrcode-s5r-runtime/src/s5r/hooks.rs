@@ -178,6 +178,8 @@ pub struct PromptBuildHookInput {
     pub session_id: String,
     pub working_dir: String,
     pub model: ModelSelection,
+    #[serde(default)]
+    pub tools: Vec<ToolDefinition>,
 }
 
 /// Wire input for the `pre_compact` hook.
@@ -994,10 +996,13 @@ mod tests {
         let prompt_build: PromptBuildHookInput = serde_json::from_value(json!({
             "session_id": "s-1",
             "working_dir": "/workspace",
-            "model": model()
+            "model": model(),
+            "tools": [{ "name": "read", "description": "Read a file", "parameters": {}, "origin": "bundled" }]
         }))
         .unwrap();
         assert_eq!(prompt_build.session_id, "s-1");
+        assert_eq!(prompt_build.tools.len(), 1);
+        assert_eq!(prompt_build.tools[0].name, "read");
 
         let pre_compact: PreCompactHookInput = serde_json::from_value(json!({
             "session_id": "s-1",

@@ -646,7 +646,7 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
             CompiledHook::PromptBuild(handler) => {
                 let contributions = run_hook!(
                     handler,
-                    PromptBuildHookInput => |_input| PromptBuildPayload::new(Vec::new())
+                    PromptBuildHookInput => |input| PromptBuildPayload::new(input.tools)
                 );
                 prompt_contributions_to_wire(contributions)
             },
