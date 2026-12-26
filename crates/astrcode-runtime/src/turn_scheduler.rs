@@ -1,52 +1,43 @@
-//! Active execution 唯一 owner：输入投递、队列、registry、completion 收口与 stale repair。
+//! Active execution 唯一 owner：输入投递、队列、registry、统一 `TurnOwner` 收口与 stale repair。
 //!
 //! # 输入投递（[`InputDelivery`]）
 //!
 //! 所有用户输入进入运行中的 session，应经 [`Self::deliver_input`] 并显式选择策略：
 //!
-//! | 策略 | running | idle | 典型调用方 |
-//! |------|---------|------|------------|
-//! | [`InputDelivery::StartNew`] | busy | 开 turn | 测试、必须独占 turn 的路径 |
-//! | [`InputDelivery::InjectOnly`] | durable `UserInputAccepted`（归属活跃 `turn_id`） | no active turn | HTTP `POST .../inject`、扩展 `defer_context` |
-//! | [`InputDelivery::InjectIfRunningElseStart`] | durable `UserInputAccepted`（归属活跃 `turn_id`） | 开 turn | `SessionOperations::inject_message`、子 session 完成通知 |
-//! | [`InputDelivery::QueueIfRunningElseStart`] | durable pending FIFO | 开 turn | HTTP/ACP `submit_input`（连发 prompt 不打断当前 turn）、扩展 `queue_or_start` |
+//! | 策略 | running | settling | idle | 典型调用方 |
+//! |------|---------|----------|------|------------|
+//! | [`InputDelivery::StartNew`] | busy | busy | 开 turn | 测试、必须独占 turn 的路径 |
+//! | [`InputDelivery::InjectOnly`] | durable `UserInputAccepted`（归属活跃 `turn_id`） | no active turn | no active turn | HTTP `POST .../inject`、扩展 `defer_context` |
+//! | [`InputDelivery::InjectIfRunningElseStart`] | durable `UserInputAccepted`（归属活跃 `turn_id`） | 等待收口后开新 turn | 开 turn | `SessionOperations::inject_message`、子 session 完成通知 |
+//! | [`InputDelivery::QueueIfRunningElseStart`] | durable pending FIFO | durable pending FIFO（由收口中的 `TurnOwner` 紧接着拉起） | 开 turn | HTTP/ACP `submit_input`、扩展 `queue_or_start` |
+//! | [`InputDelivery::InterruptAndStart`] | 中止当前 turn 后开新 turn | 等待收口后开新 turn | 开 turn | 打断并重新提问 |
 //!
-//! **Steer** 不是第三种策略：inject 与 queue 共用 accepted→absorbed 管线——接受时只落
-//! `UserInputAccepted`（不进 transcript），由被归属的 turn 在 agent step 边界（上一轮工具
-//! 结果已配对落盘之后）按 `accepted_seq` 吸收为 `UserMessage`（见 `astrcode_session::steer`）。
+//! **Steer** 不是独立策略：inject 与 queue 共用 accepted→absorbed 管线——接受时只落
+//! `UserInputAccepted`（不进 transcript），由被归属的 turn 在 agent step 边界按
+//! `accepted_seq` 吸收为 `UserMessage`（见 `astrcode_session::steer`）。
 //!
-//! # Cancel / Abort 分层
-//!
-//! - **Abort**（用户/API）：[`Self::abort`] 表达「停止当前 turn」；先协作式 shutdown， grace period
-//!   后 force kill，必要时跑 stale repair。
-//! - **Shutdown**（机制）：shutdown 先停止新 task 接纳，再协作停止所有活跃 turn。
-//! - **Force kill**（机制）：abort / shutdown 在 grace 超时后硬杀 task 并写终态。
-//! - **finish_reason**：`aborted` = 用户停止；`interrupted` = repair / 进程恢复。
-//!
-//! 对外只应使用 [`Self::deliver_input`] 与 [`Self::start_with_completion`]。启动路径先在
-//! per-session gate 内完成决策和 turn reservation，再释放 gate 执行 session I/O；队列路径
-//! 在 gate 内持久化 accepted event，以保证确认顺序就是 FIFO 顺序。delete / recycle 会等待
-//! 已取得 reservation 的 start I/O 结束。
+//! 所有活跃 turn（普通会话与子会话、同步与后台、队列续跑与崩溃恢复）均由唯一
+//! `TurnOwner` 驱动直至 durable 收口完成。
 
 mod delivery;
 mod lifecycle;
 mod queue;
+mod runner;
 
 use std::{future::Future, sync::Arc};
 
 use astrcode_core::{event::Phase, types::*, user_input::UserInput};
-use astrcode_session::{SessionError, TurnFinalization, TurnHandle, TurnOutput};
+use astrcode_session::{SessionError, TurnOutput};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    child_session::ChildSessionCoordinator,
     delivery_gates::{SessionDeliveryGates, SessionOperationGuard, SessionStartLease},
     queue_drains::QueueDrainTracker,
     session_manager::{SessionManager, SessionManagerError},
     task_utils::{OwnedTaskAdmission, OwnedTaskSet},
-    turn_registry::{TurnRegistry, TurnReservation},
+    turn_registry::{ChildTurnPolicy, TurnControl, TurnRegistry, TurnReservation},
 };
 
 /// Turn 调度层错误（会话是否存在、是否已有 turn 在跑等）。
@@ -72,6 +63,8 @@ pub enum TurnScheduleError {
     Turn(#[from] astrcode_session::TurnError),
     #[error("event emit failed")]
     EventEmit(#[source] SessionError),
+    #[error("turn settlement failed: {0}")]
+    SettlementFailed(String),
     #[error(
         "session {session_id} was recycled, but updating its parent relation failed \
          ({relation_error}) and restoring the session also failed ({restore_error})"
@@ -114,14 +107,15 @@ pub enum TurnScheduleError {
 pub enum InputDelivery {
     /// 必须 idle；否则 busy。
     StartNew,
-    /// 必须 running；否则返回 [`TurnScheduleError::NoActiveTurn`]。
+    /// 必须处于 `Running`；否则返回 [`TurnScheduleError::NoActiveTurn`]。
     InjectOnly,
-    /// running 时落归属当前 turn 的 durable `UserInputAccepted`（mid-turn steer，由该 turn
-    /// 在 step 边界吸收）；idle 时 start。
+    /// `Running` 时落归属当前 turn 的 durable `UserInputAccepted`（mid-turn steer）；
+    /// `Settling` 时等待收口后开新 turn；`Idle` 时开 turn。
     InjectIfRunningElseStart,
-    /// running 时入队，当前 turn 结束后 FIFO 开新 turn；idle 时 start。
+    /// `Running` / `Settling` / `Reserved` 时入队，当前 turn 收口后 FIFO 开新 turn；`Idle` 时开
+    /// turn。
     QueueIfRunningElseStart,
-    /// 先中断当前 turn，再以新输入启动 turn。
+    /// 先中止当前 turn，再以新输入启动 turn。
     InterruptAndStart,
 }
 
@@ -131,7 +125,7 @@ pub enum DeliveryOutcome {
     Started {
         turn_id: TurnId,
     },
-    /// 输入已 durable 接受并归属该 turn(`UserInputAccepted`);进入 transcript 的
+    /// 输入已 durable 接受并归属该 turn（`UserInputAccepted`）；进入 transcript 的
     /// `UserMessage` 由该 turn 在下一 step 边界吸收时提交。
     Injected {
         turn_id: TurnId,
@@ -141,41 +135,47 @@ pub enum DeliveryOutcome {
     },
 }
 
-pub struct StartedExecution {
-    pub turn_id: TurnId,
-    pub handle: TurnHandle,
+/// 启动子会话 turn 后的返回句柄。
+pub(crate) enum ChildTurnLaunch {
+    Backgrounded {
+        turn_id: TurnId,
+    },
+    AwaitingOutput {
+        output_rx: oneshot::Receiver<Result<TurnOutput, TurnScheduleError>>,
+    },
 }
 
-pub(crate) struct OwnedExecution {
-    turn_id: TurnId,
-    handle: TurnHandle,
-    admission: OwnedTaskAdmission,
+pub(super) struct ReservedExecution {
+    pub(super) session_id: SessionId,
+    pub(super) turn_id: TurnId,
+    pub(super) input: UserInput,
+    pub(super) accepted_seq: Option<u64>,
+    pub(super) child: Option<ChildTurnPolicy>,
+    pub(super) control: Arc<TurnControl>,
+    pub(super) reservation: TurnReservation,
+    pub(super) _start_lease: SessionStartLease,
 }
 
-pub(crate) enum FinishOutcome {
-    Settled(Option<OwnedExecution>),
-    Stale,
+pub(super) struct StartExecutionFailure {
+    pub(super) error: TurnScheduleError,
+    pub(super) _reservation: Option<TurnReservation>,
+    pub(super) _start_lease: SessionStartLease,
 }
 
-struct ReservedExecution {
-    session_id: SessionId,
-    turn_id: TurnId,
-    input: UserInput,
-    accepted_seq: Option<u64>,
-    reservation: TurnReservation,
-    _start_lease: SessionStartLease,
+pub(super) struct CompletionWatch {
+    pub(super) source: &'static str,
+    pub(super) completion_tx: Option<oneshot::Sender<TurnCompletion>>,
+    pub(super) output_tx: Option<oneshot::Sender<Result<TurnOutput, TurnScheduleError>>>,
 }
 
-struct StartExecutionFailure {
-    error: TurnScheduleError,
-    _reservation: Option<TurnReservation>,
-    _start_lease: SessionStartLease,
-}
-
-struct CompletionWatch {
-    source: &'static str,
-    completion_tx: Option<oneshot::Sender<TurnCompletion>>,
-    output_tx: Option<oneshot::Sender<Result<TurnOutput, TurnScheduleError>>>,
+impl CompletionWatch {
+    pub(super) fn detached(source: &'static str) -> Self {
+        Self {
+            source,
+            completion_tx: None,
+            output_tx: None,
+        }
+    }
 }
 
 /// Turn 完成结果，供等待请求完成的传输层与空闲 recap 监听器使用。
@@ -184,6 +184,7 @@ pub enum TurnCompletion {
     Completed {
         finish_reason: String,
     },
+    Cancelled,
     Failed {
         error: String,
     },
@@ -202,42 +203,31 @@ pub struct SessionExecutionView {
 
 pub const MAX_PENDING_INPUTS_PER_SESSION: usize = 32;
 pub const MAX_PROMPT_TEXT_BYTES: usize = 1024 * 1024;
-const FORCE_KILL_GRACE_MS: u64 = 1500;
-const ABORT_WAIT_POLL_MS: u64 = 50;
-const ABORT_WAIT_EXTRA_MS: u64 = 500;
-const FINALIZATION_RETRY_INITIAL_MS: u64 = 100;
-const FINALIZATION_RETRY_MAX_MS: u64 = 5_000;
-const MAX_NON_TRANSIENT_FINALIZATION_RETRIES: u32 = 5;
+pub(super) const FORCE_KILL_GRACE_MS: u64 = 1500;
+pub(super) const FINALIZATION_RETRY_INITIAL_MS: u64 = 100;
+pub(super) const FINALIZATION_RETRY_MAX_MS: u64 = 5_000;
+pub(super) const MAX_NON_TRANSIENT_FINALIZATION_RETRIES: u32 = 5;
 
 #[derive(Clone)]
 pub struct TurnScheduler {
-    session_manager: Arc<SessionManager>,
-    registry: Arc<TurnRegistry>,
-    child_sessions: Arc<ChildSessionCoordinator>,
-    queue_drains: Arc<QueueDrainTracker>,
-    delivery_gates: Arc<SessionDeliveryGates>,
+    pub(super) session_manager: Arc<SessionManager>,
+    pub(super) registry: Arc<TurnRegistry>,
+    pub(super) queue_drains: Arc<QueueDrainTracker>,
+    pub(super) delivery_gates: Arc<SessionDeliveryGates>,
     owned_tasks: Arc<OwnedTaskSet>,
-    background_shutdown: CancellationToken,
+    pub(super) background_shutdown: CancellationToken,
 }
 
 impl TurnScheduler {
     pub fn new(session_manager: Arc<SessionManager>) -> Arc<Self> {
-        let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
-        let scheduler = Arc::new(Self {
+        Arc::new(Self {
             owned_tasks: Arc::clone(session_manager.owned_tasks()),
             session_manager,
             registry: Arc::new(TurnRegistry::new()),
-            child_sessions: Arc::clone(&child_sessions),
             queue_drains: Arc::new(QueueDrainTracker::default()),
             delivery_gates: Arc::new(SessionDeliveryGates::default()),
             background_shutdown: CancellationToken::new(),
-        });
-        child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
-        scheduler
-    }
-
-    pub(crate) fn child_sessions(&self) -> &Arc<ChildSessionCoordinator> {
-        &self.child_sessions
+        })
     }
 
     pub(crate) fn admit_owned(&self) -> Result<OwnedTaskAdmission, TurnScheduleError> {
@@ -275,6 +265,7 @@ impl TurnScheduler {
 
         self.wait_for_task_admissions().await;
         self.request_all_turn_shutdowns();
+
         if !self.registry.active_session_ids().is_empty() {
             let grace_deadline =
                 tokio::time::Instant::now() + std::time::Duration::from_millis(FORCE_KILL_GRACE_MS);
@@ -292,18 +283,20 @@ impl TurnScheduler {
                     break;
                 }
             }
+            for session_id in self.registry.active_session_ids() {
+                if let Some(turn_id) = self.registry.active_turn_id(&session_id) {
+                    self.registry.force_kill_if_running(&session_id, &turn_id);
+                }
+            }
         }
-        self.settle_all_active_turns_for_shutdown().await;
 
-        self.child_sessions
-            .drain_completion_guards_for_shutdown(self)
-            .await;
-        self.child_sessions.shutdown_completion_watcher().await;
+        // 所有 TurnOwner（含普通与子会话收口、瞬态重试）均归属 owned_tasks，统一等待排空。
         self.close_and_wait().await;
-        if !self.registry.active_session_ids().is_empty()
-            || self.child_sessions.has_completion_owners()
-        {
-            tracing::error!("shutdown completed with unfinished session owners");
+        if !self.registry.active_session_ids().is_empty() {
+            tracing::error!(
+                remaining = self.registry.active_session_ids().len(),
+                "shutdown completed with unfinished session owners"
+            );
         }
     }
 
@@ -313,56 +306,8 @@ impl TurnScheduler {
         }
     }
 
-    async fn settle_all_active_turns_for_shutdown(&self) {
-        const SHUTDOWN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_SETTLE_TIMEOUT;
-        while !self.registry.active_session_ids().is_empty() {
-            let notified = self.registry.notified_change();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            for session_id in self.registry.active_session_ids() {
-                let operation = self.delivery_gates.lock(&session_id).await;
-                operation.wait_for_starts().await;
-                if let Err(error) = self.cleanup_execution_locked(&session_id).await {
-                    tracing::warn!(
-                        %session_id,
-                        %error,
-                        "failed to settle turn during shutdown; retrying"
-                    );
-                }
-            }
-            if !self.registry.active_session_ids().is_empty() {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    tracing::error!(
-                        remaining = self.registry.active_session_ids().len(),
-                        "timed out settling active turns during shutdown"
-                    );
-                    break;
-                }
-                let wait_until = deadline.min(now + std::time::Duration::from_millis(100));
-                let _ = tokio::time::timeout_at(wait_until, notified).await;
-            }
-        }
-    }
-
-    #[cfg(feature = "testing")]
-    pub fn owned_task_count(&self) -> usize {
-        self.owned_tasks.task_count()
-    }
-
-    #[cfg(feature = "testing")]
-    pub fn accepts_owned_tasks(&self) -> bool {
-        self.owned_tasks.is_accepting()
-    }
-
     pub fn has_active_turn(&self, session_id: &SessionId) -> bool {
         self.registry.has_active(session_id)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn registry(&self) -> &Arc<TurnRegistry> {
-        &self.registry
     }
 
     pub(crate) async fn sync_durable_events_required(
@@ -395,57 +340,7 @@ impl TurnScheduler {
         })
     }
 
-    /// 启动新 turn 并返回 handle（需要等待结果时用 [`Self::start_with_completion`]）。
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) async fn start_with_completion(
-        &self,
-        session_id: SessionId,
-        input: UserInput,
-    ) -> Result<StartedExecution, TurnScheduleError> {
-        let _admission = self.admit_owned()?;
-        let operation = self.begin_session_operation(&session_id).await?;
-        let reserved = self.reserve_new_execution(&operation, input).await?;
-        drop(operation);
-        self.start_reserved_execution(reserved)
-            .await
-            .map_err(|failure| failure.error)
-    }
-
-    /// 供需要在 turn 启动后继续登记外部 owner 的调用方使用；调用方决定何时释放 gate。
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) async fn start_with_completion_in_operation(
-        &self,
-        operation: &SessionOperationGuard,
-        input: UserInput,
-    ) -> Result<StartedExecution, TurnScheduleError> {
-        let _admission = self.admit_owned()?;
-        self.start_with_completion_in_admitted_operation(operation, input)
-            .await
-    }
-
-    pub(crate) async fn start_with_completion_in_admitted_operation(
-        &self,
-        operation: &SessionOperationGuard,
-        input: UserInput,
-    ) -> Result<StartedExecution, TurnScheduleError> {
-        let reserved = self.reserve_new_execution(operation, input).await?;
-        self.start_reserved_execution(reserved)
-            .await
-            .map_err(|failure| failure.error)
-    }
-
-    async fn reserve_new_execution(
-        &self,
-        operation: &SessionOperationGuard,
-        input: UserInput,
-    ) -> Result<ReservedExecution, TurnScheduleError> {
-        validate_user_input(&input)?;
-        let session_id = operation.session_id();
-        self.ensure_no_pending_inputs(session_id).await?;
-        self.reserve_execution(operation, input, None)
-    }
-
-    /// 启动由 scheduler 持有 completion watcher 的 turn，并返回首轮完成通知。
+    /// 启动由 `TurnOwner` 托管的 turn，并返回首轮完成通知。
     pub(crate) async fn start_tracked_with_completion(
         &self,
         session_id: SessionId,
@@ -456,8 +351,7 @@ impl TurnScheduler {
             .await
     }
 
-    /// 在调用方已持有 [`SessionOperationGuard`] 时启动由 scheduler 持有 completion watcher 的
-    /// turn。
+    /// 在调用方已持有 [`SessionOperationGuard`] 时启动由 `TurnOwner` 托管的 turn。
     pub(crate) async fn start_tracked_with_completion_in_operation(
         &self,
         operation: SessionOperationGuard,
@@ -465,9 +359,10 @@ impl TurnScheduler {
     ) -> Result<(TurnId, oneshot::Receiver<TurnCompletion>), TurnScheduleError> {
         let (completion_tx, completion_rx) = oneshot::channel();
         let turn_id = self
-            .start_tracked_in_operation(
+            .launch_turn_in_operation(
                 operation,
                 input,
+                None,
                 CompletionWatch {
                     source: "tracked",
                     completion_tx: Some(completion_tx),
@@ -478,7 +373,7 @@ impl TurnScheduler {
         Ok((turn_id, completion_rx))
     }
 
-    /// 启动由 scheduler 持有 completion owner 的 turn，并在 durable 收口后返回 turn 输出。
+    /// 启动由 `TurnOwner` 托管的 turn，并在 durable 收口后返回 turn 输出。
     pub(crate) async fn start_tracked_with_output(
         &self,
         session_id: SessionId,
@@ -493,9 +388,10 @@ impl TurnScheduler {
         let operation = self.begin_session_operation(&session_id).await?;
         let (output_tx, output_rx) = oneshot::channel();
         let turn_id = self
-            .start_tracked_in_operation(
+            .launch_turn_in_operation(
                 operation,
                 input,
+                None,
                 CompletionWatch {
                     source: "tracked-output",
                     completion_tx: None,
@@ -506,58 +402,111 @@ impl TurnScheduler {
         Ok((turn_id, output_rx))
     }
 
-    async fn start_tracked_in_operation(
+    /// 统一的子会话 turn 启动入口（同步 / 后台共用唯一 `TurnOwner` 收口路径）。
+    pub(crate) async fn start_child_turn(
+        &self,
+        target_session_id: SessionId,
+        input: UserInput,
+        policy: ChildTurnPolicy,
+        wait_for_result: bool,
+    ) -> Result<ChildTurnLaunch, TurnScheduleError> {
+        let operation = self.begin_session_operation(&target_session_id).await?;
+        if wait_for_result {
+            let (output_tx, output_rx) = oneshot::channel();
+            let _turn_id = self
+                .launch_turn_in_operation(
+                    operation,
+                    input,
+                    Some(policy),
+                    CompletionWatch {
+                        source: "child-sync",
+                        completion_tx: None,
+                        output_tx: Some(output_tx),
+                    },
+                )
+                .await?;
+            Ok(ChildTurnLaunch::AwaitingOutput { output_rx })
+        } else {
+            let turn_id = self
+                .launch_turn_in_operation(
+                    operation,
+                    input,
+                    Some(policy),
+                    CompletionWatch::detached("child-background"),
+                )
+                .await?;
+            Ok(ChildTurnLaunch::Backgrounded { turn_id })
+        }
+    }
+
+    /// 所有 turn 启动的唯一内部入口：gate 内校验并预留，gate 外 submit 并挂起唯一 `TurnOwner`。
+    pub(super) async fn launch_turn_in_operation(
         &self,
         operation: SessionOperationGuard,
         input: UserInput,
+        child: Option<ChildTurnPolicy>,
         watch: CompletionWatch,
     ) -> Result<TurnId, TurnScheduleError> {
         let admission = self.admit_owned()?;
-        let session_id = operation.session_id().clone();
-        let reserved = self.reserve_new_execution(&operation, input).await?;
+        let reserved = self.reserve_new_execution(&operation, input, child).await?;
         drop(operation);
-        let StartedExecution { turn_id, handle } = self
-            .start_reserved_execution(reserved)
+        self.start_reserved_and_spawn_owner(admission, reserved, watch)
             .await
-            .map_err(|failure| failure.error)?;
-        self.watch_owned_turn(admission, session_id, turn_id.clone(), handle, watch);
-        Ok(turn_id)
+            .map_err(|failure| failure.error)
     }
 
-    fn reserve_execution(
+    async fn reserve_new_execution(
+        &self,
+        operation: &SessionOperationGuard,
+        input: UserInput,
+        child: Option<ChildTurnPolicy>,
+    ) -> Result<ReservedExecution, TurnScheduleError> {
+        validate_user_input(&input)?;
+        let session_id = operation.session_id();
+        self.ensure_no_pending_inputs(session_id).await?;
+        self.reserve_execution(operation, input, None, child)
+    }
+
+    pub(super) fn reserve_execution(
         &self,
         operation: &SessionOperationGuard,
         input: UserInput,
         accepted_seq: Option<u64>,
+        child: Option<ChildTurnPolicy>,
     ) -> Result<ReservedExecution, TurnScheduleError> {
         let session_id = operation.session_id().clone();
         if self.registry.has_active(&session_id) {
             return Err(TurnScheduleError::TurnAlreadyRunning);
         }
         let turn_id = new_turn_id();
-        let reservation = self
+        let (reservation, control) = self
             .registry
-            .reserve(session_id.clone(), turn_id.clone())
+            .reserve(session_id.clone(), turn_id.clone(), child.clone())
             .ok_or(TurnScheduleError::TurnAlreadyRunning)?;
         Ok(ReservedExecution {
             session_id,
             turn_id,
             input,
             accepted_seq,
+            child,
+            control,
             reservation,
             _start_lease: operation.start_lease(),
         })
     }
 
-    async fn start_reserved_execution(
+    async fn start_reserved_seed(
         &self,
         reserved: ReservedExecution,
-    ) -> Result<StartedExecution, Box<StartExecutionFailure>> {
+        watch: CompletionWatch,
+    ) -> Result<(runner::TurnOwnerSeed, SessionStartLease), Box<StartExecutionFailure>> {
         let ReservedExecution {
             session_id,
             turn_id,
             input,
             accepted_seq,
+            child,
+            control,
             reservation,
             _start_lease,
         } = reserved;
@@ -602,270 +551,44 @@ impl TurnScheduler {
             }));
         }
 
-        Ok(StartedExecution { turn_id, handle })
-    }
-
-    /// Turn 收尾：registry 清理、sync、子 session drain；若队列非空且 session 空闲则启动下一条
-    /// turn。
-    pub(crate) async fn finish_and_maybe_start_next(
-        &self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        finalization: Option<&TurnFinalization>,
-    ) -> Result<FinishOutcome, TurnScheduleError> {
-        self.sync_durable_events_required(session_id).await?;
-        self.child_sessions.drain_completed(self, session_id).await;
-
-        let operation = self.delivery_gates.lock(session_id).await;
-        let settled = self
-            .settle_finished_execution_locked(session_id, turn_id, finalization)
-            .await?;
-        if !settled {
-            return Ok(FinishOutcome::Stale);
-        }
-        Ok(FinishOutcome::Settled(
-            self.start_next_after_settle_in_operation(operation).await?,
+        Ok((
+            runner::TurnOwnerSeed {
+                session_id,
+                turn_id,
+                handle,
+                control,
+                child,
+                watch,
+            },
+            _start_lease,
         ))
     }
 
-    pub(crate) async fn start_next_after_settle_in_operation(
-        &self,
-        operation: SessionOperationGuard,
-    ) -> Result<Option<OwnedExecution>, TurnScheduleError> {
-        let session_id = operation.session_id().clone();
-        if operation.is_closing() || self.background_shutdown.is_cancelled() {
-            return Ok(None);
-        }
-        let admission = match self.admit_owned() {
-            Ok(admission) => admission,
-            Err(TurnScheduleError::BackgroundTasksClosed) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if self.registry.has_active(&session_id) {
-            return Ok(None);
-        }
-        let (reserved, entry) = match self.reserve_next_pending(&operation).await {
-            Ok(Some(next)) => next,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::warn!(session_id = %session_id, %error, "failed to reserve queued input");
-                return Err(error);
-            },
-        };
-        drop(operation);
-        Ok(self
-            .start_reserved_pending(reserved, entry)
-            .await
-            .ok()
-            .flatten()
-            .map(|started| OwnedExecution {
-                turn_id: started.turn_id,
-                handle: started.handle,
-                admission,
-            }))
-    }
-
-    /// 若 [`Self::finish_and_maybe_start_next`] 已启动队列中的下一条 execution，挂上 detached
-    /// watcher。
-    pub(crate) fn watch_queued_if_any(&self, session_id: SessionId, next: Option<OwnedExecution>) {
-        let Some(OwnedExecution {
-            turn_id,
-            handle,
-            admission,
-        }) = next
-        else {
-            return;
-        };
-        self.watch_owned_turn(
-            admission,
-            session_id,
-            turn_id,
-            handle,
-            CompletionWatch {
-                source: "queued",
-                completion_tx: None,
-                output_tx: None,
-            },
-        );
-    }
-
-    fn watch_owned_turn(
+    pub(super) async fn start_reserved_and_spawn_owner(
         &self,
         admission: OwnedTaskAdmission,
-        session_id: SessionId,
-        turn_id: TurnId,
-        handle: TurnHandle,
+        reserved: ReservedExecution,
         watch: CompletionWatch,
-    ) {
-        let scheduler = self.clone();
-        admission.spawn_named(watch.source, async move {
-            scheduler
-                .run_detached_completion_watcher(session_id, turn_id, handle, watch)
-                .await;
-        });
+    ) -> Result<TurnId, Box<StartExecutionFailure>> {
+        let (seed, start_lease) = self.start_reserved_seed(reserved, watch).await?;
+        let turn_id = seed.turn_id.clone();
+        self.spawn_turn_owner(admission, seed);
+        // `SessionStartLease` 在 `TurnOwner` 成功注册并拉起后才释放，保证 `wait_for_starts`
+        // 结束后不会出现无 owner 的活跃 turn。
+        drop(start_lease);
+        Ok(turn_id)
     }
 
-    async fn run_detached_completion_watcher(
-        &self,
-        session_id: SessionId,
-        mut turn_id: TurnId,
-        mut handle: TurnHandle,
-        mut watch: CompletionWatch,
-    ) {
-        loop {
-            let wait_result = handle.wait().await;
-            self.registry.notify_state_changed();
-            let (completion, finalization, tracked_output) = match wait_result {
-                Some(result) => {
-                    let finalization = result.finalization.clone();
-                    let (completion, tracked_output) = match result.output {
-                        Ok(output) => {
-                            let finish_reason = output.finish_reason.to_string();
-                            let tracked_output = watch.output_tx.is_some().then_some(Ok(output));
-                            (TurnCompletion::Completed { finish_reason }, tracked_output)
-                        },
-                        Err(error) => {
-                            let message = error.to_string();
-                            let tracked_output = watch
-                                .output_tx
-                                .is_some()
-                                .then_some(Err(TurnScheduleError::Turn(error)));
-                            (TurnCompletion::Failed { error: message }, tracked_output)
-                        },
-                    };
-                    (completion, Some(finalization), tracked_output)
-                },
-                None => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        turn_id = %turn_id,
-                        source = watch.source,
-                        "detached turn task ended without completion"
-                    );
-                    let tracked_output = watch.output_tx.is_some().then_some(Err(
-                        TurnScheduleError::CompletionOwnershipLost {
-                            session_id: session_id.clone(),
-                            turn_id: turn_id.clone(),
-                        },
-                    ));
-                    (TurnCompletion::Dropped, None, tracked_output)
-                },
-            };
-
-            let mut retry_attempt = 0u32;
-            let mut non_transient_retries = 0u32;
-            let mut shutdown_retries = 0u32;
-            let mut retry_delay_ms = FINALIZATION_RETRY_INITIAL_MS;
-            let next = loop {
-                match self
-                    .finish_and_maybe_start_next(&session_id, &turn_id, finalization.as_ref())
-                    .await
-                {
-                    Ok(FinishOutcome::Settled(next)) => break next,
-                    Ok(FinishOutcome::Stale) => return,
-                    Err(error) => {
-                        retry_attempt += 1;
-                        if is_session_not_found_error(&error) {
-                            tracing::warn!(
-                                %session_id,
-                                %turn_id,
-                                %error,
-                                "session no longer exists during turn finalization; dropping ownership"
-                            );
-                            self.registry.remove_if_matches(&session_id, &turn_id);
-                            if let Some(tx) = watch.output_tx.take() {
-                                let _ = tx.send(Err(error));
-                            }
-                            return;
-                        }
-                        if !is_transient_finalization_error(&error) {
-                            non_transient_retries += 1;
-                            if non_transient_retries >= MAX_NON_TRANSIENT_FINALIZATION_RETRIES {
-                                tracing::error!(
-                                    %session_id,
-                                    %turn_id,
-                                    %error,
-                                    non_transient_retries,
-                                    "abandoning turn finalization after repeated non-transient errors"
-                                );
-                                if let Some(tx) = watch.output_tx.take() {
-                                    let _ = tx.send(Err(error));
-                                }
-                                return;
-                            }
-                        }
-                        if self.background_shutdown.is_cancelled() {
-                            shutdown_retries += 1;
-                            if shutdown_retries >= 5 {
-                                tracing::error!(
-                                    %session_id,
-                                    %turn_id,
-                                    %error,
-                                    "abandoning turn finalization retries during shutdown"
-                                );
-                                if let Some(tx) = watch.output_tx.take() {
-                                    let _ = tx.send(Err(error));
-                                }
-                                return;
-                            }
-                        }
-                        if retry_attempt == 1 || retry_attempt.is_power_of_two() {
-                            tracing::warn!(
-                                %session_id,
-                                %turn_id,
-                                %error,
-                                retry_attempt,
-                                retry_delay_ms,
-                                "turn finalization is not durable yet; retrying before publishing completion"
-                            );
-                        } else {
-                            tracing::debug!(
-                                %session_id,
-                                %turn_id,
-                                %error,
-                                retry_attempt,
-                                retry_delay_ms,
-                                "turn finalization retry failed"
-                            );
-                        }
-                        let sleep_ms = if self.background_shutdown.is_cancelled() {
-                            retry_delay_ms.min(100)
-                        } else {
-                            retry_delay_ms
-                        };
-                        tokio::select! {
-                            () = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {},
-                            () = self.background_shutdown.cancelled(), if !self.background_shutdown.is_cancelled() => {},
-                        }
-                        retry_delay_ms =
-                            (retry_delay_ms.saturating_mul(2)).min(FINALIZATION_RETRY_MAX_MS);
-                    },
-                }
-            };
-
-            if let (Some(tx), Some(output)) = (watch.output_tx.take(), tracked_output) {
-                let _ = tx.send(output);
-            }
-            if let Some(tx) = watch.completion_tx.take() {
-                let _ = tx.send(completion);
-            }
-
-            let Some(OwnedExecution {
-                turn_id: next_turn_id,
-                handle: next_handle,
-                admission,
-            }) = next
-            else {
-                break;
-            };
-            turn_id = next_turn_id;
-            handle = next_handle;
-            drop(admission);
-        }
+    fn spawn_turn_owner(&self, admission: OwnedTaskAdmission, seed: runner::TurnOwnerSeed) {
+        let scheduler = self.clone();
+        let source = seed.watch.source;
+        admission.spawn_named(source, async move {
+            scheduler.run_turn_owner(seed).await;
+        });
     }
 }
 
-fn is_session_not_found_error(error: &TurnScheduleError) -> bool {
+pub(super) fn is_session_not_found_error(error: &TurnScheduleError) -> bool {
     match error {
         TurnScheduleError::SessionNotFound(_) => true,
         TurnScheduleError::SessionManager(err) => err.is_not_found(),
@@ -897,7 +620,7 @@ fn is_transient_session_error(error: &SessionError) -> bool {
         }
 }
 
-fn is_transient_finalization_error(error: &TurnScheduleError) -> bool {
+pub(super) fn is_transient_finalization_error(error: &TurnScheduleError) -> bool {
     match error {
         TurnScheduleError::Session(err) | TurnScheduleError::EventEmit(err) => {
             is_transient_session_error(err)
@@ -912,7 +635,7 @@ fn is_transient_finalization_error(error: &TurnScheduleError) -> bool {
     }
 }
 
-fn map_session_lookup_error(
+pub(super) fn map_session_lookup_error(
     session_id: &SessionId,
     error: SessionManagerError,
 ) -> TurnScheduleError {
@@ -923,7 +646,7 @@ fn map_session_lookup_error(
     }
 }
 
-fn validate_user_input(input: &UserInput) -> Result<(), TurnScheduleError> {
+pub(super) fn validate_user_input(input: &UserInput) -> Result<(), TurnScheduleError> {
     if !input.can_submit() {
         return Err(TurnScheduleError::EmptyInput);
     }

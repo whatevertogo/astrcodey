@@ -10,20 +10,19 @@ use astrcode_core::{
         SessionToolSelection, SubmitTurnRequest, SubmitTurnResult,
     },
     types::{SessionId, TurnId},
+    user_input::UserInput,
 };
 
 use crate::{
-    child_session::{
-        ChildCleanup, ChildSessionCoordinator, map_session_storage_error, map_turn_schedule_error,
-    },
+    child_session::{self, ChildCleanup, map_session_storage_error, map_turn_schedule_error},
     session_manager::SessionManager,
-    turn_scheduler::{InputDelivery, TurnScheduler},
+    turn_registry::ChildTurnPolicy,
+    turn_scheduler::{ChildTurnLaunch, InputDelivery, TurnScheduler},
 };
 
 pub struct ServerSessionOperations {
     pub session_manager: Arc<SessionManager>,
     pub scheduler: Arc<TurnScheduler>,
-    pub child_sessions: Arc<ChildSessionCoordinator>,
 }
 
 impl ServerSessionOperations {
@@ -33,9 +32,7 @@ impl ServerSessionOperations {
     ) -> Result<(SessionId, SessionId), SessionApiError> {
         let caller_sid = SessionId::from(access.caller_session_id);
         let target_sid = SessionId::from(access.target_session_id);
-        self.child_sessions
-            .verify_access(&caller_sid, &target_sid)
-            .await?;
+        child_session::verify_access(&self.session_manager, &caller_sid, &target_sid).await?;
         Ok((caller_sid, target_sid))
     }
 
@@ -48,11 +45,7 @@ impl ServerSessionOperations {
         let (_, target_sid) = self.verified_session_ids(access).await?;
         let outcome = self
             .scheduler
-            .deliver_input(
-                target_sid.clone(),
-                astrcode_core::user_input::UserInput::text_only(content),
-                delivery,
-            )
+            .deliver_input(target_sid.clone(), UserInput::text_only(content), delivery)
             .await
             .map_err(map_turn_schedule_error)?;
 
@@ -62,18 +55,16 @@ impl ServerSessionOperations {
 
     async fn read_verified_active_or_recycled(
         session_manager: &SessionManager,
-        child_sessions: &ChildSessionCoordinator,
         caller_sid: &SessionId,
         target_sid: &SessionId,
     ) -> Result<(Arc<astrcode_session_projection::SessionReadModel>, bool), SessionApiError> {
         match session_manager.read_model(target_sid).await {
             Ok(model) => {
-                child_sessions.verify_access(caller_sid, target_sid).await?;
+                child_session::verify_access(session_manager, caller_sid, target_sid).await?;
                 Ok((model, false))
             },
             Err(error) if error.is_not_found() => {
-                child_sessions
-                    .verify_restore_access(caller_sid, target_sid)
+                child_session::verify_restore_access(session_manager, caller_sid, target_sid)
                     .await?;
                 let model = session_manager
                     .read_recycled_model(target_sid)
@@ -92,7 +83,7 @@ impl ServerSessionOperations {
     ) -> Result<T, SessionApiError>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<TurnScheduler>, Arc<SessionManager>, Arc<ChildSessionCoordinator>) -> Fut,
+        F: FnOnce(Arc<TurnScheduler>, Arc<SessionManager>) -> Fut,
         Fut: std::future::Future<Output = Result<T, SessionApiError>> + Send + 'static,
     {
         let admission = self
@@ -102,7 +93,6 @@ impl ServerSessionOperations {
         let fut = task(
             Arc::clone(&self.scheduler),
             Arc::clone(&self.session_manager),
-            Arc::clone(&self.child_sessions),
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         admission.spawn_named(name, async move {
@@ -118,7 +108,7 @@ impl ServerSessionOperations {
         user_prompt: String,
         wait_for_result: bool,
     ) -> Result<SubmitTurnResult, SessionApiError> {
-        let input = astrcode_core::user_input::UserInput::text_only(user_prompt);
+        let input = UserInput::text_only(user_prompt);
         if !wait_for_result {
             let (turn_id, _completion) = self
                 .scheduler
@@ -149,14 +139,12 @@ impl ServerSessionOperations {
 
     async fn rollback_reactivation(
         session_manager: &SessionManager,
-        child_sessions: &ChildSessionCoordinator,
         parent_sid: &SessionId,
         target_sid: &SessionId,
         activation_error: SessionApiError,
     ) -> SessionApiError {
         let rollback_error = match session_manager.recycle_session(target_sid).await {
-            Ok(()) => child_sessions
-                .record_child_recycled(parent_sid, target_sid)
+            Ok(()) => child_session::record_child_recycled(session_manager, parent_sid, target_sid)
                 .await
                 .err()
                 .map(|error| error.to_string()),
@@ -233,7 +221,7 @@ impl SessionOperations for ServerSessionOperations {
             .begin_session_operation(&parent_sid)
             .await
             .map_err(map_turn_schedule_error)?;
-        let child = self.child_sessions.spawn_child(operation, request).await?;
+        let child = child_session::spawn_child(&self.session_manager, operation, request).await?;
 
         Ok(SessionHandle {
             session_id: child.id().clone().into_string(),
@@ -344,37 +332,49 @@ impl SessionOperations for ServerSessionOperations {
                 .await;
         }
 
-        if request.wait_for_result {
-            self.child_sessions
-                .submit_turn_sync(
-                    Arc::clone(&self.scheduler),
-                    &caller_sid,
-                    &target_sid,
-                    request.user_prompt,
-                )
-                .await
-        } else {
-            let cleanup = if request.recycle_on_complete {
+        let policy = ChildTurnPolicy {
+            parent_session_id: caller_sid,
+            cleanup: if request.recycle_on_complete {
                 ChildCleanup::Recycle
             } else {
                 ChildCleanup::Keep
-            };
-            let (turn_id, session_id) = self
-                .child_sessions
-                .submit_turn_background(
-                    self.scheduler.as_ref(),
-                    &caller_sid,
-                    &target_sid,
-                    request.user_prompt,
-                    cleanup,
-                    request.notify_parent_on_complete,
-                    request.tool_call_id.clone(),
-                )
-                .await?;
-            Ok(SubmitTurnResult::Backgrounded {
+            },
+            notify_parent_on_complete: if request.wait_for_result {
+                None
+            } else {
+                request.notify_parent_on_complete
+            },
+            tool_call_id: request.tool_call_id,
+        };
+        let launch = self
+            .scheduler
+            .start_child_turn(
+                target_sid.clone(),
+                UserInput::text_only(request.user_prompt),
+                policy,
+                request.wait_for_result,
+            )
+            .await
+            .map_err(map_turn_schedule_error)?;
+
+        match launch {
+            ChildTurnLaunch::Backgrounded { turn_id } => Ok(SubmitTurnResult::Backgrounded {
                 task_id: turn_id.into_string(),
-                session_id: session_id.into_string(),
-            })
+                session_id: target_sid.into_string(),
+            }),
+            ChildTurnLaunch::AwaitingOutput { output_rx } => {
+                let output = output_rx
+                    .await
+                    .map_err(SessionApiError::internal)?
+                    .map_err(map_turn_schedule_error)?;
+                Ok(SubmitTurnResult::Completed {
+                    content: output.text,
+                    user_message_id: output.user_message_id.map(|id| id.as_str().to_owned()),
+                    assistant_message_id: output
+                        .assistant_message_id
+                        .map(|id| id.as_str().to_owned()),
+                })
+            },
         }
     }
 
@@ -386,7 +386,6 @@ impl SessionOperations for ServerSessionOperations {
         let target_sid = SessionId::from(access.target_session_id);
         match Self::read_verified_active_or_recycled(
             &self.session_manager,
-            &self.child_sessions,
             &caller_sid,
             &target_sid,
         )
@@ -439,7 +438,7 @@ impl SessionOperations for ServerSessionOperations {
 
         self.run_owned_task(
             "session_reactivation_owner",
-            move |scheduler, session_manager, child_sessions| async move {
+            move |scheduler, session_manager| async move {
                 let _parent_operation = scheduler
                     .begin_session_operation(&caller_sid)
                     .await
@@ -460,7 +459,6 @@ impl SessionOperations for ServerSessionOperations {
 
                 let (target_model, was_recycled) = Self::read_verified_active_or_recycled(
                     &session_manager,
-                    &child_sessions,
                     &caller_sid,
                     &target_sid,
                 )
@@ -490,16 +488,18 @@ impl SessionOperations for ServerSessionOperations {
                         .open(target_sid.clone())
                         .await
                         .map_err(SessionApiError::internal)?;
-                    child_sessions
-                        .reattach_recycled_child(&caller_sid, &target_sid)
-                        .await
+                    child_session::reattach_recycled_child(
+                        &session_manager,
+                        &caller_sid,
+                        &target_sid,
+                    )
+                    .await
                 }
                 .await;
                 if let Err(error) = activation {
                     return Err(if was_recycled {
                         Self::rollback_reactivation(
                             &session_manager,
-                            &child_sessions,
                             &caller_sid,
                             &target_sid,
                             error,

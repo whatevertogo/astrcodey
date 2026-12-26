@@ -33,11 +33,7 @@ use astrcode_core::{
 use astrcode_extensions::runner::ExtensionRunner;
 use astrcode_runtime::test_support::{
     ServerSessionOperations, SessionManager, TurnScheduleError, TurnScheduler,
-    child_sessions_for_test, completed_completion_guard_count_for_test,
-    finish_and_watch_next_for_test, pause_next_completion_guard_claim_for_test,
-    pause_next_completion_guard_registration_for_test, pause_next_sync_completion_settled_for_test,
-    registered_completion_guard_count_for_test, session_started_event_for_test,
-    start_with_completion_and_hold_operation_for_test, start_with_completion_for_test,
+    session_started_event_for_test,
 };
 use astrcode_session_projection::{
     AgentSessionLinkView, AgentSessionStatus, SessionReadModel, SessionSummary, replay,
@@ -168,10 +164,12 @@ struct BlockingChildCreateStore {
     child_create: OperationBarrier,
     delete: OperationBarrier,
     recycle: OperationBarrier,
+    sync_pause: OperationBarrier,
     fail_next_delete: AtomicBool,
     fail_next_deleted_event: AtomicBool,
     fail_next_recycled_event: AtomicBool,
     recycled: AsyncMutex<HashMap<SessionId, Vec<StoredEvent>>>,
+    pause_sync_session: AsyncMutex<Option<SessionId>>,
     fail_sync_session: AsyncMutex<Option<SessionId>>,
 }
 
@@ -182,12 +180,19 @@ impl BlockingChildCreateStore {
             child_create: OperationBarrier::new(),
             delete: OperationBarrier::new(),
             recycle: OperationBarrier::new(),
+            sync_pause: OperationBarrier::new(),
             fail_next_delete: AtomicBool::new(false),
             fail_next_deleted_event: AtomicBool::new(false),
             fail_next_recycled_event: AtomicBool::new(false),
             recycled: AsyncMutex::new(HashMap::new()),
+            pause_sync_session: AsyncMutex::new(None),
             fail_sync_session: AsyncMutex::new(None),
         }
+    }
+
+    async fn pause_next_sync_for(&self, session_id: SessionId) {
+        self.sync_pause.arm();
+        *self.pause_sync_session.lock().await = Some(session_id);
     }
 
     fn fail_next_recycled_event(&self) {
@@ -363,6 +368,18 @@ impl SessionEventJournal for BlockingChildCreateStore {
     }
 
     async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
+        let should_pause = {
+            let mut pause_sync_session = self.pause_sync_session.lock().await;
+            if pause_sync_session.as_ref() == Some(session_id) {
+                pause_sync_session.take();
+                true
+            } else {
+                false
+            }
+        };
+        if should_pause {
+            self.sync_pause.pause_if_armed().await;
+        }
         let mut fail_sync_session = self.fail_sync_session.lock().await;
         if fail_sync_session.as_ref() == Some(session_id) {
             fail_sync_session.take();
@@ -524,11 +541,9 @@ fn assemble_test_ops(
         vec![],
     ));
     let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
-    let child_sessions = child_sessions_for_test(&scheduler);
     Arc::new(ServerSessionOperations {
         session_manager,
         scheduler,
-        child_sessions,
     })
 }
 
@@ -782,22 +797,12 @@ where
 }
 
 async fn wait_for_active(ops: &ServerSessionOperations, id: &SessionId) -> bool {
-    wait_until(Duration::from_secs(2), || {
-        ops.scheduler.registry().has_active(id)
-    })
-    .await
+    wait_until(Duration::from_secs(2), || ops.scheduler.has_active_turn(id)).await
 }
 
 async fn wait_for_idle(ops: &ServerSessionOperations, id: &SessionId) -> bool {
     wait_until(Duration::from_secs(2), || {
-        !ops.scheduler.registry().has_active(id)
-    })
-    .await
-}
-
-async fn wait_for_finished(ops: &ServerSessionOperations, id: &SessionId) -> bool {
-    wait_until(Duration::from_secs(2), || {
-        ops.scheduler.registry().active_is_finished(id)
+        !ops.scheduler.has_active_turn(id)
     })
     .await
 }
@@ -1369,7 +1374,7 @@ async fn cancelled_sync_request_keeps_independent_completion_owner() {
     tokio::time::timeout(Duration::from_secs(5), release.wait_until_started())
         .await
         .expect("root provider did not start");
-    assert!(ops.scheduler.registry().has_active(&parent_id));
+    assert!(ops.scheduler.has_active_turn(&parent_id));
     cancel_task(root_request).await;
     release.notify_one();
     assert!(
@@ -1396,7 +1401,7 @@ async fn cancelled_sync_request_keeps_independent_completion_owner() {
     })
     .await
     .expect("child provider did not start");
-    assert!(ops.scheduler.registry().has_active(&child_id));
+    assert!(ops.scheduler.has_active_turn(&child_id));
     cancel_task(child_request).await;
     release.notify_one();
     let child_completed = || async {
@@ -1405,11 +1410,11 @@ async fn cancelled_sync_request_keeps_independent_completion_owner() {
             .is_some_and(|link| link.status == AgentSessionStatus::Completed)
     };
     wait_until_async(Duration::from_secs(2), || async {
-        !ops.scheduler.registry().has_active(&child_id) && child_completed().await
+        !ops.scheduler.has_active_turn(&child_id) && child_completed().await
     })
     .await;
     assert!(
-        !ops.scheduler.registry().has_active(&child_id),
+        !ops.scheduler.has_active_turn(&child_id),
         "cancelling a child request must not cancel its completion owner"
     );
     assert!(
@@ -1564,33 +1569,21 @@ async fn session_tree_close_serializes_child_creation_and_parent_links() {
         "the admitted recycle owner must survive request cancellation"
     );
 
-    let guarded_start_child_id = spawn_test_child(&ops, &parent_id, "guarded-start-child").await;
-    let held_scheduler = Arc::clone(&ops.scheduler);
-    let held_child_id = guarded_start_child_id.clone();
-    let (start_held_tx, start_held_rx) = oneshot::channel();
-    let (release_start_tx, release_start_rx) = oneshot::channel();
-    let held_start = tokio::spawn(async move {
-        start_with_completion_and_hold_operation_for_test(
-            held_scheduler.as_ref(),
-            held_child_id,
-            "guard registration window".into(),
-            start_held_tx,
-            release_start_rx,
-        )
-        .await
-    });
-    start_held_rx.await.unwrap();
+    let settling_child_id = spawn_test_child(&ops, &parent_id, "settling-child").await;
+    blocking_store
+        .pause_next_sync_for(settling_child_id.clone())
+        .await;
+    submit_child_bg(&ops, &parent_id, &settling_child_id, "finish before close").await;
+    blocking_store.sync_pause.wait_started().await;
 
-    let close_during_start = spawn_delete(&ops.scheduler, &guarded_start_child_id);
+    let close_during_settle = spawn_delete(&ops.scheduler, &settling_child_id);
     assert_still_pending(
-        &close_during_start,
-        "tree close must wait until background start registers its completion owner",
+        &close_during_settle,
+        "tree close must wait until active TurnOwner settles",
     )
     .await;
-    let _ = release_start_tx.send(());
-    let held_execution = held_start.await.unwrap().unwrap();
-    close_during_start.await.unwrap().unwrap();
-    drop(held_execution);
+    blocking_store.sync_pause.release();
+    close_during_settle.await.unwrap().unwrap();
 
     blocking_store.child_create.arm();
     let first_child = spawn_create_child(&ops, &parent_id, "inflight-child");
@@ -1680,57 +1673,37 @@ async fn recycle_repairs_stale_durable_turn_without_registry_ownership() {
 }
 
 #[tokio::test]
-async fn completion_guard_registration_and_claim_serialize_tree_close() {
+async fn settling_owner_serializes_tree_close_and_parent_abort() {
     let (blocking_store, store, parent_id, ops) =
         setup_blocking_root_ops("completed before close").await;
 
-    let registration_child_id = spawn_test_child(&ops, &parent_id, "registration-child").await;
-    let (registration_reached, release_registration) =
-        pause_next_completion_guard_registration_for_test(&ops.child_sessions);
-    let registration_submit = spawn_submit_child(
+    let close_child_id = spawn_test_child(&ops, &parent_id, "close-settling-child").await;
+    blocking_store
+        .pause_next_sync_for(close_child_id.clone())
+        .await;
+    let close_submit = spawn_submit_child(
         &ops,
         &parent_id,
-        &registration_child_id,
+        &close_child_id,
         "finish immediately",
         false,
     );
-    registration_reached.await.unwrap();
+    blocking_store.sync_pause.wait_started().await;
 
-    let registration_delete = spawn_delete(&ops.scheduler, &registration_child_id);
+    let close_delete = spawn_delete(&ops.scheduler, &close_child_id);
     assert_still_pending(
-        &registration_delete,
-        "tree close must wait while a registered guard is starting its watcher",
+        &close_delete,
+        "tree close must wait while TurnOwner is settling",
     )
     .await;
-    let _ = release_registration.send(());
-    registration_submit.await.unwrap().unwrap();
-    registration_delete.await.unwrap().unwrap();
-
-    let claim_child_id = spawn_test_child(&ops, &parent_id, "claim-child").await;
-    let (claim_reached, release_claim) =
-        pause_next_completion_guard_claim_for_test(&ops.child_sessions);
-    let claim_submit = spawn_submit_child(
-        &ops,
-        &parent_id,
-        &claim_child_id,
-        "finish immediately",
-        false,
-    );
-    claim_reached.await.unwrap();
-
-    let claim_delete = spawn_delete(&ops.scheduler, &claim_child_id);
-    assert_still_pending(
-        &claim_delete,
-        "tree close must wait while completion drain owns the child operation",
-    )
-    .await;
-    let _ = release_claim.send(());
-    claim_submit.await.unwrap().unwrap();
-    claim_delete.await.unwrap().unwrap();
+    blocking_store.sync_pause.release();
+    close_submit.await.unwrap().unwrap();
+    close_delete.await.unwrap().unwrap();
 
     let abort_child_id = spawn_test_child(&ops, &parent_id, "abort-race-child").await;
-    let (abort_claim_reached, release_abort_claim) =
-        pause_next_completion_guard_claim_for_test(&ops.child_sessions);
+    blocking_store
+        .pause_next_sync_for(abort_child_id.clone())
+        .await;
     let abort_submit = spawn_submit_child(
         &ops,
         &parent_id,
@@ -1738,20 +1711,24 @@ async fn completion_guard_registration_and_claim_serialize_tree_close() {
         "finish before parent abort",
         false,
     );
-    abort_claim_reached.await.unwrap();
+    blocking_store.sync_pause.wait_started().await;
     let parent_abort = spawn_abort(&ops.scheduler, &parent_id);
     assert_still_pending(
         &parent_abort,
-        "parent abort must wait for the drain that owns the child operation",
+        "parent abort must wait for settling TurnOwner to finish",
     )
     .await;
-    let _ = release_abort_claim.send(());
+    blocking_store.sync_pause.release();
     abort_submit.await.unwrap().unwrap();
-    parent_abort.await.unwrap().unwrap();
+    assert!(
+        !parent_abort.await.unwrap().unwrap(),
+        "draining an already-settling child is not a cancellation"
+    );
 
     let sync_child_id = spawn_test_child(&ops, &parent_id, "sync-race-child").await;
-    let (sync_settled, release_sync) =
-        pause_next_sync_completion_settled_for_test(&ops.child_sessions);
+    blocking_store
+        .pause_next_sync_for(sync_child_id.clone())
+        .await;
     let sync_submit = spawn_submit_child(
         &ops,
         &parent_id,
@@ -1759,15 +1736,15 @@ async fn completion_guard_registration_and_claim_serialize_tree_close() {
         "finish synchronously",
         true,
     );
-    sync_settled.await.unwrap();
+    blocking_store.sync_pause.wait_started().await;
     let sync_delete = spawn_delete(&ops.scheduler, &sync_child_id);
     assert_still_pending(
         &sync_delete,
-        "sync completion must hold the child operation through its parent terminal",
+        "tree close must wait for sync child parent terminal settlement",
     )
     .await;
     blocking_store.fail_next_sync_for(parent_id.clone()).await;
-    let _ = release_sync.send(());
+    blocking_store.sync_pause.release();
     let sync_error = sync_submit.await.unwrap().unwrap_err();
     assert!(
         sync_error
@@ -1778,61 +1755,39 @@ async fn completion_guard_registration_and_claim_serialize_tree_close() {
     sync_delete.await.unwrap().unwrap();
 
     let parent_events = replay_all(store.as_ref(), &parent_id).await;
-    for child_id in [
-        &registration_child_id,
-        &claim_child_id,
-        &abort_child_id,
-        &sync_child_id,
-    ] {
+    for child_id in [&close_child_id, &abort_child_id, &sync_child_id] {
         assert_eq!(
             count_settled(&parent_events, child_id),
             1,
-            "guard ownership must write exactly one parent terminal for {child_id}"
+            "TurnOwner ownership must write exactly one parent terminal for {child_id}"
         );
     }
     for child_id in [&abort_child_id, &sync_child_id] {
         assert!(
             has_settled_completed(&parent_events, child_id),
-            "the winning completion owner should keep {child_id} completed"
+            "the winning TurnOwner should keep {child_id} completed"
         );
     }
 }
 
 #[tokio::test]
-async fn cancelled_completion_drain_restores_claim_for_retry() {
-    let (store, parent_id, ops, release) = setup_gated_root_ops().await;
-    ops.child_sessions.shutdown_completion_watcher().await;
+async fn transient_parent_sync_failure_retries_settlement_automatically() {
+    let (blocking_store, store, parent_id, ops, release) = setup_blocking_gated_root_ops().await;
 
-    let child_id = spawn_test_child(&ops, &parent_id, "cancelled-drain").await;
+    let child_id = spawn_test_child(&ops, &parent_id, "retry-settle-child").await;
+    blocking_store.pause_next_sync_for(child_id.clone()).await;
     submit_child_bg(&ops, &parent_id, &child_id, "complete later").await;
+    release.wait_until_started().await;
     release.notify_one();
-    assert!(wait_for_finished(&ops, &child_id).await);
+    blocking_store.sync_pause.wait_started().await;
+    assert!(ops.scheduler.has_active_turn(&child_id));
 
-    let (claim_reached, release_claim) =
-        pause_next_completion_guard_claim_for_test(&ops.child_sessions);
-    let drain_ops = Arc::clone(&ops);
-    let drain_parent = parent_id.clone();
-    let drain = tokio::spawn(async move {
-        drain_ops
-            .child_sessions
-            .drain_completed(drain_ops.scheduler.as_ref(), &drain_parent)
-            .await;
-    });
-    claim_reached.await.unwrap();
-    cancel_task(drain).await;
-    let _ = release_claim.send(());
-    assert_eq!(
-        registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
-        1,
-        "claim Drop must restore the guard synchronously"
-    );
+    blocking_store.fail_next_sync_for(parent_id.clone()).await;
+    blocking_store.sync_pause.release();
 
-    ops.child_sessions
-        .drain_completed(ops.scheduler.as_ref(), &parent_id)
-        .await;
-    assert_eq!(
-        registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
-        0
+    assert!(
+        wait_for_idle(&ops, &child_id).await,
+        "TurnOwner must automatically retry and clear registry after transient parent sync failure"
     );
     let parent_events = replay_all(store.as_ref(), &parent_id).await;
     assert_eq!(count_settled(&parent_events, &child_id), 1);
@@ -1840,7 +1795,7 @@ async fn cancelled_completion_drain_restores_claim_for_retry() {
 }
 
 #[tokio::test]
-async fn cascade_terminal_failure_restores_every_claimed_guard() {
+async fn cascade_terminal_failure_reconciles_all_children_on_retry() {
     let (blocking_store, store, parent_id, ops, _release) = setup_blocking_gated_root_ops().await;
 
     let mut child_ids = Vec::new();
@@ -1861,23 +1816,30 @@ async fn cascade_terminal_failure_restores_every_claimed_guard() {
             .contains("injected durable sync failure"),
         "cascade should surface the required terminal sync failure: {abort_error}"
     );
-    assert_eq!(
-        read_model(store.as_ref(), &parent_id)
+    assert!(
+        !read_model(store.as_ref(), &parent_id)
             .await
             .agent_sessions
-            .len(),
-        2,
-        "terminal failure must not lose the current or remaining guard owners"
+            .is_empty(),
+        "terminal failure must not lose the unsettled child owner"
     );
 
     ops.scheduler.abort(&parent_id).await.unwrap();
     assert!(
-        read_model(store.as_ref(), &parent_id)
-            .await
-            .agent_sessions
-            .is_empty(),
+        wait_until_async(Duration::from_secs(2), || async {
+            read_model(store.as_ref(), &parent_id)
+                .await
+                .agent_sessions
+                .is_empty()
+        })
+        .await,
         "retry should reconcile the uncertain terminal and recycle every child"
     );
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
+    for child_id in &child_ids {
+        assert!(has_settled_failed(&parent_events, child_id));
+        assert_eq!(count_recycled(&parent_events, child_id), 1);
+    }
 }
 
 #[tokio::test]
@@ -1946,7 +1908,7 @@ async fn inject_message_when_idle_starts_turn() {
     let (_store, session_id, ops, release) = setup_gated_root_ops().await;
 
     assert!(
-        !ops.scheduler.registry().has_active(&session_id),
+        !ops.scheduler.has_active_turn(&session_id),
         "session should start idle"
     );
 
@@ -1969,60 +1931,53 @@ async fn inject_message_when_idle_starts_turn() {
 }
 
 #[tokio::test]
-async fn inject_message_after_turn_task_finished_starts_new_turn() {
-    let (store, session_id, ops) = setup_root_ops("handled notification").await;
+async fn inject_message_after_turn_enters_settling_starts_new_turn() {
+    let (blocking_store, store, session_id, ops, release) = setup_blocking_gated_root_ops().await;
 
-    let started = start_with_completion_for_test(
-        ops.scheduler.as_ref(),
-        session_id.clone(),
-        "initial".into(),
-    )
-    .await
-    .unwrap();
-    let first_turn_id = started.turn_id.clone();
-    let result = started.handle.wait().await.unwrap();
-    assert!(result.output.is_ok(), "{:?}", result.output);
-    assert!(
-        ops.scheduler.registry().has_active(&session_id),
-        "start_with_completion caller has not finalized registry cleanup yet"
-    );
-
-    assert!(
-        wait_for_finished(&ops, &session_id).await,
-        "test requires a finished task that is still registered active"
-    );
-
-    let outcome = ops
-        .inject_message(
-            SessionAccess::same(session_id.as_str()),
-            "late injected user message".into(),
-        )
+    let SessionDeliveryOutcome::Started {
+        turn_id: first_turn_id,
+    } = ops
+        .inject_message(SessionAccess::same(session_id.as_str()), "initial".into())
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected Started");
+    };
+    release.wait_until_started().await;
+    blocking_store.pause_next_sync_for(session_id.clone()).await;
+    release.notify_one();
+    blocking_store.sync_pause.wait_started().await;
+    assert!(ops.scheduler.has_active_turn(&session_id));
+
+    let inject_ops = Arc::clone(&ops);
+    let inject_sid = session_id.clone();
+    let late_inject = tokio::spawn(async move {
+        inject_ops
+            .inject_message(
+                SessionAccess::same(inject_sid.as_str()),
+                "late injected user message".into(),
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    blocking_store.sync_pause.release();
+
+    let outcome = late_inject.await.unwrap().unwrap();
     assert!(
         matches!(
             outcome,
-            SessionDeliveryOutcome::Started { ref turn_id } if turn_id != first_turn_id.as_str()
+            SessionDeliveryOutcome::Started { ref turn_id } if turn_id != &first_turn_id
         ),
-        "injecting after a finished turn must settle it and start a fresh turn, got {outcome:?}"
+        "injecting during Settling must wait for settlement and start a fresh turn, got \
+         {outcome:?}"
     );
-    assert!(
-        !finish_and_watch_next_for_test(
-            ops.scheduler.as_ref(),
-            &session_id,
-            &first_turn_id,
-            Some(&result.finalization),
-        )
-        .await
-        .unwrap(),
-        "late completion owner settle should be an idempotent Stale no-op after delivery settled \
-         it"
-    );
+    release.notify_waiters();
 
     wait_until_async(Duration::from_secs(2), || async {
         let events = replay_all(store.as_ref(), &session_id).await;
-        find_user_message(&events, "late injected user message")
-            .is_some_and(|event| event.turn_id.as_ref() != Some(&first_turn_id))
+        find_user_message(&events, "late injected user message").is_some_and(|event| {
+            event.turn_id.as_ref().map(|id| id.as_str()) != Some(first_turn_id.as_str())
+        })
     })
     .await;
 
@@ -2030,10 +1985,11 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
     let injected = find_user_message(&events, "late injected user message")
         .expect("late injected user message should be written");
     assert_ne!(
-        injected.turn_id.as_ref(),
-        Some(&first_turn_id),
+        injected.turn_id.as_ref().map(|id| id.as_str()),
+        Some(first_turn_id.as_str()),
         "late injected user message must start a fresh turn, not attach to the completed one"
     );
+    wait_for_idle(&ops, &session_id).await;
 }
 
 #[tokio::test]
@@ -2098,22 +2054,21 @@ async fn defer_context_during_active_turn_binds_turn_id() {
         matches!(idle_error, SessionApiError::NoActiveTurn(_)),
         "idle defer_context must return a typed no-active-turn error, got {idle_error:?}"
     );
-    assert!(!ops.scheduler.registry().has_active(&session_id));
+    assert!(!ops.scheduler.has_active_turn(&session_id));
 
-    let outcome = ops
+    let SessionDeliveryOutcome::Started {
+        turn_id: active_turn_id,
+    } = ops
         .queue_or_start(
             SessionAccess::same(session_id.as_str()),
             "first user message".into(),
         )
         .await
-        .unwrap();
-    assert!(matches!(outcome, SessionDeliveryOutcome::Started { .. }));
+        .unwrap()
+    else {
+        panic!("expected Started");
+    };
     release.wait_until_started().await;
-    let active_turn_id = ops
-        .scheduler
-        .registry()
-        .active_turn_id(&session_id)
-        .expect("turn must be active before defer_context");
 
     let outcome = ops
         .defer_context(
@@ -2125,14 +2080,17 @@ async fn defer_context_during_active_turn_binds_turn_id() {
     assert_eq!(
         outcome,
         SessionDeliveryOutcome::Injected {
-            turn_id: active_turn_id.to_string(),
+            turn_id: active_turn_id.clone(),
         }
     );
 
     let events = replay_all(store.as_ref(), &session_id).await;
     let accepted = find_accepted_input(&events, "deferred context")
         .expect("defer_context must durably accept the input");
-    assert_eq!(accepted.turn_id.as_ref(), Some(&active_turn_id));
+    assert_eq!(
+        accepted.turn_id.as_ref().map(|id| id.as_str()),
+        Some(active_turn_id.as_str())
+    );
 
     release.notify_waiters();
     wait_for_idle(&ops, &session_id).await;
@@ -2183,6 +2141,40 @@ async fn submit_turn_sync_returns_llm_output() {
     assert_eq!(
         parent_model.agent_sessions[0].status,
         AgentSessionStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn submit_turn_sync_respects_recycle_on_complete() {
+    let (store, parent_id, ops) = setup_root_ops("ephemeral sync output").await;
+    let child_id = spawn_test_child(&ops, &parent_id, "ephemeral-sync-child").await;
+
+    let result = ops
+        .submit_turn(
+            SubmitTurnRequest::for_child(parent_id.as_str(), child_id.as_str(), "work once")
+                .recycle_on_complete(true),
+        )
+        .await
+        .unwrap();
+
+    match result {
+        SubmitTurnResult::Completed { content, .. } => {
+            assert_eq!(content, "ephemeral sync output");
+        },
+        SubmitTurnResult::Backgrounded { .. } => {
+            panic!("expected Completed, got Backgrounded");
+        },
+    }
+
+    assert!(!ops.scheduler.has_active_turn(&child_id));
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
+    assert!(has_settled_completed(&parent_events, &child_id));
+    assert_eq!(count_recycled(&parent_events, &child_id), 1);
+    assert!(
+        read_model(store.as_ref(), &parent_id)
+            .await
+            .agent_sessions
+            .is_empty()
     );
 }
 
@@ -2287,17 +2279,78 @@ async fn submit_turn_async_recycle_on_complete_drains_without_manual_call() {
         "completion watcher should recycle child session exactly once"
     );
     assert!(
-        !ops.scheduler.registry().has_active(&child_id),
+        !ops.scheduler.has_active_turn(&child_id),
         "recycle must release registry without leaving a stale active entry"
     );
 }
 
 #[tokio::test]
-async fn parent_abort_classifies_child_by_state_before_claim() {
+async fn closing_running_background_child_does_not_notify_parent() {
     let (store, parent_id, ops, release) = setup_gated_root_ops().await;
-    ops.child_sessions.shutdown_completion_watcher().await;
-    let child_id = spawn_test_child(&ops, &parent_id, "completed-undrained").await;
 
+    // 1. delete_session on a running background child must not wake parent with aborted notice.
+    let deleted_child = spawn_test_child(&ops, &parent_id, "deleted-bg-child").await;
+    ops.submit_turn(
+        SubmitTurnRequest::for_child(
+            parent_id.as_str(),
+            deleted_child.as_str(),
+            "work cancelled by delete",
+        )
+        .wait_for_result(false)
+        .notify_parent_on_complete(Some("must not notify on delete".into())),
+    )
+    .await
+    .unwrap();
+    release.wait_until_started().await;
+    assert!(wait_for_active(&ops, &deleted_child).await);
+
+    ops.scheduler.delete_session(&deleted_child).await.unwrap();
+    assert!(!ops.scheduler.has_active_turn(&deleted_child));
+    assert!(store.session_read_model(&deleted_child).await.is_err());
+
+    // 2. recycle_session on a running background child must also suppress parent notification.
+    let recycled_child = spawn_test_child(&ops, &parent_id, "recycled-bg-child").await;
+    ops.submit_turn(
+        SubmitTurnRequest::for_child(
+            parent_id.as_str(),
+            recycled_child.as_str(),
+            "work cancelled by recycle",
+        )
+        .wait_for_result(false)
+        .notify_parent_on_complete(Some("must not notify on recycle".into())),
+    )
+    .await
+    .unwrap();
+    release.wait_until_started().await;
+    assert!(wait_for_active(&ops, &recycled_child).await);
+
+    ops.scheduler
+        .recycle_session(&recycled_child)
+        .await
+        .unwrap();
+    assert!(!ops.scheduler.has_active_turn(&recycled_child));
+
+    // Give any stray spawned notification task a chance to run if the suppression were broken.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !ops.scheduler.has_active_turn(&parent_id),
+        "closing a running background child must not start a turn on parent"
+    );
+    let parent_events = replay_all(store.as_ref(), &parent_id).await;
+    assert!(
+        find_user_message(&parent_events, "<background-agent-notification>").is_none(),
+        "closing a running background child must not emit a parent notification; events: \
+         {parent_events:?}"
+    );
+    assert_eq!(count_recycled(&parent_events, &recycled_child), 1);
+}
+
+#[tokio::test]
+async fn parent_abort_classifies_child_by_state_before_settling() {
+    let (blocking_store, store, parent_id, ops, release) = setup_blocking_gated_root_ops().await;
+    let child_id = spawn_test_child(&ops, &parent_id, "completed-settling").await;
+
+    blocking_store.pause_next_sync_for(child_id.clone()).await;
     ops.submit_turn(
         SubmitTurnRequest::for_child(
             parent_id.as_str(),
@@ -2309,28 +2362,23 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
     )
     .await
     .unwrap();
+    release.wait_until_started().await;
     release.notify_one();
+    blocking_store.sync_pause.wait_started().await;
+    assert!(ops.scheduler.has_active_turn(&child_id));
 
+    let abort = spawn_abort(&ops.scheduler, &parent_id);
+    assert_still_pending(
+        &abort,
+        "parent abort should wait while already-completed child finishes settling",
+    )
+    .await;
+    blocking_store.sync_pause.release();
     assert!(
-        wait_until(Duration::from_secs(2), || {
-            completed_completion_guard_count_for_test(&ops.child_sessions, &parent_id) == 1
-        })
-        .await,
-        "the paused watcher must leave one completed guard for the abort race"
-    );
-    assert!(
-        ops.scheduler.registry().active_is_finished(&child_id),
-        "the completed guard should still own an undrained finished execution"
+        !abort.await.unwrap().unwrap(),
+        "draining an already-settling descendant is not a cancellation"
     );
 
-    assert!(
-        !ops.scheduler.abort(&parent_id).await.unwrap(),
-        "draining an already-completed descendant is not a cancellation"
-    );
-    assert_eq!(
-        registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
-        0
-    );
     let parent_model = read_model(store.as_ref(), &parent_id).await;
     assert_eq!(parent_model.agent_sessions.len(), 1);
     assert_eq!(
@@ -2363,7 +2411,6 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
     });
     assert!(notification.contains("<status>completed</status>"));
     assert!(notification.contains("<summary>cascade completion</summary>"));
-
     assert!(
         wait_for_idle(&ops, &parent_id).await,
         "the deferred parent notification turn should settle after release"
@@ -2371,7 +2418,7 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
 
     let cancelled_parent_id = seed_root_session(&store).await;
     let cancelled_child_id =
-        spawn_test_child(&ops, &cancelled_parent_id, "shutdown-before-claim").await;
+        spawn_test_child(&ops, &cancelled_parent_id, "shutdown-while-running").await;
     submit_child_bg(
         &ops,
         &cancelled_parent_id,
@@ -2379,26 +2426,16 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
         "complete after cascade shutdown",
     )
     .await;
+    release.wait_until_started().await;
     assert!(wait_for_active(&ops, &cancelled_child_id).await);
 
-    let (claim_reached, release_claim) =
-        pause_next_completion_guard_claim_for_test(&ops.child_sessions);
+    blocking_store
+        .pause_next_sync_for(cancelled_child_id.clone())
+        .await;
     let abort = spawn_abort(&ops.scheduler, &cancelled_parent_id);
-    tokio::time::timeout(Duration::from_secs(2), claim_reached)
-        .await
-        .expect("cascade should pause after requesting child shutdown")
-        .unwrap();
-
+    blocking_store.sync_pause.wait_started().await;
     release.notify_one();
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            completed_completion_guard_count_for_test(&ops.child_sessions, &cancelled_parent_id)
-                == 1
-        })
-        .await,
-        "child should complete after cascade shutdown but before its guard is claimed"
-    );
-    let _ = release_claim.send(());
+    blocking_store.sync_pause.release();
     assert!(
         abort.await.unwrap().unwrap(),
         "a child first observed running must count as cancelled"
@@ -2412,33 +2449,20 @@ async fn parent_abort_classifies_child_by_state_before_claim() {
 }
 
 #[tokio::test]
-async fn parent_abort_reports_cancel_when_watcher_claims_shutdown_child() {
+async fn parent_abort_reports_cancel_when_child_finishes_during_shutdown() {
     let (_store, parent_id, ops, release) = setup_gated_root_ops().await;
-    let child_id = spawn_test_child(&ops, &parent_id, "watcher-claim").await;
-    submit_child_bg(&ops, &parent_id, &child_id, "finish while paused").await;
+    let child_id = spawn_test_child(&ops, &parent_id, "finishes-on-shutdown").await;
+    submit_child_bg(&ops, &parent_id, &child_id, "finish while aborting").await;
+    release.wait_until_started().await;
     assert!(wait_for_active(&ops, &child_id).await);
 
-    let (claim_reached, release_claim) =
-        pause_next_completion_guard_claim_for_test(&ops.child_sessions);
     let abort = spawn_abort(&ops.scheduler, &parent_id);
-    tokio::time::timeout(Duration::from_secs(2), claim_reached)
-        .await
-        .expect("cascade should pause after requesting child shutdown")
-        .unwrap();
     release.notify_one();
     assert!(
-        wait_until(Duration::from_secs(2), || {
-            registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id) == 0
-        })
-        .await,
-        "the normal completion watcher should claim the guard before cascade resumes"
-    );
-
-    let _ = release_claim.send(());
-    assert!(
         abort.await.unwrap().unwrap(),
-        "cascade must report a cancellation even after another owner claims the guard"
+        "cascade must report cancellation when child was running at abort classification"
     );
+    assert!(wait_for_idle(&ops, &child_id).await);
 }
 
 #[tokio::test]
@@ -2501,17 +2525,20 @@ async fn shutdown_drains_active_background_and_sync_child_terminals() {
     assert!(wait_for_active(&ops, &background_id).await);
     assert!(wait_for_active(&ops, &sync_id).await);
 
-    let (claim_reached, release_claim) =
-        pause_next_completion_guard_claim_for_test(&ops.child_sessions);
+    blocking_store
+        .pause_next_sync_for(background_id.clone())
+        .await;
     let shutdown_scheduler = Arc::clone(&ops.scheduler);
     let shutdown =
         tokio::spawn(async move { shutdown_scheduler.shutdown_background_tasks().await });
-    tokio::time::timeout(Duration::from_secs(5), claim_reached)
-        .await
-        .expect("shutdown should reach child terminal persistence")
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        blocking_store.sync_pause.wait_started(),
+    )
+    .await
+    .expect("shutdown should reach child terminal persistence");
     blocking_store.fail_next_sync_for(parent_id.clone()).await;
-    let _ = release_claim.send(());
+    blocking_store.sync_pause.release();
     tokio::time::timeout(Duration::from_secs(6), shutdown)
         .await
         .expect("shutdown should retry and durably drain child terminals")
@@ -2525,10 +2552,8 @@ async fn shutdown_drains_active_background_and_sync_child_terminals() {
             .is_err(),
         "forced shutdown should resolve the sync waiter with a terminal error"
     );
-    assert_eq!(
-        registered_completion_guard_count_for_test(&ops.child_sessions, &parent_id),
-        0
-    );
+    assert!(!ops.scheduler.has_active_turn(&background_id));
+    assert!(!ops.scheduler.has_active_turn(&sync_id));
     let parent = read_model(store.as_ref(), &parent_id).await;
     assert_eq!(parent.agent_sessions.len(), 2);
     assert!(

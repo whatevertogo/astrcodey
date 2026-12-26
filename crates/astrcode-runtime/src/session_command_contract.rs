@@ -176,7 +176,8 @@ impl From<TurnScheduleError> for HandlerError {
                 Self::Session(error)
             },
             TurnScheduleError::Turn(error) => Self::Turn(error),
-            error @ (TurnScheduleError::RecycleRelationRollbackFailed { .. }
+            error @ (TurnScheduleError::SettlementFailed(_)
+            | TurnScheduleError::RecycleRelationRollbackFailed { .. }
             | TurnScheduleError::DeleteRelationUpdateFailed { .. }
             | TurnScheduleError::ChildRelationConflict { .. }
             | TurnScheduleError::CompletionOwnershipLost { .. }

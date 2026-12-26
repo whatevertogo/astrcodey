@@ -7,14 +7,12 @@ use astrcode_storage::SessionStore;
 
 use crate::bootstrap::ServerRuntime;
 pub use crate::{
-    child_session::ChildSessionCoordinator,
     config_manager::ConfigManager,
     session_manager::SessionManager,
     session_operations::ServerSessionOperations,
-    turn_registry::TurnRegistry,
     turn_scheduler::{
         DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
-        StartedExecution, TurnScheduleError, TurnScheduler,
+        TurnScheduleError, TurnScheduler,
     },
 };
 
@@ -107,99 +105,4 @@ pub fn assemble_session_runtime_services_for_test(
     extension_runner: std::sync::Arc<astrcode_extensions::runner::ExtensionRunner>,
 ) -> std::sync::Arc<astrcode_session::SessionRuntimeServices> {
     crate::config_manager::assemble_session_runtime_services(llm, effective, extension_runner)
-}
-
-pub async fn finish_and_watch_next_for_test(
-    scheduler: &TurnScheduler,
-    session_id: &astrcode_core::types::SessionId,
-    turn_id: &astrcode_core::types::TurnId,
-    finalization: Option<&astrcode_session::TurnFinalization>,
-) -> Result<bool, TurnScheduleError> {
-    match scheduler
-        .finish_and_maybe_start_next(session_id, turn_id, finalization)
-        .await?
-    {
-        crate::turn_scheduler::FinishOutcome::Settled(next) => {
-            scheduler.watch_queued_if_any(session_id.clone(), next);
-            Ok(true)
-        },
-        crate::turn_scheduler::FinishOutcome::Stale => Ok(false),
-    }
-}
-
-pub async fn start_with_completion_and_hold_operation_for_test(
-    scheduler: &TurnScheduler,
-    session_id: astrcode_core::types::SessionId,
-    input: astrcode_core::user_input::UserInput,
-    started: tokio::sync::oneshot::Sender<()>,
-    release: tokio::sync::oneshot::Receiver<()>,
-) -> Result<StartedExecution, TurnScheduleError> {
-    let operation = scheduler.begin_session_operation(&session_id).await?;
-    let execution = scheduler
-        .start_with_completion_in_operation(&operation, input)
-        .await?;
-    let _ = started.send(());
-    let _ = release.await;
-    drop(operation);
-    Ok(execution)
-}
-
-pub async fn start_with_completion_for_test(
-    scheduler: &TurnScheduler,
-    session_id: astrcode_core::types::SessionId,
-    input: astrcode_core::user_input::UserInput,
-) -> Result<crate::turn_scheduler::StartedExecution, crate::turn_scheduler::TurnScheduleError> {
-    scheduler.start_with_completion(session_id, input).await
-}
-
-pub async fn cleanup_execution_for_test(
-    scheduler: &TurnScheduler,
-    session_id: &astrcode_core::types::SessionId,
-) {
-    scheduler.cleanup_execution(session_id).await;
-}
-
-pub fn pause_next_completion_guard_registration_for_test(
-    coordinator: &ChildSessionCoordinator,
-) -> (
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    coordinator.pause_next(crate::child_session::TestPauseKind::Registration)
-}
-
-pub fn pause_next_completion_guard_claim_for_test(
-    coordinator: &ChildSessionCoordinator,
-) -> (
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    coordinator.pause_next(crate::child_session::TestPauseKind::Claim)
-}
-
-pub fn pause_next_sync_completion_settled_for_test(
-    coordinator: &ChildSessionCoordinator,
-) -> (
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    coordinator.pause_next(crate::child_session::TestPauseKind::SyncSettled)
-}
-
-pub fn registered_completion_guard_count_for_test(
-    coordinator: &ChildSessionCoordinator,
-    parent_session_id: &astrcode_core::types::SessionId,
-) -> usize {
-    coordinator.registered_guard_count(parent_session_id)
-}
-
-pub fn completed_completion_guard_count_for_test(
-    coordinator: &ChildSessionCoordinator,
-    parent_session_id: &astrcode_core::types::SessionId,
-) -> usize {
-    coordinator.completed_guard_count(parent_session_id)
-}
-
-pub fn child_sessions_for_test(scheduler: &TurnScheduler) -> Arc<ChildSessionCoordinator> {
-    Arc::clone(scheduler.child_sessions())
 }

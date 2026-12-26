@@ -369,7 +369,7 @@ impl ToolHandler for AgentToolHandler {
             },
         };
 
-        // 2. 提交 turn
+        // 2. 提交 turn（同步与后台均由 TurnOwner 在完成收口时自动回收 ephemeral 子会话）
         let submit = session_control
             .submit_turn(HostSubmitTurnRequest {
                 target_session_id: handle.session_id.clone(),
@@ -383,7 +383,7 @@ impl ToolHandler for AgentToolHandler {
                         args.description.trim()
                     ))
                 },
-                recycle_on_complete: !args.wait_for_result,
+                recycle_on_complete: true,
             })
             .await;
         if let Err(ref e) = submit {
@@ -410,15 +410,6 @@ impl ToolHandler for AgentToolHandler {
 
         match result {
             HostSubmitTurnOutput::Completed { mut content, .. } => {
-                // 同步路径：主子 turn 完成后立即回收 ephemeral 子 session（单次子会话完成后
-                // link 已处于 Completed 状态，不可再次 submit_turn）。
-                recycle_best_effort(
-                    &session_control,
-                    &handle.session_id,
-                    "ephemeral child session",
-                )
-                .await;
-
                 let schema_validation_error = if let Some(schema) = &parsed_output_schema {
                     validate_or_repair_structured_output(
                         &session_control,
@@ -555,15 +546,17 @@ async fn validate_or_repair_structured_output(
             user_prompt: repair_prompt,
             wait_for_result: true,
             notify_parent_on_complete: None,
-            recycle_on_complete: false,
+            recycle_on_complete: true,
         })
         .await;
-    recycle_best_effort(
-        session_control,
-        &repair_handle.session_id,
-        "schema-repair child session",
-    )
-    .await;
+    if repair_result.is_err() {
+        recycle_best_effort(
+            session_control,
+            &repair_handle.session_id,
+            "schema-repair child session",
+        )
+        .await;
+    }
 
     match repair_result {
         Ok(HostSubmitTurnOutput::Completed {

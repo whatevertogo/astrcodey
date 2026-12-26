@@ -29,29 +29,196 @@ use astrcode_extension_sdk::{
 use astrcode_extensions::{runner::ExtensionRunner, testing::extension_runner_with_extensions};
 use astrcode_runtime::test_support::{
     DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
-    SessionManager, StartedExecution, TurnScheduleError, TurnScheduler, cleanup_execution_for_test,
-    session_started_event_for_test, start_with_completion_for_test,
+    SessionManager, TurnScheduleError, TurnScheduler, session_started_event_for_test,
 };
-use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
-use tokio::sync::{Semaphore, mpsc};
+use astrcode_storage::{
+    EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader,
+    SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
+    ToolResultArtifactStore, in_memory::InMemoryEventStore,
+};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
 
-#[async_trait::async_trait]
-trait UntrackedStartForTest {
-    async fn start_with_completion(
-        &self,
-        session_id: SessionId,
-        input: astrcode_core::user_input::UserInput,
-    ) -> Result<StartedExecution, TurnScheduleError>;
+/// 在 `sync_durable_events` 上插入一次性暂停点，不侵入生产代码即可在 `TurnOwner`
+/// 的 `Settling` 阶段做确定性并发测试。
+struct SyncBarrierStore {
+    inner: InMemoryEventStore,
+    pause_next: AsyncMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+impl SyncBarrierStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryEventStore::new(),
+            pause_next: AsyncMutex::new(None),
+        }
+    }
+
+    async fn arm_sync_pause(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.pause_next.lock().await = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
 }
 
 #[async_trait::async_trait]
-impl UntrackedStartForTest for TurnScheduler {
-    async fn start_with_completion(
+impl EventReader for SyncBarrierStore {
+    async fn replay_events(
         &self,
-        session_id: SessionId,
-        input: astrcode_core::user_input::UserInput,
-    ) -> Result<StartedExecution, TurnScheduleError> {
-        start_with_completion_for_test(self, session_id, input).await
+        session_id: &SessionId,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.replay_events(session_id).await
+    }
+
+    async fn latest_cursor(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<astrcode_core::types::Cursor>, StorageError> {
+        self.inner.latest_cursor(session_id).await
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
+        self.inner.list_sessions().await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionReader for SyncBarrierStore {
+    async fn session_read_model(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<astrcode_session_projection::SessionReadModel>, StorageError> {
+        self.inner.session_read_model(session_id).await
+    }
+
+    async fn list_session_summaries(
+        &self,
+    ) -> Result<Vec<astrcode_session_projection::SessionSummary>, StorageError> {
+        self.inner.list_session_summaries().await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionPathResolver for SyncBarrierStore {
+    async fn session_store_dir(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<std::path::PathBuf>, StorageError> {
+        self.inner.session_store_dir(session_id).await
+    }
+
+    async fn planned_session_store_dir(
+        &self,
+        session_id: &SessionId,
+        working_dir: &str,
+        parent_session_id: Option<&SessionId>,
+        source_extension: Option<&str>,
+    ) -> Result<Option<std::path::PathBuf>, StorageError> {
+        self.inner
+            .planned_session_store_dir(session_id, working_dir, parent_session_id, source_extension)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolResultArtifactStore for SyncBarrierStore {
+    async fn read_tool_result_artifact(
+        &self,
+        session_id: &SessionId,
+        artifact_id: &str,
+        byte_offset: usize,
+        max_bytes: usize,
+    ) -> Result<astrcode_core::tool::ToolResultArtifactSlice, StorageError> {
+        self.inner
+            .read_tool_result_artifact(session_id, artifact_id, byte_offset, max_bytes)
+            .await
+    }
+
+    async fn write_tool_result_artifact(
+        &self,
+        session_id: &SessionId,
+        artifact: ToolResultArtifactInput,
+    ) -> Result<ToolResultArtifactRef, StorageError> {
+        self.inner
+            .write_tool_result_artifact(session_id, artifact)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionEventJournal for SyncBarrierStore {
+    async fn create_session(&self, event: DurableEvent) -> Result<StoredEvent, StorageError> {
+        self.inner.create_session(event).await
+    }
+
+    async fn append_event(&self, event: DurableEvent) -> Result<StoredEvent, StorageError> {
+        self.inner.append_event(event).await
+    }
+
+    async fn append_events(
+        &self,
+        events: Vec<DurableEvent>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.append_events(events).await
+    }
+
+    async fn append_events_and_sync(
+        &self,
+        events: Vec<DurableEvent>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.append_events_and_sync(events).await
+    }
+
+    async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
+        let pause = self.pause_next.lock().await.take();
+        if let Some((reached, release)) = pause {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
+        self.inner.sync_durable_events(session_id).await
+    }
+
+    async fn retry_uncertain_sync(
+        &self,
+        session_id: &SessionId,
+        expected_through_seq: u64,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner
+            .retry_uncertain_sync(session_id, expected_through_seq)
+            .await
+    }
+
+    async fn ensure_no_uncertain_durability(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), StorageError> {
+        self.inner.ensure_no_uncertain_durability(session_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBlobStore for SyncBarrierStore {
+    async fn write_session_blob(
+        &self,
+        session_id: &SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<astrcode_core::blob::SessionBlobRef, StorageError> {
+        self.inner.write_session_blob(session_id, bytes).await
+    }
+
+    async fn read_session_blob(
+        &self,
+        session_id: &SessionId,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.read_session_blob(session_id, blob_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for SyncBarrierStore {
+    async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
+        self.inner.delete_session(session_id).await
     }
 }
 
@@ -208,7 +375,7 @@ fn build_scheduler_with_runtime(
 }
 
 #[tokio::test]
-async fn concurrent_start_with_completion_accepts_only_one_turn() {
+async fn concurrent_start_accepts_only_one_turn() {
     let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
     let scheduler = build_scheduler_with_llm(Arc::clone(&store), Arc::new(PendingLlm));
     let sid = seed_session(&store).await;
@@ -217,14 +384,14 @@ async fn concurrent_start_with_completion_accepts_only_one_turn() {
     let first_sid = sid.clone();
     let first = tokio::spawn(async move {
         first_scheduler
-            .start_with_completion(first_sid, "first".into())
+            .deliver_input(first_sid, "first".into(), InputDelivery::StartNew)
             .await
     });
     let second_scheduler = scheduler.clone();
     let second_sid = sid.clone();
     let second = tokio::spawn(async move {
         second_scheduler
-            .start_with_completion(second_sid, "second".into())
+            .deliver_input(second_sid, "second".into(), InputDelivery::StartNew)
             .await
     });
 
@@ -246,6 +413,8 @@ async fn concurrent_start_with_completion_accepts_only_one_turn() {
         .filter(|event| matches!(event.payload, DurableEventPayload::UserMessage { .. }))
         .count();
     assert_eq!(user_messages, 1);
+
+    scheduler.abort(&sid).await.unwrap();
 }
 
 #[tokio::test]
@@ -262,11 +431,13 @@ async fn running_inject_is_accepted_for_the_active_turn_then_absorbed() {
     );
     let sid = seed_session(&store).await;
 
-    let started = scheduler
-        .start_with_completion(sid.clone(), "first".into())
+    let DeliveryOutcome::Started { turn_id } = scheduler
+        .deliver_input(sid.clone(), "first".into(), InputDelivery::StartNew)
         .await
-        .unwrap();
-    let turn_id = started.turn_id.clone();
+        .unwrap()
+    else {
+        panic!("expected Started");
+    };
     // 等 turn 进入首个 provider 调用：step 0 的吸收点已过，inject 必然落在 step 内部。
     for _ in 0..100 {
         if calls.load(Ordering::Acquire) > 0 {
@@ -312,8 +483,13 @@ async fn running_inject_is_accepted_for_the_active_turn_then_absorbed() {
     );
 
     release.add_permits(1);
-    let result = started.handle.wait().await.unwrap();
-    assert!(result.output.is_ok(), "{:?}", result.output);
+    for _ in 0..100 {
+        if !scheduler.has_active_turn(&sid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!scheduler.has_active_turn(&sid));
 
     // step 边界吸收：UserMessage 归属同一 turn 并按 accepted_seq 回链。
     let events = store.replay_events(&sid).await.unwrap();
@@ -345,11 +521,11 @@ async fn running_inject_is_accepted_for_the_active_turn_then_absorbed() {
 #[tokio::test]
 async fn running_queue_does_not_start_second_turn() {
     let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
+    let scheduler = build_scheduler_with_llm(Arc::clone(&store), Arc::new(PendingLlm));
     let sid = seed_session(&store).await;
 
-    let _started = scheduler
-        .start_with_completion(sid.clone(), "first".into())
+    scheduler
+        .deliver_input(sid.clone(), "first".into(), InputDelivery::StartNew)
         .await
         .unwrap();
     let outcome = scheduler
@@ -361,7 +537,8 @@ async fn running_queue_does_not_start_second_turn() {
         .await
         .unwrap();
     assert!(matches!(outcome, DeliveryOutcome::Queued { queue_len: 1 }));
-    assert!(scheduler.registry().has_active(&sid));
+    assert!(scheduler.has_active_turn(&sid));
+    scheduler.abort(&sid).await.unwrap();
 }
 
 #[tokio::test]
@@ -370,11 +547,30 @@ async fn durable_queue_recovers_fifo_after_scheduler_restart() {
     let scheduler = build_scheduler_with_llm(Arc::clone(&store), Arc::new(PendingLlm));
     let sid = seed_session(&store).await;
 
-    let first = scheduler
-        .start_with_completion(sid.clone(), "first".into())
+    let DeliveryOutcome::Started {
+        turn_id: first_turn_id,
+    } = scheduler
+        .deliver_input(sid.clone(), "first".into(), InputDelivery::StartNew)
         .await
-        .unwrap();
-    let first_turn_id = first.turn_id.clone();
+        .unwrap()
+    else {
+        panic!("expected Started");
+    };
+    for _ in 0..100 {
+        let events = store.replay_events(&sid).await.unwrap();
+        if events.iter().any(|event| {
+            matches!(
+                event.payload,
+                DurableEventPayload::StepStarted {
+                    step_index: 0,
+                    attempt: 1
+                }
+            )
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     for text in ["queued one", "queued two"] {
         scheduler
             .deliver_input(
@@ -390,15 +586,14 @@ async fn durable_queue_recovers_fifo_after_scheduler_restart() {
     assert_eq!(queued.execution.pending_inputs.len(), 2);
     assert_eq!(queued.model_context.messages.len(), 1);
 
-    first.handle.force_kill();
-    drop(first.handle);
+    // 模拟进程突然中断（不调用 shutdown，直接丢弃旧调度器，PendingLlm 永不返回）。
     drop(scheduler);
 
     let restarted = build_scheduler(Arc::clone(&store));
     restarted.repair_stale(&sid).await.unwrap();
     for _ in 0..100 {
         let state = store.session_read_model(&sid).await.unwrap();
-        if !restarted.registry().has_active(&sid) && state.execution.pending_inputs.is_empty() {
+        if !restarted.has_active_turn(&sid) && state.execution.pending_inputs.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -532,7 +727,7 @@ async fn stale_repair_does_not_resume_a_step_after_a_durable_error() {
 
     scheduler.repair_stale(&sid).await.unwrap();
 
-    assert!(!scheduler.registry().has_active(&sid));
+    assert!(!scheduler.has_active_turn(&sid));
     let events = store.replay_events(&sid).await.unwrap();
     assert_eq!(
         events
@@ -586,7 +781,7 @@ async fn queued_input_discards_a_rejection_and_retries_a_transient_failure() {
 
     for _ in 0..100 {
         let state = store.session_read_model(&sid).await.unwrap();
-        if !scheduler.registry().has_active(&sid) && state.execution.pending_inputs.is_empty() {
+        if !scheduler.has_active_turn(&sid) && state.execution.pending_inputs.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -663,7 +858,7 @@ async fn completion_handoff_never_overtakes_an_older_queued_input() {
 
     for _ in 0..100 {
         let state = store.session_read_model(&sid).await.unwrap();
-        if !scheduler.registry().has_active(&sid) && state.execution.pending_inputs.is_empty() {
+        if !scheduler.has_active_turn(&sid) && state.execution.pending_inputs.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -688,8 +883,8 @@ async fn running_queue_rejects_when_pending_limit_is_reached() {
     let scheduler = build_scheduler_with_llm(Arc::clone(&store), Arc::new(PendingLlm));
     let sid = seed_session(&store).await;
 
-    let _started = scheduler
-        .start_with_completion(sid.clone(), "first".into())
+    scheduler
+        .deliver_input(sid.clone(), "first".into(), InputDelivery::StartNew)
         .await
         .unwrap();
     for index in 0..MAX_PENDING_INPUTS_PER_SESSION {
@@ -709,7 +904,7 @@ async fn running_queue_rejects_when_pending_limit_is_reached() {
 
     let err = scheduler
         .deliver_input(
-            sid,
+            sid.clone(),
             "too many".into(),
             InputDelivery::QueueIfRunningElseStart,
         )
@@ -721,6 +916,7 @@ async fn running_queue_rejects_when_pending_limit_is_reached() {
             max: MAX_PENDING_INPUTS_PER_SESSION
         }
     ));
+    scheduler.abort(&sid).await.unwrap();
 }
 
 #[tokio::test]
@@ -730,13 +926,10 @@ async fn oversized_prompt_is_rejected_before_turn_starts() {
     let sid = seed_session(&store).await;
 
     let text = "x".repeat(MAX_PROMPT_TEXT_BYTES + 1);
-    let result = scheduler
-        .start_with_completion(sid.clone(), text.into())
-        .await;
-    let err = match result {
-        Ok(_) => panic!("oversized prompt should be rejected"),
-        Err(err) => err,
-    };
+    let err = scheduler
+        .deliver_input(sid.clone(), text.into(), InputDelivery::StartNew)
+        .await
+        .expect_err("oversized prompt should be rejected");
     assert!(matches!(
         err,
         TurnScheduleError::InputTooLarge {
@@ -771,24 +964,32 @@ fn turn_completed_reasons(events: &[StoredEvent]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn cleanup_after_finished_registry_entry_does_not_emit_duplicate_terminal() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+async fn abort_during_settling_does_not_emit_duplicate_terminal() {
+    let barrier_store = Arc::new(SyncBarrierStore::new());
+    let store: Arc<dyn SessionStore> = barrier_store.clone();
     let scheduler = build_scheduler(Arc::clone(&store));
     let sid = seed_session(&store).await;
 
-    let started = scheduler
-        .start_with_completion(sid.clone(), "done".into())
+    let (settling_reached, release_settling) = barrier_store.arm_sync_pause().await;
+    scheduler
+        .deliver_input(sid.clone(), "done".into(), InputDelivery::StartNew)
         .await
         .unwrap();
-    let _ = started.handle.wait().await;
+    settling_reached.await.unwrap();
+    assert!(scheduler.has_active_turn(&sid));
 
-    cleanup_execution_for_test(&scheduler, &sid).await;
+    let abort_scheduler = scheduler.clone();
+    let abort_sid = sid.clone();
+    let abort = tokio::spawn(async move { abort_scheduler.abort(&abort_sid).await });
+    tokio::task::yield_now().await;
+    let _ = release_settling.send(());
+    abort.await.unwrap().unwrap();
 
     let reasons = turn_completed_reasons(&store.replay_events(&sid).await.unwrap());
     assert_eq!(
         reasons,
         vec!["stop"],
-        "cleanup of a finished registry entry must not append a second terminal event"
+        "aborting a settling turn must not append a second terminal event"
     );
 }
 
@@ -798,61 +999,20 @@ async fn abort_requests_cooperative_cancel_and_registry_waits_for_runner_finish(
     let scheduler = build_scheduler_with_llm(Arc::clone(&store), Arc::new(PendingLlm));
     let sid = seed_session(&store).await;
 
-    let started = scheduler
-        .start_with_completion(sid.clone(), "run".into())
+    scheduler
+        .deliver_input(sid.clone(), "run".into(), InputDelivery::StartNew)
         .await
         .unwrap();
 
     assert!(scheduler.abort(&sid).await.unwrap());
     assert!(
-        !scheduler.registry().has_active(&sid),
+        !scheduler.has_active_turn(&sid),
         "abort must not return before durable finalization releases ownership"
     );
-
-    let result = started.handle.wait().await.expect("turn result");
-    assert!(matches!(
-        result.output,
-        Err(astrcode_session::TurnError::Aborted)
-    ));
 
     let reasons = turn_completed_reasons(&store.replay_events(&sid).await.unwrap());
     assert_eq!(reasons, vec!["aborted"]);
     assert!(!scheduler.abort(&sid).await.unwrap());
-}
-
-#[tokio::test]
-async fn owned_task_tracking_releases_finished_tasks() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
-    let sid = seed_session(&store).await;
-
-    scheduler
-        .deliver_input(sid.clone(), "first".into(), InputDelivery::StartNew)
-        .await
-        .unwrap();
-    for _ in 0..50 {
-        if scheduler.owned_task_count() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        scheduler.owned_task_count(),
-        1,
-        "only the persistent child completion watcher should remain"
-    );
-
-    scheduler
-        .deliver_input(sid, "second".into(), InputDelivery::StartNew)
-        .await
-        .unwrap();
-    for _ in 0..50 {
-        if scheduler.owned_task_count() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(scheduler.owned_task_count(), 1);
 }
 
 #[tokio::test]
@@ -878,27 +1038,36 @@ async fn shutdown_rejects_new_turns_and_durably_settles_active_owners() {
     let shutdown = tokio::spawn(async move {
         shutdown_scheduler.shutdown_background_tasks().await;
     });
-    while scheduler.accepts_owned_tasks() {
-        tokio::task::yield_now().await;
-    }
+    tokio::task::yield_now().await;
 
-    assert!(matches!(
-        scheduler
-            .deliver_input(rejected_session, "too late".into(), InputDelivery::StartNew,)
-            .await,
-        Err(TurnScheduleError::BackgroundTasksClosed)
-    ));
+    let mut rejected = false;
+    for _ in 0..50 {
+        match scheduler
+            .deliver_input(
+                rejected_session.clone(),
+                "too late".into(),
+                InputDelivery::StartNew,
+            )
+            .await
+        {
+            Err(TurnScheduleError::BackgroundTasksClosed) => {
+                rejected = true;
+                break;
+            },
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+    assert!(rejected, "shutdown must reject new turns");
     tokio::time::timeout(Duration::from_secs(5), shutdown)
         .await
         .expect("shutdown should force and settle the pending turn")
         .unwrap();
 
-    assert!(!scheduler.registry().has_active(&active_session));
+    assert!(!scheduler.has_active_turn(&active_session));
     assert_eq!(
         turn_completed_reasons(&store.replay_events(&active_session).await.unwrap()),
         vec!["aborted"]
     );
-    assert_eq!(scheduler.owned_task_count(), 0);
 }
 
 #[tokio::test]
@@ -948,55 +1117,62 @@ async fn interrupt_and_start_replaces_active_turn_under_delivery_gate() {
         panic!("replacement input must start a turn");
     };
     assert_ne!(first_turn, replacement_turn);
-    assert_eq!(
-        scheduler.registry().active_turn_id(&sid),
-        Some(replacement_turn)
-    );
+    assert!(scheduler.has_active_turn(&sid));
+    let events = store.replay_events(&sid).await.unwrap();
+    assert!(events.iter().any(|event| {
+        event.turn_id.as_ref() == Some(&replacement_turn)
+            && matches!(event.payload, DurableEventPayload::TurnStarted)
+    }));
 
     scheduler.abort(&sid).await.unwrap();
 }
 
 #[tokio::test]
-async fn queue_drains_turn_finished_but_not_settled() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+async fn queue_drains_turn_in_settling_phase() {
+    let barrier_store = Arc::new(SyncBarrierStore::new());
+    let store: Arc<dyn SessionStore> = barrier_store.clone();
     let scheduler = build_scheduler(Arc::clone(&store));
     let sid = seed_session(&store).await;
 
-    // 启动第一个 turn 并等它 durable 完成，但**不**执行完成收尾：
-    // 这精确复现“回复已完成、registry 尚未 settle”的窗口（真实场景中完成
-    // watcher 可能还卡在 sync/child-drain 或收尾重试中）。
-    let started = scheduler
-        .start_with_completion(sid.clone(), "first".into())
+    // 暂停在 TurnOwner 的 durable sync：复现“TurnLoop 已结束、正在持久收口”窗口。
+    let (settling_reached, release_settling) = barrier_store.arm_sync_pause().await;
+    scheduler
+        .deliver_input(sid.clone(), "first".into(), InputDelivery::StartNew)
         .await
         .unwrap();
-    started.handle.wait().await.expect("first turn must finish");
-    assert!(scheduler.registry().active_is_finished(&sid));
-    assert!(scheduler.registry().has_active(&sid));
-    assert!(scheduler.registry().active_is_finished(&sid));
-    assert!(scheduler.registry().has_active(&sid));
+    settling_reached.await.unwrap();
+    assert!(scheduler.has_active_turn(&sid));
 
-    // 窗口内投递：投递路径应自行收尾 finished turn 并立即启动队首，
-    // 而不是把输入留在队列里依赖（可能永远不来的）watcher drain。
-    let outcome = scheduler
-        .deliver_input(
-            sid.clone(),
-            "second".into(),
-            InputDelivery::QueueIfRunningElseStart,
-        )
+    // Settling 期间排队：写入 durable pending input 与 TurnOwner 的 sync 共享同一
+    // SessionEventLane，因此并发投递后放行 sync，验证 TurnOwner 收口 handoff 立即拉起队首。
+    let deliver_scheduler = scheduler.clone();
+    let deliver_sid = sid.clone();
+    let deliver = tokio::spawn(async move {
+        deliver_scheduler
+            .deliver_input(
+                deliver_sid,
+                "second".into(),
+                InputDelivery::QueueIfRunningElseStart,
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    let _ = release_settling.send(());
+
+    let outcome = deliver
         .await
+        .expect("deliver task panicked")
         .expect("deliver must not fail");
-    assert!(matches!(outcome, DeliveryOutcome::Queued { .. }));
+    assert_eq!(outcome, DeliveryOutcome::Queued { queue_len: 1 });
 
-    // 第二个 turn 被立即启动（StaticTextLlm 立即完成），随后被投递路径
-    // spawn 的 watcher 收尾；最终无活跃 turn、无 pending 输入。
     for _ in 0..100 {
-        if !scheduler.registry().has_active(&sid) {
+        if !scheduler.has_active_turn(&sid) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        !scheduler.registry().has_active(&sid),
+        !scheduler.has_active_turn(&sid),
         "second turn must be started and settled, not stuck in queue"
     );
     let model = store.session_read_model(&sid).await.unwrap();

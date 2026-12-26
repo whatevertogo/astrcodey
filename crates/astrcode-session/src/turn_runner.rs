@@ -1368,8 +1368,7 @@ pub struct TurnFinalization {
 }
 
 impl TurnFinalization {
-    /// 由 session 在 turn 终态持久化成功后调用；server 的 registry 依据该标志
-    /// 决定是否保留所有权重试收尾。必须在写入 `SharedTurnFinalization` 之前调用。
+    /// 由 session 在 turn 终态持久化成功后调用；调度层依据该标志决定是否补发终态。
     pub(crate) fn mark_persisted(&mut self) {
         self.terminal_persisted = true;
     }

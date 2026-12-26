@@ -117,17 +117,6 @@ impl OwnedTaskSet {
         self.close_admission().await;
         self.tracker.wait().await;
     }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn task_count(&self) -> usize {
-        self.tracker.len()
-    }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn is_accepting(&self) -> bool {
-        let state = self.state.lock();
-        state.accepting && !state.closed
-    }
 }
 
 pub(crate) struct OwnedTaskAdmission {
@@ -227,5 +216,15 @@ mod tests {
 
         tasks.close_and_wait().await;
         assert!(tasks.spawn_teardown(async {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn finished_owned_tasks_are_released_from_tracker() {
+        let tasks = OwnedTaskSet::new();
+        let h1 = tasks.spawn_named("one", async {}).unwrap();
+        h1.await.unwrap();
+        let h2 = tasks.spawn_named("two", async {}).unwrap();
+        h2.await.unwrap();
+        assert_eq!(tasks.tracker.len(), 0);
     }
 }

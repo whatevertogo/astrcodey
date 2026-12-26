@@ -145,11 +145,9 @@ async fn handle_prompt(
             tracing::warn!(error, "ACP prompt turn failed");
             Err(Error::internal_error().data(error))
         },
-        Ok(TurnCompletion::Dropped) => Ok(StopReason::Cancelled),
-        // `TurnScheduler::abort` settles the active turn out-of-band, so the
-        // detached completion watcher exits on `FinishOutcome::Stale` and drops
-        // `completion_tx` without sending.
-        Err(_) => Ok(StopReason::Cancelled),
+        Ok(TurnCompletion::Cancelled | TurnCompletion::Dropped) | Err(_) => {
+            Ok(StopReason::Cancelled)
+        },
     }
 }
 

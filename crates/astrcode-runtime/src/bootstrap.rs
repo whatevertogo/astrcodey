@@ -226,7 +226,6 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
     let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
     let session_ops: Arc<dyn SessionOperations> = Arc::new(ServerSessionOperations {
         session_manager: Arc::clone(&session_manager),
-        child_sessions: Arc::clone(scheduler.child_sessions()),
         scheduler: Arc::clone(&scheduler),
     });
     extension_runner.bind_session_ops(Arc::clone(&session_ops));

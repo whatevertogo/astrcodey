@@ -2,8 +2,8 @@ use astrcode_core::{event::DurableEventPayload, types::SessionId, user_input::Us
 use astrcode_session_projection::PendingInput;
 
 use super::{
-    CompletionWatch, MAX_PENDING_INPUTS_PER_SESSION, ReservedExecution, StartedExecution,
-    TurnScheduleError, TurnScheduler, validate_user_input,
+    CompletionWatch, MAX_PENDING_INPUTS_PER_SESSION, ReservedExecution, TurnScheduleError,
+    TurnScheduler, runner::TurnOwnerSeed, validate_user_input,
 };
 use crate::{delivery_gates::SessionOperationGuard, queue_drains::QueueDrainRetry};
 
@@ -90,8 +90,12 @@ impl TurnScheduler {
             return Ok(None);
         };
         validate_user_input(&entry.input)?;
-        let reserved =
-            self.reserve_execution(operation, entry.input.clone(), Some(entry.accepted_seq))?;
+        let reserved = self.reserve_execution(
+            operation,
+            entry.input.clone(),
+            Some(entry.accepted_seq),
+            None,
+        )?;
         tracing::info!(
             session_id = %session_id,
             accepted_seq = entry.accepted_seq,
@@ -100,36 +104,23 @@ impl TurnScheduler {
         Ok(Some((reserved, entry)))
     }
 
-    pub(super) async fn start_reserved_pending(
+    /// 供 `TurnOwner` 在收口 handoff 后于同一 task 内续跑下一条队列输入。
+    pub(super) async fn start_reserved_pending_inline(
         &self,
         reserved: ReservedExecution,
         entry: PendingInput,
-    ) -> Result<Option<StartedExecution>, TurnScheduleError> {
+    ) -> Result<Option<TurnOwnerSeed>, TurnScheduleError> {
         let session_id = reserved.session_id.clone();
-        match self.start_reserved_execution(reserved).await {
-            Ok(started) => {
+        match self
+            .start_reserved_seed(reserved, CompletionWatch::detached("queued"))
+            .await
+        {
+            Ok((seed, start_lease)) => {
+                drop(start_lease);
                 self.queue_drains.clear_session(&session_id);
-                Ok(Some(started))
+                Ok(Some(seed))
             },
-            Err(failure) => {
-                if matches!(
-                    &failure.error,
-                    TurnScheduleError::Turn(astrcode_session::TurnError::InputBlocked { .. })
-                ) {
-                    drop(failure);
-                    self.schedule_queue_retry(session_id);
-                    return Ok(None);
-                }
-                tracing::warn!(
-                    session_id = %session_id,
-                    accepted_seq = entry.accepted_seq,
-                    error = %failure.error,
-                    "failed to auto-submit durable queued message"
-                );
-                let error = failure.error;
-                self.schedule_queue_retry(session_id);
-                Err(error)
-            },
+            Err(failure) => self.handle_pending_start_failure(&session_id, &entry, failure),
         }
     }
 
@@ -141,23 +132,44 @@ impl TurnScheduler {
     ) -> Result<(), TurnScheduleError> {
         let admission = self.admit_owned()?;
         let session_id = reserved.session_id.clone();
-        let Some(StartedExecution { turn_id, handle }) =
-            self.start_reserved_pending(reserved, entry).await?
-        else {
-            return Ok(());
-        };
-        self.watch_owned_turn(
-            admission,
-            session_id,
-            turn_id,
-            handle,
-            CompletionWatch {
-                source,
-                completion_tx: None,
-                output_tx: None,
+        match self
+            .start_reserved_and_spawn_owner(admission, reserved, CompletionWatch::detached(source))
+            .await
+        {
+            Ok(_) => {
+                self.queue_drains.clear_session(&session_id);
+                Ok(())
             },
+            Err(failure) => {
+                let _ = self.handle_pending_start_failure(&session_id, &entry, failure)?;
+                Ok(())
+            },
+        }
+    }
+
+    fn handle_pending_start_failure(
+        &self,
+        session_id: &SessionId,
+        entry: &PendingInput,
+        failure: Box<super::StartExecutionFailure>,
+    ) -> Result<Option<TurnOwnerSeed>, TurnScheduleError> {
+        if matches!(
+            &failure.error,
+            TurnScheduleError::Turn(astrcode_session::TurnError::InputBlocked { .. })
+        ) {
+            drop(failure);
+            self.schedule_queue_retry(session_id.clone());
+            return Ok(None);
+        }
+        tracing::warn!(
+            session_id = %session_id,
+            accepted_seq = entry.accepted_seq,
+            error = %failure.error,
+            "failed to auto-submit durable queued message"
         );
-        Ok(())
+        let error = failure.error;
+        self.schedule_queue_retry(session_id.clone());
+        Err(error)
     }
 
     fn schedule_queue_retry(&self, session_id: SessionId) {

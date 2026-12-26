@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use astrcode_core::{
     event::{DurableEventPayload, Phase, StepEndReason, TurnEndReason},
@@ -7,23 +11,38 @@ use astrcode_core::{
 };
 use astrcode_session::{
     InterruptedToolOutcome, Session, TurnFinalization, emit_interrupted_tool_results,
-    emit_turn_aborted_context, finalize_aborted_turn, finalize_turn,
+    emit_turn_aborted_context, finalize_turn,
     payload::{agent_run_completed_payload, turn_ended_payload},
 };
 use astrcode_session_projection::{AgentSessionStatus, SessionReadModel};
 
 use super::{
-    ABORT_WAIT_EXTRA_MS, ABORT_WAIT_POLL_MS, FORCE_KILL_GRACE_MS, TurnScheduleError, TurnScheduler,
+    CompletionWatch, FORCE_KILL_GRACE_MS, TurnScheduleError, TurnScheduler, runner::TurnOwnerSeed,
 };
 use crate::{
+    child_session::{self, ChildCleanup},
     delivery_gates::{SessionClosure, SessionOperationGuard},
     session_manager::SessionManagerError,
+    turn_registry::{CascadeAbortTarget, SettlementSignal},
 };
 
 #[derive(Clone, Copy)]
 enum SessionTreeCloseAction {
     Delete,
     Recycle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettleWaitPolicy {
+    /// 单次持久收口失败时立即返回错误（供 `abort` 上抛给调用方重试）。
+    FailFast,
+    /// 等待 `TurnOwner` 完成瞬态重试直至真正退出（供 `delete`/`recycle` 串行化）。
+    WaitUntilSettled,
+}
+
+struct StopTurnOutcome {
+    had_active: bool,
+    parent_terminal_persisted: bool,
 }
 
 struct FrozenSessionNode {
@@ -53,13 +72,6 @@ impl FrozenSessionTree {
         }
     }
 
-    fn session_ids(&self) -> Vec<SessionId> {
-        self.nodes
-            .iter()
-            .map(|node| node.session_id.clone())
-            .collect()
-    }
-
     fn finish(self) {
         for node in self.nodes {
             node.closure.finish();
@@ -87,10 +99,7 @@ impl TurnScheduler {
         &self,
         session_id: &SessionId,
     ) -> Result<bool, TurnScheduleError> {
-        let cancelled_descendant = self
-            .child_sessions
-            .cascade_abort_children(self, session_id)
-            .await?;
+        let cancelled_descendant = self.cascade_abort_children(session_id).await?;
         self.abort_current_in_operation(session_id).await?;
         Ok(cancelled_descendant)
     }
@@ -99,67 +108,15 @@ impl TurnScheduler {
         &self,
         session_id: &SessionId,
     ) -> Result<(), TurnScheduleError> {
-        if self.registry.has_active(session_id) {
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_millis(FORCE_KILL_GRACE_MS + ABORT_WAIT_EXTRA_MS);
-            let mut shutdown_turn = None;
-            while self.registry.has_active(session_id) {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let notified = self.registry.notified_change();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.registry.active_is_finished(session_id) {
-                    let turn_id = self
-                        .registry
-                        .active_turn_id(session_id)
-                        .ok_or(TurnScheduleError::NoActiveTurn)?;
-                    let finalization = aborted_finalization();
-                    self.settle_finished_execution_locked(
-                        session_id,
-                        &turn_id,
-                        Some(&finalization),
-                    )
-                    .await?;
-                    break;
-                }
-                let active_turn = self.registry.active_turn_id(session_id);
-                if active_turn != shutdown_turn
-                    && let Some(turn_id) = self.registry.request_shutdown(session_id)
-                {
-                    shutdown_turn = Some(turn_id);
-                }
-                let wait_until = deadline.min(now + Duration::from_millis(ABORT_WAIT_POLL_MS));
-                let _ = tokio::time::timeout_at(wait_until, notified).await;
-            }
-            if self.registry.has_active(session_id) {
-                let turn_id = self
-                    .registry
-                    .active_turn_id(session_id)
-                    .ok_or(TurnScheduleError::NoActiveTurn)?;
-                if self.registry.active_is_finished(session_id) {
-                    let finalization = aborted_finalization();
-                    self.settle_finished_execution_locked(
-                        session_id,
-                        &turn_id,
-                        Some(&finalization),
-                    )
-                    .await?;
-                } else if let Some((turn_id, session)) =
-                    self.registry.force_kill_if_running(session_id, &turn_id)
-                {
-                    tracing::warn!(
-                        %session_id,
-                        %turn_id,
-                        "turn did not stop after cooperative shutdown; forced kill"
-                    );
-                    self.emit_turn_aborted(&turn_id, &session, session_id)
-                        .await?;
-                }
-            }
-        }
+        self.stop_active_turn_in_operation(
+            session_id,
+            Duration::from_millis(FORCE_KILL_GRACE_MS),
+            false,
+            false,
+            SettleWaitPolicy::FailFast,
+            None,
+        )
+        .await?;
 
         let session = self
             .session_manager
@@ -177,89 +134,287 @@ impl TurnScheduler {
         self.repair_stale_locked(session_id).await
     }
 
-    pub(crate) async fn release_completed_execution_in_operation(
-        &self,
-        operation: &SessionOperationGuard,
-        turn_id: &TurnId,
-        finalization: Option<&TurnFinalization>,
-    ) -> Result<bool, TurnScheduleError> {
-        let session_id = operation.session_id();
-        self.sync_durable_events_required(session_id).await?;
-        self.settle_finished_execution_locked(session_id, turn_id, finalization)
-            .await
-    }
-
-    pub(super) async fn settle_finished_execution_locked(
+    /// 统一的“停 turn 并等待唯一 `TurnOwner` 完成收口”原语。
+    ///
+    /// 调用方必须已持有该 session 的 `SessionOperationGuard` 或 `SessionClosure`；本函数通过
+    /// `ExternalTakeoverGuard` 通知 `TurnOwner` 在持久收口后直接摘表交权，绝不与调用方互等 gate。
+    async fn stop_active_turn_in_operation(
         &self,
         session_id: &SessionId,
-        turn_id: &TurnId,
-        finalization: Option<&TurnFinalization>,
-    ) -> Result<bool, TurnScheduleError> {
-        if self.registry.active_turn_id(session_id).as_ref() != Some(turn_id) {
-            return Ok(false);
+        grace: Duration,
+        force_immediately: bool,
+        suppress_notification: bool,
+        wait_policy: SettleWaitPolicy,
+        prior_failure_attempt: Option<u64>,
+    ) -> Result<StopTurnOutcome, TurnScheduleError> {
+        let Some(active) = self.registry.active_control(session_id) else {
+            return Ok(StopTurnOutcome {
+                had_active: false,
+                parent_terminal_persisted: false,
+            });
+        };
+
+        if suppress_notification {
+            active.control.suppress_parent_notification();
+        }
+        let _takeover = active.control.arm_external_takeover();
+        let mut settlement_rx = active.control.subscribe_settlement();
+        let mut last_seen_failure_attempt =
+            prior_failure_attempt.unwrap_or_else(|| active.control.failed_attempts());
+        match settlement_rx.borrow().clone() {
+            SettlementSignal::Settled {
+                parent_terminal_persisted,
+            } => {
+                return Ok(StopTurnOutcome {
+                    had_active: true,
+                    parent_terminal_persisted,
+                });
+            },
+            SettlementSignal::AttemptFailed { attempt, error } => {
+                if attempt > last_seen_failure_attempt {
+                    last_seen_failure_attempt = attempt;
+                    match wait_policy {
+                        SettleWaitPolicy::FailFast => {
+                            return Err(TurnScheduleError::SettlementFailed(error));
+                        },
+                        SettleWaitPolicy::WaitUntilSettled => {
+                            active.control.trigger_retry_now();
+                        },
+                    }
+                } else {
+                    active.control.trigger_retry_now();
+                }
+            },
+            SettlementSignal::InProgress => {},
         }
 
-        let recorded_finalization = self.registry.active_finalization(session_id);
-        match recorded_finalization.as_ref().or(finalization) {
-            Some(finalization) if !finalization.terminal_persisted => {
-                let session = self
-                    .session_manager
-                    .open(session_id.clone())
-                    .await
-                    .map_err(TurnScheduleError::SessionManager)?;
-                finalize_turn(&session, turn_id, finalization)
-                    .await
-                    .map_err(TurnScheduleError::EventEmit)?;
-                self.session_manager
-                    .sync_durable_events_required(session_id)
-                    .await?;
-            },
-            Some(_) => {},
-            None => self.repair_finished_turn_state(session_id).await?,
+        if !active.is_settling {
+            if force_immediately {
+                self.registry
+                    .force_kill_if_running(session_id, &active.turn_id);
+            } else {
+                self.registry.request_shutdown(session_id);
+                let grace_deadline = tokio::time::Instant::now() + grace;
+                loop {
+                    let notified = self.registry.notified_change();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let Some(current) = self.registry.active_control(session_id) else {
+                        break;
+                    };
+                    if current.turn_id != active.turn_id || current.is_settling {
+                        break;
+                    }
+                    if tokio::time::timeout_at(grace_deadline, notified)
+                        .await
+                        .is_err()
+                    {
+                        if self
+                            .registry
+                            .force_kill_if_running(session_id, &active.turn_id)
+                        {
+                            tracing::warn!(
+                                %session_id,
+                                turn_id = %active.turn_id,
+                                "turn did not stop after cooperative shutdown; forced kill"
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
         }
-        Ok(self
-            .registry
-            .remove_if_matches(session_id, turn_id)
-            .is_some())
+
+        loop {
+            match settlement_rx.borrow().clone() {
+                SettlementSignal::Settled {
+                    parent_terminal_persisted,
+                } => {
+                    return Ok(StopTurnOutcome {
+                        had_active: true,
+                        parent_terminal_persisted,
+                    });
+                },
+                SettlementSignal::AttemptFailed { attempt, error }
+                    if attempt > last_seen_failure_attempt =>
+                {
+                    last_seen_failure_attempt = attempt;
+                    match wait_policy {
+                        SettleWaitPolicy::FailFast => {
+                            return Err(TurnScheduleError::SettlementFailed(error));
+                        },
+                        SettleWaitPolicy::WaitUntilSettled => {
+                            active.control.trigger_retry_now();
+                        },
+                    }
+                },
+                _ => {},
+            }
+            if settlement_rx.changed().await.is_err() {
+                if self.registry.active_turn_id(session_id).as_ref() == Some(&active.turn_id) {
+                    self.registry.remove_if_matches(session_id, &active.turn_id);
+                    return Err(TurnScheduleError::CompletionOwnershipLost {
+                        session_id: session_id.clone(),
+                        turn_id: active.turn_id,
+                    });
+                }
+                return Ok(StopTurnOutcome {
+                    had_active: true,
+                    parent_terminal_persisted: false,
+                });
+            }
+        }
     }
 
-    /// 清理 session 的 execution 与待处理输入；仍在运行的 turn 会被中止。
+    async fn cascade_abort_children(
+        &self,
+        root_session_id: &SessionId,
+    ) -> Result<bool, TurnScheduleError> {
+        let mut active_targets: Vec<CascadeAbortTarget> = Vec::new();
+        let mut unguarded_running: Vec<(SessionId, SessionId)> = Vec::new();
+        let mut queue = VecDeque::from([root_session_id.clone()]);
+        let mut visited = HashSet::from([root_session_id.clone()]);
+
+        // 顶向下 BFS 发现所有活跃或 durable Running 的后代，原子分类并并行发出协作 cancel。
+        while let Some(parent_sid) = queue.pop_front() {
+            let mut children = self.registry.active_children_of(&parent_sid);
+            if let Ok(model) = self.session_manager.read_model(&parent_sid).await {
+                for link in model
+                    .agent_sessions
+                    .iter()
+                    .filter(|link| link.status == AgentSessionStatus::Running)
+                {
+                    children.push(link.child_session_id.clone());
+                }
+            }
+            for child_sid in children {
+                if !visited.insert(child_sid.clone()) {
+                    continue;
+                }
+                queue.push_back(child_sid.clone());
+                if let Some(target) = self.registry.request_cascade_abort(&child_sid) {
+                    active_targets.push(target);
+                } else {
+                    unguarded_running.push((parent_sid.clone(), child_sid));
+                }
+            }
+        }
+
+        let mut cancelled = active_targets.iter().any(|target| target.cancelled);
+        let grace = Duration::from_millis(FORCE_KILL_GRACE_MS);
+
+        // 先按父→子顺序持有所有活跃后代 gate（暂不 arm takeover：仅在逐个调用
+        // `stop_active_turn_in_operation` 时 arm，避免某后代失败提前返回时其余后代的
+        // `TurnOwner` 因提前收到 takeover 而跳过自回收）。
+        let mut held_targets = Vec::with_capacity(active_targets.len());
+        for target in active_targets {
+            let operation = match self.begin_session_operation(&target.session_id).await {
+                Ok(operation) => operation,
+                Err(error) if super::is_session_not_found_error(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            operation.wait_for_starts().await;
+            held_targets.push((target, operation));
+        }
+
+        // 反向（叶子优先）等待每个活跃后代收口并按分类回收或续跑。
+        for (mut target, operation) in held_targets.into_iter().rev() {
+            // 若在拿 gate 前原 `Settling` turn 已结束并由队列拉起新 turn，重新分类新 turn，
+            // 避免把新运行中的 turn 误按原 `cancelled = false` 放过。
+            if let Some(current_turn_id) = self.registry.active_turn_id(&target.session_id)
+                && current_turn_id != target.turn_id
+            {
+                let Some(updated) = self.registry.request_cascade_abort(&target.session_id) else {
+                    // 原 `Settling` turn 已自然收口，当前运行的是后续由队列拉起的非子任务
+                    // turn，不属于本次父级 cascade abort 范畴。
+                    continue;
+                };
+                cancelled |= updated.cancelled;
+                target = updated;
+            }
+            let stop = self
+                .stop_active_turn_in_operation(
+                    &target.session_id,
+                    grace,
+                    false,
+                    false,
+                    SettleWaitPolicy::FailFast,
+                    Some(target.initial_failure_attempt),
+                )
+                .await?;
+
+            if !stop.had_active {
+                // `TurnOwner` 在我们拿到 gate 前已完成收口（若需要回收可能已自回收）。
+                if target.cancelled
+                    && self
+                        .session_manager
+                        .read_model(&target.session_id)
+                        .await
+                        .is_ok()
+                {
+                    Box::pin(self.recycle_settled_session_in_operation(operation, None)).await?;
+                }
+                continue;
+            }
+
+            if target.cancelled || target.child.cleanup == ChildCleanup::Recycle {
+                Box::pin(self.recycle_settled_session_in_operation(operation, None)).await?;
+            } else {
+                let next = self.reserve_next_pending(&operation).await?;
+                drop(operation);
+                if let Some((reserved, entry)) = next {
+                    self.start_reserved_pending_detached(reserved, entry, "child-abort-drain")
+                        .await?;
+                }
+            }
+        }
+
+        // 处理没有内存 `TurnOwner` 的 durable Running 后代（如进程恢复遗留状态）。
+        for (parent_sid, child_sid) in unguarded_running.into_iter().rev() {
+            let operation = match self.begin_session_operation(&child_sid).await {
+                Ok(operation) => operation,
+                Err(_) => continue,
+            };
+            operation.wait_for_starts().await;
+            if self.registry.has_active(&child_sid) {
+                continue;
+            }
+            let parent_model = match self.session_manager.read_model(&parent_sid).await {
+                Ok(model) => model,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !parent_model.agent_sessions.iter().any(|link| {
+                link.child_session_id == child_sid && link.status == AgentSessionStatus::Running
+            }) {
+                continue;
+            }
+            self.abort_current_in_operation(&child_sid).await?;
+            child_session::record_failed(&self.session_manager, &parent_sid, &child_sid, "aborted")
+                .await?;
+            Box::pin(self.recycle_settled_session_in_operation(operation, None)).await?;
+            cancelled = true;
+        }
+
+        Ok(cancelled)
+    }
+
+    /// 清理 session 的 execution；仍在运行的 turn 会被强制中止并收口。
     pub(crate) async fn cleanup_execution(&self, session_id: &SessionId) {
         let operation = self.delivery_gates.lock(session_id).await;
         operation.wait_for_starts().await;
-        if let Err(error) = self.cleanup_execution_locked(session_id).await {
+        if let Err(error) = self
+            .stop_active_turn_in_operation(
+                session_id,
+                Duration::ZERO,
+                true,
+                true,
+                SettleWaitPolicy::WaitUntilSettled,
+                None,
+            )
+            .await
+        {
             tracing::error!(%session_id, %error, "failed to clean up session execution");
-        }
-    }
-
-    pub(super) async fn cleanup_execution_locked(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<bool, TurnScheduleError> {
-        loop {
-            let notified = self.registry.notified_change();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let Some(turn_id) = self.registry.active_turn_id(session_id) else {
-                return Ok(false);
-            };
-            if self.registry.active_is_finished(session_id) {
-                return self
-                    .settle_finished_execution_locked(session_id, &turn_id, None)
-                    .await;
-            }
-            if let Some((turn_id, session)) =
-                self.registry.force_kill_if_running(session_id, &turn_id)
-            {
-                self.emit_turn_aborted(&turn_id, &session, session_id)
-                    .await?;
-                return Ok(true);
-            }
-            if self.registry.active_is_finished(session_id) || !self.registry.has_active(session_id)
-            {
-                continue;
-            }
-            notified.await;
         }
     }
 
@@ -276,11 +431,17 @@ impl TurnScheduler {
     pub(crate) async fn recycle_settled_session_in_operation(
         &self,
         operation: SessionOperationGuard,
+        self_turn: Option<(&SessionId, &TurnId)>,
     ) -> Result<(), TurnScheduleError> {
         let session_id = operation.session_id().clone();
         let root_closure = self.delivery_gates.close_operation(operation);
-        self.run_close_session_tree(session_id, root_closure, SessionTreeCloseAction::Recycle)
-            .await
+        self.run_close_session_tree(
+            session_id,
+            root_closure,
+            SessionTreeCloseAction::Recycle,
+            self_turn,
+        )
+        .await
     }
 
     async fn close_session_tree(
@@ -295,7 +456,7 @@ impl TurnScheduler {
             let result = async {
                 let root_closure = scheduler.delivery_gates.close(&root_session_id).await?;
                 scheduler
-                    .run_close_session_tree(root_session_id, root_closure, action)
+                    .run_close_session_tree(root_session_id, root_closure, action, None)
                     .await
             }
             .await;
@@ -309,6 +470,7 @@ impl TurnScheduler {
         root_session_id: SessionId,
         root_closure: SessionClosure,
         action: SessionTreeCloseAction,
+        self_turn: Option<(&SessionId, &TurnId)>,
     ) -> Result<(), TurnScheduleError> {
         let mut tree = FrozenSessionTree::new(root_session_id, root_closure);
         if let Err(error) = self.freeze_session_tree(&mut tree).await {
@@ -316,7 +478,16 @@ impl TurnScheduler {
             return Err(error);
         }
 
-        let result = self.finish_session_tree_close(&tree, action).await;
+        let result = self
+            .finish_session_tree_close(&tree, action, self_turn.map(|(sid, _)| sid))
+            .await;
+        // 若由 `TurnOwner` 自回收，必须在 `tree.finish()` 解除 `Closing` gate 前先摘除
+        // `TurnRegistry`，避免外部在 gate 解除瞬间看到已回收会话仍残留活跃 turn。
+        if result.is_ok()
+            && let Some((sid, tid)) = self_turn
+        {
+            self.registry.remove_if_matches(sid, tid);
+        }
         tree.finish();
         result
     }
@@ -403,19 +574,44 @@ impl TurnScheduler {
         &self,
         tree: &FrozenSessionTree,
         action: SessionTreeCloseAction,
+        skip_stop_session: Option<&SessionId>,
     ) -> Result<(), TurnScheduleError> {
-        let session_ids = tree.session_ids();
-        let child_shutdown = self.child_sessions.begin_tree_shutdown(&session_ids);
+        for node in tree.nodes.iter().filter(|node| node.exists) {
+            if skip_stop_session != Some(&node.session_id) {
+                self.registry.request_shutdown(&node.session_id);
+            }
+        }
 
         let mut cleanup_error = None;
-        let mut settled_sessions = HashSet::new();
+        let mut parent_terminal_settled = HashSet::new();
         for node in tree.nodes.iter().rev().filter(|node| node.exists) {
             let session_id = &node.session_id;
-            match self.cleanup_execution_locked(session_id).await {
-                Ok(true) => {
-                    settled_sessions.insert(session_id.clone());
+            if skip_stop_session == Some(session_id) {
+                self.queue_drains.clear_session(session_id);
+                continue;
+            }
+            match self
+                .stop_active_turn_in_operation(
+                    session_id,
+                    Duration::ZERO,
+                    true,
+                    true,
+                    SettleWaitPolicy::WaitUntilSettled,
+                    None,
+                )
+                .await
+            {
+                Ok(StopTurnOutcome {
+                    had_active: true,
+                    parent_terminal_persisted,
+                }) => {
+                    if parent_terminal_persisted {
+                        parent_terminal_settled.insert(session_id.clone());
+                    }
                 },
-                Ok(false) => {
+                Ok(StopTurnOutcome {
+                    had_active: false, ..
+                }) => {
                     if let Err(error) = self.repair_stale_locked(session_id).await {
                         if cleanup_error.is_none() {
                             cleanup_error = Some(error);
@@ -442,24 +638,13 @@ impl TurnScheduler {
             }
             self.queue_drains.clear_session(session_id);
         }
-        let guard_finish = self
-            .child_sessions
-            .finish_tree_shutdown(child_shutdown, &settled_sessions)
-            .await;
         if let Some(error) = cleanup_error {
-            if let Err(terminal_error) = guard_finish {
-                tracing::warn!(
-                    error = %terminal_error,
-                    "additional session tree terminal persistence failure"
-                );
-            }
             return Err(error);
         }
-        let guarded_children = guard_finish?;
 
         match action {
             SessionTreeCloseAction::Delete => {
-                self.delete_frozen_session_tree(tree, &guarded_children)
+                self.delete_frozen_session_tree(tree, &parent_terminal_settled)
                     .await
             },
             SessionTreeCloseAction::Recycle => self.recycle_frozen_session_tree(tree).await,
@@ -469,21 +654,23 @@ impl TurnScheduler {
     async fn delete_frozen_session_tree(
         &self,
         tree: &FrozenSessionTree,
-        guarded_children: &HashSet<SessionId>,
+        parent_terminal_settled: &HashSet<SessionId>,
     ) -> Result<(), TurnScheduleError> {
         for node in tree.nodes.iter().rev() {
             if !node.exists {
                 continue;
             }
             self.session_manager.delete(&node.session_id).await?;
-            if !guarded_children.contains(&node.session_id) {
+            if !parent_terminal_settled.contains(&node.session_id) {
                 for (parent_session_id, child_session_id) in &tree.running_children {
                     if child_session_id == &node.session_id
                         && !tree.visited.contains(parent_session_id)
-                        && let Err(relation_error) = self
-                            .child_sessions
-                            .record_child_deleted(parent_session_id, child_session_id)
-                            .await
+                        && let Err(relation_error) = child_session::record_child_deleted(
+                            &self.session_manager,
+                            parent_session_id,
+                            child_session_id,
+                        )
+                        .await
                     {
                         return Err(TurnScheduleError::DeleteRelationUpdateFailed {
                             session_id: child_session_id.clone(),
@@ -508,10 +695,12 @@ impl TurnScheduler {
             let Some(parent_session_id) = &node.parent_session_id else {
                 continue;
             };
-            if let Err(relation_error) = self
-                .child_sessions
-                .record_child_recycled(parent_session_id, &node.session_id)
-                .await
+            if let Err(relation_error) = child_session::record_child_recycled(
+                &self.session_manager,
+                parent_session_id,
+                &node.session_id,
+            )
+            .await
             {
                 match self.session_manager.restore_session(&node.session_id).await {
                     Ok(()) => {
@@ -536,24 +725,8 @@ impl TurnScheduler {
         Ok(())
     }
 
-    async fn emit_turn_aborted(
-        &self,
-        turn_id: &TurnId,
-        session: &Session,
-        session_id: &SessionId,
-    ) -> Result<(), TurnScheduleError> {
-        finalize_aborted_turn(session, turn_id)
-            .await
-            .map_err(TurnScheduleError::EventEmit)?;
-        self.session_manager
-            .sync_durable_events_required(session_id)
-            .await?;
-        self.registry.remove_if_matches(session_id, turn_id);
-        Ok(())
-    }
-
-    /// Mid-turn 注入只落 `UserInputAccepted`(归属活跃 turn),不写 transcript;
-    /// 由该 turn 在 step 边界吸收为 `UserMessage`(见 `astrcode_session::steer`)。
+    /// Mid-turn 注入只落 `UserInputAccepted`（归属活跃 turn），不写 transcript；
+    /// 由该 turn 在 step 边界吸收为 `UserMessage`（见 `astrcode_session::steer`）。
     pub(super) async fn inject_internal(
         &self,
         turn_id: &TurnId,
@@ -577,20 +750,10 @@ impl TurnScheduler {
     pub async fn repair_stale(&self, session_id: &SessionId) -> Result<(), TurnScheduleError> {
         let admission = self.admit_owned()?;
         let operation = self.begin_session_operation(session_id).await?;
-        if let Some(started) = self.resume_stale_execution(&operation).await? {
-            let turn_id = started.turn_id.clone();
+        if let Some((seed, start_lease)) = self.resume_stale_execution(&operation).await? {
             drop(operation);
-            self.watch_owned_turn(
-                admission,
-                session_id.clone(),
-                turn_id,
-                started.handle,
-                super::CompletionWatch {
-                    source: "stale-resume",
-                    completion_tx: None,
-                    output_tx: None,
-                },
-            );
+            self.spawn_turn_owner(admission, seed);
+            drop(start_lease);
             return Ok(());
         }
         self.repair_stale_locked(session_id).await?;
@@ -606,7 +769,8 @@ impl TurnScheduler {
     async fn resume_stale_execution(
         &self,
         operation: &SessionOperationGuard,
-    ) -> Result<Option<super::StartedExecution>, TurnScheduleError> {
+    ) -> Result<Option<(TurnOwnerSeed, crate::delivery_gates::SessionStartLease)>, TurnScheduleError>
+    {
         let session_id = operation.session_id();
         if self.registry.has_active(session_id) {
             return Ok(None);
@@ -675,11 +839,11 @@ impl TurnScheduler {
             .sync_durable_events_required(session_id)
             .await?;
 
-        let reservation = self
+        let (reservation, control) = self
             .registry
-            .reserve(session_id.clone(), turn_id.clone())
+            .reserve(session_id.clone(), turn_id.clone(), None)
             .ok_or(TurnScheduleError::TurnAlreadyRunning)?;
-        let _start_lease = operation.start_lease();
+        let start_lease = operation.start_lease();
         tracing::info!(
             %session_id,
             %turn_id,
@@ -692,7 +856,17 @@ impl TurnScheduler {
             handle.force_kill();
             return Err(TurnScheduleError::TurnAlreadyRunning);
         }
-        Ok(Some(super::StartedExecution { turn_id, handle }))
+        Ok(Some((
+            TurnOwnerSeed {
+                session_id: session_id.clone(),
+                turn_id,
+                handle,
+                control,
+                child: None,
+                watch: CompletionWatch::detached("stale-resume"),
+            },
+            start_lease,
+        )))
     }
 
     async fn repair_stale_locked(&self, session_id: &SessionId) -> Result<(), TurnScheduleError> {
@@ -702,17 +876,6 @@ impl TurnScheduler {
 
         let (session, state) = self.repair_turn_protocol_state(session_id).await?;
         repair_stale_runs_for_state(self, &session, &state).await?;
-        self.session_manager
-            .sync_durable_events_required(session_id)
-            .await?;
-        Ok(())
-    }
-
-    async fn repair_finished_turn_state(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<(), TurnScheduleError> {
-        self.repair_turn_protocol_state(session_id).await?;
         self.session_manager
             .sync_durable_events_required(session_id)
             .await?;
@@ -831,14 +994,4 @@ async fn repair_stale_runs_for_state(
             .map_err(TurnScheduleError::EventEmit)?;
     }
     Ok(())
-}
-
-fn aborted_finalization() -> TurnFinalization {
-    TurnFinalization {
-        reason: TurnEndReason::Cancelled {
-            reason: "turn aborted".into(),
-        },
-        pending_error: None,
-        terminal_persisted: false,
-    }
 }

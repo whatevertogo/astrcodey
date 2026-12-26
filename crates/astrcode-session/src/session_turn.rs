@@ -14,7 +14,6 @@ use astrcode_core::{
     user_input::UserInput,
 };
 use astrcode_session_projection::SessionReadModel;
-use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -24,7 +23,7 @@ use crate::{
     session_runtime_services::RuntimeGenerationView,
     tool_exec::TurnToolContext,
     turn_context::TurnError,
-    turn_handle::{SharedTurnFinalization, TurnHandle},
+    turn_handle::TurnHandle,
     turn_runner::{RunTurnResult, TurnFinalization, TurnLoop, run_turn},
 };
 
@@ -210,7 +209,6 @@ impl Session {
         user_message_id: Option<MessageId>,
         turn_id: TurnId,
         cancellation_token: CancellationToken,
-        finalization_state: SharedTurnFinalization,
     ) -> RunTurnResult {
         let mut result = run_turn(&mut agent, &text, user_message_id, &turn_id).await;
         match finalize_turn(&session, &turn_id, &result.finalization).await {
@@ -221,12 +219,11 @@ impl Session {
                     turn_id = %turn_id,
                     %error,
                     reason = ?result.finalization.reason,
-                    "failed to persist turn finalization; registry must retain ownership for retry"
+                    "failed to persist turn finalization; scheduler must retain ownership for retry"
                 );
             },
         }
         cancellation_token.cancel();
-        *finalization_state.lock() = Some(result.finalization.clone());
         result
     }
 
@@ -240,8 +237,6 @@ impl Session {
         let cancellation_token = agent.cancellation_token();
         let session_for_completion = self.clone();
         let cancellation_for_task = cancellation_token.clone();
-        let finalization_state = Arc::new(Mutex::new(None));
-        let finalization_for_task = Arc::clone(&finalization_state);
         let join = tokio::spawn(Self::run_and_finalize_turn(
             session_for_completion,
             agent,
@@ -249,10 +244,9 @@ impl Session {
             user_message_id,
             turn_id,
             cancellation_for_task,
-            finalization_for_task,
         ));
 
-        TurnHandle::new(join, cancellation_token, finalization_state)
+        TurnHandle::new(join, cancellation_token)
     }
 
     pub async fn submit(
