@@ -111,7 +111,7 @@ impl PeerInvokeHandler for V3HostInvokeHandler {
 
 enum SessionResources {
     Subprocess {
-        child: SupervisedChild,
+        child: Box<SupervisedChild>,
         stderr_task: JoinHandle<()>,
     },
     Remote {
@@ -238,7 +238,10 @@ impl S5rV3Session {
         let stderr_task = tokio::spawn(drain_stderr(stderr, extension_id.to_owned()));
 
         let transport: Arc<dyn FrameTransport> = Arc::new(StdioFrameTransport::new(stdin, stdout));
-        let resources = SessionResources::Subprocess { child, stderr_task };
+        let resources = SessionResources::Subprocess {
+            child: Box::new(child),
+            stderr_task,
+        };
         Self::initialize_peer(transport, resources, extension_id, router).await
     }
 
