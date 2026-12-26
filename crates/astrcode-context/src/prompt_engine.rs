@@ -1,30 +1,31 @@
-//! System prompt 组装。
+//! 动态 Section 驱动的 System prompt 组装引擎。
 //!
-//! section 顺序固定：静态内容（Identity、System、TaskGuidelines、Communication）
-//! 在前，动态内容（Environment、Rules、ToolSummary、Extension blocks、ExtraInstructions）
-//! 在后。这样 KV cache 在 extension 贡献变化时只需失效后半部分。
+//! 所有内置与扩展段统一表示为 [`PromptSection`]，按 [`PromptCacheTier`] 直接切分为
+//! 稳定前缀（`stable` → `system[0]`）与动态后缀（`dynamic` → `system[1]`），
+//! 同层内按 `(order, id)` 确定性升序组装；渲染后保持结构化分段，不再依赖文本标题反解析。
 //!
 //! ## 扩展动态贡献流程
 //!
-//! 扩展不直接依赖此模块。它们实现 `PromptBuildHandler` 返回
-//! `PromptContributions`（定义在 `astrcode-core`，由 `astrcode-extension-sdk`
-//! re-export）。Session 通过 `PromptContributor::collect_prompt_contributions()` 收集
-//! 最新贡献，映射为 [`ExtensionPromptBlock`] 后由 [`PromptEngine::assemble`] 组装完整 prompt。
-//!
-//! Native session 在首轮确立对话上下文（或 compact、切换模型、调整工具边界后的下一轮）
-//! 采集最新 prompt 并冻结，避免对话中途重写 token 0 击穿 KV cache；fork 继承的 prompt
-//! 则始终保持创建时文本不变。
+//! 扩展实现 `PromptBuildHandler` 返回 `PromptContributions { sections }`。
+//! 外部（跨进程 s5r）扩展在宿主边界自动钳制为 [`PromptCacheTier::Dynamic`]，防止易变内容
+//! 污染跨会话 KV cache 前缀；同 `id` 按 [`PromptSectionMerge`] 覆盖或追加，空正文即撤回。
 
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _, path::PathBuf};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fmt::Write as _,
+    path::PathBuf,
+};
 
-use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata};
+use astrcode_core::{
+    event::RenderedSystemPrompt,
+    hooks::{PromptCacheTier, PromptSection, PromptSectionMerge, prompt_anchors},
+    tool::{ToolDefinition, ToolPromptMetadata},
+};
 
 mod prompt_files;
-mod provider_messages;
 mod tool_summary;
 
 pub use prompt_files::{DiscoveredRuleFile, discover_nested_rule_files, load_prompt_files};
-pub(crate) use provider_messages::system_messages_from_prompt;
 
 /// 从宿主环境加载到的 prompt 文件内容。
 #[derive(Debug, Clone, Default)]
@@ -56,24 +57,8 @@ pub struct SystemPromptInput<'a> {
     pub project_rules: Option<String>,
     pub tools: &'a [ToolDefinition],
     pub tool_prompt_metadata: HashMap<String, ToolPromptMetadata>,
-    pub extension_blocks: Vec<ExtensionPromptBlock>,
+    pub extension_sections: Vec<PromptSection>,
     pub extra_instructions: Option<String>,
-}
-
-/// 扩展贡献的文本块，带逻辑分类标签。
-#[derive(Debug, Clone)]
-pub struct ExtensionPromptBlock {
-    pub section: ExtensionSection,
-    pub content: String,
-}
-
-/// 扩展可贡献文本的逻辑分组。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtensionSection {
-    PlatformInstructions,
-    AdditionalInstructions,
-    Skills,
-    Agents,
 }
 
 // ─── 内置常量 ──────────────────────────────────────────────────────────
@@ -142,191 +127,216 @@ const COMMUNICATION: &str =
      outcome, verification, and remaining risk.\n\nVoice concerns and constructive disagreement — \
      you are a collaborator, not just an executor.";
 
-/// Astrcode 的具体 prompt 组装器。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PromptEngine;
+// ─── 核心构建与动态 Section 组装 ─────────────────────────────────────────
 
-impl PromptEngine {
-    pub fn assemble(&self, input: &SystemPromptInput<'_>) -> String {
-        build_system_prompt(input)
-    }
-}
-
-// ─── 核心构建函数 ──────────────────────────────────────────────────────
-
-/// 根据结构化输入构建完整的 system prompt 字符串。
+/// 根据结构化输入构建完整的结构化 system prompt。
 ///
-/// 纯函数，无副作用。section 顺序固定，不可配置。
-fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
-    PromptSectionOrder::ALL
-        .iter()
-        .copied()
-        .filter_map(|order| {
-            let body = section_body(order, input)?;
-            let trimmed = body.trim();
-            (!trimmed.is_empty()).then(|| format!("[{}]\n{}", order.title(), indent_body(trimmed)))
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
+/// 内置段与扩展段走完全相同的 `PromptSection` 合并与排序管线。
+pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> RenderedSystemPrompt {
+    let mut sections = Vec::with_capacity(9 + input.extension_sections.len());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptSectionOrder {
-    Identity,
-    System,
-    TaskGuidelines,
-    Communication,
-    Environment,
-    UserRules,
-    ProjectRules,
-    ToolSummary,
-    SystemPromptInstruction,
-    Skills,
-    Agents,
-    AdditionalInstructions,
-}
-
-impl PromptSectionOrder {
-    const ALL: &'static [Self] = &[
-        Self::Identity,
-        Self::System,
-        Self::TaskGuidelines,
-        Self::Communication,
-        Self::Environment,
-        Self::UserRules,
-        Self::ProjectRules,
-        Self::ToolSummary,
-        Self::SystemPromptInstruction,
-        Self::Skills,
-        Self::Agents,
-        Self::AdditionalInstructions,
-    ];
-
-    /// 渲染标题的唯一事实来源。
-    const fn title(self) -> &'static str {
-        match self {
-            Self::Identity => "Identity",
-            Self::System => "System",
-            Self::TaskGuidelines => "Task Guidelines",
-            Self::Communication => "Communication",
-            Self::Environment => "Environment",
-            Self::UserRules => "User Rules",
-            Self::ProjectRules => "Project Rules",
-            Self::ToolSummary => "Tool Summary",
-            Self::SystemPromptInstruction => "SystemPromptInstruction",
-            Self::Skills => "Skills",
-            Self::Agents => "Agents",
-            Self::AdditionalInstructions => "Additional Instructions",
-        }
-    }
-
-    fn from_title(title: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|order| order.title() == title)
-    }
-
-    /// 静态 section 组成稳定前缀；动态 section 变化时 KV cache 只需失效后半部分。
-    fn is_stable(self) -> bool {
-        matches!(
-            self,
-            Self::Identity | Self::System | Self::TaskGuidelines | Self::Communication
-        )
-    }
-}
-
-fn section_body<'a>(
-    order: PromptSectionOrder,
-    input: &'a SystemPromptInput<'_>,
-) -> Option<Cow<'a, str>> {
-    match order {
-        PromptSectionOrder::Identity => Some(Cow::Borrowed(
+    sections.push(
+        PromptSection::new(
+            prompt_anchors::IDENTITY_ID,
             input.identity.as_deref().unwrap_or(DEFAULT_IDENTITY),
-        )),
-        PromptSectionOrder::System => Some(Cow::Borrowed(SYSTEM_RULES)),
-        PromptSectionOrder::TaskGuidelines => Some(Cow::Borrowed(TASK_GUIDELINES)),
-        PromptSectionOrder::Communication => Some(Cow::Borrowed(COMMUNICATION)),
-        PromptSectionOrder::Environment => {
-            let mut body = format!(
-                "Working directory: {}\nOS: {}\nShell: {}",
-                input.working_dir, input.os, input.shell
-            );
-            if input.gh_cli_available {
-                body.push_str("\nGitHub CLI (gh): available");
-            }
-            if let Some(git) = &input.git_context {
-                if let Some(branch) = git
-                    .branch
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|branch| !branch.is_empty())
-                {
-                    let status = if git.is_dirty { "dirty" } else { "clean" };
-                    let _ = write!(&mut body, "\nGit branch: {branch} ({status})");
-                }
-                if !git.recent_commits.is_empty() {
-                    body.push_str("\nRecent commits:");
-                    for commit in &git.recent_commits {
-                        let _ = write!(&mut body, "\n- {commit}");
-                    }
-                }
-            }
-            Some(Cow::Owned(body))
-        },
-        PromptSectionOrder::UserRules => input.user_rules.as_deref().map(Cow::Borrowed),
-        PromptSectionOrder::ProjectRules => input.project_rules.as_deref().map(Cow::Borrowed),
-        PromptSectionOrder::ToolSummary => tool_summary::tool_summary(input).map(Cow::Owned),
-        PromptSectionOrder::SystemPromptInstruction => extension_section_body(
-            &input.extension_blocks,
-            ExtensionSection::PlatformInstructions,
         )
-        .map(Cow::Owned),
-        PromptSectionOrder::Skills => {
-            extension_section_body(&input.extension_blocks, ExtensionSection::Skills)
-                .map(Cow::Owned)
-        },
-        PromptSectionOrder::Agents => {
-            extension_section_body(&input.extension_blocks, ExtensionSection::Agents)
-                .map(Cow::Owned)
-        },
-        PromptSectionOrder::AdditionalInstructions => extra_instruction_body(input).map(Cow::Owned),
-    }
-}
+        .with_title("Identity")
+        .with_tier(PromptCacheTier::Stable)
+        .with_order(prompt_anchors::ORDER_IDENTITY),
+    );
+    sections.push(
+        PromptSection::new(prompt_anchors::SYSTEM_ID, SYSTEM_RULES)
+            .with_title("System")
+            .with_tier(PromptCacheTier::Stable)
+            .with_order(prompt_anchors::ORDER_SYSTEM),
+    );
+    sections.push(
+        PromptSection::new(prompt_anchors::TASK_GUIDELINES_ID, TASK_GUIDELINES)
+            .with_title("Task Guidelines")
+            .with_tier(PromptCacheTier::Stable)
+            .with_order(prompt_anchors::ORDER_TASK_GUIDELINES),
+    );
+    sections.push(
+        PromptSection::new(prompt_anchors::COMMUNICATION_ID, COMMUNICATION)
+            .with_title("Communication")
+            .with_tier(PromptCacheTier::Stable)
+            .with_order(prompt_anchors::ORDER_COMMUNICATION),
+    );
 
-fn extra_instruction_body(input: &SystemPromptInput<'_>) -> Option<String> {
-    let mut instructions = Vec::new();
-    if let Some(body) = extension_section_body(
-        &input.extension_blocks,
-        ExtensionSection::AdditionalInstructions,
-    ) {
-        instructions.push(body);
+    sections.push(
+        PromptSection::new(prompt_anchors::ENVIRONMENT_ID, render_environment(input))
+            .with_title("Environment")
+            .with_tier(PromptCacheTier::Dynamic)
+            .with_order(prompt_anchors::ORDER_ENVIRONMENT),
+    );
+    if let Some(user_rules) = input.user_rules.as_deref() {
+        sections.push(
+            PromptSection::new(prompt_anchors::USER_RULES_ID, user_rules)
+                .with_title("User Rules")
+                .with_tier(PromptCacheTier::Dynamic)
+                .with_order(prompt_anchors::ORDER_USER_RULES),
+        );
     }
+    if let Some(project_rules) = input.project_rules.as_deref() {
+        sections.push(
+            PromptSection::new(prompt_anchors::PROJECT_RULES_ID, project_rules)
+                .with_title("Project Rules")
+                .with_tier(PromptCacheTier::Dynamic)
+                .with_order(prompt_anchors::ORDER_PROJECT_RULES),
+        );
+    }
+    if let Some(summary) = tool_summary::tool_summary(input) {
+        sections.push(
+            PromptSection::new(prompt_anchors::TOOL_SUMMARY_ID, summary)
+                .with_title("Tool Summary")
+                .with_tier(PromptCacheTier::Dynamic)
+                .with_order(prompt_anchors::ORDER_TOOL_SUMMARY),
+        );
+    }
+
+    sections.extend(input.extension_sections.iter().cloned());
+
     if let Some(extra) = input
         .extra_instructions
         .as_deref()
         .map(str::trim)
         .filter(|extra| !extra.is_empty())
     {
-        instructions.push(extra.to_string());
+        sections.push(
+            PromptSection::new(prompt_anchors::ADDITIONAL_INSTRUCTIONS_ID, extra)
+                .with_title("Additional Instructions")
+                .with_tier(PromptCacheTier::Dynamic)
+                .with_order(prompt_anchors::ORDER_ADDITIONAL_INSTRUCTIONS)
+                .with_merge(PromptSectionMerge::Append),
+        );
     }
 
-    let body = instructions.join("\n\n");
-    (!body.is_empty()).then_some(body)
+    assemble_prompt_sections(sections)
 }
 
-fn extension_section_body(
-    blocks: &[ExtensionPromptBlock],
-    kind: ExtensionSection,
-) -> Option<String> {
-    let body = blocks
+/// 将任意有序 `PromptSection` 列表合并、过滤并按 `(tier, order, id)` 渲染为结构化 prompt。
+///
+/// 合并键为 `(tier, id)`，保证 `Dynamic` 层的覆盖、撤回或追加永远不能触及 `Stable` 层，
+/// 从结构上保护跨会话 KV cache 稳定前缀。
+pub fn assemble_prompt_sections(
+    sections: impl IntoIterator<Item = PromptSection>,
+) -> RenderedSystemPrompt {
+    let mut resolved = HashMap::<(PromptCacheTier, String), Option<PromptSection>>::new();
+
+    for mut section in sections {
+        let id = section.id.trim().to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        section.id = id.clone();
+        let trimmed_content = section.content.trim().to_owned();
+        section.content = trimmed_content;
+        let key = (section.tier, id);
+
+        match section.merge {
+            PromptSectionMerge::Replace => {
+                if section.content.is_empty() {
+                    // Explicit withdrawal of an earlier registration with the same (tier, id).
+                    resolved.insert(key, None);
+                } else {
+                    resolved.insert(key, Some(section));
+                }
+            },
+            PromptSectionMerge::Append => {
+                if section.content.is_empty() {
+                    continue;
+                }
+                match resolved.entry(key) {
+                    Entry::Occupied(mut occupied) => match occupied.get_mut() {
+                        Some(existing) => {
+                            existing.content.push_str("\n\n");
+                            existing.content.push_str(&section.content);
+                            if existing.title.is_none() {
+                                existing.title = section.title;
+                            }
+                        },
+                        slot @ None => {
+                            *slot = Some(section);
+                        },
+                    },
+                    Entry::Vacant(vacant) => {
+                        vacant.insert(Some(section));
+                    },
+                }
+            },
+        }
+    }
+
+    let mut stable = Vec::new();
+    let mut dynamic = Vec::new();
+    for section in resolved.into_values().flatten() {
+        if section.content.is_empty() {
+            continue;
+        }
+        match section.tier {
+            PromptCacheTier::Stable => stable.push(section),
+            PromptCacheTier::Dynamic => dynamic.push(section),
+        }
+    }
+
+    let cmp_sections = |lhs: &PromptSection, rhs: &PromptSection| {
+        lhs.order.cmp(&rhs.order).then_with(|| lhs.id.cmp(&rhs.id))
+    };
+    stable.sort_by(cmp_sections);
+    dynamic.sort_by(cmp_sections);
+
+    RenderedSystemPrompt {
+        stable: render_tier(&stable),
+        dynamic: render_tier(&dynamic),
+    }
+}
+
+fn render_tier(sections: &[PromptSection]) -> String {
+    sections
         .iter()
-        .filter(|block| block.section == kind)
-        .map(|block| block.content.trim())
-        .filter(|content| !content.is_empty())
+        .map(render_section)
         .collect::<Vec<_>>()
-        .join("\n\n");
-    (!body.is_empty()).then_some(body)
+        .join("\n\n")
+}
+
+fn render_section(section: &PromptSection) -> String {
+    match section
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        Some(title) => format!("[{title}]\n{}", indent_body(&section.content)),
+        None => section.content.clone(),
+    }
+}
+
+fn render_environment(input: &SystemPromptInput<'_>) -> String {
+    let mut body = format!(
+        "Working directory: {}\nOS: {}\nShell: {}",
+        input.working_dir, input.os, input.shell
+    );
+    if input.gh_cli_available {
+        body.push_str("\nGitHub CLI (gh): available");
+    }
+    if let Some(git) = &input.git_context {
+        if let Some(branch) = git
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+        {
+            let status = if git.is_dirty { "dirty" } else { "clean" };
+            let _ = write!(&mut body, "\nGit branch: {branch} ({status})");
+        }
+        if !git.recent_commits.is_empty() {
+            body.push_str("\nRecent commits:");
+            for commit in &git.recent_commits {
+                let _ = write!(&mut body, "\n- {commit}");
+            }
+        }
+    }
+    body
 }
 
 fn indent_body(body: &str) -> String {
@@ -373,14 +383,14 @@ mod tests {
             user_rules: None,
             project_rules: None,
             tools: &[],
-            extension_blocks: vec![],
+            extension_sections: vec![],
             extra_instructions: None,
             tool_prompt_metadata: std::collections::HashMap::new(),
         }
     }
 
     #[test]
-    fn build_renders_all_sections_in_order() {
+    fn build_splits_stable_and_dynamic_and_orders_custom_sections() {
         let tools = vec![
             tool("read", "Read files.", ToolOrigin::Bundled),
             tool(
@@ -415,23 +425,21 @@ mod tests {
             user_rules: Some("test rules".into()),
             project_rules: Some("project rules content".into()),
             tools: &tools,
-            extension_blocks: vec![
-                ExtensionPromptBlock {
-                    section: ExtensionSection::Skills,
-                    content: "skill a".into(),
-                },
-                ExtensionPromptBlock {
-                    section: ExtensionSection::Agents,
-                    content: "agent x".into(),
-                },
-                ExtensionPromptBlock {
-                    section: ExtensionSection::PlatformInstructions,
-                    content: "extra hint".into(),
-                },
-                ExtensionPromptBlock {
-                    section: ExtensionSection::AdditionalInstructions,
-                    content: "mcp workflow".into(),
-                },
+            extension_sections: vec![
+                PromptSection::new(prompt_anchors::SKILLS_ID, "skill a")
+                    .with_title("Skills")
+                    .with_order(prompt_anchors::ORDER_SKILLS),
+                PromptSection::new(prompt_anchors::AGENTS_ID, "agent x")
+                    .with_title("Agents")
+                    .with_order(prompt_anchors::ORDER_AGENTS),
+                PromptSection::new("ext:platform", "extra hint")
+                    .with_title("Platform")
+                    .with_order(1400),
+                PromptSection::new(prompt_anchors::ADDITIONAL_INSTRUCTIONS_ID, "mcp workflow")
+                    .with_title("Additional Instructions")
+                    .with_order(prompt_anchors::ORDER_ADDITIONAL_INSTRUCTIONS)
+                    .with_merge(PromptSectionMerge::Append),
+                PromptSection::new("memory:profile", "prefers Rust").with_title("Memory"),
             ],
             extra_instructions: Some("extra body".into()),
             tool_prompt_metadata: std::collections::HashMap::from([
@@ -450,147 +458,134 @@ mod tests {
             ]),
         };
 
-        let prompt = build_system_prompt(&input);
+        let rendered = build_system_prompt(&input);
+        let messages = rendered.to_system_messages();
+        assert_eq!(messages.len(), 2);
 
-        assert!(prompt.contains("[Identity]\n  custom identity"));
-        assert!(prompt.contains("[System]\n"));
-        assert!(prompt.contains("[Task Guidelines]\n"));
-        assert!(prompt.contains("[Communication]\n"));
-        assert!(prompt.contains("let `activeForm` carry routine status"));
-        assert!(prompt.contains("Keep the user oriented without narrating routine tool use."));
-        assert!(!prompt.contains("Before your first tool call"));
-        assert!(prompt.contains("[Environment]\n  Working directory: /test"));
-        assert!(!prompt.contains("GitHub CLI (gh): available"));
-        assert!(prompt.contains("[User Rules]\n  test rules"));
-        assert!(prompt.contains("[Project Rules]\n  project rules content"));
-        assert!(prompt.contains("[Tool Summary]"));
-        assert!(prompt.contains("Built-in Tools"));
-        assert!(prompt.contains("- `read`"));
-        assert!(prompt.contains("External MCP Tools"));
-        assert!(prompt.contains("- `mcp__demo__search`\n"));
-        assert!(prompt.contains("- `mcp__demo__deferred` — Deferred action"));
-        assert!(!prompt.contains("MCP tool from server"));
-        assert!(prompt.contains("Agent Collaboration Tools"));
-        assert_eq!(prompt.matches("- `mcp__demo__search`").count(), 1);
-        assert_eq!(prompt.matches("- `agent`").count(), 1);
-        assert!(prompt.contains("Extension Tools"));
-        assert!(prompt.contains("- `extension_lookup`"));
-        let builtin_pos = prompt.find("Built-in Tools").unwrap();
-        let ext_pos = prompt.find("Extension Tools").unwrap();
-        let read_pos = prompt.find("- `read`").unwrap();
-        let ext_lookup_pos = prompt.find("- `extension_lookup`").unwrap();
-        assert!(builtin_pos < read_pos && read_pos < ext_pos);
-        assert!(ext_pos < ext_lookup_pos);
-        assert!(prompt.contains("[SystemPromptInstruction]\n  extra hint"));
-        assert!(prompt.contains("[Skills]\n  skill a"));
-        assert!(prompt.contains("[Agents]\n  agent x"));
-        assert!(prompt.contains("[Additional Instructions]\n  mcp workflow\n\n  extra body"));
+        // Stable prefix contains core static sections only.
+        assert!(rendered.stable.contains("[Identity]\n  custom identity"));
+        assert!(rendered.stable.contains("[System]\n"));
+        assert!(rendered.stable.contains("[Task Guidelines]\n"));
+        assert!(rendered.stable.contains("[Communication]\n"));
+        assert!(!rendered.stable.contains("[Environment]"));
 
-        let identity = prompt.find("[Identity]").unwrap();
-        let system = prompt.find("[System]").unwrap();
-        let task = prompt.find("[Task Guidelines]").unwrap();
-        let comm = prompt.find("[Communication]").unwrap();
-        let env = prompt.find("[Environment]").unwrap();
-        let user_rules = prompt.find("[User Rules]").unwrap();
-        let project_rules = prompt.find("[Project Rules]").unwrap();
-        let tools = prompt.find("[Tool Summary]").unwrap();
-        let platform = prompt.find("[SystemPromptInstruction]").unwrap();
-        let skills = prompt.find("[Skills]").unwrap();
-        let agents = prompt
+        // Dynamic suffix contains workspace, rules, tools, and custom sections in numeric order.
+        let dyn_text = &rendered.dynamic;
+        assert!(dyn_text.contains("[Environment]\n  Working directory: /test"));
+        assert!(dyn_text.contains("[User Rules]\n  test rules"));
+        assert!(dyn_text.contains("[Project Rules]\n  project rules content"));
+        assert!(dyn_text.contains("[Tool Summary]"));
+        assert!(dyn_text.contains("[Platform]\n  extra hint"));
+        assert!(dyn_text.contains("[Skills]\n  skill a"));
+        assert!(dyn_text.contains("[Agents]\n  agent x"));
+        assert!(dyn_text.contains("[Memory]\n  prefers Rust"));
+        assert!(dyn_text.contains("[Additional Instructions]\n  mcp workflow\n\n  extra body"));
+
+        let env = dyn_text.find("[Environment]").unwrap();
+        let user_rules = dyn_text.find("[User Rules]").unwrap();
+        let project_rules = dyn_text.find("[Project Rules]").unwrap();
+        let tool_sum = dyn_text.find("[Tool Summary]").unwrap();
+        let platform = dyn_text.find("[Platform]").unwrap();
+        let skills = dyn_text.find("[Skills]").unwrap();
+        let agents = dyn_text
             .find("[Agents]\n  agent x")
             .expect("Agents extension section");
-        let additional = prompt.find("[Additional Instructions]").unwrap();
+        let memory = dyn_text.find("[Memory]").unwrap();
+        let additional = dyn_text.find("[Additional Instructions]").unwrap();
 
-        assert!(identity < system);
-        assert!(system < task);
-        assert!(task < comm);
-        assert!(comm < env);
         assert!(env < user_rules);
         assert!(user_rules < project_rules);
-        assert!(project_rules < tools);
-        assert!(tools < platform);
+        assert!(project_rules < tool_sum);
+        assert!(tool_sum < platform);
         assert!(platform < skills);
         assert!(skills < agents);
-        assert!(agents < additional);
+        assert!(agents < memory);
+        assert!(memory < additional);
     }
 
     #[test]
-    fn empty_optionals_are_skipped() {
-        let input = SystemPromptInput {
-            working_dir: "/test".into(),
-            os: "linux".into(),
-            shell: "bash".into(),
-            git_context: None,
-            gh_cli_available: false,
-            identity: None,
-            user_rules: None,
-            project_rules: None,
-            tools: &[],
-            extension_blocks: vec![],
-            extra_instructions: None,
-            tool_prompt_metadata: std::collections::HashMap::new(),
-        };
+    fn sections_support_replace_withdraw_append_and_bracket_text_without_reparsing() {
+        let rendered = assemble_prompt_sections([
+            PromptSection::new("a", "first")
+                .with_title("Alpha")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(10),
+            PromptSection::new("b", "withdrawn")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(20),
+            PromptSection::new("b", "   ")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(20),
+            PromptSection::new("c", "line one\n\n[NotASectionHeader]\nliteral brackets")
+                .with_title("Custom")
+                .with_tier(PromptCacheTier::Dynamic)
+                .with_order(10),
+            PromptSection::new("c", "line two").with_merge(PromptSectionMerge::Append),
+            PromptSection::new("a", "replaced")
+                .with_title("Alpha")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(10),
+        ]);
 
-        let prompt = build_system_prompt(&input);
-
-        assert!(prompt.contains("[Identity]\n"));
-        assert!(prompt.contains("[System]"));
-        assert!(prompt.contains("[Task Guidelines]"));
-        assert!(prompt.contains("[Communication]"));
-        assert!(prompt.contains("[Environment]"));
-        assert!(!prompt.contains("[User Rules]"));
-        assert!(!prompt.contains("[Project Rules]"));
-        assert!(!prompt.contains("[Tool Summary]"));
-        assert!(!prompt.contains("[SystemPromptInstruction]"));
-        assert!(!prompt.contains("[Skills]"));
-        assert!(!prompt.contains("[Agents]"));
+        assert_eq!(rendered.stable, "[Alpha]\n  replaced");
+        assert!(rendered.dynamic.contains("line one"));
+        assert!(rendered.dynamic.contains("[NotASectionHeader]"));
+        assert!(rendered.dynamic.contains("line two"));
+        assert_eq!(rendered.to_system_messages().len(), 2);
     }
 
     #[test]
-    fn extension_tools_render_without_mcp_tools() {
-        let tools = vec![
-            tool("read", "Read files.", ToolOrigin::Bundled),
-            tool(
-                "tool_search_tool",
-                "Search configured MCP tools.",
-                ToolOrigin::Bundled,
-            ),
-            tool(
-                "extension_lookup",
-                "Lookup through a configured extension.",
-                ToolOrigin::Extension,
-            ),
-        ];
-        let input = SystemPromptInput {
-            working_dir: "/test".into(),
-            os: "linux".into(),
-            shell: "bash".into(),
-            git_context: None,
-            gh_cli_available: false,
-            identity: None,
-            user_rules: None,
-            project_rules: None,
-            tools: &tools,
-            extension_blocks: vec![],
-            extra_instructions: None,
-            tool_prompt_metadata: std::collections::HashMap::new(),
-        };
+    fn dynamic_sections_cannot_overwrite_withdraw_or_append_into_stable_sections() {
+        let rendered = assemble_prompt_sections([
+            PromptSection::new(prompt_anchors::IDENTITY_ID, "trusted identity")
+                .with_title("Identity")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(prompt_anchors::ORDER_IDENTITY),
+            PromptSection::new(prompt_anchors::SYSTEM_ID, "trusted system")
+                .with_title("System")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(prompt_anchors::ORDER_SYSTEM),
+            // Dynamic section trying to replace a Stable id
+            PromptSection::new(prompt_anchors::IDENTITY_ID, "dynamic spoof")
+                .with_tier(PromptCacheTier::Dynamic),
+            // Dynamic section trying to withdraw a Stable id with empty content
+            PromptSection::new(prompt_anchors::SYSTEM_ID, "").with_tier(PromptCacheTier::Dynamic),
+            // Dynamic section trying to append into a Stable id
+            PromptSection::new(prompt_anchors::IDENTITY_ID, "appended dynamic")
+                .with_tier(PromptCacheTier::Dynamic)
+                .with_merge(PromptSectionMerge::Append),
+        ]);
 
-        let prompt = build_system_prompt(&input);
-
-        assert!(prompt.contains("Built-in Tools"));
-        assert!(prompt.contains("Extension Tools"));
-        assert!(prompt.contains("- `extension_lookup`"));
-        assert!(!prompt.contains("External MCP Tools"));
-        let builtin_pos = prompt.find("Built-in Tools").unwrap();
-        let ext_pos = prompt.find("Extension Tools").unwrap();
-        assert!(builtin_pos < prompt.find("- `read`").unwrap());
-        assert!(prompt.find("- `read`").unwrap() < ext_pos);
-        assert!(ext_pos < prompt.find("- `extension_lookup`").unwrap());
+        assert_eq!(
+            rendered.stable,
+            "[Identity]\n  trusted identity\n\n[System]\n  trusted system"
+        );
+        assert!(rendered.dynamic.contains("dynamic spoof"));
+        assert!(rendered.dynamic.contains("appended dynamic"));
     }
 
     #[test]
-    fn environment_changes_keep_identity_prefix_stable() {
+    fn default_section_order_places_extension_after_core_rules_and_tools() {
+        let tools = [tool("read", "Read files.", ToolOrigin::Bundled)];
+        let mut prompt_input = input();
+        prompt_input.tools = &tools;
+        prompt_input.project_rules = Some("project rule".into());
+        prompt_input.extra_instructions = Some("session extra".into());
+        prompt_input.extension_sections =
+            vec![PromptSection::new("ext:custom", "custom body").with_title("Custom")];
+
+        let rendered = build_system_prompt(&prompt_input);
+        let env = rendered.dynamic.find("[Environment]").unwrap();
+        let rules = rendered.dynamic.find("[Project Rules]").unwrap();
+        let tool_sum = rendered.dynamic.find("[Tool Summary]").unwrap();
+        let custom = rendered.dynamic.find("[Custom]").unwrap();
+        let extra = rendered.dynamic.find("[Additional Instructions]").unwrap();
+
+        assert!(env < rules && rules < tool_sum && tool_sum < custom && custom < extra);
+    }
+
+    #[test]
+    fn environment_changes_keep_stable_prefix_identical() {
         let tools = [tool("read", "Read files.", ToolOrigin::Bundled)];
         let base = SystemPromptInput {
             working_dir: "/one".into(),
@@ -602,20 +597,7 @@ mod tests {
             user_rules: Some("stable user rules".into()),
             project_rules: Some("stable project rules".into()),
             tools: &tools,
-            extension_blocks: vec![
-                ExtensionPromptBlock {
-                    section: ExtensionSection::PlatformInstructions,
-                    content: "stable platform".into(),
-                },
-                ExtensionPromptBlock {
-                    section: ExtensionSection::Skills,
-                    content: "stable skills".into(),
-                },
-                ExtensionPromptBlock {
-                    section: ExtensionSection::Agents,
-                    content: "stable agents".into(),
-                },
-            ],
+            extension_sections: vec![PromptSection::new("ext:foo", "bar").with_order(1500)],
             extra_instructions: None,
             tool_prompt_metadata: std::collections::HashMap::new(),
         };
@@ -625,9 +607,9 @@ mod tests {
 
         let first = build_system_prompt(&base);
         let second = build_system_prompt(&changed);
-        let env = first.find("[Environment]").unwrap();
 
-        assert_eq!(&first[..env], &second[..env]);
+        assert_eq!(first.stable, second.stable);
+        assert_ne!(first.dynamic, second.dynamic);
     }
 
     #[test]
@@ -659,14 +641,18 @@ mod tests {
 
         let prompt = build_system_prompt(&prompt_input);
         assert!(
-            !prompt.contains("Date:"),
+            !prompt.dynamic.contains("Date:"),
             "date must stay out of the system prompt"
         );
-        assert!(prompt.contains("Git branch: main (dirty)"));
-        assert!(prompt.contains("- ac70941b fix ci"));
-        assert!(prompt.contains("GitHub CLI (gh): available"));
+        assert!(prompt.dynamic.contains("Git branch: main (dirty)"));
+        assert!(prompt.dynamic.contains("- ac70941b fix ci"));
+        assert!(prompt.dynamic.contains("GitHub CLI (gh): available"));
 
         prompt_input.gh_cli_available = false;
-        assert!(!build_system_prompt(&prompt_input).contains("GitHub CLI (gh): available"));
+        assert!(
+            !build_system_prompt(&prompt_input)
+                .dynamic
+                .contains("GitHub CLI (gh): available")
+        );
     }
 }

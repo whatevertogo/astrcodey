@@ -162,14 +162,14 @@ impl Session {
             session_store_dir,
             cancellation_token,
         );
-        TurnLoop::new_with_llm(
+        Ok(TurnLoop::new_with_llm(
             self.clone(),
             llm,
             turn,
             registry,
             runtime_view.turn_hooks_arc(),
             runtime_generation,
-        )
+        ))
     }
 
     async fn prepare_turn_runner_or_settle(

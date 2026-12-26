@@ -116,16 +116,12 @@ fn apply_auth_header(
     }
 }
 
-/// 构建 provider 基础请求头：用户自定义头 + 鉴权头。
+/// 构建 provider 基础请求头：鉴权头。
 ///
 /// 各 provider 的流式与 count_tokens 路径共用同一套基础头，各路径再按需追加协议头
 /// （如 `Accept: text/event-stream`、`anthropic-version`）。
 pub(crate) fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
-    let mut headers: Vec<(String, String)> = config
-        .extra_headers
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let mut headers = Vec::new();
     apply_auth_header(&mut headers, config.auth_scheme, &config.api_key);
     headers
 }
@@ -202,13 +198,6 @@ where
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("an optional JSON string")
-        }
-
-        fn visit_some<D2: serde::Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> Result<Self::Value, D2::Error> {
-            deserializer.deserialize_any(self)
         }
 
         fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
@@ -1084,13 +1073,7 @@ pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &st
     match status {
         401 | 403 => LlmError::InvalidApiKey { status, message },
         404 => LlmError::ModelNotFound { status, message },
-        400 | 422
-            if haystack.contains("context window")
-                || haystack.contains("context length")
-                || haystack.contains("context_length")
-                || haystack.contains("prompt too long")
-                || haystack.contains("maximum context") =>
-        {
+        400 | 422 if astrcode_core::llm::looks_like_context_window_exceeded(&haystack) => {
             LlmError::ContextWindowExceeded { message }
         },
         400 | 422 if haystack.contains("content_filter") || haystack.contains("content filter") => {

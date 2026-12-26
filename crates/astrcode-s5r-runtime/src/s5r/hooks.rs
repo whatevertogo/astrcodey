@@ -853,17 +853,7 @@ pub fn provider_contribution_from_wire(
 pub fn prompt_contributions_to_wire(
     contributions: PromptContributions,
 ) -> Result<HandlerResult, ErrorPayload> {
-    let PromptContributions {
-        system_prompts,
-        additional_instructions,
-        skills,
-        agents,
-    } = &contributions;
-    if system_prompts.is_empty()
-        && additional_instructions.is_empty()
-        && skills.is_empty()
-        && agents.is_empty()
-    {
+    if contributions.is_empty() {
         return Ok(HandlerResult::ok());
     }
     encode_effect_data(
@@ -1116,11 +1106,14 @@ mod tests {
                 .effect,
             HandlerEffect::Ok
         );
-        let mut prompts = PromptContributions::default();
-        prompts.system_prompts.push("be terse".into());
+        let prompts = PromptContributions::from_section(
+            astrcode_extension_sdk::extension::PromptSection::new("ext:style", "be terse")
+                .with_order(1450),
+        );
         let prompts = prompt_contributions_to_wire(prompts).unwrap();
         assert_eq!(prompts.effect, HandlerEffect::PromptContributions);
-        assert_eq!(prompts.data["system_prompts"], json!(["be terse"]));
+        assert_eq!(prompts.data["sections"][0]["id"], json!("ext:style"));
+        assert_eq!(prompts.data["sections"][0]["content"], json!("be terse"));
 
         assert_eq!(
             provider_contribution_to_wire(None).unwrap().effect,

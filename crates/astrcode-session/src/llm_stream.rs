@@ -1,9 +1,8 @@
 //! LLM 流消费 — 从 LLM provider 接收事件流，发射 live 事件，解析文本/工具调用。
 
-use astrcode_context::is_prompt_too_long_message;
 use astrcode_core::{
     event::{AssistantAttemptOutcome, DurableEventPayload, LiveEventPayload, TurnCompletionReason},
-    llm::{LlmError, LlmEvent, LlmTokenUsage, ThinkingBlock},
+    llm::{LlmError, LlmEvent, LlmTokenUsage, ThinkingBlock, looks_like_context_window_exceeded},
     types::*,
 };
 use tokio::sync::mpsc;
@@ -446,7 +445,7 @@ impl StreamConsumer<'_> {
     }
 
     fn handle_error(&self, message: String) -> TurnError {
-        if is_prompt_too_long_message(&message) {
+        if looks_like_context_window_exceeded(&message) {
             self.publisher.live_error(
                 crate::payload::JSON_RPC_INTERNAL_ERROR,
                 message.clone(),

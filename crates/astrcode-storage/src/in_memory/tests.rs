@@ -30,7 +30,7 @@ async fn in_memory_store_enforces_creation_and_updates_projection_atomically() {
     assert_eq!(user.seq, 1);
     assert_eq!(model.stats.last_seq, 1);
     assert_eq!(model.model_context.messages.len(), 1);
-    assert_eq!(model.system_prompt.text, "system");
+    assert_eq!(model.system_prompt.combined_text(), "system");
     assert_eq!(
         store.latest_cursor(&session_id).await.unwrap(),
         Some("1".into())

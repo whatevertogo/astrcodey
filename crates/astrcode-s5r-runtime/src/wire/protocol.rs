@@ -76,12 +76,6 @@ impl HandlerId {
     }
 }
 
-impl From<HandlerId> for String {
-    fn from(id: HandlerId) -> Self {
-        id.0
-    }
-}
-
 impl Display for HandlerId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)

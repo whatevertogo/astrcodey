@@ -556,15 +556,6 @@ fn resolve_api_key_with_policy(
     }
 }
 
-/// 用于 UI 展示：profile 是否"看起来"能解析出 API key（按默认策略，禁用 `!command`）。
-///
-/// 若需结合 `runtime.allow_api_key_shell_command` 策略判断，请使用
-/// [`profile_has_resolvable_api_key_with_runtime`]。
-/// 注意：此函数不会执行 `!command`，只做静态判断和 env var presence 检测。
-pub fn profile_has_resolvable_api_key(profile: &Profile) -> bool {
-    profile_has_resolvable_api_key_inner(profile, false, &process_env_lookup)
-}
-
 /// 用于 UI 展示：结合 `runtime` 策略判断 profile 是否"看起来"能解析出 API key。
 ///
 /// 注意：此函数不会执行 `!command`，只做静态判断和 env var presence 检测。
@@ -731,27 +722,7 @@ fn build_sandbox_settings(
         settings.fail_closed = fail_closed;
     }
     if let Some(roots) = &section.writable_roots {
-        let mut parsed = Vec::with_capacity(roots.len());
-        for raw in roots {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') {
-                return Err(ResolveError::InvalidFieldValue {
-                    field: "sandbox.writableRoots",
-                    value: raw.clone(),
-                    expected: "non-empty absolute or `~`-prefixed path without NUL bytes",
-                });
-            }
-            let expanded = crate::hostpaths::expand_home_dir(trimmed);
-            if !expanded.is_absolute() {
-                return Err(ResolveError::InvalidFieldValue {
-                    field: "sandbox.writableRoots",
-                    value: raw.clone(),
-                    expected: "an absolute path or `~`-prefixed path",
-                });
-            }
-            parsed.push(expanded);
-        }
-        settings.writable_roots = parsed;
+        settings.writable_roots = resolve_sandbox_absolute_paths("sandbox.writableRoots", roots)?;
     }
     if let Some(subpaths) = &section.protected_subpaths {
         let mut parsed = Vec::with_capacity(subpaths.len());
@@ -774,29 +745,37 @@ fn build_sandbox_settings(
         settings.protected_subpaths = parsed;
     }
     if let Some(denied) = &section.denied_read_paths {
-        let mut parsed = Vec::with_capacity(denied.len());
-        for raw in denied {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') {
-                return Err(ResolveError::InvalidFieldValue {
-                    field: "sandbox.deniedReadPaths",
-                    value: raw.clone(),
-                    expected: "non-empty absolute or `~`-prefixed path without NUL bytes",
-                });
-            }
-            let expanded = crate::hostpaths::expand_home_dir(trimmed);
-            if !expanded.is_absolute() {
-                return Err(ResolveError::InvalidFieldValue {
-                    field: "sandbox.deniedReadPaths",
-                    value: raw.clone(),
-                    expected: "an absolute path or `~`-prefixed path",
-                });
-            }
-            parsed.push(expanded);
-        }
-        settings.denied_read_paths = parsed;
+        settings.denied_read_paths =
+            resolve_sandbox_absolute_paths("sandbox.deniedReadPaths", denied)?;
     }
     Ok(settings)
+}
+
+fn resolve_sandbox_absolute_paths(
+    field: &'static str,
+    paths: &[String],
+) -> Result<Vec<std::path::PathBuf>, ResolveError> {
+    let mut parsed = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(ResolveError::InvalidFieldValue {
+                field,
+                value: raw.clone(),
+                expected: "non-empty absolute or `~`-prefixed path without NUL bytes",
+            });
+        }
+        let expanded = crate::hostpaths::expand_home_dir(trimmed);
+        if !expanded.is_absolute() {
+            return Err(ResolveError::InvalidFieldValue {
+                field,
+                value: raw.clone(),
+                expected: "an absolute path or `~`-prefixed path",
+            });
+        }
+        parsed.push(expanded);
+    }
+    Ok(parsed)
 }
 
 fn build_extension_settings(
@@ -1634,7 +1613,7 @@ mod tests {
             assert_eq!(effective.llm.supports_prompt_cache_key, expected_key);
             assert_eq!(effective.llm.prompt_cache_retention, expected_retention);
             assert_eq!(
-                LlmClientConfig::from_llm_settings(&effective.llm).prompt_cache_retention(),
+                LlmClientConfig::from_llm_settings(&effective.llm).prompt_cache_retention,
                 expected_retention
             );
         }

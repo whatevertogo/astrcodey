@@ -7,19 +7,13 @@
 //! - `token_budget`：compact 阈值与单次请求输出预算
 //! - `token_estimate`：轻量字符启发式 token 估算
 
-pub use astrcode_core::{
-    compaction::{is_compact_summary_message, is_synthetic_context_message},
-    config::ContextSettings,
-};
-pub use context::{
-    CompactError, CompactResult, CompactRetainedContext, CompactSkipReason,
-    CompactSummaryRenderOptions, ContextSnapshot, is_prompt_too_long_message,
-};
-pub use context_assembler::{ContextPrepareInput, should_auto_compact};
+pub use astrcode_core::{compaction::is_compact_summary_message, config::ContextSettings};
+pub use context::{CompactResult, CompactSkipReason, CompactSummaryRenderOptions, ContextSnapshot};
+pub use context_assembler::should_auto_compact;
 
 pub mod compaction;
 mod context;
-pub mod context_assembler;
+mod context_assembler;
 pub mod prompt_engine;
 pub mod token_budget;
 pub mod token_estimate;

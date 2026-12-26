@@ -146,11 +146,11 @@ impl DaemonPaths {
         &self.root
     }
 
-    pub fn bootstrap_lock_path(&self) -> PathBuf {
+    fn bootstrap_lock_path(&self) -> PathBuf {
         self.root.join(BOOTSTRAP_LOCK_FILE)
     }
 
-    pub fn daemon_lock_path(&self) -> PathBuf {
+    fn daemon_lock_path(&self) -> PathBuf {
         self.root.join(DAEMON_LOCK_FILE)
     }
 
@@ -167,7 +167,7 @@ impl DaemonPaths {
     }
 
     /// Ensures the runtime directory exists with owner-only (`0700`) permissions on Unix.
-    pub fn ensure_dir(&self) -> io::Result<()> {
+    fn ensure_dir(&self) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         #[cfg(unix)]
         {
@@ -403,38 +403,7 @@ fn encode_wide_no_nul(value: &std::ffi::OsStr, label: &str) -> io::Result<Vec<u1
 fn build_windows_command_line(command: &std::process::Command) -> io::Result<Vec<u16>> {
     fn append_arg(cmdline: &mut Vec<u16>, arg: &std::ffi::OsStr) -> io::Result<()> {
         let units = encode_wide_no_nul(arg, "command argument")?;
-        let needs_quotes = units.is_empty()
-            || units
-                .iter()
-                .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
-        if !needs_quotes {
-            cmdline.extend_from_slice(&units);
-            return Ok(());
-        }
-
-        cmdline.push(b'"' as u16);
-        let mut backslashes = 0usize;
-        for &c in &units {
-            if c == b'\\' as u16 {
-                backslashes += 1;
-            } else if c == b'"' as u16 {
-                for _ in 0..(backslashes * 2 + 1) {
-                    cmdline.push(b'\\' as u16);
-                }
-                cmdline.push(b'"' as u16);
-                backslashes = 0;
-            } else {
-                for _ in 0..backslashes {
-                    cmdline.push(b'\\' as u16);
-                }
-                cmdline.push(c);
-                backslashes = 0;
-            }
-        }
-        for _ in 0..(backslashes * 2) {
-            cmdline.push(b'\\' as u16);
-        }
-        cmdline.push(b'"' as u16);
+        crate::append_windows_escaped_arg(cmdline, &units);
         Ok(())
     }
 

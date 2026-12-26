@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use astrcode_context::{
-    CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions, ContextSettings,
+    CompactResult, CompactSkipReason, CompactSummaryRenderOptions, ContextSettings,
     ContextSnapshot,
     compaction::{
         CompactLlmRequest, LlmCompactAttempt, append_compact_retained_context,
@@ -207,7 +207,7 @@ impl CompactionPipeline<'_> {
                     trigger: trigger.as_str().into(),
                     model_id,
                     working_dir,
-                    system_prompt: Some(source_snapshot.system_prompt().to_owned()),
+                    system_prompt: Some(source_snapshot.system_prompt().combined_text()),
                     provider_messages: source_snapshot
                         .messages()
                         .iter()
@@ -589,13 +589,13 @@ async fn request_compact_summary(
     deferred_catalog: Arc<[ToolDefinition]>,
     max_output_tokens: usize,
     cancellation: CancellationToken,
-) -> Result<String, CompactError> {
+) -> Result<String, LlmError> {
     let messages: Vec<Arc<LlmMessage>> =
         compact_request.messages.into_iter().map(Arc::new).collect();
     let messages = session
         .hydrate_messages_for_provider(messages)
         .await
-        .map_err(|error| CompactError::Llm(LlmError::transport(error.to_string())))?;
+        .map_err(|error| LlmError::transport(error.to_string()))?;
     let request = build_compact_llm_request(
         messages,
         compact_request.durable_prefix_len,
@@ -607,16 +607,16 @@ async fn request_compact_summary(
     let rx = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
-            return Err(CompactError::Llm(LlmError::transport("compaction cancelled")));
+            return Err(LlmError::transport("compaction cancelled"));
         }
-        result = llm.generate_request(request) => result.map_err(CompactError::Llm)?,
+        result = llm.generate_request(request) => result?,
     };
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
-            Err(CompactError::Llm(LlmError::transport("compaction cancelled")))
+            Err(LlmError::transport("compaction cancelled"))
         }
-        result = llm::collect_stream_text(rx) => result.map_err(CompactError::Llm),
+        result = llm::collect_stream_text(rx) => result,
     }
 }
 

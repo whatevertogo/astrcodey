@@ -64,10 +64,10 @@ impl StandardProvider {
             max_output_tokens: self
                 .model_limits_val
                 .effective_output_cap(max_output_tokens),
-            supports_stream_usage: self.config.supports_stream_usage(),
-            supports_prompt_cache_key: self.config.supports_prompt_cache_key(),
+            supports_stream_usage: self.config.supports_stream_usage,
+            supports_prompt_cache_key: self.config.supports_prompt_cache_key,
             supports_strict_tool_use: self.config.supports_strict_tool_use,
-            prompt_cache_retention: self.config.prompt_cache_retention(),
+            prompt_cache_retention: self.config.prompt_cache_retention,
             thinking: &self.config.thinking,
             thinking_capability: self.config.effective_thinking_capability(),
         }

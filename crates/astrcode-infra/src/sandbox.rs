@@ -6,8 +6,10 @@
 //! boundaries with strict fail-closed semantics (never silently spawning unconfined when a
 //! confined policy cannot be enforced).
 
-pub mod linux;
-pub mod seatbelt;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod seatbelt;
 #[cfg(all(windows, feature = "sandbox"))]
 pub mod windows;
 

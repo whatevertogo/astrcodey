@@ -19,7 +19,7 @@ astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-core = { path = "../astrcode-core" }
 astrcode-protocol = { path = "../astrcode-protocol" }
 astrcode-infra = { path = "../astrcode-infra", features = ["log", "daemon"] }
-tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true }
 clap = { workspace = true }
@@ -35,9 +35,6 @@ base64 = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

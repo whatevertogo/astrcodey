@@ -27,7 +27,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::{config_update_error_response, reload_extension_registry, update_config};
+use super::{config_update_error_response, update_config};
 use crate::{
     http::{
         HttpState, auth::require_json_content_type, bad_request_response, error_response,
@@ -126,7 +126,10 @@ pub(in crate::http) async fn list_extensions(State(state): State<HttpState>) -> 
 }
 
 pub(in crate::http) async fn reload_extensions(State(state): State<HttpState>) -> Response {
-    let reload_errors = reload_extension_registry(&state).await;
+    let reload_errors = state.app.runtime().reload_extensions().await;
+    for error in &reload_errors {
+        tracing::warn!("extension reload error: {error}");
+    }
     Json(ExtensionReloadResponseDto { reload_errors }).into_response()
 }
 
@@ -606,7 +609,7 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
     let effective = state.app.runtime().config_manager().read_effective();
     let runner = state.app.runtime().extension_runner();
     let registry = runner.registry_snapshot().await;
-    let declarations: BTreeMap<_, _> = registry
+    let mut declarations: BTreeMap<_, _> = registry
         .extensions
         .into_iter()
         .map(|declaration| (declaration.id.clone(), declaration))
@@ -623,7 +626,7 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
         })
         .map(|(id, _)| id.clone())
         .collect();
-    let diagnostics = runner.diagnostics_snapshot();
+    let mut diagnostics = runner.diagnostics_snapshot();
     let bundled_set: BTreeSet<_> = astrcode_bundled_extensions::bundled_extension_ids()
         .into_iter()
         .map(str::to_string)
@@ -637,6 +640,8 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
 
     ids.into_iter()
         .map(|extension_id| {
+            let declaration = declarations.remove(&extension_id);
+            let diagnostic = diagnostics.remove(&extension_id);
             let source = if bundled_set.contains(&extension_id) {
                 ExtensionSourceDto::Builtin
             } else if effective
@@ -645,7 +650,7 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
                 .contains_key(&extension_id)
             {
                 ExtensionSourceDto::Remote
-            } else if declarations.contains_key(&extension_id) {
+            } else if declaration.is_some() {
                 ExtensionSourceDto::Disk
             } else {
                 ExtensionSourceDto::Unknown
@@ -656,14 +661,8 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
                     &extension_id,
                 ),
                 loaded: loaded_set.contains(&extension_id),
-                declaration: declarations
-                    .get(&extension_id)
-                    .cloned()
-                    .map(extension_declaration_to_dto),
-                diagnostics: diagnostics
-                    .get(&extension_id)
-                    .cloned()
-                    .map(extension_diagnostics_to_dto),
+                declaration: declaration.map(extension_declaration_to_dto),
+                diagnostics: diagnostic.map(extension_diagnostics_to_dto),
                 extension_id,
                 source,
             }

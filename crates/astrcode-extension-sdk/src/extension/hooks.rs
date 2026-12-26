@@ -36,7 +36,8 @@ pub use results::{
 pub use types::{
     CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
     ContinueAfterStopOptions, ContinueAfterStopRegistration, ExchangeSummary, ExtensionError,
-    HookMode, LlmErrorSummary, PromptContributions, ProviderContributionId,
-    ProviderRequestErrorOptions, ProviderRequestErrorRegistration, ProviderRequestId,
-    ToolHookRegistration, ToolHookTarget, ToolUseRegistration, UserMessageEnvelopeRegistration,
+    HookMode, LlmErrorSummary, PromptCacheTier, PromptContributions, PromptSection,
+    PromptSectionMerge, ProviderContributionId, ProviderRequestErrorOptions,
+    ProviderRequestErrorRegistration, ProviderRequestId, ToolHookRegistration, ToolHookTarget,
+    ToolUseRegistration, UserMessageEnvelopeRegistration, prompt_anchors,
 };

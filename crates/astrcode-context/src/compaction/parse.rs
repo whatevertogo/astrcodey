@@ -77,10 +77,7 @@ pub(super) fn extract_summary_for_context(content: &str) -> String {
     if let Ok(Some(summary)) = extract_xml_block(&normalized, "summary") {
         return summary;
     }
-    let without_analysis = match strip_xml_block(&normalized, "analysis") {
-        Ok(stripped) => stripped,
-        Err(_) => normalized,
-    };
+    let without_analysis = strip_xml_block(&normalized, "analysis").unwrap_or(normalized);
     clean_compact_fallback_text(&without_analysis)
 }
 
@@ -102,20 +99,16 @@ fn extract_xml_block(content: &str, tag: &str) -> Result<Option<String>, Compact
 }
 
 /// 删除指定 XML-ish 块，用于 fallback 清理 `<analysis>` 等临时内容。
-fn strip_xml_block(content: &str, tag: &str) -> Result<String, CompactParseError> {
+fn strip_xml_block(content: &str, tag: &str) -> Option<String> {
     let Some((open_start, open_end)) = find_opening_tag(content, tag) else {
-        return Ok(content.trim().to_string());
+        return Some(content.trim().to_string());
     };
-    let Some((_close_start, close_end)) = find_closing_tag(&content[open_end..], tag) else {
-        return Err(CompactParseError::new(format!(
-            "compact response missing closing </{tag}> tag"
-        )));
-    };
+    let (_close_start, close_end) = find_closing_tag(&content[open_end..], tag)?;
     let close_end = open_end + close_end;
     let mut stripped = String::with_capacity(content.len().saturating_sub(close_end - open_start));
     stripped.push_str(&content[..open_start]);
     stripped.push_str(&content[close_end..]);
-    Ok(stripped.trim().to_string())
+    Some(stripped.trim().to_string())
 }
 
 fn find_opening_tag(content: &str, tag: &str) -> Option<(usize, usize)> {

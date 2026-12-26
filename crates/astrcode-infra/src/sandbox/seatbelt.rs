@@ -14,7 +14,8 @@ use super::{
 };
 use super::{OsSandboxError, OsSandboxMode, OsSandboxNetwork, OsSandboxPolicy};
 
-pub const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
+#[cfg(target_os = "macos")]
+pub(crate) const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
 
 /// Escape a path for inclusion inside an SBPL double-quoted string literal.
 fn sbpl_escape(path: &Path) -> Result<String, OsSandboxError> {

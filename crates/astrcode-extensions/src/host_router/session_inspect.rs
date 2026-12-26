@@ -167,7 +167,7 @@ pub(super) fn read_model_dto(model: &SessionReadModel) -> SessionInspectReadMode
         working_dir: identity.working_dir.clone(),
         model_id: identity.model_id.clone(),
         phase: phase_output(execution.phase),
-        system_prompt: Some(prompt.text.clone()),
+        system_prompt: Some(prompt.combined_text()),
         extra_system_prompt: prompt.extra.clone(),
         system_prompt_fingerprint: Some(prompt.fingerprint.clone()),
         pending_tool_call_ids: sorted_pending_tool_call_ids(model),
@@ -279,8 +279,9 @@ mod tests {
                         tool_selection: SessionToolSelection::default(),
                         source_extension: None,
                         initial_system_prompt: PersistedSystemPrompt {
-                            text: "system".into(),
-                            fingerprint: "fingerprint".into(),
+                            prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only(
+                                "system",
+                            ),
                             extra_system_prompt: None,
                             source: SystemPromptSource::Native,
                         },

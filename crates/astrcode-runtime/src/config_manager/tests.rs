@@ -55,14 +55,6 @@ impl ConfigStore for BlockingConfigStore {
     ) -> Result<Option<ConfigOverlay>, ConfigStoreError> {
         self.inner.load_overlay(working_dir).await
     }
-
-    async fn save_overlay(
-        &self,
-        working_dir: &str,
-        overlay: &ConfigOverlay,
-    ) -> Result<(), ConfigStoreError> {
-        self.inner.save_overlay(working_dir, overlay).await
-    }
 }
 
 fn test_config() -> Config {

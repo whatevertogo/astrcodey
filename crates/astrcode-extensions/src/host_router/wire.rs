@@ -37,11 +37,8 @@ impl WireError for LlmError {
             Self::ClientError { .. } => WireErrorCode::ClientError,
             Self::ServerError { .. } => WireErrorCode::ServerError,
             Self::Transport { .. } => WireErrorCode::Transport,
-            Self::StreamDisconnected { .. } => WireErrorCode::StreamDisconnected,
             Self::StreamParse { .. } => WireErrorCode::StreamParse,
             Self::ContentFilter { .. } => WireErrorCode::ContentFiltered,
-            Self::TokenLimit { .. } => WireErrorCode::TokenLimit,
-            Self::EmptyResponse => WireErrorCode::EmptyResponse,
             Self::Interrupted => WireErrorCode::Cancelled,
             Self::Unsupported { .. } => WireErrorCode::Unsupported,
         }

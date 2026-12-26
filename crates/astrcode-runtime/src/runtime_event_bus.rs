@@ -144,7 +144,7 @@ impl RuntimeEventBus {
             session_id: state.identity.session_id.clone(),
             state,
         });
-        self.broadcast_notification(notification);
+        self.broadcast_non_event_notification(notification);
     }
 
     pub(crate) fn send_extension_command_result(
@@ -186,10 +186,10 @@ impl RuntimeEventBus {
         self.send_notification(RuntimeNotification::ConfigChanged);
     }
 
-    pub fn send_notification(&self, notification: RuntimeNotification) {
+    pub(crate) fn send_notification(&self, notification: RuntimeNotification) {
         match notification {
             RuntimeNotification::Event(event) => self.publish_event(event),
-            notification => self.broadcast_notification(Arc::new(notification)),
+            notification => self.broadcast_non_event_notification(Arc::new(notification)),
         }
     }
 
@@ -220,31 +220,16 @@ impl RuntimeEventBus {
         }
     }
 
-    fn broadcast_notification(&self, notification: Arc<RuntimeNotification>) {
-        match notification.as_ref() {
-            RuntimeNotification::Event(_) => {
-                if self.all_notifications.receiver_count() > 0 {
-                    let _ = self.all_notifications.send(notification);
-                }
-            },
-            RuntimeNotification::SessionResumed { .. }
-            | RuntimeNotification::SessionCreated { .. }
-            | RuntimeNotification::SessionDeleted { .. }
-            | RuntimeNotification::SessionUpdated { .. }
-            | RuntimeNotification::ConfigChanged
-            | RuntimeNotification::ExtensionCommandResult { .. }
-            | RuntimeNotification::ExtensionRegistryChanged => {
-                let send_global = self.global_notifications.receiver_count() > 0;
-                let send_all = self.all_notifications.receiver_count() > 0;
-                if send_global && send_all {
-                    let _ = self.global_notifications.send(Arc::clone(&notification));
-                    let _ = self.all_notifications.send(notification);
-                } else if send_global {
-                    let _ = self.global_notifications.send(notification);
-                } else if send_all {
-                    let _ = self.all_notifications.send(notification);
-                }
-            },
+    fn broadcast_non_event_notification(&self, notification: Arc<RuntimeNotification>) {
+        let send_global = self.global_notifications.receiver_count() > 0;
+        let send_all = self.all_notifications.receiver_count() > 0;
+        if send_global && send_all {
+            let _ = self.global_notifications.send(Arc::clone(&notification));
+            let _ = self.all_notifications.send(notification);
+        } else if send_global {
+            let _ = self.global_notifications.send(notification);
+        } else if send_all {
+            let _ = self.all_notifications.send(notification);
         }
     }
 
@@ -359,13 +344,10 @@ impl RuntimeEventBus {
                             .cloned()
                             .unwrap_or_else(|| parent.session_id.clone());
                         let is_child = root_id != event.session_id;
-                        let forward_root = (is_child
-                            && agent_session_progress(&event.payload).is_some())
-                        .then(|| root_id.clone());
                         if is_child {
                             routes.insert(event.session_id.clone(), root_id);
                         }
-                        (forward_root, is_child)
+                        (None, is_child)
                     },
                 }
             },
@@ -563,8 +545,9 @@ mod tests {
                         tool_selection: SessionToolSelection::default(),
                         source_extension: None,
                         initial_system_prompt: PersistedSystemPrompt {
-                            text: "system".into(),
-                            fingerprint: "fingerprint".into(),
+                            prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only(
+                                "system",
+                            ),
                             extra_system_prompt: None,
                             source: SystemPromptSource::Native,
                         },

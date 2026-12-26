@@ -3,8 +3,44 @@
 use std::sync::Arc;
 
 use astrcode_context::{ContextSnapshot, token_estimate::estimate_tool_definition_tokens};
-use astrcode_core::{llm::SharedTranscriptMessage, tool::ToolDefinition};
+use astrcode_core::{
+    event::RenderedSystemPrompt, llm::SharedTranscriptMessage, tool::ToolDefinition,
+};
 use astrcode_session_projection::SessionReadModel;
+
+fn build_anchored_snapshot<T>(
+    model: &SessionReadModel,
+    items: Vec<T>,
+    visible_tools: &[ToolDefinition],
+    from_prefix: impl FnOnce(u64, RenderedSystemPrompt, Vec<T>, usize) -> (ContextSnapshot, usize),
+    from_full: impl FnOnce(u64, RenderedSystemPrompt, Vec<T>) -> ContextSnapshot,
+) -> ContextSnapshot {
+    let transcript_len = items.len();
+    let usage = model.model_context.usage.as_ref();
+    let (snapshot, covered_message_count) = match usage {
+        Some(usage) if usage.covered_message_count < transcript_len => {
+            let (snapshot, covered) = from_prefix(
+                model.stats.last_seq,
+                model.system_prompt.prompt.clone(),
+                items,
+                usage.covered_message_count,
+            );
+            (snapshot, Some(covered))
+        },
+        _ => {
+            let snapshot = from_full(
+                model.stats.last_seq,
+                model.system_prompt.prompt.clone(),
+                items,
+            );
+            let covered = usage
+                .is_some_and(|usage| usage.covered_message_count == transcript_len)
+                .then_some(snapshot.messages().len());
+            (snapshot, covered)
+        },
+    };
+    attach_usage_anchor(snapshot, model, covered_message_count, visible_tools)
+}
 
 /// 构造完整带 durable 元数据（`message_id`/`origin`）的快照，供需要保留尾部元数据的
 /// compaction 持久化路径使用。
@@ -19,31 +55,13 @@ pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
             origin: entry.origin,
         })
         .collect();
-    let transcript_len = transcript.len();
-    let usage = model.model_context.usage.as_ref();
-    let (snapshot, covered_message_count) = match usage {
-        Some(usage) if usage.covered_message_count < transcript_len => {
-            let (snapshot, covered) = ContextSnapshot::from_shared_transcript_with_prefix(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                transcript,
-                usage.covered_message_count,
-            );
-            (snapshot, Some(covered))
-        },
-        _ => {
-            let snapshot = ContextSnapshot::from_shared_transcript(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                transcript,
-            );
-            let covered = usage
-                .is_some_and(|usage| usage.covered_message_count == transcript_len)
-                .then_some(snapshot.messages().len());
-            (snapshot, covered)
-        },
-    };
-    attach_usage_anchor(snapshot, model, covered_message_count, &[])
+    build_anchored_snapshot(
+        model,
+        transcript,
+        &[],
+        ContextSnapshot::from_shared_transcript_with_prefix,
+        ContextSnapshot::from_shared_transcript,
+    )
 }
 
 /// 构造运行时 provider context 快照，并在刚激活新 deferred 工具的过渡步将未锚定工具定义
@@ -60,31 +78,13 @@ pub(crate) fn context_snapshot_for_tools(
         .iter()
         .map(|entry| Arc::clone(&entry.message))
         .collect();
-    let transcript_len = messages.len();
-    let usage = model.model_context.usage.as_ref();
-    let (snapshot, covered_message_count) = match usage {
-        Some(usage) if usage.covered_message_count < transcript_len => {
-            let (snapshot, covered) = ContextSnapshot::from_shared_messages_with_prefix(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                messages,
-                usage.covered_message_count,
-            );
-            (snapshot, Some(covered))
-        },
-        _ => {
-            let snapshot = ContextSnapshot::from_shared_messages(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                messages,
-            );
-            let covered = usage
-                .is_some_and(|usage| usage.covered_message_count == transcript_len)
-                .then_some(snapshot.messages().len());
-            (snapshot, covered)
-        },
-    };
-    attach_usage_anchor(snapshot, model, covered_message_count, visible_tools)
+    build_anchored_snapshot(
+        model,
+        messages,
+        visible_tools,
+        ContextSnapshot::from_shared_messages_with_prefix,
+        ContextSnapshot::from_shared_messages,
+    )
 }
 
 fn attach_usage_anchor(
@@ -182,7 +182,8 @@ mod tests {
     #[test]
     fn context_snapshot_builds_request_with_its_system_prompt() {
         let mut model = sample_model();
-        Arc::make_mut(&mut model.system_prompt).text = "fresh system".into();
+        Arc::make_mut(&mut model.system_prompt).prompt =
+            RenderedSystemPrompt::dynamic_only("fresh system");
         let snapshot = context_snapshot(&model);
         let messages = snapshot.own_request_messages();
         assert!(messages.iter().any(|m| {

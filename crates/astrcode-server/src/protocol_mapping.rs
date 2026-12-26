@@ -179,7 +179,11 @@ pub(crate) fn session_command_entry_to_dto(entry: SessionCommandEntry) -> SlashC
 pub(crate) fn extension_declaration_to_dto(
     declaration: ExtensionDeclarationSnapshot,
 ) -> ExtensionDeclarationDto {
-    let id = declaration.id.clone();
+    let commands = declaration
+        .commands
+        .into_iter()
+        .map(|command| slash_command_to_dto(&declaration.id, command))
+        .collect();
     ExtensionDeclarationDto {
         services: declaration
             .services
@@ -217,11 +221,7 @@ pub(crate) fn extension_declaration_to_dto(
             .collect(),
         tools: declaration.tools.into_iter().map(Into::into).collect(),
         dynamic_tools: declaration.dynamic_tools,
-        commands: declaration
-            .commands
-            .into_iter()
-            .map(|command| slash_command_to_dto(&id, command))
-            .collect(),
+        commands,
         dynamic_commands: declaration.dynamic_commands,
         keybindings: declaration
             .keybindings

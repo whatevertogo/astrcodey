@@ -76,7 +76,8 @@ pub struct StoredEvent {
 /// Version of the durable record and its payload tags.
 ///
 /// - v3: externalizes image/binary attachments and image tool results into `<session>/blobs/`.
-pub const EVENT_FORMAT_VERSION: u32 = 3;
+/// - v4: structured stable/dynamic `RenderedSystemPrompt`.
+pub const EVENT_FORMAT_VERSION: u32 = 4;
 
 impl Serialize for StoredEvent {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -180,13 +181,6 @@ impl EventPayload {
         match self {
             Self::Durable(payload) => Some(payload),
             Self::Live(_) => None,
-        }
-    }
-
-    pub fn as_live(&self) -> Option<&LiveEventPayload> {
-        match self {
-            Self::Durable(_) => None,
-            Self::Live(payload) => Some(payload),
         }
     }
 }

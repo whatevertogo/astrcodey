@@ -139,7 +139,7 @@ impl AnthropicProvider {
                 .model_limits_val
                 .effective_output_cap(max_output_tokens),
             supports_strict_tool_use: self.config.supports_strict_tool_use,
-            prompt_cache_retention: self.config.prompt_cache_retention(),
+            prompt_cache_retention: self.config.prompt_cache_retention,
             cache_policy,
             thinking: &self.config.thinking,
             thinking_capability: self.config.effective_thinking_capability(),
@@ -153,7 +153,6 @@ impl AnthropicProvider {
         deferred_tools: &[ToolDefinition],
         max_output_tokens: Option<usize>,
         cache_policy: LlmCachePolicy,
-        stream: bool,
     ) -> Result<bytes::Bytes, LlmError> {
         let effective_deferred = if self.supports_native_deferred_tools() {
             deferred_tools
@@ -165,7 +164,6 @@ impl AnthropicProvider {
             messages,
             tools,
             effective_deferred,
-            stream,
         )
     }
 
@@ -218,7 +216,6 @@ impl LlmProvider for AnthropicProvider {
             &deferred_tools,
             max_output_tokens,
             cache_policy,
-            true,
         )?;
         let endpoint = self.endpoint.clone();
         let client = self.client.clone();
@@ -335,7 +332,6 @@ mod tests {
                     &[],
                     Some(123),
                     LlmCachePolicy::FullConversation,
-                    true,
                 )
                 .unwrap(),
         )
@@ -577,7 +573,6 @@ mod tests {
                 &deferred[..1],
                 None,
                 LlmCachePolicy::FullConversation,
-                true,
             )
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -587,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn base_snapshot_includes_anthropic_version_once_and_respects_custom_override() {
+    fn base_snapshot_includes_anthropic_version_once() {
         let default_provider = AnthropicProvider::new(
             LlmClientConfig::default(),
             "claude-opus-4-6".into(),
@@ -606,20 +601,5 @@ mod tests {
             default_versions[0].1,
             anthropic_wire::body::ANTHROPIC_API_VERSION
         );
-
-        let mut custom_cfg = LlmClientConfig::default();
-        custom_cfg
-            .extra_headers
-            .insert("Anthropic-Version".into(), "2024-01-01".into());
-        let custom_provider =
-            AnthropicProvider::new(custom_cfg, "claude-opus-4-6".into(), 4096, 200_000).unwrap();
-        let custom_versions: Vec<_> = custom_provider
-            .base_snapshot
-            .headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
-            .collect();
-        assert_eq!(custom_versions.len(), 1);
-        assert_eq!(custom_versions[0].1, "2024-01-01");
     }
 }

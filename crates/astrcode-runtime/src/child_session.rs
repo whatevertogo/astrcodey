@@ -613,8 +613,7 @@ impl ChildSessionCoordinator {
             let same_env = working_dir == parent_model.identity.working_dir
                 && model_id == parent_model.identity.model_id;
             let inherited_prompt = same_env.then(|| astrcode_core::event::PersistedSystemPrompt {
-                text: parent_model.system_prompt.text.clone(),
-                fingerprint: parent_model.system_prompt.fingerprint.clone(),
+                prompt: parent_model.system_prompt.prompt.clone(),
                 extra_system_prompt: parent_model.system_prompt.extra.clone(),
                 source: if fork_messages.is_empty() {
                     astrcode_core::event::SystemPromptSource::Native

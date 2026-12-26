@@ -52,7 +52,8 @@ impl EventLog {
     }
 
     async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
-        self.replay_after_at(self.published(), seq).await
+        self.replay_after_range_at(self.published(), seq, None)
+            .await
     }
 
     async fn replay_after_limited(

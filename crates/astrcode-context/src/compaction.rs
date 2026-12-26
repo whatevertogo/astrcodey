@@ -11,7 +11,9 @@
 use std::{borrow::Borrow, future::Future};
 
 use astrcode_core::{
-    llm::{LlmContent, LlmError, LlmMessage, LlmRole},
+    compaction::is_synthetic_context_message,
+    event::RenderedSystemPrompt,
+    llm::{LlmContent, LlmError, LlmMessage, LlmRole, looks_like_context_window_exceeded},
     types::inline_preview,
 };
 
@@ -28,19 +30,19 @@ mod parse;
 mod plan;
 mod post_compact;
 mod prompt;
-pub mod prune;
+mod prune;
 
 use parse::{CompactParseError, parse_compact_output};
 use plan::{CompactPromptMode, PreparedCompactInput, visible_message_text};
 pub use post_compact::append_compact_retained_context;
 pub use prune::{
-    MICRO_COMPACT_MIN_SAVINGS_CHARS, MICRO_COMPACT_TRIGGER_RATIO, ToolResultPrunePolicy,
-    ToolResultPruneReport, micro_compact_cutoff, prune_tool_results_before,
+    MICRO_COMPACT_TRIGGER_RATIO, ToolResultPrunePolicy, ToolResultPruneReport,
+    micro_compact_cutoff, prune_tool_results_before,
 };
 
 use crate::{
-    CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions,
-    is_compact_summary_message, is_prompt_too_long_message, is_synthetic_context_message,
+    CompactResult, CompactSkipReason, CompactSummaryRenderOptions, context::CompactError,
+    is_compact_summary_message,
 };
 
 /// 一次 LLM compact 摘要请求的消息序列与缓存前缀边界。
@@ -79,7 +81,7 @@ impl From<CompactParseError> for CompactError {
 
 fn compact_messages_with_render_options_and_keep<M: Borrow<LlmMessage>>(
     messages: &[M],
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
 ) -> Result<CompactResult, CompactSkipReason> {
@@ -101,7 +103,7 @@ fn compact_messages_with_render_options_and_keep<M: Borrow<LlmMessage>>(
 /// 仅在触发上下文窗口溢出（PTL）时降级到归一化转录并逐轮裁剪最早历史。
 async fn compact_messages_with_request<M, F, Fut>(
     messages: &[M],
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     settings: &ContextSettings,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
@@ -110,7 +112,7 @@ async fn compact_messages_with_request<M, F, Fut>(
 where
     M: Borrow<LlmMessage>,
     F: FnMut(CompactLlmRequest) -> Fut,
-    Fut: Future<Output = Result<String, CompactError>>,
+    Fut: Future<Output = Result<String, LlmError>>,
 {
     let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
     let primary_mode = if plan::has_previous_summary(parts.prefix) {
@@ -152,7 +154,10 @@ where
                 )
             },
         };
-        let output = match request_text(compact_request).await {
+        let output = match request_text(compact_request)
+            .await
+            .map_err(CompactError::Llm)
+        {
             Ok(output) => output,
             Err(error) if should_retry_prompt_too_long(&error) => {
                 if fallback_state.is_none() {
@@ -215,7 +220,7 @@ where
 /// 用于 auto-compact 和 manual compact 两条路径。
 pub async fn compact_messages_with_fallback<M, F, Fut>(
     messages: &[M],
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     settings: &ContextSettings,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
@@ -224,7 +229,7 @@ pub async fn compact_messages_with_fallback<M, F, Fut>(
 where
     M: Borrow<LlmMessage>,
     F: FnMut(CompactLlmRequest) -> Fut,
-    Fut: Future<Output = Result<String, CompactError>>,
+    Fut: Future<Output = Result<String, LlmError>>,
 {
     match compact_messages_with_request(
         messages,
@@ -260,7 +265,7 @@ where
 /// 仅使用确定性模板压缩，不调用 LLM。
 pub fn compact_messages_deterministic<M: Borrow<LlmMessage>>(
     messages: &[M],
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
 ) -> Result<CompactExecution, CompactSkipReason> {
@@ -300,7 +305,7 @@ fn should_retry_prompt_too_long(error: &CompactError) -> bool {
     matches!(
         error,
         CompactError::Llm(LlmError::ContextWindowExceeded { .. })
-    ) || is_prompt_too_long_message(&error.to_string())
+    ) || looks_like_context_window_exceeded(&error.to_string())
 }
 
 /// 是否可在 `split_after` 所指的 message 之后切分压缩边界（Kimi `canSplitAfter` 语义）。
@@ -418,7 +423,7 @@ fn removed_visible_messages<M: Borrow<LlmMessage>>(messages: &[M]) -> usize {
 
 fn prepare_compact_parts<'a, M: Borrow<LlmMessage>>(
     messages: &'a [M],
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     keep_recent_turns: Option<usize>,
 ) -> Result<PreparedCompactParts<'a, M>, CompactSkipReason> {
     if messages.is_empty() {
@@ -449,16 +454,14 @@ fn build_compact_request<M: Borrow<LlmMessage>>(
     history: &[M],
     mode: &CompactPromptMode,
     share_prefix_cache: bool,
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     settings: &ContextSettings,
     repair_feedback: Option<&str>,
     custom_instructions: &[String],
 ) -> CompactLlmRequest {
     let mut messages = Vec::with_capacity(history.len() + 3);
     if let Some(system_prompt) = system_prompt {
-        messages.extend(crate::prompt_engine::system_messages_from_prompt(
-            system_prompt,
-        ));
+        messages.extend(system_prompt.to_system_messages());
     }
     messages.extend(history.iter().map(|message| message.borrow().clone()));
     let durable_prefix_len = share_prefix_cache.then_some(messages.len());
@@ -494,7 +497,7 @@ fn finish_compact_summary(
     retained_messages: Vec<LlmMessage>,
     pre_tokens: usize,
     messages_removed: usize,
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
     render_options: &CompactSummaryRenderOptions,
 ) -> CompactResult {
     let summary_messages = vec![LlmMessage::user(assemble::compact_summary_message_text(
@@ -676,9 +679,7 @@ scratchpad that should not survive
             message.contains(r"read the full transcript at C:\workspace\.astrcode\compact.jsonl")
         );
         assert_eq!(
-            assemble::parse_compact_summary_message(&message)
-                .unwrap()
-                .summary,
+            assemble::parse_compact_summary_message(&message).unwrap(),
             "1. Primary Request and Intent:\n   keep user intent"
         );
 
@@ -694,9 +695,7 @@ scratchpad that should not survive
         );
         assert!(with_instructions.contains("Extension instructions to preserve:"));
         assert_eq!(
-            assemble::parse_compact_summary_message(&with_instructions)
-                .unwrap()
-                .summary,
+            assemble::parse_compact_summary_message(&with_instructions).unwrap(),
             "1. Primary Request and Intent:\n   keep user intent"
         );
     }
@@ -845,10 +844,10 @@ scratchpad that should not survive
 
     #[test]
     fn prompt_too_long_classifier_ignores_rate_limits() {
-        assert!(is_prompt_too_long_message(
+        assert!(looks_like_context_window_exceeded(
             "maximum context length exceeded"
         ));
-        assert!(!is_prompt_too_long_message(
+        assert!(!looks_like_context_window_exceeded(
             "rate limit: too many tokens per minute"
         ));
     }
@@ -882,9 +881,10 @@ scratchpad that should not survive
         let captured = Arc::new(Mutex::new(None::<CompactLlmRequest>));
         let captured_for_request = Arc::clone(&captured);
 
+        let prompt = RenderedSystemPrompt::dynamic_only("main system prompt");
         let result = compact_messages_with_request(
             &messages,
-            Some("main system prompt"),
+            Some(&prompt),
             &settings,
             &CompactSummaryRenderOptions {
                 custom_instructions: vec![String::from("preserve compact instruction")],
@@ -951,9 +951,10 @@ scratchpad that should not survive
         let requests = Arc::new(Mutex::new(Vec::<CompactLlmRequest>::new()));
         let requests_for_closure = Arc::clone(&requests);
 
+        let prompt = RenderedSystemPrompt::dynamic_only("sys");
         compact_messages_with_request(
             &messages,
-            Some("sys"),
+            Some(&prompt),
             &settings,
             &CompactSummaryRenderOptions::default(),
             None,
@@ -967,8 +968,7 @@ scratchpad that should not survive
                     if attempt == 1 {
                         Err(LlmError::ContextWindowExceeded {
                             message: "prompt too long".into(),
-                        }
-                        .into())
+                        })
                     } else {
                         Ok(valid_compact_summary().to_string())
                     }
@@ -1041,8 +1041,7 @@ scratchpad that should not survive
                     if *attempts == 1 {
                         Err(LlmError::ContextWindowExceeded {
                             message: "compact request exceeded context".into(),
-                        }
-                        .into())
+                        })
                     } else {
                         Ok(valid_compact_summary().to_string())
                     }
@@ -1236,8 +1235,7 @@ scratchpad that should not survive
                     if attempt <= 2 {
                         Err(LlmError::ContextWindowExceeded {
                             message: "prompt too long".into(),
-                        }
-                        .into())
+                        })
                     } else {
                         Ok(valid_compact_summary().to_string())
                     }

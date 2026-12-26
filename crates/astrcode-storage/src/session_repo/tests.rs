@@ -38,7 +38,7 @@ async fn synced_append_stays_hidden_and_sticky_until_exact_retry_or_reopen() {
         DurableEventPayload::TranscriptRewritten {
             source_seq: before.stats.last_seq,
             source_fingerprint: transcript_prefix_fingerprint(
-                &before.system_prompt.text,
+                &before.system_prompt.prompt,
                 &before
                     .model_context
                     .messages
@@ -562,7 +562,7 @@ async fn all_session_summaries_include_nested_lineage_while_catalog_stays_root_o
     std::fs::remove_dir(&invalid_base).unwrap();
     std::fs::write(&invalid_base, "occupied").unwrap();
     assert!(matches!(
-        invalid_repo.list_all_sessions().await,
+        invalid_repo.list_all_session_summaries().await,
         Err(StorageError::Io(_))
     ));
 }
@@ -594,7 +594,10 @@ async fn session_listing_skips_unreadable_event_logs() {
     .unwrap();
 
     let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    let catalog = reopened.list_session_catalog().await.unwrap();
+    let catalog = reopened
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
     assert_eq!(catalog.corrupt_log_count, 1);
     assert_eq!(catalog.unsupported_log_count, 0);
     assert_eq!(
@@ -1188,7 +1191,7 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
         DurableEventPayload::TranscriptRewritten {
             source_seq: before_compact.stats.last_seq,
             source_fingerprint: transcript_prefix_fingerprint(
-                &before_compact.system_prompt.text,
+                &before_compact.system_prompt.prompt,
                 &before_compact
                     .model_context
                     .messages
@@ -1707,7 +1710,6 @@ fn session_index_rejects_invalid_latest_cursor_instead_of_coercing_to_zero() {
         updated_at: "2026-01-01T00:00:00Z".into(),
         working_dir: "/workspace".into(),
         model_id: "model-a".into(),
-        model_override: None,
         parent_session_id: None,
         phase: Phase::Idle,
         latest_cursor: "not-a-number".into(),
@@ -1974,8 +1976,6 @@ async fn corrupt_sqlite_index_row_triggers_self_healing_rebuild() {
     for corrupt_sql in [
         "UPDATE sessions SET phase = 'bogus_phase' WHERE session_id = 'heal-row-1'",
         "UPDATE sessions SET latest_cursor = -7 WHERE session_id = 'heal-row-1'",
-        "UPDATE sessions SET model_override_profile = 'p1', model_override_id = NULL WHERE \
-         session_id = 'heal-row-1'",
     ] {
         reopened.index.close_connection();
         {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use astrcode_core::{
     event::{DurableEventPayload, Event, Phase},
@@ -11,27 +11,22 @@ use crate::protocol_mapping::agent_session_progress_to_dto;
 
 /// Tracks active child sessions for the parent conversation and deduplicates progress deltas.
 pub(super) struct ChildSessionTracker {
-    active_children: HashSet<SessionId>,
-    last_progress: HashMap<SessionId, AgentSessionProgressView>,
+    children: HashMap<SessionId, Option<AgentSessionProgressView>>,
 }
 
 impl ChildSessionTracker {
-    pub(super) fn new(children: &[SessionId], last_phase: HashMap<SessionId, Phase>) -> Self {
-        Self {
-            active_children: children.iter().cloned().collect(),
-            last_progress: last_phase
-                .into_iter()
-                .map(|(session_id, phase)| {
-                    (
-                        session_id,
-                        AgentSessionProgressView {
-                            phase,
-                            current_tool: None,
-                        },
-                    )
-                })
-                .collect(),
+    pub(super) fn new(children: &[SessionId], mut last_phase: HashMap<SessionId, Phase>) -> Self {
+        let mut tracked = HashMap::with_capacity(children.len());
+        for child_id in children {
+            let progress = last_phase
+                .remove(child_id)
+                .map(|phase| AgentSessionProgressView {
+                    phase,
+                    current_tool: None,
+                });
+            tracked.insert(child_id.clone(), progress);
         }
+        Self { children: tracked }
     }
 
     pub(super) fn update_from_parent_event(&mut self, event: &Event) {
@@ -42,44 +37,39 @@ impl ChildSessionTracker {
             DurableEventPayload::AgentSessionSpawned {
                 child_session_id, ..
             } => {
-                self.active_children.insert(child_session_id.clone());
-                self.last_progress.insert(
+                self.children.insert(
                     child_session_id.clone(),
-                    AgentSessionProgressView {
+                    Some(AgentSessionProgressView {
                         phase: Phase::Thinking,
                         current_tool: None,
-                    },
+                    }),
                 );
             },
             DurableEventPayload::AgentSessionSettled {
                 child_session_id, ..
             }
             | DurableEventPayload::AgentSessionRecycled { child_session_id } => {
-                self.active_children.remove(child_session_id);
-                self.last_progress.remove(child_session_id);
+                self.children.remove(child_session_id);
             },
             _ => {},
         }
     }
 
     pub(super) fn is_tracked_event(&self, event: &Event) -> bool {
-        self.active_children.contains(&event.session_id)
+        self.children.contains_key(&event.session_id)
     }
 
     pub(super) fn active_child_ids(&self) -> Vec<SessionId> {
-        self.active_children.iter().cloned().collect()
+        self.children.keys().cloned().collect()
     }
 
     pub(super) fn project_event(&mut self, event: &Event) -> Option<ConversationDeltaDto> {
-        if !self.active_children.contains(&event.session_id) {
-            return None;
-        }
+        let last_progress = self.children.get_mut(&event.session_id)?;
         let progress = agent_session_progress(&event.payload)?;
-        if self.last_progress.get(&event.session_id) == Some(&progress) {
+        if last_progress.as_ref() == Some(&progress) {
             return None;
         }
-        self.last_progress
-            .insert(event.session_id.clone(), progress.clone());
+        *last_progress = Some(progress.clone());
 
         Some(ConversationDeltaDto::AgentSessionUpdated {
             agent_session: agent_session_progress_to_dto(&event.session_id, progress),

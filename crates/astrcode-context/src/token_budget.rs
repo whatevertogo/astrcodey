@@ -3,59 +3,34 @@
 //! 基于 `token_estimate` 的估算结果，负责 compact 触发判定、预测性增长估算与单次请求
 //! 输出 token 上限裁剪。
 
-use std::borrow::Borrow;
-
 use astrcode_core::{
+    event::RenderedSystemPrompt,
     llm::{LlmMessage, LlmRole, ModelLimits},
     types::utf8_prefix,
 };
 
-use crate::{
-    prompt_engine::system_messages_from_prompt,
-    token_estimate::{
-        apply_request_padding, estimate_byte_budget, estimate_message_tokens,
-        estimate_raw_message_tokens, estimate_text_tokens,
-    },
+use crate::token_estimate::{
+    apply_request_padding, estimate_byte_budget, estimate_message_tokens,
+    estimate_raw_message_tokens, estimate_text_tokens,
 };
 
-/// 一次 provider 请求的 token 快照。
+/// 一次 provider 请求的 compact gate token 快照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PromptTokenSnapshot {
+pub(crate) struct PromptTokenSnapshot {
     /// 当前请求的估算输入 token。
     pub context_tokens: usize,
     /// 根据当前模型窗口和 compact 阈值计算出的触发线。
     pub threshold_tokens: usize,
     /// 当前模型的输入窗口上限。
     pub max_input_tokens: usize,
-    /// 模型配置允许的最大输出 token。
-    pub max_output_tokens: usize,
-}
-
-/// 构建 compact gate 使用的 token 快照。
-///
-/// `limits` 必须来自当前请求使用的模型，不能由 assembler 缓存。
-pub(crate) fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
-    messages: &[M],
-    system_prompt: Option<&str>,
-    limits: ModelLimits,
-    threshold_percent: f32,
-) -> PromptTokenSnapshot {
-    let context_tokens =
-        estimate_request_tokens_with_prompt(messages.iter().map(Borrow::borrow), system_prompt);
-    PromptTokenSnapshot {
-        context_tokens,
-        threshold_tokens: compact_threshold_tokens(limits.max_input_tokens, threshold_percent),
-        max_input_tokens: limits.max_input_tokens,
-        max_output_tokens: limits.max_output_tokens,
-    }
 }
 
 pub(crate) fn estimate_request_tokens_with_prompt<'a>(
     messages: impl IntoIterator<Item = &'a LlmMessage>,
-    system_prompt: Option<&str>,
+    system_prompt: Option<&RenderedSystemPrompt>,
 ) -> usize {
     let system_messages = system_prompt
-        .map(system_messages_from_prompt)
+        .map(RenderedSystemPrompt::to_system_messages)
         .unwrap_or_default();
     let raw_total = estimate_raw_message_tokens(&system_messages)
         .saturating_add(estimate_raw_message_tokens(messages));
@@ -92,17 +67,18 @@ const MIN_REQUEST_OUTPUT_TOKENS: usize = 16;
 /// 小窗口测试模型按窗口比例缩放安全余量；生产模型最多保留 4096 tokens。返回
 /// `None` 表示连最小输出空间都无法提供，调用方应在发送网络请求前 compact。
 pub fn request_max_output_tokens(
-    snapshot: PromptTokenSnapshot,
+    context_tokens: usize,
+    limits: &ModelLimits,
     provider_minimum_output_tokens: usize,
 ) -> Option<usize> {
     let safety_tokens =
-        MAX_REQUEST_SAFETY_TOKENS.min(snapshot.max_input_tokens / REQUEST_SAFETY_WINDOW_DIVISOR);
-    let available_output_tokens = snapshot
+        MAX_REQUEST_SAFETY_TOKENS.min(limits.max_input_tokens / REQUEST_SAFETY_WINDOW_DIVISOR);
+    let available_output_tokens = limits
         .max_input_tokens
-        .saturating_sub(snapshot.context_tokens)
+        .saturating_sub(context_tokens)
         .saturating_sub(safety_tokens);
-    let max_output_tokens = snapshot.max_output_tokens.min(available_output_tokens);
-    let minimum = snapshot
+    let max_output_tokens = limits.max_output_tokens.min(available_output_tokens);
+    let minimum = limits
         .max_output_tokens
         .min(MIN_REQUEST_OUTPUT_TOKENS.max(provider_minimum_output_tokens))
         .max(1);
@@ -150,11 +126,10 @@ pub(crate) fn estimate_turn_growth<'a>(
 pub(crate) fn should_compact_predictive(
     snapshot: PromptTokenSnapshot,
     growth_estimate: usize,
-    model_limits: ModelLimits,
 ) -> bool {
-    let safety_tokens = MAX_REQUEST_SAFETY_TOKENS
-        .min(model_limits.max_input_tokens / REQUEST_SAFETY_WINDOW_DIVISOR);
-    let hard_budget = model_limits.max_input_tokens.saturating_sub(safety_tokens);
+    let safety_tokens =
+        MAX_REQUEST_SAFETY_TOKENS.min(snapshot.max_input_tokens / REQUEST_SAFETY_WINDOW_DIVISOR);
+    let hard_budget = snapshot.max_input_tokens.saturating_sub(safety_tokens);
     let effective_budget = snapshot.threshold_tokens.min(hard_budget);
     snapshot.context_tokens.saturating_add(growth_estimate) >= effective_budget
 }
@@ -186,7 +161,6 @@ mod tests {
             context_tokens: 16_699,
             threshold_tokens,
             max_input_tokens: 20_000,
-            max_output_tokens: 1024,
         };
         assert!(!should_compact(below_threshold));
 
@@ -212,37 +186,21 @@ mod tests {
             context_tokens: 15_000,
             threshold_tokens: 16_000,
             max_input_tokens: 20_000,
-            max_output_tokens: 2_000,
         };
-        assert!(should_compact_predictive(
-            snapshot,
-            growth,
-            ModelLimits {
-                max_input_tokens: 20_000,
-                max_output_tokens: 2_000,
-            }
-        ));
+        assert!(should_compact_predictive(snapshot, growth));
     }
 
     #[test]
     fn request_output_budget_clamps_large_model_cap_and_rejects_exhausted_context() {
-        let snapshot = PromptTokenSnapshot {
-            context_tokens: 656_158,
-            threshold_tokens: 835_000,
+        let limits = ModelLimits {
             max_input_tokens: 1_000_000,
             max_output_tokens: 393_216,
         };
-        assert_eq!(request_max_output_tokens(snapshot, 1), Some(339_746));
         assert_eq!(
-            request_max_output_tokens(
-                PromptTokenSnapshot {
-                    context_tokens: 999_990,
-                    ..snapshot
-                },
-                1
-            ),
-            None
+            request_max_output_tokens(656_158, &limits, 1),
+            Some(339_746)
         );
-        assert_eq!(request_max_output_tokens(snapshot, 340_000), None);
+        assert_eq!(request_max_output_tokens(999_990, &limits, 1), None);
+        assert_eq!(request_max_output_tokens(656_158, &limits, 340_000), None);
     }
 }

@@ -22,12 +22,6 @@ const COMPACT_TRANSCRIPT_HINT_PREFIX: &str = "If you need specific details from 
 const COMPACT_EXTENSION_INSTRUCTIONS_HEADER: &str = "Extension instructions to preserve:";
 const COMPACT_EXTENSION_INSTRUCTIONS_MARKER: &str = "\n\nExtension instructions to preserve:\n";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CompactSummaryEnvelope {
-    /// 已去掉 `<compact_summary>` 包装和 `Summary:` 前缀的正文。
-    pub(super) summary: String,
-}
-
 /// 将任意摘要文本标准化为 `Summary:\n...` 形态。
 pub(super) fn format_compact_summary(summary: &str) -> String {
     let summary = extract_summary_for_context(summary);
@@ -80,8 +74,8 @@ pub(super) fn compact_summary_message_text(
     )
 }
 
-/// 从 synthetic compact message 中取回摘要正文。
-pub(super) fn parse_compact_summary_message(content: &str) -> Option<CompactSummaryEnvelope> {
+/// 零分配从 synthetic compact message 中取回摘要正文。
+pub(super) fn parse_compact_summary_message(content: &str) -> Option<&str> {
     let trimmed = content.trim();
     let body = trimmed
         .strip_prefix(COMPACT_SUMMARY_MARKER)?
@@ -96,9 +90,7 @@ pub(super) fn parse_compact_summary_message(content: &str) -> Option<CompactSumm
         .strip_prefix("Summary:")
         .unwrap_or(body)
         .trim();
-    (!summary.is_empty()).then(|| CompactSummaryEnvelope {
-        summary: summary.to_string(),
-    })
+    (!summary.is_empty()).then_some(summary)
 }
 
 fn strip_compact_preamble(body: &str) -> &str {
@@ -266,9 +258,7 @@ mod tests {
             &CompactSummaryRenderOptions::default(),
         );
         assert_eq!(
-            parse_compact_summary_message(&wrapped)
-                .expect("valid compact summary")
-                .summary,
+            parse_compact_summary_message(&wrapped).expect("valid compact summary"),
             "1. Primary Request and Intent:\n   keep context"
         );
     }

@@ -23,6 +23,6 @@ pub use protocol::{
 };
 #[cfg(feature = "ws")]
 pub use ws::{
-    ClientWsTransport, S5R_WS_SUBPROTOCOL, ServerWsTransport, WebSocketFrameTransport,
-    WsAcceptConfig, WsClientConfig, WsTransportError, accept_ws, connect_ws,
+    ClientWsTransport, S5R_WS_SUBPROTOCOL, WebSocketFrameTransport, WsAcceptConfig, WsClientConfig,
+    WsTransportError, accept_ws, connect_ws,
 };

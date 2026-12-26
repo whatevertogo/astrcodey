@@ -219,7 +219,7 @@ mod tests {
             project_rules: None,
             tools,
             tool_prompt_metadata: metadata,
-            extension_blocks: Vec::new(),
+            extension_sections: Vec::new(),
             extra_instructions: None,
         }
     }

@@ -90,11 +90,3 @@ pub(in crate::http) async fn update_config<T>(
         })?;
     Ok(result)
 }
-
-async fn reload_extension_registry(state: &HttpState) -> Vec<String> {
-    let errors = state.app.runtime().reload_extensions().await;
-    for error in &errors {
-        tracing::warn!("extension reload error: {error}");
-    }
-    errors
-}

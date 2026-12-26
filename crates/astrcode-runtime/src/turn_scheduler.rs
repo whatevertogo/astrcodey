@@ -870,15 +870,7 @@ fn is_session_not_found_error(error: &TurnScheduleError) -> bool {
         TurnScheduleError::SessionNotFound(_) => true,
         TurnScheduleError::SessionManager(err) => err.is_not_found(),
         TurnScheduleError::Session(err) | TurnScheduleError::EventEmit(err) => {
-            matches!(
-                err,
-                SessionError::Storage(astrcode_storage::StorageError::NotFound(_))
-            ) || matches!(
-                err,
-                SessionError::EventPublish(astrcode_session::SessionEventPublishError::Storage(
-                    storage
-                )) if matches!(storage.as_ref(), astrcode_storage::StorageError::NotFound(_))
-            )
+            crate::session_manager::is_session_error_not_found(err)
         },
         _ => false,
     }

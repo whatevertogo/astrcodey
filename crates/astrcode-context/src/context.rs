@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    event::ContextTokenAnchor,
+    event::{ContextTokenAnchor, RenderedSystemPrompt},
     llm::{
         LlmError, LlmMessage, SharedTranscriptMessage, TranscriptMessage, TranscriptMessageOrigin,
         provider_transcript_messages, provider_transcript_shared,
@@ -13,7 +13,6 @@ use astrcode_core::{
 
 use crate::{
     compaction::{ToolResultPrunePolicy, prune_tool_results_before},
-    prompt_engine::system_messages_from_prompt,
     token_estimate::estimate_provider_message_tokens,
 };
 
@@ -28,7 +27,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ContextSnapshot {
     pub source_seq: u64,
-    system_prompt: String,
+    system_prompt: RenderedSystemPrompt,
     system_messages: Arc<[Arc<LlmMessage>]>,
     messages: Vec<Arc<LlmMessage>>,
     message_ids: Vec<Option<MessageId>>,
@@ -36,8 +35,9 @@ pub struct ContextSnapshot {
     input_token_anchor: Option<ContextTokenAnchor>,
 }
 
-fn build_shared_system_messages(system_prompt: &str) -> Arc<[Arc<LlmMessage>]> {
-    system_messages_from_prompt(system_prompt)
+fn build_shared_system_messages(system_prompt: &RenderedSystemPrompt) -> Arc<[Arc<LlmMessage>]> {
+    system_prompt
+        .to_system_messages()
         .into_iter()
         .map(Arc::new)
         .collect()
@@ -52,7 +52,11 @@ fn shared_messages_eq(lhs: &[Arc<LlmMessage>], rhs: &[Arc<LlmMessage>]) -> bool 
 }
 
 impl ContextSnapshot {
-    pub fn new(source_seq: u64, system_prompt: String, messages: Vec<LlmMessage>) -> Self {
+    pub fn new(
+        source_seq: u64,
+        system_prompt: RenderedSystemPrompt,
+        messages: Vec<LlmMessage>,
+    ) -> Self {
         Self::from_transcript(
             source_seq,
             system_prompt,
@@ -62,7 +66,7 @@ impl ContextSnapshot {
 
     pub fn from_transcript(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         messages: Vec<TranscriptMessage>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
@@ -90,7 +94,7 @@ impl ContextSnapshot {
     /// 消息体经 `Arc` 零拷贝复用。
     pub fn from_shared_transcript(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         messages: Vec<SharedTranscriptMessage>,
     ) -> Self {
         Self::from_normalized_shared(
@@ -104,7 +108,7 @@ impl ContextSnapshot {
     /// 归一化前缀长度，避免调用方对前缀再做一次全量归一化。
     pub fn from_shared_transcript_with_prefix(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         messages: Vec<SharedTranscriptMessage>,
         raw_prefix_len: usize,
     ) -> (Self, usize) {
@@ -120,7 +124,7 @@ impl ContextSnapshot {
     /// 供不需要 durable 尾部元数据回写的普通请求准备路径使用。
     pub fn from_shared_messages(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         messages: Vec<Arc<LlmMessage>>,
     ) -> Self {
         Self::from_normalized_messages(
@@ -133,7 +137,7 @@ impl ContextSnapshot {
     /// [`Self::from_shared_messages`] 的前缀映射版本。
     pub fn from_shared_messages_with_prefix(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         messages: Vec<Arc<LlmMessage>>,
         raw_prefix_len: usize,
     ) -> (Self, usize) {
@@ -147,7 +151,7 @@ impl ContextSnapshot {
 
     fn from_normalized_messages(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         messages: Vec<Arc<LlmMessage>>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
@@ -164,7 +168,7 @@ impl ContextSnapshot {
 
     fn from_normalized_shared(
         source_seq: u64,
-        system_prompt: String,
+        system_prompt: RenderedSystemPrompt,
         normalized: Vec<SharedTranscriptMessage>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
@@ -187,7 +191,7 @@ impl ContextSnapshot {
         }
     }
 
-    pub fn system_prompt(&self) -> &str {
+    pub fn system_prompt(&self) -> &RenderedSystemPrompt {
         &self.system_prompt
     }
 
@@ -384,8 +388,6 @@ pub struct CompactSummaryRenderOptions {
     pub custom_instructions: Vec<String>,
 }
 
-pub use astrcode_core::hooks::CompactRetainedContext;
-
 /// 压缩操作的结果。
 ///
 /// 记录压缩前后的 token 数量以及生成的摘要文本。
@@ -415,8 +417,9 @@ pub enum CompactSkipReason {
     NothingToCompact,
 }
 
+/// Compact 失败原因（仅在 `astrcode-context` 内部流转，外部边界通过 [`CompactSkipReason`] 表达）。
 #[derive(Debug)]
-pub enum CompactError {
+pub(crate) enum CompactError {
     Skip(CompactSkipReason),
     Parse(String),
     Llm(LlmError),
@@ -446,26 +449,6 @@ impl From<LlmError> for CompactError {
     }
 }
 
-/// 粗略识别 provider 返回的上下文过长错误。
-///
-/// 这里故意排除 rate limit / quota 等错误，避免把限流误判为可 compact 重试。
-pub fn is_prompt_too_long_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    let positive = [
-        "prompt too long",
-        "context length",
-        "maximum context",
-        "too many tokens",
-        "input is too long",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    let negative = ["rate limit", "quota", "throttle", "timeout"]
-        .iter()
-        .any(|needle| lower.contains(needle));
-    positive && !negative
-}
-
 #[cfg(test)]
 mod tests {
     use astrcode_core::tool::{ToolDefinition, ToolOrigin};
@@ -478,8 +461,12 @@ mod tests {
     fn input_estimate_reuses_only_matching_provider_usage_prefix() {
         let shared = |messages: Vec<LlmMessage>| messages.into_iter().map(Arc::new).collect();
         let covered_messages = vec![LlmMessage::user("first"), LlmMessage::assistant("response")];
-        let snapshot = ContextSnapshot::new(2, "system".into(), covered_messages)
-            .with_input_token_anchor(655_859, 1_000_000, 2);
+        let snapshot = ContextSnapshot::new(
+            2,
+            RenderedSystemPrompt::dynamic_only("system"),
+            covered_messages,
+        )
+        .with_input_token_anchor(655_859, 1_000_000, 2);
         let request_messages = snapshot.request_messages(shared(vec![
             LlmMessage::user("first"),
             LlmMessage::assistant("response"),
@@ -562,7 +549,7 @@ mod tests {
 
         let (snapshot, covered) = ContextSnapshot::from_shared_transcript_with_prefix(
             5,
-            "system".into(),
+            RenderedSystemPrompt::dynamic_only("system"),
             raw_transcript,
             4,
         );

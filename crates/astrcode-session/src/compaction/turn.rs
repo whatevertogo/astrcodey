@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use astrcode_context::{
-    ContextPrepareInput, ContextSettings, ContextSnapshot,
+    ContextSettings, ContextSnapshot,
     compaction::{
         MICRO_COMPACT_TRIGGER_RATIO, ToolResultPrunePolicy, can_compact_messages,
         micro_compact_cutoff, prune_tool_results_before,
@@ -157,12 +157,9 @@ pub(crate) async fn plan_auto_compaction(
     };
     let threshold_met = should_auto_compact(
         host.context_settings,
-        &ContextPrepareInput {
-            messages: effective_snapshot.messages(),
-            system_prompt: Some(effective_snapshot.system_prompt()),
-            model_limits,
-            provider_input_tokens: Some(provider_input_tokens.unwrap_or(estimated_input_tokens)),
-        },
+        effective_snapshot.messages(),
+        &model_limits,
+        provider_input_tokens.unwrap_or(estimated_input_tokens),
     );
     if !threshold_met {
         return AutoCompactionDecision::Skip { pruned_snapshot };
@@ -188,7 +185,7 @@ pub(crate) async fn prepare_provider_history(
 ) -> Result<PreparedProviderHistory, TurnError> {
     let (mut snapshot, check_watermark) = match decision {
         AutoCompactionDecision::Compact(plan) => {
-            let (snapshot, _) = run_compaction(
+            let (outcome, fallback_snapshot) = run_compaction(
                 host,
                 initial_snapshot.into_messages(),
                 plan,
@@ -196,6 +193,14 @@ pub(crate) async fn prepare_provider_history(
                 deferred_catalog,
             )
             .await?;
+            let _ = outcome;
+            let snapshot = match fallback_snapshot {
+                Some(snapshot) => snapshot,
+                None => {
+                    let model = host.session.read_model().await?;
+                    context_snapshot(&model)
+                },
+            };
             (snapshot, true)
         },
         AutoCompactionDecision::SkipUnchecked => (initial_snapshot, true),
@@ -273,7 +278,7 @@ pub(crate) async fn run_reactive_compaction(
 
     let tools = state.visible_tools_shared();
     let deferred_catalog = state.deferred_catalog_shared();
-    let (_, outcome) = run_compaction(
+    let (outcome, _) = run_compaction(
         host,
         snapshot.into_messages(),
         CompactionPlan {
@@ -297,7 +302,7 @@ async fn run_compaction(
     plan: CompactionPlan,
     tools: &Arc<[ToolDefinition]>,
     deferred_catalog: &Arc<[ToolDefinition]>,
-) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
+) -> Result<(CompactionOutcome, Option<ContextSnapshot>), TurnError> {
     let CompactionPlan {
         strategy,
         keep_recent_turns_override,
@@ -340,7 +345,7 @@ async fn run_compaction(
     if host.hook_call.cancellation().is_cancelled() {
         return Err(TurnError::Aborted);
     }
-    let (result, fallback_snapshot) = match outcome {
+    Ok(match outcome {
         CompactionPipelineOutcome::Compacted { .. } => (CompactionOutcome::Committed, None),
         CompactionPipelineOutcome::Skipped { message } => {
             (CompactionOutcome::NotCommitted { reason: message }, None)
@@ -355,13 +360,5 @@ async fn run_compaction(
             },
             source_snapshot.map(|snapshot| *snapshot),
         ),
-    };
-    let snapshot = match fallback_snapshot {
-        Some(snapshot) => snapshot,
-        None => {
-            let model = host.session.read_model().await?;
-            context_snapshot(&model)
-        },
-    };
-    Ok((snapshot, result))
+    })
 }

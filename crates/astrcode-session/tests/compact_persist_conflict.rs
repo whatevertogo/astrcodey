@@ -13,7 +13,7 @@ use astrcode_core::{
     types::{SessionId, new_message_id, new_turn_id},
 };
 use astrcode_session::Session;
-use astrcode_session_projection::{SessionArtifactView, SessionReadModel};
+use astrcode_session_projection::SessionReadModel;
 use astrcode_storage::SessionStore;
 use tokio::sync::mpsc;
 
@@ -95,8 +95,9 @@ async fn configure_system_prompt(session: &Session) {
             None,
             DurableEventPayload::SystemPromptConfigured(
                 astrcode_core::event::PersistedSystemPrompt {
-                    text: "integration system prompt".into(),
-                    fingerprint: "integration-system-prompt".into(),
+                    prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only(
+                        "integration system prompt",
+                    ),
                     extra_system_prompt: None,
                     source: Default::default(),
                 },
@@ -271,13 +272,14 @@ async fn auto_compact_preserves_concurrent_tail_and_uses_summary() {
         provider_messages.iter().any(is_compact_summary_message),
         "projection should contain the compact summary"
     );
+    let events = store.replay_events(session.id()).await.unwrap();
     assert!(
-        model.presentation.artifacts.iter().any(|artifact| matches!(
-            artifact,
-            SessionArtifactView::Recap { text, source, .. }
+        events.iter().any(|event| matches!(
+            &event.payload,
+            DurableEventPayload::RecapGenerated { text, source }
                 if text == "concurrent race during compact" && source == "test"
         )),
-        "projection must preserve artifacts appended during compact"
+        "event log must preserve concurrent events appended during compact"
     );
     assert!(
         provider_messages
@@ -353,13 +355,13 @@ async fn compact_idle_session_preserves_tail_when_cursor_advances_during_llm() {
         1,
         "manual compact should append one rewrite event"
     );
-    let model = session.read_model().await.unwrap();
+    let events = store.replay_events(session.as_ref().id()).await.unwrap();
     assert!(
-        model.presentation.artifacts.iter().any(|artifact| matches!(
-            artifact,
-            SessionArtifactView::Recap { text, source, .. }
+        events.iter().any(|event| matches!(
+            &event.payload,
+            DurableEventPayload::RecapGenerated { text, source }
                 if text == "race during idle compact" && source == "test"
         )),
-        "projection must preserve artifacts appended during compact"
+        "event log must preserve concurrent events appended during compact"
     );
 }

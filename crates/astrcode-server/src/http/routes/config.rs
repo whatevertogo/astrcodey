@@ -615,10 +615,8 @@ pub(in crate::http) async fn upsert_profile_route(
             ));
         }
 
-        let existing_profile = existing_idx.map(|idx| candidate.profiles[idx].clone());
-        let existing_api_key = existing_profile
-            .as_ref()
-            .and_then(|profile| profile.api_key.clone());
+        let existing_profile = existing_idx.map(|idx| &candidate.profiles[idx]);
+        let existing_api_key = existing_profile.and_then(|profile| profile.api_key.clone());
         let api_key = if clear_api_key {
             None
         } else {
@@ -642,7 +640,6 @@ pub(in crate::http) async fn upsert_profile_route(
             }
         } else {
             existing_profile
-                .as_ref()
                 .map(|p| p.capabilities.clone())
                 .unwrap_or_default()
         };
@@ -650,9 +647,8 @@ pub(in crate::http) async fn upsert_profile_route(
         let models: Vec<ModelConfig> = normalized_models
             .into_iter()
             .map(|input| {
-                let existing_model = existing_profile
-                    .as_ref()
-                    .and_then(|p| p.models.iter().find(|m| m.id == input.id));
+                let existing_model =
+                    existing_profile.and_then(|p| p.models.iter().find(|m| m.id == input.id));
                 ModelConfig {
                     id: input.id,
                     max_tokens: input.max_tokens,

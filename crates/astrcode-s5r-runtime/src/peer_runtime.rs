@@ -580,11 +580,15 @@ pub trait PeerInvokeHandler: Send + Sync {
 /// Explicit owner of peer reads, pending calls, inbound tasks, and cancellation state.
 pub struct PeerDriver<T> {
     transport: Arc<T>,
-    state: Arc<Ready>,
+    core: DriverCore,
     command_rx: mpsc::Receiver<DriverCommand>,
     control_rx: mpsc::UnboundedReceiver<ControlCommand>,
+    write_rx: mpsc::Receiver<WriteRequest>,
+}
+
+struct DriverCore {
+    state: Arc<Ready>,
     write_pump: WritePump,
-    write_rx: Option<mpsc::Receiver<WriteRequest>>,
     handle: PeerHandle,
     inbound_permits: Arc<Semaphore>,
 }
@@ -613,13 +617,15 @@ where
     };
     let driver = PeerDriver {
         transport,
-        state,
+        core: DriverCore {
+            state,
+            write_pump: WritePump::new(write_tx),
+            handle: handle.clone(),
+            inbound_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+        },
         command_rx,
         control_rx,
-        write_pump: WritePump::new(write_tx),
-        write_rx: Some(write_rx),
-        handle: handle.clone(),
-        inbound_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+        write_rx,
     };
     (handle, driver)
 }
@@ -636,46 +642,46 @@ where
     }
 
     pub async fn run_until<H>(
-        mut self,
+        self,
         handler: Arc<H>,
         shutdown: CancellationToken,
     ) -> Result<(), PeerError>
     where
         H: PeerInvokeHandler + 'static,
     {
-        let Some(write_rx) = self.write_rx.take() else {
-            return Err(PeerError::Protocol(
-                "peer driver can only be run once".into(),
-            ));
-        };
+        let Self {
+            transport,
+            core,
+            mut command_rx,
+            mut control_rx,
+            write_rx,
+        } = self;
         let mut writer = JoinSet::new();
-        writer.spawn(run_write_pump(Arc::clone(&self.transport), write_rx));
+        writer.spawn(run_write_pump(Arc::clone(&transport), write_rx));
         let mut pending = HashMap::<String, PendingRequest>::new();
         let mut cancelled = CancelledRequests::default();
         let mut inbound = HashMap::<String, InvocationCancellation>::new();
         let mut tasks = JoinSet::<Result<TaskCompletion, PeerError>>::new();
         // A frame read may already have consumed bytes when another select branch wins.
         // Replace it only after the complete frame has been handed to the driver.
-        let mut next_frame = Box::pin(read_next_frame(Arc::clone(&self.transport)));
+        let mut next_frame = Box::pin(read_next_frame(Arc::clone(&transport)));
         let result = loop {
             tokio::select! {
                 () = shutdown.cancelled() => break Ok(()),
-                Some(control) = self.control_rx.recv() => {
-                    if let Err(error) = self
+                Some(control) = control_rx.recv() => {
+                    if let Err(error) = core
                         .handle_control(control, &mut pending, &mut cancelled, &mut tasks)
                     {
                         break Err(error);
                     }
                 }
-                Some(command) = self.command_rx.recv() => {
-                    if let Err(error) = self.handle_command(
+                Some(command) = command_rx.recv() => {
+                    core.handle_command(
                         command,
                         &mut pending,
                         &inbound,
                         &mut tasks,
-                    ) {
-                        break Err(error);
-                    }
+                    );
                 }
                 Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                     match joined {
@@ -714,7 +720,7 @@ where
                         },
                         Err(error) => break Err(error.into()),
                     };
-                    if let Err(error) = self.handle_message(
+                    if let Err(error) = core.handle_message(
                         message,
                         Arc::clone(&handler),
                         &mut pending,
@@ -724,7 +730,7 @@ where
                     ) {
                         break Err(error);
                     }
-                    next_frame.set(read_next_frame(Arc::clone(&self.transport)));
+                    next_frame.set(read_next_frame(Arc::clone(&transport)));
                 }
             }
         };
@@ -750,14 +756,16 @@ where
         while writer.join_next().await.is_some() {}
         result
     }
+}
 
+impl DriverCore {
     fn handle_command(
         &self,
         command: DriverCommand,
         pending: &mut HashMap<String, PendingRequest>,
         inbound: &HashMap<String, InvocationCancellation>,
         tasks: &mut JoinSet<Result<TaskCompletion, PeerError>>,
-    ) -> Result<(), PeerError> {
+    ) {
         let DriverCommand::Invoke {
             message,
             target,
@@ -766,18 +774,18 @@ where
             permit,
         } = command;
         if caller_cancellation.is_cancelled() {
-            return Ok(());
+            return;
         }
         if let Err(error) = validate_parent(&message, inbound) {
             let _ = written.send(Err(error));
-            return Ok(());
+            return;
         }
         if pending.contains_key(&message.id) {
             let _ = written.send(Err(ErrorPayload::new(
                 WireErrorCode::DuplicateRequestId,
                 "duplicate outbound request id",
             )));
-            return Ok(());
+            return;
         }
         let id = message.id.clone();
         match target {
@@ -811,7 +819,6 @@ where
             },
         }
         self.start_invoke_write(id, message, written, pending);
-        Ok(())
     }
 
     fn start_invoke_write(
@@ -1926,7 +1933,6 @@ mod tests {
             mut host_driver,
             ..
         } = ready_peer_pair(BTreeSet::new()).await;
-        let mut write_rx = host_driver.write_rx.take().expect("driver write queue");
 
         for (id, started, fill_queue, expected_code, expected_reason) in [
             (
@@ -2023,11 +2029,12 @@ mod tests {
 
             let mut tasks = JoinSet::new();
             host_driver
+                .core
                 .handle_control(control, &mut pending, &mut cancelled, &mut tasks)
                 .expect("cancel control should own pending removal");
             assert!(!pending.contains_key(id), "case: {id}");
             assert!(cancelled.contains(id), "case: {id}");
-            let written = write_rx.try_recv().expect("wire cancel");
+            let written = host_driver.write_rx.try_recv().expect("wire cancel");
             let WireMessage::Cancel(cancel) = written.message else {
                 panic!("expected wire cancel for {id}");
             };
@@ -2598,11 +2605,11 @@ mod tests {
             mut host_driver,
             ..
         } = ready_peer_pair(BTreeSet::new()).await;
-        let mut write_rx = host_driver.write_rx.take().expect("driver write queue");
 
         // Saturate the write pump queue completely.
         for idx in 0..WRITE_QUEUE_CAPACITY {
             host_driver
+                .core
                 .write_pump
                 .sender
                 .try_send(WriteRequest {
@@ -2631,6 +2638,7 @@ mod tests {
         let mut tasks = JoinSet::new();
 
         host_driver
+            .core
             .handle_control(
                 ControlCommand::Cancel {
                     id: "req-overflow".into(),
@@ -2646,7 +2654,7 @@ mod tests {
 
         // Drain all pre-filled slots so the deferred cancel frame flushes through.
         for _ in 0..WRITE_QUEUE_CAPACITY {
-            write_rx.try_recv().unwrap();
+            host_driver.write_rx.try_recv().unwrap();
         }
         let joined = timeout(Duration::from_secs(1), tasks.join_next())
             .await
@@ -2655,7 +2663,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(joined, TaskCompletion::DeferredWrite));
-        let delivered = write_rx.try_recv().expect("deferred cancel frame");
+        let delivered = host_driver
+            .write_rx
+            .try_recv()
+            .expect("deferred cancel frame");
         assert!(matches!(
             delivered.message,
             WireMessage::Cancel(cancel) if cancel.id == "req-overflow"

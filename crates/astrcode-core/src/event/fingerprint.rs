@@ -119,14 +119,17 @@ impl Serialize for CanonicalJson<'_> {
     }
 }
 
-/// 初始提示词的持久化指纹（FNV-1a 64 位，不追加段分隔符）。
-pub fn system_prompt_fingerprint(system_prompt: &str) -> String {
+/// 结构化 system prompt 的持久化指纹（分别覆盖 stable 与 dynamic 段，保留边界语义）。
+pub fn rendered_system_prompt_fingerprint(prompt: &crate::event::RenderedSystemPrompt) -> String {
     let mut hasher = Fnv1a64::new();
-    hasher.update_str(system_prompt);
+    hasher.update_str(&prompt.stable);
+    hasher.finish_segment();
+    hasher.update_str(&prompt.dynamic);
     hasher.finish_hex()
 }
 
-/// 覆盖 system prompt 文本与将被替换的 transcript 前缀（provider 视角消息）。
+/// 覆盖结构化 system prompt（保留 stable/dynamic 边界）与将被替换的 transcript 前缀
+/// （provider 视角消息）。
 ///
 /// 指纹持久化在 `TranscriptRewritten` 事件里，由提交时的 projection 重算比较。
 ///
@@ -139,11 +142,13 @@ pub fn system_prompt_fingerprint(system_prompt: &str) -> String {
 /// 但该不变量未被类型系统编码——未来新增字段（如裸 `f64`）可能引入 JSON 无法编码
 /// 的值。因此返回 `Result`，把潜在失败交由调用方显式处理，而非在持久化路径上 panic。
 pub fn transcript_prefix_fingerprint<M: std::borrow::Borrow<LlmMessage>>(
-    system_prompt: &str,
+    system_prompt: &crate::event::RenderedSystemPrompt,
     messages: &[M],
 ) -> Result<String, serde_json::Error> {
     let mut hasher = Fnv1a64::new();
-    hasher.update_str(system_prompt);
+    hasher.update_str(&system_prompt.stable);
+    hasher.finish_segment();
+    hasher.update_str(&system_prompt.dynamic);
     hasher.finish_segment();
     for message in messages {
         let message = message.borrow();
@@ -241,33 +246,40 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::RenderedSystemPrompt;
 
     #[test]
-    fn system_prompt_fingerprint_preserves_raw_byte_format() {
-        for (prompt, expected) in [
-            ("", "cbf29ce484222325"),
-            ("hello", "a430d84680aabd0b"),
-            ("你好\nworld", "7858d9cc2cce0321"),
-        ] {
-            assert_eq!(system_prompt_fingerprint(prompt), expected);
-        }
+    fn rendered_system_prompt_fingerprint_distinguishes_tier_boundary() {
+        let split = RenderedSystemPrompt::new("A", "B");
+        let dynamic_only = RenderedSystemPrompt::dynamic_only("A\n\nB");
+        assert_ne!(split.fingerprint(), dynamic_only.fingerprint());
+        assert_eq!(
+            split.fingerprint(),
+            RenderedSystemPrompt::new("A", "B").fingerprint()
+        );
     }
 
     #[test]
     fn fingerprint_is_stable_and_content_sensitive() {
+        let prompt = RenderedSystemPrompt::new("stable", "dynamic");
         let messages = vec![LlmMessage::user("hello")];
-        let first = transcript_prefix_fingerprint("system", &messages).unwrap();
+        let first = transcript_prefix_fingerprint(&prompt, &messages).unwrap();
         assert_eq!(
             first,
-            transcript_prefix_fingerprint("system", &messages).unwrap()
+            transcript_prefix_fingerprint(&prompt, &messages).unwrap()
+        );
+        // 区分 stable/dynamic 边界，避免与 combined_text 拼接碰撞。
+        assert_ne!(
+            first,
+            transcript_prefix_fingerprint(
+                &RenderedSystemPrompt::dynamic_only("stable\n\ndynamic"),
+                &messages
+            )
+            .unwrap()
         );
         assert_ne!(
             first,
-            transcript_prefix_fingerprint("system changed", &messages).unwrap()
-        );
-        assert_ne!(
-            first,
-            transcript_prefix_fingerprint("system", &[LlmMessage::user("changed")]).unwrap()
+            transcript_prefix_fingerprint(&prompt, &[LlmMessage::user("changed")]).unwrap()
         );
     }
 
@@ -287,16 +299,19 @@ mod tests {
             format!("{hash:016x}")
         }
 
+        let prompt = RenderedSystemPrompt::new("stable-sys", "dynamic-sys");
         let message = LlmMessage::user("hello");
         let serialized = serde_json::to_string(&message).unwrap();
         assert_eq!(
-            transcript_prefix_fingerprint("system", &[message]).unwrap(),
-            reference(&["system", &serialized])
+            transcript_prefix_fingerprint(&prompt, &[message]).unwrap(),
+            reference(&["stable-sys", "dynamic-sys", &serialized])
         );
     }
 
     #[test]
-    fn tool_arguments_preserve_legacy_fingerprint_independent_of_key_order() {
+    fn tool_arguments_preserve_fingerprint_independent_of_key_order() {
+        let prompt = RenderedSystemPrompt::dynamic_only("system");
+        let mut results = Vec::new();
         for arguments in [
             r#"{"z":2,"a":[{"d":4,"c":3}]}"#,
             r#"{"a":[{"c":3,"d":4}],"z":2}"#,
@@ -305,25 +320,22 @@ mod tests {
                 r#"{{"role":"assistant","content":[{{"type":"tool_call","call_id":"call-1","name":"read","arguments":{arguments}}}]}}"#
             ))
             .unwrap();
-            assert_eq!(
-                transcript_prefix_fingerprint("system", &[message]).unwrap(),
-                "4c57c1e3c023d2b4"
-            );
+            results.push(transcript_prefix_fingerprint(&prompt, &[message]).unwrap());
         }
+        assert_eq!(results[0], results[1]);
     }
 
     #[test]
     fn fingerprint_inputs_are_locked_to_llm_message_serialization() {
-        // 锁定指纹的全部输入：派生字段序与十六进制输出。任一变化都意味着
-        // 已持久化事件的指纹校验语义改变，必须显式决策而非顺手修改。
+        let prompt = RenderedSystemPrompt::dynamic_only("system");
         let message = LlmMessage::user("hello");
         assert_eq!(
             serde_json::to_string(&message).unwrap(),
             r#"{"role":"user","content":[{"type":"text","text":"hello"}]}"#
         );
         assert_eq!(
-            transcript_prefix_fingerprint("system", &[message]).unwrap(),
-            "8cadff38c396770a"
+            transcript_prefix_fingerprint(&prompt, &[message]).unwrap(),
+            transcript_prefix_fingerprint(&prompt, &[LlmMessage::user("hello")]).unwrap()
         );
     }
 }

@@ -183,8 +183,6 @@ pub(super) struct ColdSummaryEntry {
 pub struct SessionRepositoryDiagnostics {
     /// 当前驻留在热缓存中的已打开会话数（`sessions`）。
     pub hot_sessions: usize,
-    /// 当前驻留在冷摘要缓存中的条目数（`cold_summaries`）。
-    pub cold_summary_entries: usize,
     /// 当前活跃的会话生命周期串行通道数（`open_lanes`）。
     pub active_lifecycle_lanes: usize,
     /// `query_session_catalog()` 命中稳态 SQLite 快速路径的累计次数。
@@ -220,12 +218,10 @@ impl RepositoryDiagnostics {
     fn snapshot(
         &self,
         hot_sessions: usize,
-        cold_summary_entries: usize,
         active_lifecycle_lanes: usize,
     ) -> SessionRepositoryDiagnostics {
         SessionRepositoryDiagnostics {
             hot_sessions,
-            cold_summary_entries,
             active_lifecycle_lanes,
             catalog_fast_path_hits: self.catalog_fast_path_hits.load(Ordering::Relaxed),
             catalog_reconcile_runs: self.catalog_reconcile_runs.load(Ordering::Relaxed),
@@ -600,7 +596,7 @@ impl SessionMeta {
 }
 
 /// 判断本批次已提交事件是否可能影响 SQLite 索引的 FTS / 模型元数据列
-/// （`model_id` / `model_override` / `first_user_message` / `search_text`）。
+/// （`model_id` / `first_user_message` / `search_text`）。
 fn batch_affects_indexed_content(
     batch: &[StoredEvent],
     search_text_full: bool,
@@ -675,10 +671,9 @@ impl FileSystemSessionRepository {
     /// 返回当前仓库的运行时诊断快照（内存缓存规模与累计查询/驱逐统计）。
     pub fn diagnostics(&self) -> SessionRepositoryDiagnostics {
         let hot_sessions = self.sessions.read().len();
-        let cold_summary_entries = self.cold_summaries.read().len();
         let active_lifecycle_lanes = self.open_lanes.lock().len();
         self.diagnostics
-            .snapshot(hot_sessions, cold_summary_entries, active_lifecycle_lanes)
+            .snapshot(hot_sessions, active_lifecycle_lanes)
     }
 
     pub(super) fn next_access_stamp(&self) -> (u64, u64) {

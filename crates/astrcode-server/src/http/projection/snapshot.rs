@@ -180,8 +180,7 @@ mod tests {
                     tool_selection: SessionToolSelection::default(),
                     source_extension: None,
                     initial_system_prompt: PersistedSystemPrompt {
-                        text: "system".into(),
-                        fingerprint: "fingerprint".into(),
+                        prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only("system"),
                         extra_system_prompt: None,
                         source: SystemPromptSource::Native,
                     },

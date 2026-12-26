@@ -154,13 +154,8 @@ pub(crate) async fn handle_key_event(
 
     // 3. Inline `@file` mention popup interception.
     if let Some(mention) = state.composer.active_mention() {
-        let matches: Vec<String> = state
-            .composer
-            .matching_mentions(&mention.query)
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        if !matches.is_empty() {
+        let match_count = state.composer.matching_mentions(&mention.query).len();
+        if match_count > 0 {
             match key.code {
                 KeyCode::Up => {
                     state.composer.mention_selected =
@@ -169,7 +164,7 @@ pub(crate) async fn handle_key_event(
                 },
                 KeyCode::Down => {
                     state.composer.mention_selected =
-                        (state.composer.mention_selected + 1).min(matches.len().saturating_sub(1));
+                        (state.composer.mention_selected + 1).min(match_count.saturating_sub(1));
                     return ActionOutcome::default();
                 },
                 KeyCode::Tab | KeyCode::Enter
@@ -180,8 +175,9 @@ pub(crate) async fn handle_key_event(
                     let idx = state
                         .composer
                         .mention_selected
-                        .min(matches.len().saturating_sub(1));
-                    state.composer.accept_mention(&matches[idx]);
+                        .min(match_count.saturating_sub(1));
+                    let chosen = state.composer.matching_mentions(&mention.query)[idx].to_string();
+                    state.composer.accept_mention(&chosen);
                     return ActionOutcome::default();
                 },
                 KeyCode::Esc => {

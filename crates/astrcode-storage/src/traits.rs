@@ -27,21 +27,18 @@ pub trait EventReader: Send + Sync {
 
     async fn latest_cursor(&self, session_id: &SessionId) -> Result<Option<Cursor>, StorageError>;
 
-    async fn replay_from(
-        &self,
-        session_id: &SessionId,
-        cursor: &Cursor,
-    ) -> Result<Vec<StoredEvent>, StorageError>;
-
     async fn replay_from_limited(
         &self,
         session_id: &SessionId,
         cursor: &Cursor,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let mut events = self.replay_from(session_id, cursor).await?;
-        events.truncate(max_events);
-        Ok(events)
+        let after_seq = parse_cursor(cursor)?;
+        let mut events = self.replay_events(session_id).await?;
+        let start = events.partition_point(|event| event.seq <= after_seq);
+        let mut slice = events.split_off(start);
+        slice.truncate(max_events);
+        Ok(slice)
     }
 
     /// Replays up to `max_events` events from `seq == 0` within the confirmed watermark.
@@ -86,9 +83,10 @@ pub trait EventReader: Send + Sync {
             return Ok(Vec::new());
         }
         let max_matches = call_ids.len();
-        let events = self.replay_from(session_id, &after_seq.to_string()).await?;
-        Ok(events
-            .into_iter()
+        let events = self.replay_events(session_id).await?;
+        let start = events.partition_point(|event| event.seq <= after_seq);
+        Ok(events[start..]
+            .iter()
             .rev()
             .filter(|event| {
                 matches!(
@@ -97,6 +95,7 @@ pub trait EventReader: Send + Sync {
                 )
             })
             .take(max_matches)
+            .cloned()
             .collect())
     }
 
@@ -126,11 +125,6 @@ pub trait EventReader: Send + Sync {
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError>;
-
-    /// Lists every active session, including nested subagent sessions.
-    async fn list_all_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
-        self.list_sessions().await
-    }
 }
 
 #[async_trait::async_trait]
@@ -176,17 +170,6 @@ pub trait SessionReader: Send + Sync {
             .collect())
     }
 
-    async fn list_session_catalog(&self) -> Result<SessionCatalog, StorageError> {
-        let summaries = self.list_session_summaries().await?;
-        let total_count = summaries.len();
-        Ok(SessionCatalog {
-            summaries,
-            total_count,
-            has_more: false,
-            ..SessionCatalog::default()
-        })
-    }
-
     /// Lists every active session, including nested subagent sessions.
     ///
     /// User-facing catalog APIs may intentionally use [`Self::list_session_summaries`]
@@ -201,26 +184,15 @@ pub trait SessionReader: Send + Sync {
         &self,
         query: &SessionQuery,
     ) -> Result<SessionCatalog, StorageError> {
-        let (mut summaries, unsupported_log_count, corrupt_log_count) =
-            if query.includes_subagents() {
-                (self.list_all_session_summaries().await?, 0, 0)
-            } else {
-                let catalog = self.list_session_catalog().await?;
-                (
-                    catalog.summaries,
-                    catalog.unsupported_log_count,
-                    catalog.corrupt_log_count,
-                )
-            };
+        let mut summaries = if query.includes_subagents() {
+            self.list_all_session_summaries().await?
+        } else {
+            self.list_session_summaries().await?
+        };
         summaries
             .retain(|summary| query.matches_summary(summary, summary.parent_session_id.is_none()));
         let total_count = summaries.len();
-        Ok(query.paginate_catalog(
-            summaries,
-            total_count,
-            unsupported_log_count,
-            corrupt_log_count,
-        ))
+        Ok(query.paginate_catalog(summaries, total_count, 0, 0))
     }
 }
 

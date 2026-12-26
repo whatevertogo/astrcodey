@@ -4,8 +4,8 @@ use astrcode_core::{
     compaction::CompactStrategy,
     event::{
         CompactionDetails, DurableEvent, DurableEventPayload, PersistedSystemPrompt, Phase,
-        SessionStarted, StoredEvent, SystemPromptSource, TranscriptRewriteReason,
-        transcript_prefix_fingerprint,
+        RenderedSystemPrompt, SessionStarted, StoredEvent, SystemPromptSource,
+        TranscriptRewriteReason, transcript_prefix_fingerprint,
     },
     llm::{
         LlmMessage, LlmRole, LlmTokenUsage, TranscriptMessage, TranscriptMessageOrigin,
@@ -20,7 +20,7 @@ use super::{
     PreparedProjectionBatch, ProjectionError, SessionReadModelProjection, SessionSummaryProjection,
     reduce, replay,
 };
-use crate::{AgentSessionStatus, SessionArtifactView, SessionReadModel};
+use crate::{AgentSessionStatus, SessionReadModel};
 
 #[test]
 fn a_pending_input_can_only_be_settled_once_in_a_batch_or_on_replay() {
@@ -153,8 +153,7 @@ fn started(seq: u64, session_id: &SessionId) -> StoredEvent {
             },
             source_extension: Some("agent".into()),
             initial_system_prompt: PersistedSystemPrompt {
-                text: "system".into(),
-                fingerprint: "fingerprint".into(),
+                prompt: RenderedSystemPrompt::dynamic_only("system"),
                 extra_system_prompt: Some("extra".into()),
                 source: SystemPromptSource::Native,
             },
@@ -538,7 +537,7 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
     assert_eq!(model.identity.session_id, session_id);
     assert_eq!(model.identity.working_dir, "/workspace");
     assert_eq!(model.identity.model_id, "model-a");
-    assert_eq!(model.system_prompt.text, "system");
+    assert_eq!(model.system_prompt.combined_text(), "system");
     assert_eq!(model.system_prompt.extra.as_deref(), Some("extra"));
     assert_eq!(model.stats.last_seq, 7);
     assert_eq!(model.stats.event_count, events.len());
@@ -549,15 +548,6 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
         LlmRole::Assistant
     );
     assert_eq!(model.model_context.messages[2].message.role, LlmRole::Tool);
-    assert!(matches!(
-        model.presentation.artifacts.as_slice(),
-        [SessionArtifactView::Recap {
-            id,
-            text,
-            source,
-            seq: 5,
-        }] if id == &events[5].id.to_string() && text == "recap" && source == "manual"
-    ));
     assert!(model.execution.pending_tool_calls.is_empty());
     assert_eq!(model.cursor(), "7");
     assert!(model.model_context.usage.is_some());
@@ -641,15 +631,6 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
         model.model_context.messages[1].origin,
         Some(TranscriptMessageOrigin::TurnAborted)
     );
-    assert!(matches!(
-        model.presentation.artifacts.as_slice(),
-        [SessionArtifactView::Recap {
-            text,
-            source,
-            seq: 9,
-            ..
-        }] if text == "tail artifact" && source == "manual"
-    ));
     assert!(model.model_context.usage.is_none());
     assert!(matches!(
         model.model_context.compactions.as_slice(),
@@ -695,8 +676,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
             &session_id,
             DurableEventPayload::SystemPromptConfigured(
                 astrcode_core::event::PersistedSystemPrompt {
-                    text: "replacement system".into(),
-                    fingerprint: "replacement fingerprint".into(),
+                    prompt: RenderedSystemPrompt::dynamic_only("replacement system"),
                     extra_system_prompt: None,
                     source: SystemPromptSource::Inherited,
                 },
@@ -816,7 +796,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
             except: vec!["write".into()]
         }
     );
-    assert_eq!(pending.system_prompt.text, "replacement system");
+    assert_eq!(pending.system_prompt.combined_text(), "replacement system");
     assert_eq!(pending.system_prompt.source, SystemPromptSource::Inherited);
     assert_eq!(pending.execution.phase, Phase::CallingTool);
     assert_eq!(pending.execution.unsettled_turn_id.as_ref(), Some(&turn_id));
@@ -1106,7 +1086,7 @@ fn prefix_fingerprint(model: &SessionReadModel, source_seq: u64) -> String {
     .into_iter()
     .map(|entry| entry.message)
     .collect();
-    transcript_prefix_fingerprint(&model.system_prompt.text, &prefix).unwrap()
+    transcript_prefix_fingerprint(&model.system_prompt.prompt, &prefix).unwrap()
 }
 
 fn rewrite_event(

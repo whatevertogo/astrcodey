@@ -11,9 +11,10 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use super::{OsSandboxBackendKind, OsSandboxProbe, UnixConfinedInvocation};
-use super::{OsSandboxError, OsSandboxMode, OsSandboxNetwork, OsSandboxPolicy, SandboxCommandSpec};
+use super::{OsSandboxBackendKind, OsSandboxError, OsSandboxProbe, UnixConfinedInvocation};
+use super::{OsSandboxMode, OsSandboxNetwork, OsSandboxPolicy, SandboxCommandSpec};
 
+#[cfg(target_os = "linux")]
 fn resolve_existing_path(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path)
         .ok()
@@ -33,10 +34,11 @@ fn resolve_existing_path(path: &Path) -> Option<PathBuf> {
 ///    into `/tmp`-hosted workspaces remains readable despite the private `/tmp` tmpfs.
 /// 4. Existing `denied_read_paths` are masked LAST with an empty tmpfs (dirs) or `/dev/null`
 ///    (files) so sensitive paths remain hidden even if `working_dir` is an ancestor (e.g. `$HOME`).
-pub fn build_bwrap_args(
+#[cfg(target_os = "linux")]
+pub(crate) fn build_bwrap_args(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
-) -> Result<Vec<OsString>, OsSandboxError> {
+) -> Vec<OsString> {
     build_bwrap_args_with_resolver(policy, spec, |path| {
         let resolved = resolve_existing_path(path)?;
         Some((resolved.clone(), resolved.is_dir()))
@@ -52,7 +54,7 @@ fn build_bwrap_args_with_resolver(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
     mut inspect: impl FnMut(&Path) -> Option<(PathBuf, bool)>,
-) -> Result<Vec<OsString>, OsSandboxError> {
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--die-with-parent".into(),
         "--ro-bind".into(),
@@ -142,7 +144,7 @@ fn build_bwrap_args_with_resolver(
     args.push("--".into());
     args.push(spec.program.clone());
     args.extend(spec.args.iter().cloned());
-    Ok(args)
+    args
 }
 
 #[cfg(target_os = "linux")]
@@ -269,7 +271,7 @@ pub(super) fn build_invocation(
                 .into(),
         )
     })?;
-    let args = build_bwrap_args(policy, spec)?;
+    let args = build_bwrap_args(policy, spec);
     Ok(UnixConfinedInvocation {
         program: bwrap.into_os_string(),
         args,
@@ -306,8 +308,7 @@ mod tests {
         let args = build_bwrap_args_with_resolver(&policy, &spec, |path| {
             let is_dir = path != Path::new("/home/dev/.netrc");
             Some((path.to_path_buf(), is_dir))
-        })
-        .expect("build bwrap args");
+        });
         let rendered: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -360,8 +361,7 @@ mod tests {
         };
 
         let args =
-            build_bwrap_args_with_resolver(&policy, &spec, |p| Some((p.to_path_buf(), true)))
-                .expect("build bwrap args");
+            build_bwrap_args_with_resolver(&policy, &spec, |p| Some((p.to_path_buf(), true)));
         let rendered: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -390,8 +390,7 @@ mod tests {
         };
         let args = build_bwrap_args_with_resolver(&home_ws_policy, &home_spec, |p| {
             Some((p.to_path_buf(), true))
-        })
-        .expect("build args");
+        });
         let rendered: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -427,8 +426,7 @@ mod tests {
         };
         let ro_args = build_bwrap_args_with_resolver(&tmp_ro_policy, &tmp_spec, |p| {
             Some((p.to_path_buf(), true))
-        })
-        .expect("build ro args");
+        });
         let ro_rendered: Vec<String> = ro_args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())

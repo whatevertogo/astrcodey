@@ -17,7 +17,7 @@ use crate::{HandlerError, SessionManagerError, bootstrap::RuntimeApp};
 
 mod auth;
 mod conversation_timeline;
-pub mod daemon;
+mod daemon;
 mod projection;
 mod routes;
 mod server;
@@ -98,6 +98,14 @@ fn session_read_error_response(error: SessionManagerError) -> Response {
     }
 }
 
+pub(in crate::http) fn daemon_shutting_down_response() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "daemon_shutting_down",
+        "Daemon is shutting down",
+    )
+}
+
 pub(crate) fn handler_error_response(error: HandlerError, default_code: &'static str) -> Response {
     match error {
         HandlerError::TurnAlreadyRunning | HandlerError::CompactBlocked => {
@@ -110,7 +118,7 @@ pub(crate) fn handler_error_response(error: HandlerError, default_code: &'static
             bad_request_response("unknown_command", format!("Unknown command: /{cmd}"))
         },
         HandlerError::NoActiveTurn => not_found_response("no_active_turn", "No active turn"),
-        HandlerError::SessionNotFound(_) | HandlerError::NoActiveSession => {
+        HandlerError::SessionNotFound(_) => {
             not_found_response("session_not_found", "Session not found")
         },
         HandlerError::InvalidRequest(message) => bad_request_response(default_code, message),

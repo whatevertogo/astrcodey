@@ -20,7 +20,8 @@ use astrcode_extension_sdk::{
         CommandContext, CommandDiscovery, CommandDiscoveryContext, CommandDiscoveryHandler,
         CommandHandler, DiscoveredCommand, Extension, ExtensionCapability, ExtensionCommandResult,
         ExtensionError, ExtensionManifest, PromptBuildContext, PromptBuildHandler,
-        PromptContributions, Registrar, ToolContext, ToolHandler, ToolPlanContext,
+        PromptContributions, PromptSection, Registrar, ToolContext, ToolHandler, ToolPlanContext,
+        prompt_anchors,
     },
     frontmatter, hostpaths,
     tool::{
@@ -157,10 +158,11 @@ impl PromptBuildHandler for SkillPromptBuildHandler {
 
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let skills = self.shared.get_or_discover(working_dir).await?;
-        Ok(PromptContributions {
-            skills: vec![format_skills_for_model(&skills)],
-            ..Default::default()
-        })
+        Ok(PromptContributions::from_section(
+            PromptSection::new(prompt_anchors::SKILLS_ID, format_skills_for_model(&skills))
+                .with_title("Skills")
+                .with_order(prompt_anchors::ORDER_SKILLS),
+        ))
     }
 }
 
@@ -888,7 +890,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(prompt.skills[0].contains("- commit: Commit changes."));
+        assert!(
+            prompt.sections[0]
+                .content
+                .contains("- commit: Commit changes.")
+        );
 
         let command = SkillCommandHandler {
             skill_id: "commit".into(),

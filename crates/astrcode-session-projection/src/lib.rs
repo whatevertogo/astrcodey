@@ -21,7 +21,7 @@ pub use model_context::{
     CompactionView, SequencedLlmMessage, SessionModelContext, SessionSystemPrompt,
     UnansweredToolCall,
 };
-pub use presentation::{SessionArtifactView, SessionPresentation};
+pub use presentation::SessionPresentation;
 pub use reducer::{
     PreparedProjectionBatch, SessionReadModelProjection, SessionSummaryProjection, reduce, replay,
 };

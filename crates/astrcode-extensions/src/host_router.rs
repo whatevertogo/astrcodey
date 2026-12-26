@@ -833,8 +833,8 @@ mod tests {
         tool::{
             CreateRootSessionRequest, CreateSessionRequest, ForkSessionRequest, SessionAccess,
             SessionApiError, SessionDeliveryOutcome, SessionHandle, SessionLifecycleState,
-            SessionOperations, SessionReactivation, SessionState, SessionStatus,
-            SessionToolSelection, SubmitTurnRequest, SubmitTurnResult,
+            SessionOperations, SessionReactivation, SessionState, SessionToolSelection,
+            SubmitTurnRequest, SubmitTurnResult,
         },
         types::MessageId,
     };
@@ -949,8 +949,7 @@ mod tests {
                     tool_selection: SessionToolSelection::default(),
                     source_extension: None,
                     initial_system_prompt: PersistedSystemPrompt {
-                        text: "system".into(),
-                        fingerprint: "fingerprint".into(),
+                        prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only("system"),
                         extra_system_prompt: None,
                         source: SystemPromptSource::Native,
                     },
@@ -3195,8 +3194,7 @@ mod tests {
                     tool_selection: SessionToolSelection::default(),
                     source_extension: source_extension.map(str::to_owned),
                     initial_system_prompt: PersistedSystemPrompt {
-                        text: "system".into(),
-                        fingerprint: "fingerprint".into(),
+                        prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only("system"),
                         extra_system_prompt: None,
                         source: SystemPromptSource::Native,
                     },
@@ -3314,18 +3312,6 @@ mod tests {
             })
         }
 
-        async fn query_session(
-            &self,
-            _access: SessionAccess<'_>,
-        ) -> Result<SessionStatus, SessionApiError> {
-            Ok(SessionStatus {
-                alive: true,
-                has_active_turn: false,
-                last_finish_reason: None,
-                message_count: 0,
-            })
-        }
-
         async fn session_state(
             &self,
             access: SessionAccess<'_>,
@@ -3359,14 +3345,6 @@ mod tests {
 
         async fn cancel_turn(&self, _access: SessionAccess<'_>) -> Result<bool, SessionApiError> {
             Ok(true)
-        }
-
-        async fn delete_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
-            Ok(())
-        }
-
-        async fn restore_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
-            Ok(())
         }
 
         async fn reactivate_session(

@@ -752,8 +752,7 @@ mod tests {
 
     fn test_system_prompt() -> PersistedSystemPrompt {
         PersistedSystemPrompt {
-            text: "system".into(),
-            fingerprint: "fp".into(),
+            prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only("system"),
             extra_system_prompt: None,
             source: SystemPromptSource::Native,
         }

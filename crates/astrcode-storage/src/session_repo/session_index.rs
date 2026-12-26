@@ -13,7 +13,6 @@ use std::{
 };
 
 use astrcode_core::{
-    config::SessionModelOverride,
     event::{DurableEventPayload, EVENT_FORMAT_VERSION, Phase},
     llm::{LlmMessage, LlmRole},
     types::{SessionId, utf8_prefix},
@@ -35,7 +34,7 @@ use crate::{
 };
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const INCREMENTAL_VACUUM_PAGES: usize = 64;
@@ -58,8 +57,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at             TEXT NOT NULL,
     working_dir            TEXT NOT NULL,
     model_id               TEXT NOT NULL,
-    model_override_profile TEXT,
-    model_override_id      TEXT,
     parent_session_id      TEXT,
     phase                  TEXT NOT NULL,
     latest_cursor          INTEGER NOT NULL,
@@ -150,8 +147,6 @@ INSERT INTO sessions (
     updated_at,
     working_dir,
     model_id,
-    model_override_profile,
-    model_override_id,
     parent_session_id,
     phase,
     latest_cursor,
@@ -159,7 +154,7 @@ INSERT INTO sessions (
     source_extension,
     search_text
 ) VALUES (
-    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
 )
 ON CONFLICT(session_id) DO UPDATE SET
     session_dir = excluded.session_dir,
@@ -178,8 +173,6 @@ ON CONFLICT(session_id) DO UPDATE SET
     updated_at = excluded.updated_at,
     working_dir = excluded.working_dir,
     model_id = excluded.model_id,
-    model_override_profile = excluded.model_override_profile,
-    model_override_id = excluded.model_override_id,
     parent_session_id = excluded.parent_session_id,
     phase = excluded.phase,
     latest_cursor = excluded.latest_cursor,
@@ -357,14 +350,6 @@ fn push_search_snippet_with_sep(buffer: &mut String, piece: &str, separator: Opt
 fn push_search_snippet(buffer: &mut String, piece: &str) {
     let separator = (!buffer.is_empty()).then_some('\n');
     let _ = push_search_snippet_with_sep(buffer, piece, separator);
-}
-
-/// 稳态 SQLite 冷查询结果：命中索引直接返回，库重建/损坏后触发一次全量磁盘对账，
-/// 不可用则回退内存过滤。
-pub(super) enum FastColdQueryOutcome {
-    Hit(ColdQueryResult),
-    NeedsReconcile,
-    Unavailable,
 }
 
 pub(super) enum DirLookup {
@@ -598,9 +583,8 @@ impl SessionIndex {
         macro_rules! active_entries_select {
             () => {
                 "SELECT session_id, created_at, updated_at, working_dir, model_id,
-                        model_override_profile, model_override_id, parent_session_id,
-                        phase, latest_cursor, first_user_message, source_extension,
-                        session_dir, settled, log_stamp
+                        parent_session_id, phase, latest_cursor, first_user_message,
+                        source_extension, session_dir, settled, log_stamp
                  FROM sessions
                  WHERE is_recycled = 0 AND event_format_version = ?1"
             };
@@ -826,13 +810,13 @@ impl SessionIndex {
         exclude_ids: &HashSet<SessionId>,
         fetch_limit: Option<usize>,
         sql_offset: usize,
-    ) -> FastColdQueryOutcome {
-        match self.with_conn("fast query session summaries", |conn| {
+    ) -> Option<ColdQueryResult> {
+        self.with_conn("fast query session summaries", |conn| {
             let current_generation = self.generation();
             if current_generation != expected_generation {
-                return Ok(FastColdQueryOutcome::NeedsReconcile);
+                return Ok(None);
             }
-            Ok(FastColdQueryOutcome::Hit(run_cold_query(
+            Ok(Some(run_cold_query(
                 conn,
                 query,
                 exclude_ids,
@@ -840,10 +824,8 @@ impl SessionIndex {
                 sql_offset,
                 current_generation,
             )?))
-        }) {
-            Some(outcome) => outcome,
-            None => FastColdQueryOutcome::Unavailable,
-        }
+        })
+        .flatten()
     }
 
     /// 在同一连接锁内校验库代数未变化、写入缺失补齐行并执行冷查询，
@@ -1064,8 +1046,8 @@ fn run_cold_query(
     };
     let mut select_sql = format!(
         "SELECT s.session_id, s.created_at, s.updated_at, s.working_dir, s.model_id,
-                s.model_override_profile, s.model_override_id, s.parent_session_id,
-                s.phase, s.latest_cursor, s.first_user_message, s.source_extension{window_col}
+                s.parent_session_id, s.phase, s.latest_cursor, s.first_user_message,
+                s.source_extension{window_col}
          {from_where}
          ORDER BY s.updated_at DESC, s.session_id ASC"
     );
@@ -1093,7 +1075,7 @@ fn run_cold_query(
     let mut window_total: Option<usize> = None;
     while let Some(row) = rows.next()? {
         if use_window_count && window_total.is_none() {
-            let raw: i64 = row.get(12)?;
+            let raw: i64 = row.get(10)?;
             window_total = Some(usize::try_from(raw).unwrap_or(0));
         }
         summaries.push(decode_summary_columns(row)?);
@@ -1217,13 +1199,6 @@ fn execute_upsert(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let latest_cursor = i64::try_from(latest_cursor)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let (override_profile, override_id) = match entry.summary.model_override.as_ref() {
-        Some(override_cfg) => (
-            Some(override_cfg.profile_name.as_str()),
-            Some(override_cfg.model_id.as_str()),
-        ),
-        None => (None, None),
-    };
     stmt.execute(params![
         entry.summary.session_id.as_str(),
         entry.session_dir.to_string_lossy().as_ref(),
@@ -1236,8 +1211,6 @@ fn execute_upsert(
         entry.summary.updated_at.as_str(),
         entry.summary.working_dir.as_str(),
         entry.summary.model_id.as_str(),
-        override_profile,
-        override_id,
         entry
             .summary
             .parent_session_id
@@ -1263,10 +1236,10 @@ fn decode_indexed_entry(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<(SessionId, IndexedSessionEntry)> {
     let summary = decode_summary_columns(row)?;
-    let session_dir = PathBuf::from(row.get::<_, String>(12)?);
+    let session_dir = PathBuf::from(row.get::<_, String>(10)?);
     let settled =
-        row.get::<_, i64>(13)? != 0 && matches!(summary.phase, Phase::Idle | Phase::Error);
-    let stamp_raw = row.get_ref(14)?.as_str()?;
+        row.get::<_, i64>(11)? != 0 && matches!(summary.phase, Phase::Idle | Phase::Error);
+    let stamp_raw = row.get_ref(12)?.as_str()?;
     let stamp = serde_json::from_str::<LogStamp>(stamp_raw)
         .map_err(|error| corrupt_index_row(format!("corrupt log_stamp JSON in index: {error}")))?;
     Ok((
@@ -1280,43 +1253,28 @@ fn decode_indexed_entry(
     ))
 }
 
-/// 解码列 0..12 的 `SessionSummary` 固定列序（`load_active_entries` 与 `run_cold_query` 共用）。
+/// 解码列 0..10 的 `SessionSummary` 固定列序（`load_active_entries` 与 `run_cold_query` 共用）。
 fn decode_summary_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let session_id = SessionId::new(row.get::<_, String>(0)?);
     let created_at: String = row.get(1)?;
     let updated_at: String = row.get(2)?;
     let working_dir: String = row.get(3)?;
     let model_id: String = row.get(4)?;
-    let override_profile: Option<String> = row.get(5)?;
-    let override_id: Option<String> = row.get(6)?;
-    let parent_session_id = row.get::<_, Option<String>>(7)?.map(SessionId::new);
-    let phase_str = row.get_ref(8)?.as_str()?;
+    let parent_session_id = row.get::<_, Option<String>>(5)?.map(SessionId::new);
+    let phase_str = row.get_ref(6)?.as_str()?;
     let phase = str_to_phase(phase_str)
         .ok_or_else(|| corrupt_index_row(format!("invalid session phase '{phase_str}'")))?;
-    let latest_cursor_raw: i64 = row.get(9)?;
+    let latest_cursor_raw: i64 = row.get(7)?;
     let latest_cursor = u64::try_from(latest_cursor_raw)
         .map_err(|_| corrupt_index_row(format!("negative latest_cursor {latest_cursor_raw}")))?;
-    let first_user_message: Option<String> = row.get(10)?;
-    let source_extension: Option<String> = row.get(11)?;
-    let model_override = match (override_profile, override_id) {
-        (Some(profile_name), Some(model_id)) => Some(SessionModelOverride {
-            profile_name,
-            model_id,
-        }),
-        (None, None) => None,
-        _ => {
-            return Err(corrupt_index_row(
-                "malformed partial model_override columns in session index",
-            ));
-        },
-    };
+    let first_user_message: Option<String> = row.get(8)?;
+    let source_extension: Option<String> = row.get(9)?;
     Ok(SessionSummary {
         session_id,
         created_at,
         updated_at,
         working_dir,
         model_id,
-        model_override,
         parent_session_id,
         phase,
         latest_cursor: latest_cursor.to_string(),

@@ -273,7 +273,6 @@ pub(super) fn handler_error_to_acp(error: HandlerError) -> Error {
         HandlerError::TurnAlreadyRunning | HandlerError::CompactBlocked => {
             Error::new(40900, error.to_string())
         },
-        HandlerError::NoActiveSession => Error::new(40400, error.to_string()),
         HandlerError::SessionNotFound(_) => Error::new(40401, error.to_string()),
         HandlerError::UnknownCommand(_) | HandlerError::InvalidRequest(_) => {
             Error::invalid_params().data(error.to_string())

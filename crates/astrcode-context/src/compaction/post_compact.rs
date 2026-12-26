@@ -1,10 +1,12 @@
 //! Generic rendering and budgeting for extension-contributed compact context.
 
-use astrcode_core::{compaction::POST_COMPACT_CONTEXT_MARKER, llm::LlmMessage};
+use astrcode_core::{
+    compaction::POST_COMPACT_CONTEXT_MARKER, hooks::CompactRetainedContext, llm::LlmMessage,
+};
 
 use super::assemble::collapse_compaction_whitespace;
 use crate::{
-    CompactResult, CompactRetainedContext, ContextSettings,
+    CompactResult, ContextSettings,
     token_budget::truncate_text_to_tokens,
     token_estimate::{estimate_provider_message_tokens, estimate_text_tokens},
 };

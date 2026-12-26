@@ -86,33 +86,45 @@ impl TurnScheduler {
         }
     }
 
+    /// 若活跃 turn 已完成但尚未 settle，尝试在投递路径抢先收尾；返回 `Ok(Some(true))` 表示已收尾，
+    /// `Ok(Some(false))` 表示收尾让渡给 completion watcher，`Ok(None)` 表示当前无 finished turn。
+    async fn try_settle_finished_active(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<bool>, TurnScheduleError> {
+        if !self.registry.active_is_finished(session_id) {
+            return Ok(None);
+        }
+        let turn_id = self
+            .registry
+            .active_turn_id(session_id)
+            .ok_or(TurnScheduleError::NoActiveTurn)?;
+        let finalization = self.registry.active_finalization(session_id);
+        match self
+            .settle_finished_execution_locked(session_id, &turn_id, finalization.as_ref())
+            .await
+        {
+            Ok(true) => Ok(Some(true)),
+            Ok(false) | Err(_) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    %turn_id,
+                    "finished turn settle deferred to completion watcher; queueing input"
+                );
+                Ok(Some(false))
+            },
+        }
+    }
+
     async fn inject_if_running_else_start(
         &self,
         operation: SessionOperationGuard,
         input: UserInput,
     ) -> Result<DeliveryOutcome, TurnScheduleError> {
         let session_id = operation.session_id().clone();
-        if self.registry.active_is_finished(&session_id) {
-            let turn_id = self
-                .registry
-                .active_turn_id(&session_id)
-                .ok_or(TurnScheduleError::NoActiveTurn)?;
-            let finalization = self.registry.active_finalization(&session_id);
-            match self
-                .settle_finished_execution_locked(&session_id, &turn_id, finalization.as_ref())
-                .await
-            {
-                Ok(true) => {},
-                Ok(false) | Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        %turn_id,
-                        "finished turn settle deferred to completion watcher; queueing input"
-                    );
-                    let queue_len = self.accept_pending_input(&session_id, input).await?;
-                    return Ok(DeliveryOutcome::Queued { queue_len });
-                },
-            }
+        if self.try_settle_finished_active(&session_id).await? == Some(false) {
+            let queue_len = self.accept_pending_input(&session_id, input).await?;
+            return Ok(DeliveryOutcome::Queued { queue_len });
         }
         if let Some((turn_id, session)) = self.registry.active_execution(&session_id) {
             self.inject_internal(&turn_id, &session, input).await?;
@@ -143,38 +155,17 @@ impl TurnScheduler {
     ) -> Result<DeliveryOutcome, TurnScheduleError> {
         let session_id = operation.session_id().clone();
         if self.registry.has_active(&session_id) {
-            // turn 已 durable 完成、registry 尚未 settle 的窗口：完成 watcher 可能仍在
-            // 收尾（sync/child-drain）或重试中，此时若仅入队则完全依赖 watcher 的 drain；
-            // watcher 一旦卡住，输入会永久滞留且永远不进入下一次 turn。由投递路径先收尾
-            // finished turn 再入队并立即启动队首，消除该窗口（与 watcher 的 settle 幂等）。
-            if self.registry.active_is_finished(&session_id) {
-                let turn_id = self
-                    .registry
-                    .active_turn_id(&session_id)
-                    .ok_or(TurnScheduleError::NoActiveTurn)?;
-                let finalization = self.registry.active_finalization(&session_id);
-                match self
-                    .settle_finished_execution_locked(&session_id, &turn_id, finalization.as_ref())
-                    .await
-                {
-                    Ok(true) => {
-                        let queue_len = self
-                            .enqueue_behind_pending_and_start_head(
-                                operation,
-                                input,
-                                "deliver_input:finished-drain",
-                            )
-                            .await?;
-                        return Ok(DeliveryOutcome::Queued { queue_len });
-                    },
-                    Ok(false) | Err(_) => {
-                        tracing::debug!(
-                            session_id = %session_id,
-                            %turn_id,
-                            "finished turn settle deferred to completion watcher; queueing input"
-                        );
-                    },
-                }
+            // turn 已 durable 完成、registry 尚未 settle 的窗口：由投递路径先收尾
+            // finished turn 再入队并立即启动队首，避免完全依赖 completion watcher 的 drain。
+            if self.try_settle_finished_active(&session_id).await? == Some(true) {
+                let queue_len = self
+                    .enqueue_behind_pending_and_start_head(
+                        operation,
+                        input,
+                        "deliver_input:finished-drain",
+                    )
+                    .await?;
+                return Ok(DeliveryOutcome::Queued { queue_len });
             }
             let queue_len = self.accept_pending_input(&session_id, input).await?;
             tracing::info!(

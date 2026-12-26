@@ -236,7 +236,6 @@ impl SessionSummaryProjection {
                 updated_at: String::new(),
                 working_dir: started.working_dir.clone(),
                 model_id: started.model_id.clone(),
-                model_override: started.model_override.clone(),
                 parent_session_id: started
                     .parent
                     .as_ref()
@@ -278,11 +277,10 @@ impl SessionSummaryProjection {
             DurableEventPayload::ModelIdChanged { model_id } => {
                 summary.model_id.clone_from(model_id);
             },
-            DurableEventPayload::SessionModelConfigured { selection } => {
-                summary.model_override.clone_from(selection);
-                if let Some(selected) = selection {
-                    summary.model_id.clone_from(&selected.model_id);
-                }
+            DurableEventPayload::SessionModelConfigured {
+                selection: Some(selected),
+            } => {
+                summary.model_id.clone_from(&selected.model_id);
             },
             DurableEventPayload::UserMessage { text, .. } => {
                 if summary.first_user_message.is_none() {

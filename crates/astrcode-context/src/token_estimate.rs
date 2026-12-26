@@ -18,11 +18,9 @@ const REQUEST_PADDING_DENOMINATOR: usize = 3;
 
 /// 估算 provider 请求的输入 token，并加入保守 padding。
 pub fn estimate_request_tokens<M: std::borrow::Borrow<LlmMessage>>(messages: &[M]) -> usize {
-    let raw_total = messages
-        .iter()
-        .map(|message| estimate_message_tokens(message.borrow()))
-        .sum::<usize>();
-    apply_request_padding(raw_total)
+    apply_request_padding(estimate_raw_message_tokens(
+        messages.iter().map(std::borrow::Borrow::borrow),
+    ))
 }
 
 pub(crate) fn estimate_raw_message_tokens<'a>(

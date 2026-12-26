@@ -27,10 +27,16 @@ use crate::{
 
 const MAX_RETAINED_PATCH_BYTES: usize = 256 * 1024 * 1024;
 
+#[derive(Clone)]
+enum ExecutionTarget {
+    SweBenchInstance(Box<crate::SweBenchInstanceConfig>),
+    Server { addr: String },
+}
+
 /// 评测编排器。
 pub struct EvalRunner {
     config: EvalConfig,
-    server_addr: Option<String>,
+    target: ExecutionTarget,
     resumed_results: Vec<EvalResult>,
     _daemon_lease: Option<DaemonLeaseHandle>,
 }
@@ -58,7 +64,7 @@ impl EvalRunner {
             swebench_instance::validate(instance_config).await?;
             return Ok(Self {
                 config: config.clone(),
-                server_addr: None,
+                target: ExecutionTarget::SweBenchInstance(Box::new(instance_config.clone())),
                 resumed_results,
                 _daemon_lease: None,
             });
@@ -86,7 +92,7 @@ impl EvalRunner {
 
         Ok(Self {
             config: config.clone(),
-            server_addr: Some(server_addr),
+            target: ExecutionTarget::Server { addr: server_addr },
             resumed_results,
             _daemon_lease: daemon_lease,
         })
@@ -138,14 +144,12 @@ impl EvalRunner {
                 continue;
             }
             let permit = Arc::clone(&semaphore);
-            let server_addr = self.server_addr.clone();
+            let target = self.target.clone();
             let use_local_storage = self.config.server_addr.is_none();
             let storage_root = self.config.storage_root.clone();
-            let instance_config = self.config.swe_bench_instance.clone();
             let cases_dir = self.config.cases_dir.clone();
             let keep_workdir = self.config.keep_workdir;
-            let case_id = case.id.clone();
-            let panic_case_id = case_id.clone();
+            let panic_case_id = case.id.clone();
 
             let task = async move {
                 let _permit = match permit.acquire().await {
@@ -160,26 +164,21 @@ impl EvalRunner {
                         );
                     },
                 };
-                if let Some(instance_config) = instance_config.as_ref() {
-                    run_instance_case(&case, instance_config).await
-                } else if let Some(server_addr) = server_addr.as_deref() {
-                    run_single_case(
-                        &case,
-                        server_addr,
-                        &cases_dir,
-                        keep_workdir,
-                        use_local_storage,
-                        storage_root.as_deref(),
-                    )
-                    .await
-                } else {
-                    failed_eval_result(
-                        case.id.clone(),
-                        String::new(),
-                        "eval runner has no execution environment".to_string(),
-                        "missing server and SWE-bench instance configuration".to_string(),
-                        0,
-                    )
+                match &target {
+                    ExecutionTarget::SweBenchInstance(instance_config) => {
+                        run_instance_case(&case, instance_config).await
+                    },
+                    ExecutionTarget::Server { addr } => {
+                        run_single_case(
+                            &case,
+                            addr,
+                            &cases_dir,
+                            keep_workdir,
+                            use_local_storage,
+                            storage_root.as_deref(),
+                        )
+                        .await
+                    },
                 }
             };
             tasks.push(AssertUnwindSafe(task).catch_unwind().map(move |outcome| {
@@ -710,7 +709,9 @@ mod tests {
         );
         let runner = EvalRunner {
             config: EvalConfig::default(),
-            server_addr: None,
+            target: ExecutionTarget::Server {
+                addr: String::new(),
+            },
             resumed_results: vec![result.clone()],
             _daemon_lease: None,
         };
@@ -721,7 +722,9 @@ mod tests {
 
         let duplicate_runner = EvalRunner {
             config: EvalConfig::default(),
-            server_addr: None,
+            target: ExecutionTarget::Server {
+                addr: String::new(),
+            },
             resumed_results: vec![result.clone(), result],
             _daemon_lease: None,
         };
@@ -733,7 +736,9 @@ mod tests {
 
         let unknown_runner = EvalRunner {
             config: EvalConfig::default(),
-            server_addr: None,
+            target: ExecutionTarget::Server {
+                addr: String::new(),
+            },
             resumed_results: vec![failed_eval_result(
                 "case-2".to_string(),
                 String::new(),
@@ -803,9 +808,8 @@ mod tests {
                     tool_selection: SessionToolSelection::default(),
                     source_extension: None,
                     initial_system_prompt: PersistedSystemPrompt {
-                        text: "sys".into(),
+                        prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only("sys"),
                         extra_system_prompt: None,
-                        fingerprint: "fp".into(),
                         source: SystemPromptSource::default(),
                     },
                 }),

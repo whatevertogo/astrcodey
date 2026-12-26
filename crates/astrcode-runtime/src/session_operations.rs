@@ -6,7 +6,7 @@ use astrcode_core::{
     tool::{
         CreateRootSessionRequest, CreateSessionRequest, ForkSessionRequest, SessionAccess,
         SessionApiError, SessionDeliveryOutcome, SessionExecutionView, SessionHandle,
-        SessionLifecycleState, SessionOperations, SessionReactivation, SessionState, SessionStatus,
+        SessionLifecycleState, SessionOperations, SessionReactivation, SessionState,
         SessionToolSelection, SubmitTurnRequest, SubmitTurnResult,
     },
     types::{SessionId, TurnId},
@@ -16,7 +16,7 @@ use crate::{
     child_session::{
         ChildCleanup, ChildSessionCoordinator, map_session_storage_error, map_turn_schedule_error,
     },
-    session_manager::{SessionManager, SessionManagerError},
+    session_manager::SessionManager,
     turn_scheduler::{InputDelivery, TurnScheduler},
 };
 
@@ -195,12 +195,7 @@ impl SessionOperations for ServerSessionOperations {
             .session_manager
             .create_for_extension(request)
             .await
-            .map_err(|error| match error {
-                SessionManagerError::InvalidRequest(message) => {
-                    SessionApiError::InvalidInput(message)
-                },
-                error => SessionApiError::internal(error),
-            })?;
+            .map_err(map_session_storage_error)?;
 
         Ok(SessionHandle {
             session_id: session.id().clone().into_string(),
@@ -220,16 +215,7 @@ impl SessionOperations for ServerSessionOperations {
                 request.source_extension.as_deref(),
             )
             .await
-            .map_err(|error| match error {
-                SessionManagerError::InvalidCursor(message) => {
-                    SessionApiError::InvalidInput(message)
-                },
-                error if error.is_not_found() => SessionApiError::NotFound(format!(
-                    "session not found: {}",
-                    request.source_session_id
-                )),
-                error => SessionApiError::internal(error),
-            })?;
+            .map_err(map_session_storage_error)?;
 
         Ok(SessionHandle {
             session_id: session.id().clone().into_string(),
@@ -324,10 +310,7 @@ impl SessionOperations for ServerSessionOperations {
         self.session_manager
             .configure_session_tools(&target_sid, selection)
             .await
-            .map_err(|error| match error {
-                error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
-                error => SessionApiError::internal(error),
-            })
+            .map_err(map_session_storage_error)
     }
 
     async fn configure_session_model(
@@ -339,13 +322,7 @@ impl SessionOperations for ServerSessionOperations {
         self.session_manager
             .configure_session_model(&target_sid, target)
             .await
-            .map_err(|error| match error {
-                error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
-                SessionManagerError::InvalidRequest(message) => {
-                    SessionApiError::InvalidInput(message)
-                },
-                error => SessionApiError::internal(error),
-            })
+            .map_err(map_session_storage_error)
     }
 
     async fn submit_turn(
@@ -401,26 +378,6 @@ impl SessionOperations for ServerSessionOperations {
         }
     }
 
-    async fn query_session(
-        &self,
-        access: SessionAccess<'_>,
-    ) -> Result<SessionStatus, SessionApiError> {
-        let (_, target_sid) = self.verified_session_ids(access).await?;
-
-        let view = self
-            .scheduler
-            .execution_view(&target_sid)
-            .await
-            .map_err(map_turn_schedule_error)?;
-
-        Ok(SessionStatus {
-            alive: true,
-            has_active_turn: view.active_turn_id.is_some(),
-            last_finish_reason: None,
-            message_count: view.message_count,
-        })
-    }
-
     async fn session_state(
         &self,
         access: SessionAccess<'_>,
@@ -466,41 +423,6 @@ impl SessionOperations for ServerSessionOperations {
             .recycle_session(&target_sid)
             .await
             .map_err(map_turn_schedule_error)
-    }
-
-    async fn delete_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError> {
-        let (_, target_sid) = self.verified_session_ids(access).await?;
-
-        self.scheduler
-            .delete_session(&target_sid)
-            .await
-            .map_err(map_turn_schedule_error)?;
-
-        Ok(())
-    }
-
-    async fn restore_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError> {
-        let caller_sid = SessionId::from(access.caller_session_id);
-        let target_sid = SessionId::from(access.target_session_id);
-        self.run_owned_task(
-            "session_restore_owner",
-            move |scheduler, session_manager, child_sessions| async move {
-                let _operation = scheduler
-                    .begin_session_operation(&target_sid)
-                    .await
-                    .map_err(map_turn_schedule_error)?;
-                let transition = session_manager.begin_session_transition(&target_sid).await;
-
-                child_sessions
-                    .verify_restore_access(&caller_sid, &target_sid)
-                    .await?;
-                session_manager
-                    .restore_session_in_transition(&transition)
-                    .await
-                    .map_err(map_session_storage_error)
-            },
-        )
-        .await
     }
 
     async fn reactivate_session(

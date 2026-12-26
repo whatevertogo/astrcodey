@@ -136,17 +136,6 @@ impl ConfigStore for FileConfigStore {
         })
         .await
     }
-
-    async fn save_overlay(
-        &self,
-        working_dir: &str,
-        overlay: &ConfigOverlay,
-    ) -> Result<(), ConfigStoreError> {
-        let overlay_path = PathBuf::from(working_dir)
-            .join(".astrcode")
-            .join("config.toml");
-        write_config_value(overlay_path, overlay).await
-    }
 }
 
 /// 将 serde 反序列化错误转换为更友好的提示。
@@ -299,33 +288,6 @@ activeModel = "{active_model}"
 
         assert_eq!(overlay.active_profile.as_deref(), Some("toml-overlay"));
         assert_eq!(overlay.active_model.as_deref(), Some("toml-model"));
-    }
-
-    #[tokio::test]
-    async fn save_overlay_writes_toml_by_default() {
-        let temp = tempfile::tempdir().unwrap();
-        let global_path = temp
-            .path()
-            .join("home")
-            .join(".astrcode")
-            .join("config.toml");
-        let workspace = temp.path().join("workspace");
-        let store = FileConfigStore::new(global_path);
-        let overlay = ConfigOverlay {
-            active_profile: Some("openai".into()),
-            active_model: Some("gpt-4.1".into()),
-            ..ConfigOverlay::default()
-        };
-
-        store
-            .save_overlay(workspace.to_str().unwrap(), &overlay)
-            .await
-            .unwrap();
-
-        let overlay_path = workspace.join(".astrcode").join("config.toml");
-        assert!(overlay_path.exists());
-        let saved = std::fs::read_to_string(overlay_path).unwrap();
-        assert!(saved.contains("activeProfile = \"openai\""));
     }
 
     #[tokio::test]

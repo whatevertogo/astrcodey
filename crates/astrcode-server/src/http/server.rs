@@ -158,10 +158,6 @@ pub fn router_with_daemon(
             "/api/sessions/{id}/commands/{name}",
             post(sessions::invoke_command),
         )
-        .route(
-            "/api/sessions/{id}/compact",
-            post(sessions::compact_session),
-        )
         .route("/api/sessions/{id}/abort", post(sessions::abort_session))
         .route("/api/sessions/{id}/fork", post(sessions::fork_session))
         .route("/api/sessions/{id}", delete(sessions::delete_session))
@@ -383,28 +379,8 @@ pub async fn run_http_server(
     daemon.force_begin_drain();
     server_app.shutdown().await;
 
-    if let Some(paths) = advertised_paths.clone() {
-        let instance_id = daemon.instance_id().to_owned();
-        let endpoint_path = paths.endpoint_path().to_path_buf();
-        match tokio::task::spawn_blocking(move || paths.remove_endpoint_if_matching(&instance_id))
-            .await
-        {
-            Ok(Ok(_)) => {},
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    path = %endpoint_path.display(),
-                    %error,
-                    "failed to remove daemon endpoint.json during shutdown"
-                );
-            },
-            Err(error) => {
-                tracing::warn!(
-                    path = %endpoint_path.display(),
-                    %error,
-                    "endpoint cleanup task failed during shutdown"
-                );
-            },
-        }
+    if let Some(paths) = advertised_paths.as_ref() {
+        super::daemon::remove_advertised_endpoint(paths, daemon.instance_id(), "shutdown").await;
     }
 
     // Lock release ordering invariant: release `daemon.lock` before releasing any idle-drain

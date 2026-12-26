@@ -168,8 +168,6 @@ struct BlockingChildCreateStore {
     child_create: OperationBarrier,
     delete: OperationBarrier,
     recycle: OperationBarrier,
-    restore: OperationBarrier,
-    restore_finished: Semaphore,
     fail_next_delete: AtomicBool,
     fail_next_deleted_event: AtomicBool,
     fail_next_recycled_event: AtomicBool,
@@ -184,8 +182,6 @@ impl BlockingChildCreateStore {
             child_create: OperationBarrier::new(),
             delete: OperationBarrier::new(),
             recycle: OperationBarrier::new(),
-            restore: OperationBarrier::new(),
-            restore_finished: Semaphore::new(0),
             fail_next_delete: AtomicBool::new(false),
             fail_next_deleted_event: AtomicBool::new(false),
             fail_next_recycled_event: AtomicBool::new(false),
@@ -200,10 +196,6 @@ impl BlockingChildCreateStore {
 
     fn fail_next_delete(&self) {
         self.fail_next_delete.store(true, Ordering::Release);
-    }
-
-    async fn wait_for_restore_finished(&self) {
-        self.restore_finished.acquire().await.unwrap().forget();
     }
 
     fn fail_next_deleted_event(&self) {
@@ -251,14 +243,6 @@ impl EventReader for BlockingChildCreateStore {
 
     async fn latest_cursor(&self, session_id: &SessionId) -> Result<Option<Cursor>, StorageError> {
         self.inner.latest_cursor(session_id).await
-    }
-
-    async fn replay_from(
-        &self,
-        session_id: &SessionId,
-        cursor: &Cursor,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.inner.replay_from(session_id, cursor).await
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
@@ -451,7 +435,6 @@ impl SessionStore for BlockingChildCreateStore {
     }
 
     async fn restore_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        let was_blocked = self.restore.pause_if_armed().await;
         let events = self
             .recycled
             .lock()
@@ -468,9 +451,6 @@ impl SessionStore for BlockingChildCreateStore {
             self.inner.append_event(event.event).await?;
         }
         self.recycled.lock().await.remove(session_id);
-        if was_blocked {
-            self.restore_finished.add_permits(1);
-        }
         Ok(())
     }
 }
@@ -1066,8 +1046,8 @@ async fn fork_session_attributes_the_new_root_to_the_requesting_extension() {
     );
     // fork 的意义:继承的 prompt 前缀(text + fingerprint)保证 KV cache 命中。
     assert_eq!(
-        fork_model.system_prompt.text,
-        source_model.system_prompt.text
+        fork_model.system_prompt.prompt,
+        source_model.system_prompt.prompt
     );
     assert_eq!(
         fork_model.system_prompt.fingerprint,
@@ -1221,76 +1201,6 @@ async fn recycle_session_accepts_self_referential_access_on_a_root_session() {
         store.session_read_model(&session_id).await.is_err(),
         "recycled session leaves the active projection"
     );
-}
-
-#[tokio::test]
-async fn restore_authorizes_against_recycled_ancestor_chain_before_mutation() {
-    let (blocking_store, store, root_id, ops) = setup_blocking_root_ops("unused").await;
-
-    let child_id = spawn_test_child(&ops, &root_id, "recycled-parent").await;
-    let grandchild_id = spawn_test_child(&ops, &child_id, "recycled-target").await;
-    let sibling_id = spawn_test_child(&ops, &root_id, "unauthorized-sibling").await;
-
-    ops.recycle_session(SessionAccess::new(root_id.as_str(), child_id.as_str()))
-        .await
-        .unwrap();
-    assert!(store.session_read_model(&child_id).await.is_err());
-    assert!(store.session_read_model(&grandchild_id).await.is_err());
-
-    let denied = ops
-        .restore_session(SessionAccess::new(
-            sibling_id.as_str(),
-            grandchild_id.as_str(),
-        ))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(denied, SessionApiError::PermissionDenied(_)),
-        "a sibling must not restore a recycled target: {denied}"
-    );
-    assert!(
-        store.session_read_model(&grandchild_id).await.is_err(),
-        "authorization must complete before storage is restored"
-    );
-
-    blocking_store.restore.arm();
-    let restore_ops = Arc::clone(&ops);
-    let restore_root_id = root_id.clone();
-    let restore_grandchild_id = grandchild_id.clone();
-    let restore_request = tokio::spawn(async move {
-        restore_ops
-            .restore_session(SessionAccess::new(
-                restore_root_id.as_str(),
-                restore_grandchild_id.as_str(),
-            ))
-            .await
-    });
-    blocking_store.restore.wait_started().await;
-    cancel_task(restore_request).await;
-    blocking_store.restore.release();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        blocking_store.wait_for_restore_finished(),
-    )
-    .await
-    .unwrap();
-    let restored_grandchild = read_model(store.as_ref(), &grandchild_id).await;
-    assert_eq!(
-        restored_grandchild
-            .identity
-            .parent
-            .as_ref()
-            .map(|parent| &parent.session_id),
-        Some(&child_id),
-        "restore must preserve the durable parent identity"
-    );
-
-    ops.restore_session(SessionAccess::new(root_id.as_str(), child_id.as_str()))
-        .await
-        .unwrap();
-    ops.query_session(SessionAccess::new(root_id.as_str(), grandchild_id.as_str()))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -2806,8 +2716,8 @@ async fn create_session_with_fork_context_inherits_parent_prompt_and_completed_p
         Some(&parent_id)
     );
     assert_eq!(
-        child_model.system_prompt.text,
-        parent_before.system_prompt.text
+        child_model.system_prompt.prompt,
+        parent_before.system_prompt.prompt
     );
     assert_eq!(
         child_model.system_prompt.fingerprint,

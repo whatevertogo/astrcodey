@@ -300,9 +300,8 @@ struct TurnEventPublisher {
 
 #[async_trait::async_trait]
 impl EventPublisher for TurnEventPublisher {
-    // durable-in-try_send 与 session 路径（`crate::session_runtime` 的
-    // `SessionScopedEventPublisher`，直接拒绝 durable）语义不同：这里接受并入队，
-    // 由 ingress worker 经 `dispatch_payload` 持久化。
+    // `try_send` 接受 live 与 durable 事件并入队，由 ingress worker 经 `dispatch_payload`
+    // 异步处理。
     fn try_send(&self, payload: EventPayload) -> Result<(), EventSendError> {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = self.command_tx.try_send(IngressCommand::Publish {

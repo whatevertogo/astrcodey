@@ -60,9 +60,8 @@ pub use raw::{
 };
 pub use resolve::{
     ModelLimitHints, ModelLimitSource, ResolveError, ResolvedModelLimits, merge_overlay,
-    profile_has_resolvable_api_key, profile_has_resolvable_api_key_with_runtime,
-    resolve_llm_settings_for_profile_model, resolve_model_limits,
-    resolve_profile_connection_api_key,
+    profile_has_resolvable_api_key_with_runtime, resolve_llm_settings_for_profile_model,
+    resolve_model_limits, resolve_profile_connection_api_key,
 };
 
 pub use crate::sandbox::{SandboxSection, SandboxSettings};
@@ -87,13 +86,6 @@ pub trait ConfigStore: Send + Sync {
         &self,
         working_dir: &str,
     ) -> Result<Option<ConfigOverlay>, ConfigStoreError>;
-
-    /// 保存项目级覆盖配置。
-    async fn save_overlay(
-        &self,
-        working_dir: &str,
-        overlay: &ConfigOverlay,
-    ) -> Result<(), ConfigStoreError>;
 }
 
 /// 配置操作产生的错误。

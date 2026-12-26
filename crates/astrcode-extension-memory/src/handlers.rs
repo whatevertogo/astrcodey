@@ -7,9 +7,9 @@ use astrcode_extension_sdk::{
         ExtensionCall, ExtensionError, HookResult, LifecycleContext, LifecycleHandler,
         PostCompactContext, PostCompactHandler, PreCompactContext, PreCompactHandler,
         PreCompactResult, PreparedProviderContribution, PreparedProviderEffect, PromptBuildContext,
-        PromptBuildHandler, PromptContributions, ProviderContext, ProviderContributionHandler,
-        ProviderContributionId, ProviderSettlementContext, ToolContext, ToolHandler,
-        ToolPlanContext,
+        PromptBuildHandler, PromptContributions, PromptSection, ProviderContext,
+        ProviderContributionHandler, ProviderContributionId, ProviderSettlementContext,
+        ToolContext, ToolHandler, ToolPlanContext,
     },
     host::HostLlmRole,
     llm::{LlmContent, LlmMessage, LlmRole},
@@ -781,10 +781,9 @@ impl PromptBuildHandler for MemoryPromptBuildHandler {
             .await?;
 
         let body = prompts::resident_memory_prompt(&compiled.prompt_text);
-        Ok(PromptContributions {
-            additional_instructions: vec![body],
-            ..Default::default()
-        })
+        Ok(PromptContributions::from_section(
+            PromptSection::new("memory:resident_profile", body).with_title("Memory"),
+        ))
     }
 }
 

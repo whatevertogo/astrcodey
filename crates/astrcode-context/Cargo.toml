@@ -16,7 +16,7 @@ tracing = { workspace = true }
 criterion = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [[bench]]
 name = "context_snapshot"

@@ -67,11 +67,7 @@ pub(in crate::http) async fn upgrade_acp_websocket(
     }
 
     let Ok(lease) = state.daemon.try_acquire_lease(DaemonClientKindDto::Acp) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "daemon_shutting_down",
-            "Daemon is shutting down",
-        );
+        return crate::http::daemon_shutting_down_response();
     };
 
     let server_app = Arc::clone(&state.app);

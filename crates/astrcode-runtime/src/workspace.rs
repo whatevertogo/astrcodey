@@ -14,7 +14,7 @@ use std::{
 };
 
 use astrcode_core::{
-    hostpaths::{WorkspacePathError, canonicalize_workspace_path, has_sensitive_path_component},
+    hostpaths::{WorkspacePathError, has_sensitive_path_component},
     types::SessionId,
 };
 use astrcode_storage::SessionStore;
@@ -254,8 +254,12 @@ pub(super) fn resolve_existing_workspace_path(
             "sensitive path `{stripped}` is not accessible"
         )));
     }
-    let resolved = canonicalize_workspace_path(root, stripped)?;
+    if stripped.contains('\0') {
+        return Err(astrcode_core::hostpaths::WorkspacePathError::ContainsNul.into());
+    }
+    astrcode_core::hostpaths::validate_relative_path_components(Path::new(stripped))?;
     let canon_root = root.canonicalize()?;
+    let resolved = canon_root.join(stripped).canonicalize()?;
     let rel = resolved
         .strip_prefix(&canon_root)
         .map_err(|_| WorkspaceError::PermissionDenied("path escapes workspace root".into()))?;

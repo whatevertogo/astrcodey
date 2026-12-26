@@ -19,7 +19,7 @@ use super::{
     ColdSummaryEntry, FileSystemSessionRepository, SessionMeta, corrupt_projection,
     dir_scan::{find_session_dir_blocking, is_subagent_dir},
     log_stamp::LogStamp,
-    session_index::{ColdQueryPlan, FastColdQueryOutcome, IndexedSessionUpsert},
+    session_index::{ColdQueryPlan, IndexedSessionUpsert},
     validate_storage_session_id,
 };
 use crate::{
@@ -45,17 +45,6 @@ impl EventReader for FileSystemSessionRepository {
         let meta = self.get_or_open_meta(session_id).await?;
         let cursor = meta.visibility.snapshot().cursor();
         Ok(Some(cursor))
-    }
-
-    async fn replay_from(
-        &self,
-        session_id: &SessionId,
-        cursor: &Cursor,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        let watermark = meta.confirmed_watermark(session_id)?;
-        let seq = parse_cursor(cursor)?;
-        meta.log.replay_after_at(watermark, seq).await
     }
 
     async fn replay_from_limited(
@@ -169,14 +158,6 @@ impl EventReader for FileSystemSessionRepository {
             .into_keys()
             .collect())
     }
-
-    async fn list_all_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
-        Ok(self
-            .list_all_session_locations()
-            .await?
-            .into_keys()
-            .collect())
-    }
 }
 
 #[async_trait::async_trait]
@@ -199,7 +180,11 @@ impl SessionReader for FileSystemSessionRepository {
     }
 
     async fn list_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError> {
-        Ok(self.list_session_catalog().await?.summaries)
+        let locations = self.list_root_session_locations().await?;
+        Ok(self
+            .catalog_for_locations(&locations, true)
+            .await?
+            .summaries)
     }
 
     async fn sessions_to_inspect_on_startup(&self) -> Result<Vec<SessionId>, StorageError> {
@@ -237,11 +222,6 @@ impl SessionReader for FileSystemSessionRepository {
         let mut pending = outputs.into_iter().flatten().collect::<Vec<_>>();
         pending.sort();
         Ok(pending)
-    }
-
-    async fn list_session_catalog(&self) -> Result<SessionCatalog, StorageError> {
-        let locations = self.list_root_session_locations().await?;
-        self.catalog_for_locations(&locations, true).await
     }
 
     async fn list_all_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError> {
@@ -292,7 +272,7 @@ impl SessionReader for FileSystemSessionRepository {
             })
             .await?;
 
-            if let FastColdQueryOutcome::Hit(cold_result) = outcome {
+            if let Some(cold_result) = outcome {
                 self.diagnostics.record_catalog_fast_path_hit();
                 return Ok(finalize_cold_query(
                     query,
@@ -374,7 +354,7 @@ impl SessionReader for FileSystemSessionRepository {
                 ))
             })
             .await?;
-            if let FastColdQueryOutcome::Hit(cold_result) = outcome {
+            if let Some(cold_result) = outcome {
                 self.catalog_sync.write().record_synced(
                     root_only,
                     cold_result.generation,

@@ -71,9 +71,6 @@ pub fn canonicalize_workspace_path(
         return Err(WorkspacePathError::ContainsNul);
     }
     let relative = Path::new(relative);
-    if relative.is_absolute() {
-        return Err(WorkspacePathError::AbsolutePathNotAllowed);
-    }
     validate_relative_path_components(relative)?;
 
     let root = root.as_ref().canonicalize()?;
@@ -427,13 +424,11 @@ pub fn is_sensitive_path_component(component: &str) -> bool {
         })
 }
 
-/// Return whether `path` (raw or lexically normalized) touches any sensitive component.
+/// Return whether `path` touches any sensitive component.
+///
+/// Lexical normalization only collapses `.` / `..` and never synthesizes new `Normal`
+/// components, so scanning the raw path already covers any normalized form.
 pub fn has_sensitive_path_component(path: &Path) -> bool {
-    let normalized = normalize_lexical_path(path);
-    path_has_raw_sensitive_component(path) || path_has_raw_sensitive_component(&normalized)
-}
-
-fn path_has_raw_sensitive_component(path: &Path) -> bool {
     path.components().any(|component| match component {
         Component::Normal(value) => value
             .to_string_lossy()

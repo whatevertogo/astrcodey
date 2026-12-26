@@ -70,7 +70,7 @@ struct EvalCli {
     #[arg(long)]
     server_addr: Option<String>,
     /// 在官方 SWE-bench x86_64 instance image 中逐例求解。
-    #[arg(long)]
+    #[arg(long, requires = "swe_instance_server_config")]
     swe_instance_solver_binary: Option<PathBuf>,
     /// instance server 配置；provider 必须指向可信 gateway，且不能包含秘密。
     #[arg(long, requires = "swe_instance_solver_binary")]
@@ -285,11 +285,10 @@ async fn main() -> ExitCode {
                 timeout_secs: 1800,
             });
 
-    let swe_bench_instance = match (
-        cli.swe_instance_solver_binary,
-        cli.swe_instance_server_config,
-    ) {
-        (Some(solver_binary), Some(server_config)) => Some(SweBenchInstanceConfig {
+    let swe_bench_instance = cli
+        .swe_instance_solver_binary
+        .zip(cli.swe_instance_server_config)
+        .map(|(solver_binary, server_config)| SweBenchInstanceConfig {
             solver_binary,
             server_config,
             image_namespace: cli.swe_instance_image_namespace,
@@ -300,17 +299,7 @@ async fn main() -> ExitCode {
             audit_dir: cli.swe_instance_audit_dir,
             container_prefix: cli.swe_instance_container_prefix,
             streaming_harness,
-        }),
-        (Some(_), None) => {
-            eprintln!("--swe-instance-solver-binary requires --swe-instance-server-config");
-            return ExitCode::from(2);
-        },
-        (None, Some(_)) => {
-            eprintln!("--swe-instance-server-config requires --swe-instance-solver-binary");
-            return ExitCode::from(2);
-        },
-        (None, None) => None,
-    };
+        });
 
     let config = EvalConfig {
         cases_dir: cli.cases,
@@ -355,11 +344,9 @@ async fn main() -> ExitCode {
             } else {
                 println!("{text}");
             }
-            let predictions_output = match (cli.swe_predictions_output, cli.swe_harness) {
-                (Some(path), _) => Some(path),
-                (None, true) => Some(default_swe_predictions_output()),
-                (None, false) => None,
-            };
+            let predictions_output = cli
+                .swe_predictions_output
+                .or_else(|| cli.swe_harness.then(default_swe_predictions_output));
             if let Some(path) = predictions_output.as_deref() {
                 if let Err(e) = write_swe_predictions(&report, path) {
                     eprintln!("Failed to write SWE-bench predictions: {e}");
@@ -370,22 +357,18 @@ async fn main() -> ExitCode {
                     report.swe_bench_prediction_count(),
                     path.display()
                 );
-            }
-            if cli.swe_harness {
-                let Some(path) = predictions_output.as_deref() else {
-                    eprintln!("SWE-bench harness requires a predictions output path");
-                    return ExitCode::from(1);
-                };
-                let harness_config = SweHarnessConfig {
-                    python: cli.swe_harness_python,
-                    dataset: cli.swe_harness_dataset,
-                    split: cli.swe_harness_split,
-                    run_id: cli.swe_harness_run_id,
-                    max_workers: cli.swe_harness_max_workers,
-                };
-                if let Err(e) = run_swe_harness(path, harness_config).await {
-                    eprintln!("SWE-bench harness failed: {e}");
-                    return ExitCode::from(1);
+                if cli.swe_harness {
+                    let harness_config = SweHarnessConfig {
+                        python: cli.swe_harness_python,
+                        dataset: cli.swe_harness_dataset,
+                        split: cli.swe_harness_split,
+                        run_id: cli.swe_harness_run_id,
+                        max_workers: cli.swe_harness_max_workers,
+                    };
+                    if let Err(e) = run_swe_harness(path, harness_config).await {
+                        eprintln!("SWE-bench harness failed: {e}");
+                        return ExitCode::from(1);
+                    }
                 }
             }
             if !report.all_passed() {

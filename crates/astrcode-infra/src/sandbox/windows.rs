@@ -331,7 +331,7 @@ pub async fn spawn_sandboxed(
     }
 
     let restricted_token = create_restricted_token_for_sid(&capability_sid)?;
-    let resolved_program = resolve_program_path(&spec.program, &spec.env)?;
+    let resolved_program = resolve_program_path(&spec.program, &spec.env);
     let command_line = build_windows_command_line(&resolved_program, &spec.args);
     let mut env = spec.env.clone();
     if let Some(temp_dir) = &sandbox_temp_dir {
@@ -1211,13 +1211,10 @@ fn wait_process_timeout_blocking(
     Ok(ExitStatus::from_raw(exit_code))
 }
 
-fn resolve_program_path(
-    program: &OsStr,
-    env: &[(OsString, OsString)],
-) -> Result<OsString, OsSandboxError> {
+fn resolve_program_path(program: &OsStr, env: &[(OsString, OsString)]) -> OsString {
     let as_path = Path::new(program);
     if as_path.components().count() > 1 || as_path.is_absolute() {
-        return Ok(program.to_os_string());
+        return program.to_os_string();
     }
     let path_var = env
         .iter()
@@ -1242,7 +1239,7 @@ fn resolve_program_path(
             if has_ext {
                 let candidate = dir.join(program);
                 if candidate.is_file() {
-                    return Ok(candidate.into_os_string());
+                    return candidate.into_os_string();
                 }
             } else {
                 for ext in &exts {
@@ -1250,13 +1247,13 @@ fn resolve_program_path(
                     name.push(ext);
                     let candidate = dir.join(name);
                     if candidate.is_file() {
-                        return Ok(candidate.into_os_string());
+                        return candidate.into_os_string();
                     }
                 }
             }
         }
     }
-    Ok(program.to_os_string())
+    program.to_os_string()
 }
 
 fn override_env_case_insensitive(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
@@ -1298,52 +1295,15 @@ fn build_unicode_env_block(env: &[(OsString, OsString)]) -> Vec<u16> {
 
 fn build_windows_command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
     let mut line = Vec::new();
-    append_windows_arg(&mut line, program, true);
+    let program_units: Vec<u16> = program.encode_wide().collect();
+    crate::append_windows_escaped_arg(&mut line, &program_units);
     for arg in args {
         line.push(b' ' as u16);
-        append_windows_arg(&mut line, arg, false);
+        let units: Vec<u16> = arg.encode_wide().collect();
+        crate::append_windows_escaped_arg(&mut line, &units);
     }
     line.push(0);
     line
-}
-
-fn append_windows_arg(out: &mut Vec<u16>, arg: &OsStr, force_quote_if_spaces: bool) {
-    let units: Vec<u16> = arg.encode_wide().collect();
-    let needs_quotes = units.is_empty()
-        || units
-            .iter()
-            .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
-    if !needs_quotes && !force_quote_if_spaces {
-        out.extend(units);
-        return;
-    }
-    if !needs_quotes {
-        out.extend(units);
-        return;
-    }
-    out.push(b'"' as u16);
-    let mut backslashes = 0usize;
-    for u in units {
-        if u == b'\\' as u16 {
-            backslashes += 1;
-        } else if u == b'"' as u16 {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push(b'\\' as u16);
-            }
-            out.push(b'"' as u16);
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push(b'\\' as u16);
-            }
-            out.push(u);
-            backslashes = 0;
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push(b'\\' as u16);
-    }
-    out.push(b'"' as u16);
 }
 
 fn to_wide_null(value: &OsStr) -> Vec<u16> {

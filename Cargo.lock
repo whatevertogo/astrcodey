@@ -625,7 +625,6 @@ dependencies = [
 name = "astrcode-runtime"
 version = "0.5.3"
 dependencies = [
- "arc-swap",
  "astrcode-ai",
  "astrcode-bundled-extensions",
  "astrcode-context",
@@ -681,7 +680,6 @@ dependencies = [
  "astrcode-infra",
  "astrcode-protocol",
  "astrcode-runtime",
- "astrcode-session",
  "astrcode-session-projection",
  "astrcode-storage",
  "async-trait",
@@ -736,7 +734,6 @@ version = "0.5.3"
 dependencies = [
  "astrcode-core",
  "jiff 1.1.1",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

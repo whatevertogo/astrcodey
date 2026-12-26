@@ -1006,7 +1006,12 @@ async fn session_bind_invalidates_preloaded_owner_profile_and_http_routes_handle
         .session("rebound-sess", &workspace, None)
         .build_prompt(Vec::new());
     let contribs = prompt_build.handle(pb_ctx).await.unwrap();
-    let joined = contribs.additional_instructions.join("\n");
+    let joined = contribs
+        .sections
+        .iter()
+        .map(|s| s.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         !joined.contains("OWNER_PRIVATE_SOUL_V1") && !joined.contains("对核桃严重过敏"),
         "rebound group session must not leak preloaded owner profile: {joined}"

@@ -21,7 +21,6 @@ use astrcode_session_projection::AgentSessionStatus;
 use astrcode_storage::SessionBlobStore;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     response::{
         IntoResponse, Response,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -39,7 +38,6 @@ use uuid::Uuid;
 use crate::http::{
     HttpState,
     daemon::DaemonLeaseGuard,
-    error_response,
     projection::{
         blocks::hydrate_event_for_http,
         live::{event_to_deltas, event_to_replay_deltas},
@@ -142,11 +140,7 @@ pub(in crate::http) async fn session_stream(
         .daemon
         .try_acquire_lease(DaemonClientKindDto::Web)
     else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "daemon_shutting_down",
-            "Daemon is shutting down",
-        );
+        return super::daemon_shutting_down_response();
     };
     let shutdown_token = http_state.app.runtime().shutdown_token().clone();
     tracing::info!(session_id = %raw_session_id, cursor = ?query.cursor, "SSE stream connected");

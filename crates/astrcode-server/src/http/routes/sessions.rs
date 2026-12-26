@@ -7,19 +7,18 @@ use astrcode_core::{
 use astrcode_protocol::{
     http::{
         CommandCompletionItemDto, CommandCompletionRequest, CommandCompletionResponse,
-        CommandInvokeRequest, CommandInvokeResponse, CompactSessionRequest, CompactSessionResponse,
-        ConfigureSessionModelRequest, ConfigureSessionToolsRequest, ConfigureSessionToolsResponse,
-        ConversationCursorDto, ConversationTimelineCursorDto, CreateSessionRequest,
-        CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest, PromptSubmitResponse,
-        SessionListItemDto, SessionListResponseDto, SessionModelResponseDto,
-        SlashCommandListResponseDto, ToolApprovalRequest, ToolSelectionDto,
+        CommandInvokeRequest, CommandInvokeResponse, ConfigureSessionModelRequest,
+        ConfigureSessionToolsRequest, ConfigureSessionToolsResponse, ConversationCursorDto,
+        ConversationTimelineCursorDto, CreateSessionRequest, CreateSessionResponseDto,
+        DeleteProjectResponseDto, PromptRequest, PromptSubmitResponse, SessionListItemDto,
+        SessionListResponseDto, SessionModelResponseDto, SlashCommandListResponseDto,
+        ToolApprovalRequest, ToolSelectionDto,
     },
     wire::PhaseDto,
 };
 use astrcode_runtime::session_command_contract::{
     CommandInvocation, CommandList, HandlerError, PromptSubmission,
 };
-use astrcode_session::compaction::ManualCompactionOutcome;
 use astrcode_session_projection::SessionSummary;
 use astrcode_storage::{SessionQuery, StorageError};
 use axum::{
@@ -735,34 +734,6 @@ pub(in crate::http) async fn list_commands_for_working_dir(
         .command_list_for_working_dir(&working_dir, false)
         .await;
     Json(command_list_to_dto(command_list)).into_response()
-}
-
-pub(in crate::http) async fn compact_session(
-    State(state): State<HttpState>,
-    Path(session_id): Path<String>,
-    Json(request): Json<CompactSessionRequest>,
-) -> Response {
-    let session_id = SessionId::from(session_id);
-    match state
-        .app
-        .session_commands()
-        .compact_session(&session_id, request.keep_recent_turns)
-        .await
-    {
-        Ok(ManualCompactionOutcome::Compacted { messages_removed }) => {
-            Json(CompactSessionResponse {
-                compacted: true,
-                message: format!("compact completed; {messages_removed} messages removed"),
-            })
-            .into_response()
-        },
-        Ok(ManualCompactionOutcome::Skipped { message }) => Json(CompactSessionResponse {
-            compacted: false,
-            message,
-        })
-        .into_response(),
-        Err(error) => handler_error_response(error, "compact_failed"),
-    }
 }
 
 pub(in crate::http) async fn abort_session(

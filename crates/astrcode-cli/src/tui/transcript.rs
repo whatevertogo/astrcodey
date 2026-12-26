@@ -108,7 +108,6 @@ pub(crate) struct ChildAgentStep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolCardState {
-    pub(crate) call_id: String,
     pub(crate) tool_name: String,
     pub(crate) display_name: String,
     pub(crate) summary: String,
@@ -124,10 +123,9 @@ pub(crate) struct ToolCardState {
 }
 
 impl ToolCardState {
-    pub(crate) fn new(call_id: String, tool_name: String, summary: String) -> Self {
+    pub(crate) fn new(tool_name: String, summary: String) -> Self {
         let display_name = tool_display_name(&tool_name).to_string();
         Self {
-            call_id,
             tool_name,
             display_name,
             summary,
@@ -385,7 +383,6 @@ impl TranscriptStore {
                 let rev = self.bump_next_revision();
                 self.entries
                     .push(TranscriptEntry::Tool(Box::new(ToolCardState::new(
-                        call_id.to_string(),
                         tool_name.to_string(),
                         summary,
                     ))));
@@ -809,7 +806,7 @@ mod tests {
 
     #[test]
     fn live_output_truncates_on_char_boundary() {
-        let mut card = ToolCardState::new("c1".into(), "shell".into(), "echo".into());
+        let mut card = ToolCardState::new("shell".into(), "echo".into());
         let chunk = "你好世界\n".repeat(4000);
         card.append_live_output(&chunk);
         assert!(card.live_output.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES);

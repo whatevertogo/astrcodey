@@ -692,12 +692,6 @@ pub trait SessionOperations: Send + Sync {
         request: SubmitTurnRequest,
     ) -> Result<SubmitTurnResult, SessionApiError>;
 
-    /// 查询目标 session 状态。
-    async fn query_session(
-        &self,
-        access: SessionAccess<'_>,
-    ) -> Result<SessionStatus, SessionApiError>;
-
     /// 查询活跃或已回收 session 的生命周期与执行快照。
     async fn session_state(
         &self,
@@ -710,19 +704,10 @@ pub trait SessionOperations: Send + Sync {
 
     /// 回收目标 session 到 .recycled/ 目录（默认的清理方式）。
     ///
-    /// 数据保留用于调试/审计，可通过 `restore_session` 恢复。
+    /// 数据保留用于调试/审计，可通过 `reactivate_session` 重新激活。
     async fn recycle_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError>;
 
-    /// 永久删除目标 session 及其所有数据。
-    async fn delete_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError>;
-
-    /// 从 .recycled/ 恢复一个已回收的 session。
-    async fn restore_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError>;
-
-    /// 完整激活一个已回收的直属子 session。
-    ///
-    /// 与仅恢复存储位置的 [`Self::restore_session`] 不同，该操作还必须恢复运行时并
-    /// 重新建立父 session 的活跃子会话关系。
+    /// 完整激活一个已回收的直属子 session，恢复运行时并重新建立父 session 的活跃子会话关系。
     async fn reactivate_session(
         &self,
         _access: SessionAccess<'_>,
@@ -920,15 +905,6 @@ pub enum SubmitTurnResult {
     },
     /// 异步后台执行。
     Backgrounded { task_id: String, session_id: String },
-}
-
-/// 会话状态查询结果。
-#[derive(Debug, Clone)]
-pub struct SessionStatus {
-    pub alive: bool,
-    pub has_active_turn: bool,
-    pub last_finish_reason: Option<String>,
-    pub message_count: usize,
 }
 
 /// Session 数据当前所处的生命周期位置。

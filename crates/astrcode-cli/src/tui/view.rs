@@ -1392,8 +1392,7 @@ mod bench_tests {
             for i in 0..10_000 {
                 big_out.push_str(&format!("output line {i:05}: status ok payload text\n"));
             }
-            let mut card =
-                ToolCardState::new("c1".into(), "process.run".into(), "cargo test".into());
+            let mut card = ToolCardState::new("process.run".into(), "cargo test".into());
             card.status = ToolStatus::Completed;
             card.final_content = big_out;
             card.expanded = Some(true);

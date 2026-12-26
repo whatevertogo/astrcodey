@@ -1111,8 +1111,7 @@ fn validate_instance_id(instance_id: &str) -> Result<(), EvalError> {
         && issue_number
             .chars()
             .all(|character| character.is_ascii_digit())
-        && !instance_id.contains("../")
-        && !instance_id.contains("/..");
+        && !instance_id.contains("..");
     if valid {
         Ok(())
     } else {

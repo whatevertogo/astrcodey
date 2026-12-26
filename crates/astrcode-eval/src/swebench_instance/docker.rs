@@ -94,18 +94,20 @@ impl ContainerGuard {
         }
     }
 
-    fn pending_cleanup_commands(&self) -> Vec<(&'static str, Vec<String>)> {
-        let mut commands = Vec::with_capacity(self.containers.len() + 2);
-        for (name, removed) in self.containers.iter().rev() {
+    fn pending_cleanup_steps(&self) -> Vec<(CleanupTarget, &'static str, Vec<String>)> {
+        let mut steps = Vec::with_capacity(self.containers.len() + 2);
+        for (index, (name, removed)) in self.containers.iter().enumerate().rev() {
             if !removed {
-                commands.push((
+                steps.push((
+                    CleanupTarget::Container(index),
                     "failed to remove SWE-bench container",
                     vec!["rm".to_owned(), "--force".to_owned(), name.clone()],
                 ));
             }
         }
         if !self.gateway_disconnected {
-            commands.push((
+            steps.push((
+                CleanupTarget::GatewayDisconnect,
                 "failed to disconnect provider gateway",
                 vec![
                     "network".to_owned(),
@@ -116,7 +118,8 @@ impl ContainerGuard {
             ));
         }
         if !self.network_removed {
-            commands.push((
+            steps.push((
+                CleanupTarget::NetworkRemove,
                 "failed to remove case network",
                 vec![
                     "network".to_owned(),
@@ -125,7 +128,7 @@ impl ContainerGuard {
                 ],
             ));
         }
-        commands
+        steps
     }
 
     pub(super) async fn remove(&mut self) {
@@ -142,56 +145,36 @@ impl ContainerGuard {
         F: FnMut(Vec<String>) -> Fut,
         Fut: std::future::Future<Output = Result<(), EvalError>>,
     {
-        for (name, removed) in self.containers.iter_mut().rev() {
-            if *removed {
-                continue;
-            }
-            let args = vec!["rm".to_owned(), "--force".to_owned(), name.clone()];
+        for (target, message, args) in self.pending_cleanup_steps() {
             match run(args.clone()).await {
-                Ok(()) => *removed = true,
-                Err(error) => {
-                    tracing::warn!(%error, ?args, "failed to remove SWE-bench container");
+                Ok(()) => match target {
+                    CleanupTarget::Container(index) => self.containers[index].1 = true,
+                    CleanupTarget::GatewayDisconnect => self.gateway_disconnected = true,
+                    CleanupTarget::NetworkRemove => self.network_removed = true,
                 },
-            }
-        }
-        if !self.gateway_disconnected {
-            let args = vec![
-                "network".to_owned(),
-                "disconnect".to_owned(),
-                self.network_name.clone(),
-                self.provider_gateway_container.clone(),
-            ];
-            match run(args.clone()).await {
-                Ok(()) => self.gateway_disconnected = true,
                 Err(error) => {
-                    tracing::warn!(%error, ?args, "failed to disconnect provider gateway");
-                },
-            }
-        }
-        if !self.network_removed {
-            let args = vec![
-                "network".to_owned(),
-                "rm".to_owned(),
-                self.network_name.clone(),
-            ];
-            match run(args.clone()).await {
-                Ok(()) => self.network_removed = true,
-                Err(error) => {
-                    tracing::warn!(%error, ?args, "failed to remove case network");
+                    tracing::warn!(%error, ?args, "{message}");
                 },
             }
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum CleanupTarget {
+    Container(usize),
+    GatewayDisconnect,
+    NetworkRemove,
+}
+
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
-        let commands = self.pending_cleanup_commands();
+        let commands = self.pending_cleanup_steps();
         if commands.is_empty() {
             return;
         }
         let run_cleanup = move || {
-            for (message, args) in commands {
+            for (_, message, args) in commands {
                 match std::process::Command::new("docker")
                     .args(&args)
                     .stdin(Stdio::null())
@@ -256,9 +239,9 @@ mod tests {
 
         // Only the failed network removal remains pending; already-removed resources won't rerun.
         let pending: Vec<Vec<String>> = guard
-            .pending_cleanup_commands()
+            .pending_cleanup_steps()
             .into_iter()
-            .map(|(_, args)| args)
+            .map(|(_, _, args)| args)
             .collect();
         assert_eq!(pending, vec![vec!["network", "rm", "net-1"]]);
 
@@ -271,6 +254,6 @@ mod tests {
             })
             .await;
         assert_eq!(second_pass, vec![vec!["network", "rm", "net-1"]]);
-        assert!(guard.pending_cleanup_commands().is_empty());
+        assert!(guard.pending_cleanup_steps().is_empty());
     }
 }

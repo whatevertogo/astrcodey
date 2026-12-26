@@ -7,8 +7,8 @@
 //! 继续 re-export。
 
 pub use astrcode_infra::paths::{
-    astrcode_dir, daemon_runtime_dir, daemon_runtime_dir_for, daemon_scope_id,
-    default_workspace_dir, extension_data_dir, strip_windows_verbatim_prefix, user_home_dir,
+    astrcode_dir, default_workspace_dir, extension_data_dir, strip_windows_verbatim_prefix,
+    user_home_dir,
 };
 
 

@@ -93,16 +93,6 @@ impl EventReader for CountingStore {
         self.inner.latest_cursor(session_id).await
     }
 
-    async fn replay_from(
-        &self,
-        session_id: &SessionId,
-        cursor: &Cursor,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.check_durability(session_id)?;
-        self.replay_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.replay_from(session_id, cursor).await
-    }
-
     async fn replay_from_limited(
         &self,
         session_id: &SessionId,
@@ -272,7 +262,7 @@ async fn append_compaction(
         .map(|entry| (*entry.message).clone())
         .collect();
     let fingerprint =
-        astrcode_core::event::transcript_prefix_fingerprint(&model.system_prompt.text, &messages)
+        astrcode_core::event::transcript_prefix_fingerprint(&model.system_prompt.prompt, &messages)
             .unwrap();
     store
         .append_event(DurableEvent::session(

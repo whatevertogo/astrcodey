@@ -66,24 +66,17 @@ impl ToolCalls {
 
             let newly_activated =
                 state.plan_deferred_tool_activations(&prepared_commit.discovered_tools);
-            let needs_barrier =
-                !newly_activated.is_empty() || prepared_commit.failure_hook_meta.is_some();
-            if needs_barrier {
-                let activation = (!newly_activated.is_empty()).then(|| {
-                    DurableEventPayload::DeferredToolsActivated {
-                        call_id: Some(ToolCallId::from(call.call_id.as_str())),
-                        tool_names: newly_activated.clone(),
-                    }
-                });
-                flush_tool_commits(&mut pending, activation, uncommitted_calls, publisher).await?;
-                // 先 durable 落盘再修改内存 `TurnState`，避免落盘失败后状态漂移。
-                if !newly_activated.is_empty() {
-                    state.activate_deferred_tools(newly_activated);
-                }
-                if let Some((cancelled, message)) = prepared_commit.failure_hook_meta {
-                    self.emit_post_tool_use_failure(call, cancelled, &message)
-                        .await;
-                }
+            if !newly_activated.is_empty() || prepared_commit.failure_hook_meta.is_some() {
+                self.flush_commit_barrier(
+                    &mut pending,
+                    call,
+                    newly_activated,
+                    prepared_commit.failure_hook_meta,
+                    uncommitted_calls,
+                    state,
+                    publisher,
+                )
+                .await?;
             }
         }
 
@@ -101,24 +94,44 @@ impl ToolCalls {
         let prepared_commit = self.prepare_call_commit(call, outcome, state).await?;
         let newly_activated =
             state.plan_deferred_tool_activations(&prepared_commit.discovered_tools);
+        let mut pending = vec![(call.call_id.as_str(), prepared_commit.settled_payload)];
+        self.flush_commit_barrier(
+            &mut pending,
+            call,
+            newly_activated,
+            prepared_commit.failure_hook_meta,
+            uncommitted_calls,
+            state,
+            publisher,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_commit_barrier(
+        &self,
+        pending: &mut Vec<(&str, DurableEventPayload)>,
+        call: &PreparedToolInvocation,
+        newly_activated: Vec<String>,
+        failure_hook_meta: Option<(bool, String)>,
+        uncommitted_calls: &mut HashSet<String>,
+        state: &mut TurnState,
+        publisher: &TurnEvents,
+    ) -> Result<(), TurnError> {
         let activation =
             (!newly_activated.is_empty()).then(|| DurableEventPayload::DeferredToolsActivated {
                 call_id: Some(ToolCallId::from(call.call_id.as_str())),
                 tool_names: newly_activated.clone(),
             });
-        let mut pending = vec![(call.call_id.as_str(), prepared_commit.settled_payload)];
-        flush_tool_commits(&mut pending, activation, uncommitted_calls, publisher).await?;
-
+        flush_tool_commits(pending, activation, uncommitted_calls, publisher).await?;
         // 先 durable 落盘再修改内存 `TurnState`，避免落盘失败后状态漂移。
         if !newly_activated.is_empty() {
             state.activate_deferred_tools(newly_activated);
         }
-
-        if let Some((cancelled, message)) = prepared_commit.failure_hook_meta {
+        if let Some((cancelled, message)) = failure_hook_meta {
             self.emit_post_tool_use_failure(call, cancelled, &message)
                 .await;
         }
-
         Ok(())
     }
 
@@ -213,12 +226,6 @@ impl ToolCalls {
         call: &PreparedToolInvocation,
         outcome: &mut ToolExecutionOutcome,
     ) -> Result<(), TurnError> {
-        if matches!(
-            call.disposition,
-            PreparedToolDisposition::ReuseSameStep { .. }
-        ) {
-            return Ok(());
-        }
         let ToolExecutionOutcome::Completed(result) = outcome else {
             return Ok(());
         };

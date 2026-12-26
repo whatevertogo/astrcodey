@@ -45,8 +45,6 @@ const DEFAULT_WS_PATH: &str = "/s5r";
 
 /// Client-side S5R WebSocket transport (outbound TCP or TLS connection).
 pub type ClientWsTransport = WebSocketFrameTransport<MaybeTlsStream<TcpStream>>;
-/// Server-side S5R WebSocket transport (accepted raw TCP connection).
-pub type ServerWsTransport = WebSocketFrameTransport<TcpStream>;
 
 /// Outbound WebSocket connection parameters for an S5R host.
 #[derive(Debug, Clone)]
@@ -506,7 +504,7 @@ mod tests {
         config: WsAcceptConfig,
     ) -> (
         String,
-        tokio::task::JoinHandle<Result<ServerWsTransport, WsTransportError>>,
+        tokio::task::JoinHandle<Result<WebSocketFrameTransport<TcpStream>, WsTransportError>>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

@@ -27,7 +27,7 @@ use astrcode_core::{
         AssistantAttemptOutcome, DurableEvent, DurableEventPayload, ParentSessionRef,
         PersistedSystemPrompt, Phase, SessionStarted, StepEndReason, StoredEvent,
         SystemPromptSource, ToolCallOutcome, TurnCompletionReason, TurnEndReason,
-        system_prompt_fingerprint, transcript_prefix_fingerprint,
+        transcript_prefix_fingerprint,
     },
     llm::{
         LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, LlmRole,
@@ -260,12 +260,11 @@ fn session_started_event(
             }),
             tool_selection: SessionToolSelection::default(),
             source_extension,
-            initial_system_prompt: PersistedSystemPrompt {
-                text: BENCH_SYSTEM_PROMPT.to_owned(),
-                fingerprint: system_prompt_fingerprint(BENCH_SYSTEM_PROMPT),
-                extra_system_prompt: None,
-                source: SystemPromptSource::Native,
-            },
+            initial_system_prompt: PersistedSystemPrompt::new(
+                astrcode_core::event::RenderedSystemPrompt::dynamic_only(BENCH_SYSTEM_PROMPT),
+                None,
+                SystemPromptSource::Native,
+            ),
         }),
     )
 }
@@ -872,7 +871,7 @@ async fn measure_fork_prep(
                 .collect();
             let snapshot = ContextSnapshot::from_shared_transcript(
                 model.stats.last_seq,
-                model.system_prompt.text.clone(),
+                model.system_prompt.prompt.clone(),
                 shared,
             );
             let fp = transcript_prefix_fingerprint(snapshot.system_prompt(), snapshot.messages())
@@ -1373,7 +1372,7 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
         for round in 0..REQUEST_TURNS {
             let snapshot = ContextSnapshot::from_shared_transcript(
                 round as u64,
-                BENCH_SYSTEM_PROMPT.to_owned(),
+                astrcode_core::event::RenderedSystemPrompt::dynamic_only(BENCH_SYSTEM_PROMPT),
                 shared_history.clone(),
             );
             let request = snapshot.own_request_messages();
@@ -1527,15 +1526,17 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
 
     // 3. Single-turn 800-step deterministic compaction split + structural boundary invariant.
     let autonomous_messages = build_single_turn_autonomous_messages(SINGLE_TURN_STEPS);
+    let bench_prompt =
+        astrcode_core::event::RenderedSystemPrompt::dynamic_only(BENCH_SYSTEM_PROMPT);
     let autonomous_snapshot = ContextSnapshot::new(
         SINGLE_TURN_STEPS as u64,
-        BENCH_SYSTEM_PROMPT.to_owned(),
+        bench_prompt.clone(),
         autonomous_messages.clone(),
     );
     let compact_sample = measure_sync(5, 0.0, |_| {
         let exec = compact_messages_deterministic(
             &autonomous_messages,
-            Some(BENCH_SYSTEM_PROMPT),
+            Some(&bench_prompt),
             &CompactSummaryRenderOptions::default(),
             Some(2),
         )

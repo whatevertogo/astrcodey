@@ -6,8 +6,7 @@ use crate::{
 
 fn initial_prompt() -> PersistedSystemPrompt {
     PersistedSystemPrompt {
-        text: "system".into(),
-        fingerprint: "fingerprint".into(),
+        prompt: RenderedSystemPrompt::new("stable-system", "dynamic-system"),
         extra_system_prompt: None,
         source: SystemPromptSource::Native,
     }
@@ -44,8 +43,12 @@ fn event_lifecycles_have_distinct_envelopes_and_wire_shapes() {
     assert_eq!(stored_json["seq"], 0);
     assert_eq!(stored_json["payload"]["type"], "session_started");
     assert_eq!(
-        stored_json["payload"]["initial_system_prompt"]["text"],
-        "system"
+        stored_json["payload"]["initial_system_prompt"]["prompt"]["stable"],
+        "stable-system"
+    );
+    assert_eq!(
+        stored_json["payload"]["initial_system_prompt"]["prompt"]["dynamic"],
+        "dynamic-system"
     );
     assert!(live_json.get("seq").is_none());
     assert_eq!(live_json["payload"]["type"], "compaction_ended");
@@ -60,8 +63,9 @@ fn event_lifecycles_have_distinct_envelopes_and_wire_shapes() {
         None,
         Some(serde_json::json!(1)),
         Some(serde_json::json!(2)),
+        Some(serde_json::json!(3)),
         Some(serde_json::json!(EVENT_FORMAT_VERSION + 1)),
-        Some(serde_json::json!("3")),
+        Some(serde_json::json!("4")),
     ] {
         let mut invalid = record.clone();
         if let Some(version) = version {

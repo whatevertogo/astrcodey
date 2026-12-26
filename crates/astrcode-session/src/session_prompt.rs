@@ -8,12 +8,12 @@ use std::{
 };
 
 use astrcode_context::prompt_engine::{
-    ExtensionPromptBlock, ExtensionSection, GitWorkspaceContext, PromptEngine, SystemPromptInput,
+    GitWorkspaceContext, SystemPromptInput, build_system_prompt as assemble_system_prompt,
     load_prompt_files,
 };
 use astrcode_core::{
     config::ModelSelection,
-    event::{DurableEventPayload, SystemPromptSource, system_prompt_fingerprint},
+    event::{DurableEventPayload, RenderedSystemPrompt, SystemPromptSource},
     hooks::{HookInput, PromptBuildPayload, RuntimeHookCallContext},
     runtime_ports::{
         PromptContributor, RuntimePortError, ToolCatalogMode, ToolCatalogProvider,
@@ -41,7 +41,7 @@ fn normalize_extra_system_prompt(extra_system_prompt: Option<&str>) -> Option<St
 }
 
 pub(crate) struct PreparedSystemPrompt {
-    pub(crate) text: String,
+    pub(crate) prompt: RenderedSystemPrompt,
     pub(crate) fingerprint: String,
     pub(crate) resolved_extra: Option<String>,
     pub(crate) loaded_rule_paths: Vec<PathBuf>,
@@ -116,8 +116,7 @@ impl Session {
         self.runtime
             .seed_loaded_rule_files(prompt.loaded_rule_paths);
         Ok(astrcode_core::event::PersistedSystemPrompt {
-            text: prompt.text,
-            fingerprint: prompt.fingerprint,
+            prompt: prompt.prompt,
             extra_system_prompt: prompt.resolved_extra,
             source: SystemPromptSource::Native,
         })
@@ -165,8 +164,7 @@ impl Session {
             None,
             DurableEventPayload::SystemPromptConfigured(
                 astrcode_core::event::PersistedSystemPrompt {
-                    text: prepared.text,
-                    fingerprint: prepared.fingerprint,
+                    prompt: prepared.prompt,
                     extra_system_prompt: prepared.resolved_extra,
                     source: SystemPromptSource::Native,
                 },
@@ -222,7 +220,7 @@ async fn build_stable_system_prompt(
             &mut stability,
         )
         .await?;
-        let (text, fingerprint, loaded_rule_paths) = build_system_prompt(
+        let (prompt, fingerprint, loaded_rule_paths) = build_system_prompt(
             runtime_view.prompt_contributor(),
             hook_call.clone(),
             resolved_extra,
@@ -233,7 +231,7 @@ async fn build_stable_system_prompt(
         if runtime_view.tool_catalog().revision() == tool_snapshot.catalog_revision {
             return Ok((
                 PreparedSystemPrompt {
-                    text,
+                    prompt,
                     fingerprint,
                     resolved_extra: resolved_extra.map(str::to_owned),
                     loaded_rule_paths,
@@ -273,7 +271,7 @@ async fn build_system_prompt(
     resolved_extra: Option<&str>,
     is_subagent: bool,
     tool_registry: &ToolRegistry,
-) -> Result<(String, String, Vec<PathBuf>), SessionError> {
+) -> Result<(RenderedSystemPrompt, String, Vec<PathBuf>), SessionError> {
     let working_dir = hook_call.working_dir().to_string_lossy().into_owned();
     let snapshots = tool_registry.list_tool_snapshots();
     let mut tools = Vec::with_capacity(snapshots.len());
@@ -289,27 +287,6 @@ async fn build_system_prompt(
     let contributions = prompt_contributor
         .collect_prompt_contributions(prompt_ctx)
         .await?;
-
-    let mut extension_blocks = Vec::new();
-    let sections = [
-        (
-            contributions.system_prompts,
-            ExtensionSection::PlatformInstructions,
-        ),
-        (
-            contributions.additional_instructions,
-            ExtensionSection::AdditionalInstructions,
-        ),
-        (contributions.skills, ExtensionSection::Skills),
-        (contributions.agents, ExtensionSection::Agents),
-    ];
-    for (contents, section) in sections {
-        extension_blocks.extend(
-            contents
-                .into_iter()
-                .map(|content| ExtensionPromptBlock { section, content }),
-        );
-    }
 
     let (prompt_files, git_context, gh_cli_available) = tokio::join!(
         load_prompt_files(&working_dir, !is_subagent),
@@ -328,12 +305,12 @@ async fn build_system_prompt(
         project_rules: prompt_files.project_rules,
         tools: &tools,
         tool_prompt_metadata,
-        extension_blocks,
+        extension_sections: contributions.sections,
         extra_instructions: resolved_extra.map(str::to_owned),
     };
 
-    let system_prompt = PromptEngine.assemble(&prompt_input);
-    let fingerprint = system_prompt_fingerprint(&system_prompt);
+    let system_prompt = assemble_system_prompt(&prompt_input);
+    let fingerprint = system_prompt.fingerprint();
     Ok((system_prompt, fingerprint, loaded_rule_paths))
 }
 

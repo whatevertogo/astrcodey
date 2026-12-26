@@ -1875,15 +1875,6 @@ impl EventLog {
         .await
     }
 
-    /// 重放给定已发布水印内 `seq` 之后的所有事件。
-    pub(crate) async fn replay_after_at(
-        &self,
-        watermark: PublishedWatermark,
-        seq: u64,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.replay_after_range_at(watermark, seq, None).await
-    }
-
     /// 重放给定已发布水印内 `seq` 之后最多 `max_events` 条事件。
     pub(crate) async fn replay_after_limited_at(
         &self,

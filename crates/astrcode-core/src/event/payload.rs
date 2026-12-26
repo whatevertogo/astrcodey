@@ -328,8 +328,7 @@ mod tests {
 
         let mut configured = serde_json::json!({
             "type": "system_prompt_configured",
-            "text": "hi",
-            "fingerprint": "fp",
+            "prompt": { "stable": "s", "dynamic": "hi" },
             "source": "native"
         });
         assert!(serde_json::from_value::<DurableEventPayload>(configured.clone()).is_ok());

@@ -6,8 +6,8 @@ use astrcode_core::{
     compaction::CompactStrategy,
     event::{
         AssistantAttemptOutcome, ContextTokenAnchor, DurableEvent, DurableEventPayload,
-        PersistedSystemPrompt, StoredEvent, SystemPromptSource, ToolCallOutcome,
-        TranscriptRewriteReason, transcript_prefix_fingerprint,
+        PersistedSystemPrompt, RenderedSystemPrompt, StoredEvent, SystemPromptSource,
+        ToolCallOutcome, TranscriptRewriteReason, transcript_prefix_fingerprint,
     },
     llm::{
         LlmContent, LlmMessage, LlmRole, TranscriptMessage, TranscriptMessageOrigin,
@@ -65,10 +65,16 @@ pub struct UnansweredToolCall {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSystemPrompt {
-    pub text: String,
+    pub prompt: RenderedSystemPrompt,
     pub extra: Option<String>,
     pub fingerprint: String,
     pub source: SystemPromptSource,
+}
+
+impl SessionSystemPrompt {
+    pub fn combined_text(&self) -> String {
+        self.prompt.combined_text()
+    }
 }
 
 /// 当前发送给 provider 的有序上下文及其压缩、用量与缓存稳态元数据。
@@ -103,14 +109,14 @@ impl PartialEq for SessionModelContext {
 }
 
 pub(crate) struct ModelContextValidationState {
-    system_prompt: String,
+    system_prompt: RenderedSystemPrompt,
     messages: Vec<SequencedLlmMessage>,
 }
 
 impl ModelContextValidationState {
     pub(crate) fn new(system_prompt: &SessionSystemPrompt, context: &SessionModelContext) -> Self {
         Self {
-            system_prompt: system_prompt.text.clone(),
+            system_prompt: system_prompt.prompt.clone(),
             messages: context.messages.clone(),
         }
     }
@@ -139,12 +145,12 @@ pub(crate) fn validate_rewrite_fingerprint(
     system_prompt: &SessionSystemPrompt,
     context: &SessionModelContext,
 ) -> Result<(), ProjectionError> {
-    validate_rewrite_fingerprint_against(event, &system_prompt.text, &context.messages)
+    validate_rewrite_fingerprint_against(event, &system_prompt.prompt, &context.messages)
 }
 
 fn validate_rewrite_fingerprint_against(
     event: &DurableEvent,
-    system_prompt: &str,
+    system_prompt: &RenderedSystemPrompt,
     messages: &[SequencedLlmMessage],
 ) -> Result<(), ProjectionError> {
     let DurableEventPayload::TranscriptRewritten {
@@ -182,16 +188,15 @@ pub(crate) fn apply_event(
     context: &mut SessionModelContext,
 ) {
     if let DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
-        text,
-        fingerprint,
+        prompt: configured_prompt,
         extra_system_prompt,
         source,
     }) = &event.payload
     {
         let prompt = Arc::make_mut(system_prompt);
-        prompt.text.clone_from(text);
+        prompt.fingerprint = configured_prompt.fingerprint();
+        prompt.prompt.clone_from(configured_prompt);
         prompt.extra.clone_from(extra_system_prompt);
-        prompt.fingerprint.clone_from(fingerprint);
         prompt.source = *source;
         context.usage = None;
         context.usage_deferred_tool_count = 0;
@@ -292,13 +297,13 @@ pub(crate) fn apply_event(
 
 fn apply_provider_event(
     event: &StoredEvent,
-    system_prompt: &mut String,
+    system_prompt: &mut RenderedSystemPrompt,
     messages: &mut Vec<SequencedLlmMessage>,
 ) {
-    if let DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt { text, .. }) =
+    if let DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt { prompt, .. }) =
         &event.payload
     {
-        text.clone_into(system_prompt);
+        prompt.clone_into(system_prompt);
         return;
     }
     apply_provider_messages_event(event, messages);
@@ -693,7 +698,10 @@ mod tests {
     use std::sync::Arc;
 
     use astrcode_core::{
-        event::{DurableEvent, DurableEventPayload, StoredEvent, SystemPromptSource},
+        event::{
+            DurableEvent, DurableEventPayload, RenderedSystemPrompt, StoredEvent,
+            SystemPromptSource,
+        },
         llm::LlmTokenUsage,
         types::{SessionId, new_message_id},
     };
@@ -704,7 +712,7 @@ mod tests {
     fn usage_remains_anchored_to_covered_messages_until_context_identity_changes() {
         let session_id = SessionId::new("session-context-usage");
         let mut system_prompt = Arc::new(SessionSystemPrompt {
-            text: "system".into(),
+            prompt: RenderedSystemPrompt::dynamic_only("system"),
             extra: None,
             fingerprint: "fingerprint".into(),
             source: SystemPromptSource::Native,
@@ -813,7 +821,7 @@ mod tests {
             sid: SessionId::new("session-cache-projection"),
             seq: 0,
             prompt: Arc::new(SessionSystemPrompt {
-                text: "system".into(),
+                prompt: RenderedSystemPrompt::dynamic_only("system"),
                 extra: None,
                 fingerprint: "fp-1".into(),
                 source: SystemPromptSource::Native,
@@ -996,7 +1004,7 @@ mod tests {
 
         let session_id = SessionId::new("deferred-tools-seq");
         let mut system_prompt = Arc::new(SessionSystemPrompt {
-            text: "system".into(),
+            prompt: RenderedSystemPrompt::dynamic_only("system"),
             extra: None,
             fingerprint: "fp".into(),
             source: SystemPromptSource::Native,
@@ -1113,7 +1121,7 @@ mod tests {
 
         let session_id = SessionId::new("tool-call-origin-guard");
         let mut system_prompt = Arc::new(SessionSystemPrompt {
-            text: "system".into(),
+            prompt: RenderedSystemPrompt::dynamic_only("system"),
             extra: None,
             fingerprint: "fp".into(),
             source: SystemPromptSource::Native,

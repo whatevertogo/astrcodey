@@ -353,23 +353,6 @@ fn append_elided_constraints_to_description(
     if find("uniqueItems").and_then(Value::as_bool) == Some(true) {
         notes.push("unique items".into());
     }
-    for (keyword, value) in elided {
-        if !matches!(
-            *keyword,
-            "minimum"
-                | "maximum"
-                | "exclusiveMinimum"
-                | "exclusiveMaximum"
-                | "multipleOf"
-                | "minLength"
-                | "maxLength"
-                | "minItems"
-                | "maxItems"
-                | "uniqueItems"
-        ) {
-            notes.push(format!("{keyword}={value}"));
-        }
-    }
 
     if notes.is_empty() {
         return;

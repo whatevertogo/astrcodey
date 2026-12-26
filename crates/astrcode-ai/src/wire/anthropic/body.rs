@@ -216,13 +216,10 @@ pub(crate) fn build_request_body(
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
     deferred_tools: &[ToolDefinition],
-    stream: bool,
 ) -> Result<Bytes, LlmError> {
     let mut request_body = build_request_without_thinking(config, messages, tools, deferred_tools);
     request_body.max_tokens = Some(config.max_output_tokens);
-    if stream {
-        request_body.stream = Some(true);
-    }
+    request_body.stream = Some(true);
     apply_anthropic_thinking(config, &mut request_body)?;
     serialize_wire_body(&request_body)
 }
@@ -917,8 +914,7 @@ mod tests {
             thinking_capability: None,
         };
 
-        let request_body =
-            decode_json(build_request_body(config, &messages, &[], &[], false).unwrap());
+        let request_body = decode_json(build_request_body(config, &messages, &[], &[]).unwrap());
         let count_body = decode_json(build_count_tokens_body(config, &messages, &[]).unwrap());
 
         for body in [&request_body, &count_body] {
@@ -1088,7 +1084,6 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                false,
             )
             .unwrap(),
         );
@@ -1118,7 +1113,6 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                false,
             )
             .unwrap(),
         );
@@ -1140,7 +1134,6 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                false,
             )
             .unwrap(),
         );
@@ -1157,7 +1150,6 @@ mod tests {
             &[],
             &[],
             &[],
-            false,
         );
         assert!(
             rejected.is_err(),
@@ -1274,7 +1266,6 @@ mod tests {
                 &messages,
                 &[tool("read"), tool("tool_search_tool")],
                 &[tool("mcp__github__issue"), tool("mcp__slack__post")],
-                true,
             )
             .unwrap(),
         );
@@ -1323,7 +1314,6 @@ mod tests {
                 &thinking_tail,
                 &[],
                 &[tool("mcp__github__issue")],
-                false,
             )
             .unwrap(),
         );

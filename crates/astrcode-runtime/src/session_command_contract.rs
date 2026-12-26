@@ -124,8 +124,6 @@ pub enum HandlerError {
     TurnAlreadyRunning,
     #[error("No active turn")]
     NoActiveTurn,
-    #[error("No active session")]
-    NoActiveSession,
     #[error("Session not found: {0}")]
     SessionNotFound(String),
     #[error("Unknown command: /{0}")]

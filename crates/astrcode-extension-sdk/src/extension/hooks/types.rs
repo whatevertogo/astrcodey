@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 pub use astrcode_core::hooks::{
     CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
-    ContinueAfterStopOptions, ExchangeSummary, HookMode, LlmErrorSummary, PromptContributions,
-    ProviderContributionId, ProviderRequestErrorOptions, ProviderRequestId, ToolHookTarget,
+    ContinueAfterStopOptions, ExchangeSummary, HookMode, LlmErrorSummary, PromptCacheTier,
+    PromptContributions, PromptSection, PromptSectionMerge, ProviderContributionId,
+    ProviderRequestErrorOptions, ProviderRequestId, ToolHookTarget, prompt_anchors,
 };
 use astrcode_core::{event::EventSendError, runtime_ports::RuntimePortError};
 

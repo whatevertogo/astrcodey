@@ -7,13 +7,9 @@ use std::{
 
 use astrcode_core::{
     config::ContextSettings,
-    event::{
-        DurableEvent, EventDeliveryReceipt, EventPayload, EventPublisher, EventSendError,
-        EventSender, LiveEvent,
-    },
     permission::ApprovalDecision,
     tool::FileObservationStore,
-    types::{SessionId, ToolCallId, TurnId},
+    types::{SessionId, ToolCallId},
 };
 use astrcode_storage::SessionStore;
 use parking_lot::Mutex;
@@ -23,81 +19,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     compaction::CompactCircuitBreaker,
     permission::ApprovalHistoryStore,
-    session_event_sink::{SessionEventObserver, SessionEventPublishError, SessionEventSink},
+    session_event_sink::{SessionEventObserver, SessionEventSink},
     tool_exec::InMemoryFileObservationStore,
 };
-
-struct SessionScopedEventPublisher {
-    session_id: SessionId,
-    turn_id: Option<TurnId>,
-    store: Arc<dyn SessionStore>,
-    event_sink: Arc<SessionEventSink>,
-}
-
-#[async_trait::async_trait]
-impl EventPublisher for SessionScopedEventPublisher {
-    fn try_send(&self, payload: EventPayload) -> Result<(), EventSendError> {
-        match payload {
-            EventPayload::Live(payload) => self
-                .event_sink
-                .publish_live(LiveEvent::new(
-                    self.session_id.clone(),
-                    self.turn_id.clone(),
-                    payload,
-                ))
-                .map_err(map_event_publish_error),
-            // durable-in-try_send 与 turn 路径（`crate::turn_publish` 的
-            // `TurnEventPublisher`，入队由 ingress worker 持久化）语义不同：session
-            // 路径没有自己的 worker，直接拒绝；durable 须走 `send_confirmed`。
-            EventPayload::Durable(_) => Err(EventSendError::PublishFailed(
-                "durable custom events require async emit".into(),
-            )),
-        }
-    }
-
-    async fn send_confirmed(
-        &self,
-        payload: EventPayload,
-    ) -> Result<EventDeliveryReceipt, EventSendError> {
-        match payload {
-            EventPayload::Durable(payload) => {
-                let receipt = self
-                    .event_sink
-                    .append(
-                        self.store.clone(),
-                        DurableEvent::new(self.session_id.clone(), self.turn_id.clone(), payload),
-                    )
-                    .await
-                    .map_err(map_event_publish_error)?;
-                Ok(EventDeliveryReceipt::Persisted {
-                    event_id: receipt.id,
-                    seq: receipt.seq,
-                })
-            },
-            EventPayload::Live(payload) => {
-                // 与 `session.rs` 的 `emit_live_required` 平行：`LiveAccepted`
-                // 只表示事件已进入有序 lane，observer 派发是异步的。
-                let event = LiveEvent::new(self.session_id.clone(), self.turn_id.clone(), payload);
-                let event_id = event.id.clone();
-                self.event_sink
-                    .publish_live_required(self.store.clone(), event)
-                    .await
-                    .map_err(map_event_publish_error)?;
-                Ok(EventDeliveryReceipt::LiveAccepted { event_id })
-            },
-        }
-    }
-}
-
-// 与 `turn_publish.rs` ingress worker 的错误映射互指：这里的源错误
-// `SessionEventPublishError` 带 Closed 变体故可区分；turn 路径的 `TurnError`
-// 无此信息，统一折叠为 `PublishFailed`，两处不宜强行收敛。
-fn map_event_publish_error(error: SessionEventPublishError) -> EventSendError {
-    match error {
-        SessionEventPublishError::Closed => EventSendError::Closed,
-        error => EventSendError::PublishFailed(error.to_string()),
-    }
-}
 
 pub(crate) struct PendingApprovalRegistration<'a> {
     runtime: &'a ApprovalRuntime,
@@ -353,22 +277,6 @@ impl SessionRuntimeState {
 
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
-    }
-
-    /// Builds event ingress without allocating a complete per-session runtime.
-    #[doc(hidden)]
-    pub fn event_sender_from_parts(
-        session_id: SessionId,
-        store: Arc<dyn SessionStore>,
-        event_sink: Arc<SessionEventSink>,
-        turn_id: Option<TurnId>,
-    ) -> EventSender {
-        EventSender::from_publisher(Arc::new(SessionScopedEventPublisher {
-            session_id,
-            turn_id,
-            store,
-            event_sink,
-        }))
     }
 
     pub(crate) fn store(&self) -> &Arc<dyn SessionStore> {

@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "daemon", test))]
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
@@ -15,7 +16,9 @@ mod macos;
 pub use macos::trusted_tmp_launch_path;
 
 const USER_HOME_ENV: &str = "ASTRCODE_HOME_DIR";
-pub const RUNTIME_DIR_ENV: &str = "ASTRCODE_RUNTIME_DIR";
+#[cfg(any(feature = "daemon", test))]
+pub(crate) const RUNTIME_DIR_ENV: &str = "ASTRCODE_RUNTIME_DIR";
+#[cfg(any(feature = "daemon", test))]
 const DAEMON_SCOPE_HEX_LEN: usize = 16;
 
 /// Returns the user home directory used by AstrCode.
@@ -42,7 +45,8 @@ pub fn default_workspace_dir() -> PathBuf {
 ///
 /// Honors `ASTRCODE_RUNTIME_DIR` when set; otherwise resolves the platform runtime base
 /// directory and appends the deterministic scope ID derived from [`astrcode_dir`].
-pub fn daemon_runtime_dir() -> PathBuf {
+#[cfg(any(feature = "daemon", test))]
+pub(crate) fn daemon_runtime_dir() -> PathBuf {
     env_path(RUNTIME_DIR_ENV).unwrap_or_else(|| daemon_runtime_dir_for(&astrcode_dir()))
 }
 
@@ -51,7 +55,8 @@ pub fn daemon_runtime_dir() -> PathBuf {
 /// Volatile lock files and daemon endpoint metadata live here rather than inside `~/.astrcode`
 /// so configuration backups/sync tools never see transient runtime state and separate data
 /// directories never collide.
-pub fn daemon_runtime_dir_for(data_dir: &Path) -> PathBuf {
+#[cfg(any(feature = "daemon", test))]
+pub(crate) fn daemon_runtime_dir_for(data_dir: &Path) -> PathBuf {
     os_runtime_base_dir().join(daemon_scope_id(data_dir))
 }
 
@@ -60,7 +65,8 @@ pub fn daemon_runtime_dir_for(data_dir: &Path) -> PathBuf {
 /// Canonicalizes the longest existing path prefix, strips Windows verbatim prefixes, normalizes
 /// separators to `/`, and hashes the resulting UTF-8 path with SHA-256 so Rust and Node.js
 /// tooling derive the exact same runtime directory.
-pub fn daemon_scope_id(data_dir: &Path) -> String {
+#[cfg(any(feature = "daemon", test))]
+pub(crate) fn daemon_scope_id(data_dir: &Path) -> String {
     let normalized = normalize_scope_path(data_dir);
     let digest = Sha256::digest(normalized.as_bytes());
     crate::encode_lower_hex(&digest)[..DAEMON_SCOPE_HEX_LEN].to_owned()
@@ -72,6 +78,7 @@ pub fn extension_data_dir(base: &Path, extension_id: &str) -> PathBuf {
     base.join("extension_data").join(extension_id)
 }
 
+#[cfg(any(feature = "daemon", test))]
 fn os_runtime_base_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -100,6 +107,7 @@ fn os_runtime_base_dir() -> PathBuf {
     }
 }
 
+#[cfg(any(feature = "daemon", test))]
 fn normalize_scope_path(path: &Path) -> String {
     let resolved = canonicalize_existing_prefix(path);
     let raw = resolved.to_string_lossy();
@@ -119,6 +127,7 @@ fn normalize_scope_path(path: &Path) -> String {
     normalized
 }
 
+#[cfg(any(feature = "daemon", test))]
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let absolute = if path.is_relative() {
         match std::env::current_dir() {

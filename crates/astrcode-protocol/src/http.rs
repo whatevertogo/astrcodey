@@ -6,14 +6,14 @@
 use astrcode_core::{message_attachment::MessageAttachment, tool::SessionToolSelection};
 use serde::{Deserialize, Serialize};
 
-pub use crate::agent_session_link::{
-    AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto,
-};
-use crate::wire::{
-    ApprovalDecisionDto, ApprovalModeDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
-    ExtensionSourceDto, ExtensionStageStatusDto, PhaseDto, PromptCacheRetentionDto,
-    ProviderAuthSchemeDto, ProviderWireFormatDto, ThinkingCapabilityDto, ToolOriginDto,
-    ToolOutputStreamDto, impl_wire_values,
+use crate::{
+    agent_session_link::{AgentSessionLinkDto, AgentSessionUpdateDto},
+    wire::{
+        ApprovalDecisionDto, ApprovalModeDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
+        ExtensionSourceDto, ExtensionStageStatusDto, PhaseDto, PromptCacheRetentionDto,
+        ProviderAuthSchemeDto, ProviderWireFormatDto, ThinkingCapabilityDto, ToolOriginDto,
+        ToolOutputStreamDto, impl_wire_values,
+    },
 };
 
 /// 共享后台服务生命周期模式。
@@ -169,10 +169,7 @@ impl PromptAttachmentDto {
     /// Project a [`MessageAttachment`] prior to blob hydration, leaving externalized
     /// blob payloads empty until hydrated at the response boundary.
     pub fn unhydrated_from(attachment: &MessageAttachment) -> Self {
-        let content = match &attachment.data {
-            astrcode_core::blob::InlineOrBlob::Inline(content) => content.clone(),
-            astrcode_core::blob::InlineOrBlob::Blob(_) => String::new(),
-        };
+        let content = attachment.inline_content().unwrap_or_default().to_owned();
         Self::from_message_attachment_with_content(attachment, content)
     }
 }
@@ -231,25 +228,6 @@ pub enum PromptSubmitResponse {
     Accepted { session_id: String, turn_id: String },
     /// 请求已同步处理完成。
     Handled { session_id: String, message: String },
-}
-
-/// 手动 compact 请求。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactSessionRequest {
-    /// 保留最近 N 个完整 user turn group。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keep_recent_turns: Option<usize>,
-}
-
-/// 手动 compact 响应。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactSessionResponse {
-    pub compacted: bool,
-    pub message: String,
 }
 
 /// 执行会话斜杠命令请求。

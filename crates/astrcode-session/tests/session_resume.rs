@@ -348,8 +348,7 @@ async fn prompt_failure_does_not_create_session() {
 #[tokio::test]
 async fn inherited_initial_prompt_survives_initialization_and_reopen() {
     let inherited = PersistedSystemPrompt {
-        text: "[Identity]\n  inherited".into(),
-        fingerprint: "inherited-fingerprint".into(),
+        prompt: astrcode_core::event::RenderedSystemPrompt::new("[Identity]\n  inherited", ""),
         extra_system_prompt: Some("child body".into()),
         source: SystemPromptSource::Inherited,
     };
@@ -368,7 +367,7 @@ async fn inherited_initial_prompt_survives_initialization_and_reopen() {
         1
     );
     let model = session.read_model().await.unwrap();
-    assert_eq!(model.system_prompt.text, inherited.text);
+    assert_eq!(model.system_prompt.prompt, inherited.prompt);
     assert_eq!(model.system_prompt.source, SystemPromptSource::Inherited);
 
     let reopened = Session::open(
@@ -561,10 +560,13 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
             _ctx: RuntimePromptBuildContext,
         ) -> Result<PromptContributions, RuntimePortError> {
             let v = self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(PromptContributions {
-                additional_instructions: vec![format!("note-v{v}")],
-                ..PromptContributions::default()
-            })
+            Ok(PromptContributions::from_section(
+                astrcode_core::hooks::PromptSection::new(
+                    "test:changing_note",
+                    format!("note-v{v}"),
+                )
+                .with_order(1700),
+            ))
         }
     }
 

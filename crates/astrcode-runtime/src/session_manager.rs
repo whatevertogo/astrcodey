@@ -13,7 +13,7 @@ use astrcode_session::{
     Session, SessionCreateParams, SessionCreationFailed, SessionError, SessionEventObserver,
     SessionEventSink, SessionRuntimeServices, SessionRuntimeState, emit_lifecycle_for_read_model,
 };
-use astrcode_session_projection::{SessionReadModel, SessionSummary};
+use astrcode_session_projection::SessionReadModel;
 use astrcode_storage::{SessionCatalog, SessionQuery, SessionStore, StorageError};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
@@ -33,8 +33,6 @@ pub enum SessionManagerError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
-    Extension(#[from] astrcode_extension_sdk::extension::ExtensionError),
-    #[error(transparent)]
     Projection(#[from] astrcode_session_projection::ProjectionError),
     #[error(transparent)]
     Creation(#[from] SessionCreationFailed),
@@ -48,19 +46,24 @@ pub enum SessionManagerError {
     CreationTask(String),
 }
 
+pub(crate) fn is_session_error_not_found(err: &SessionError) -> bool {
+    matches!(err, SessionError::Storage(StorageError::NotFound(_)))
+        || matches!(
+            err,
+            SessionError::EventPublish(
+                astrcode_session::SessionEventPublishError::Storage(error)
+            ) if matches!(error.as_ref(), StorageError::NotFound(_))
+        )
+}
+
 impl SessionManagerError {
     /// 底层存储报 `NotFound`（会话不存在）。
     pub fn is_not_found(&self) -> bool {
-        matches!(
-            self,
-            Self::Storage(StorageError::NotFound(_))
-                | Self::Session(SessionError::Storage(StorageError::NotFound(_)))
-        ) || matches!(
-            self,
-            Self::Session(SessionError::EventPublish(
-                astrcode_session::SessionEventPublishError::Storage(error)
-            )) if matches!(error.as_ref(), StorageError::NotFound(_))
-        )
+        match self {
+            Self::Storage(StorageError::NotFound(_)) => true,
+            Self::Session(err) => is_session_error_not_found(err),
+            _ => false,
+        }
     }
 }
 
@@ -433,20 +436,6 @@ impl SessionManager {
         // Exact fallback when > TAIL_PROBE_EVENTS occurred after `turn_id`.
         let events = self.event_store.replay_events(session_id).await?;
         Ok(events.iter().any(matches_turn_ended))
-    }
-
-    pub async fn list_summaries(&self) -> Result<Vec<SessionSummary>, SessionManagerError> {
-        self.event_store
-            .list_session_summaries()
-            .await
-            .map_err(SessionManagerError::from)
-    }
-
-    pub async fn list_catalog(&self) -> Result<SessionCatalog, SessionManagerError> {
-        self.event_store
-            .list_session_catalog()
-            .await
-            .map_err(SessionManagerError::from)
     }
 
     pub async fn query_catalog(
@@ -1128,14 +1117,6 @@ mod tests {
             session_id: &SessionId,
         ) -> Result<Option<Cursor>, StorageError> {
             self.inner.latest_cursor(session_id).await
-        }
-
-        async fn replay_from(
-            &self,
-            session_id: &SessionId,
-            cursor: &Cursor,
-        ) -> Result<Vec<StoredEvent>, StorageError> {
-            self.inner.replay_from(session_id, cursor).await
         }
 
         async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {

@@ -8,7 +8,8 @@ use std::time::Duration;
 use astrcode_core::{
     event::{
         AssistantAttemptOutcome, DurableEvent, DurableEventPayload, PersistedSystemPrompt,
-        SessionStarted, SystemPromptSource, ToolCallOutcome, TurnCompletionReason, TurnEndReason,
+        RenderedSystemPrompt, SessionStarted, SystemPromptSource, ToolCallOutcome,
+        TurnCompletionReason, TurnEndReason,
     },
     tool::{SessionToolSelection, ToolResult},
     types::{SessionId, ToolCallId, new_message_id, new_turn_id},
@@ -31,8 +32,7 @@ fn started_event_in(session_id: &SessionId, working_dir: &str) -> DurableEvent {
             tool_selection: SessionToolSelection::default(),
             source_extension: None,
             initial_system_prompt: PersistedSystemPrompt {
-                text: "system".into(),
-                fingerprint: "fingerprint".into(),
+                prompt: RenderedSystemPrompt::dynamic_only("system"),
                 extra_system_prompt: None,
                 source: SystemPromptSource::Native,
             },
@@ -283,7 +283,7 @@ fn bench_catalog_reconcile_fts_and_narrow_sync(c: &mut Criterion) {
                 let sid = SessionId::new(format!("heavy-cat-{idx:04}"));
                 let mut started = started_event_in(&sid, &format!("/workspace/proj-{}", idx % 4));
                 if let DurableEventPayload::SessionStarted(ref mut payload) = started.payload {
-                    payload.initial_system_prompt.text = big_prompt.clone();
+                    payload.initial_system_prompt.prompt.dynamic = big_prompt.clone();
                 }
                 repo.create_session(started).await.unwrap();
                 let turn_id = new_turn_id();

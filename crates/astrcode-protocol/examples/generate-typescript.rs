@@ -96,8 +96,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ToolApprovalRequest,
         ToolApprovalDto,
         PromptSubmitResponse,
-        CompactSessionRequest,
-        CompactSessionResponse,
         CommandInvokeRequest,
         CommandInvokeResponse,
         CommandCompletionRequest,

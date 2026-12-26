@@ -22,12 +22,11 @@ astrcode-protocol = { path = "../astrcode-protocol" }
 astrcode-runtime = { path = "../astrcode-runtime" }
 astrcode-storage = { path = "../astrcode-storage" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
-astrcode-session = { path = "../astrcode-session" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-bundled-extensions = { path = "../astrcode-bundled-extensions" }
 astrcode-infra = { path = "../astrcode-infra", features = ["log", "daemon"] }
-tokio = { workspace = true, features = ["sync", "time", "fs", "net", "rt-multi-thread", "macros", "process", "io-util", "signal"] }
+tokio = { workspace = true, features = ["sync", "time", "fs", "net", "rt-multi-thread", "macros", "io-std", "io-util", "signal"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 async-trait = { workspace = true }

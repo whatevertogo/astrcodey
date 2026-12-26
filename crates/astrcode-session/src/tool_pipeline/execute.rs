@@ -145,30 +145,10 @@ impl ToolCalls {
                     parallel_batch.push(position, call.to_executable());
                     None
                 },
-                PreparedToolDisposition::Execute => {
-                    let explicit_sandbox = call
-                        .escalated_sandbox
-                        .then(|| SandboxPolicy::full_access(&self.turn.shared.working_dir));
-                    let outcome = self
-                        .execute_single_tool_with_sandbox(
-                            call.to_executable(),
-                            Arc::clone(&tools),
-                            explicit_sandbox,
-                        )
-                        .await;
-                    let outcome = if call.escalated_sandbox {
-                        outcome
-                    } else {
-                        self.maybe_escalate_sandbox_denial(
-                            call,
-                            outcome,
-                            Arc::clone(&tools),
-                            publisher,
-                        )
-                        .await?
-                    };
-                    Some(outcome)
-                },
+                PreparedToolDisposition::Execute => Some(
+                    self.execute_call_with_sandbox(call, Arc::clone(&tools), publisher)
+                        .await?,
+                ),
             };
             if let Some(outcome) = outcome {
                 let was_cancelled = matches!(outcome, ToolExecutionOutcome::Cancelled { .. });
@@ -261,6 +241,15 @@ impl ToolCalls {
                 return Ok(ToolExecutionOutcome::failed(reason));
             }
         }
+        self.execute_call_with_sandbox(call, tools, publisher).await
+    }
+
+    async fn execute_call_with_sandbox(
+        &self,
+        call: &PreparedToolInvocation,
+        tools: Arc<[ToolDefinition]>,
+        publisher: &TurnEvents,
+    ) -> Result<ToolExecutionOutcome, TurnError> {
         let explicit_sandbox = call
             .escalated_sandbox
             .then(|| SandboxPolicy::full_access(&self.turn.shared.working_dir));

@@ -177,23 +177,29 @@ Compact 后由各扩展（如 `astrcode-extension-coding`、`astrcode-todo-tool`
 
 ## 4. Prompt 工程
 
-### 管道式组装
+### 动态 Section 组装与结构化分层
 
-System prompt 由 `PromptSectionOrder::ALL` 固定的 12 个 section 按序拼接：
+System prompt 由 `PromptSection` 动态组装（定义在 `astrcode-core`，组装在 `astrcode-context::prompt_engine`），不再依赖固定枚举或渲染后再按文本标题反解析：
 
 ```
-稳定前缀 (System 消息 1): Identity → System → Task Guidelines → Communication
-动态后缀 (System 消息 2): Environment → User Rules → Project Rules → Tool Summary
-                         → SystemPromptInstruction → Skills → Agents → AdditionalInstructions
+稳定前缀 (System 消息 1, PromptCacheTier::Stable):
+  core:identity (100) → core:system (200) → core:task_guidelines (300) → core:communication (400)
+
+动态后缀 (System 消息 2, PromptCacheTier::Dynamic):
+  core:environment (1000) → core:user_rules (1100) → core:project_rules (1200)
+  → core:tool_summary (1300) → builtin:skills (1500) → builtin:agents (1600)
+  → 外部扩展默认位 (1650) → core:additional_instructions (1700)
 ```
 
-前 4 段稳定部分排在前面、后 8 段作为动态后缀，配合 prompt cache 利用前缀匹配（首轮助手响应后 `prompt_locked` 锁死 system prompt，子目录规则文件首次触达时以 `<system-reminder>` 追加到工具结果而不改 token 0）。普通 turn 和 compact 使用同一套 provider message 分组。
+- **结构化持久化**：组装产物为 `RenderedSystemPrompt { stable, dynamic }`，`PersistedSystemPrompt` 与 `ContextSnapshot` 直接持有这两段并输出 `Vec<LlmMessage>`；`fingerprint` 由 `prompt` 确定性派生，不再冗余存储。
+- **跨层隔离与缓存保护**：合并按 `(tier, id)` 隔离，支持同层 `Replace`（空正文即撤回）与 `Append`，排序按 `(order, id)` 确定性升序。跨进程外部扩展（s5r）在宿主边界被禁止写入 `core:` 保留命名空间，且 `Stable` 自动钳制为 `Dynamic`，从结构上保护跨会话 KV cache 稳定前缀。
+- **运行期冻结**：首轮助手响应后 `prompt_locked` 锁死 system prompt，子目录规则文件首次触达时以 `<system-reminder>` 追加到工具结果而不改 token 0；compact、换模型或改工具边界后自动解锁刷新。普通 turn 和 compact 共享同一套结构化分段。
 
 ### 用户定制
 
-- `~/.astrcode/IDENTITY.md` 覆盖默认身份
-- 项目目录下 `AGENTS.md` 作为 project rules（从 working_dir 向上查找，深层覆盖浅层）
-- 扩展通过 `PromptBuild` 事件注入 Skills、Agents、PlatformInstructions 等 section
+- `~/.astrcode/IDENTITY.md` 覆盖默认 `core:identity`
+- 项目目录下 `AGENTS.md` / `CLAUDE.md` 作为 `core:project_rules`（从 working_dir 向上查找，深层覆盖浅层）
+- 扩展通过 `PromptBuild` 钩子返回 `PromptContributions { sections: Vec<PromptSection> }`，按公开锚点 `prompt_anchors::ORDER_*` 自由定位自定义 section
 - 新 session 在写入第一条事件前完成工具快照和 prompt 组装，`SessionStarted` 携带初始 prompt；构建失败不会留下半初始化日志
 
 ### 设计取舍

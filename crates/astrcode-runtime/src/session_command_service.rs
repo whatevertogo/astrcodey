@@ -388,7 +388,7 @@ impl SessionCommandService {
 
         let snapshot = ContextSnapshot::from_shared_transcript(
             state.stats.last_seq,
-            state.system_prompt.text.clone(),
+            state.system_prompt.prompt.clone(),
             state
                 .model_context
                 .messages

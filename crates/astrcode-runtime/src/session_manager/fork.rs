@@ -57,7 +57,7 @@ impl SessionManager {
                 let first_user_message = truncated_model.first_user_message().map(str::to_owned);
                 let input_token_anchor = if truncated_model.identity.model_id
                     == source_model.identity.model_id
-                    && truncated_model.system_prompt.text == source_model.system_prompt.text
+                    && truncated_model.system_prompt.prompt == source_model.system_prompt.prompt
                     && truncated_model.model_context.usage_deferred_tool_count
                         == truncated_model.model_context.activated_deferred_tools.len()
                 {
@@ -101,8 +101,7 @@ impl SessionManager {
             model_override: source_model.identity.model_override.clone(),
             tool_selection: source_model.identity.tool_selection.clone(),
             initial_system_prompt: PersistedSystemPrompt {
-                text: source_model.system_prompt.text.clone(),
-                fingerprint: source_model.system_prompt.fingerprint.clone(),
+                prompt: source_model.system_prompt.prompt.clone(),
                 extra_system_prompt: source_model.system_prompt.extra.clone(),
                 source: if fork_messages.is_empty() {
                     SystemPromptSource::Native

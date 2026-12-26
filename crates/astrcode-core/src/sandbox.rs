@@ -16,10 +16,7 @@ pub use astrcode_infra::sandbox::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    config::defaults::{astrcode_dir, user_home_dir},
-    hostpaths::{is_path_within, normalize_lexical_path},
-};
+use crate::hostpaths::{expand_home_dir, is_path_within, normalize_lexical_path};
 
 /// 沙箱拒绝消息统一前缀（用于 HostRouter 与 session 交互式提权检测对齐）。
 pub const SANDBOX_DENIED_PREFIX: &str = "[SANDBOX_DENIED]";
@@ -40,15 +37,11 @@ pub const DEFAULT_DENIED_READ_PATH_SPECS: &[&str] = &[
 ];
 
 /// 默认在非 `FullAccess` 模式下禁止工具读取的宿主机敏感路径。
-pub fn default_denied_read_paths() -> Vec<PathBuf> {
-    let home = user_home_dir();
-    vec![
-        home.join(".ssh"),
-        home.join(".aws"),
-        home.join(".gnupg"),
-        home.join(".kube"),
-        astrcode_dir().join("config.toml"),
-    ]
+fn default_denied_read_paths() -> Vec<PathBuf> {
+    DEFAULT_DENIED_READ_PATH_SPECS
+        .iter()
+        .map(|spec| expand_home_dir(spec))
+        .collect()
 }
 
 /// 沙箱文件系统隔离级别。
@@ -400,19 +393,14 @@ impl SandboxPolicy {
 
     /// 计算当前策略的确定性 64 位指纹，用于把持久 shell 句柄绑定到启动时的沙箱边界。
     pub fn fingerprint(&self) -> u64 {
-        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+        use crate::event::Fnv1a64;
 
-        fn feed(hash: &mut u64, bytes: &[u8]) {
-            for &b in bytes {
-                *hash ^= u64::from(b);
-                *hash = hash.wrapping_mul(FNV_PRIME);
-            }
-            *hash ^= 0xff;
-            *hash = hash.wrapping_mul(FNV_PRIME);
+        fn feed(hasher: &mut Fnv1a64, bytes: &[u8]) {
+            hasher.update(bytes);
+            hasher.finish_segment();
         }
 
-        fn feed_paths(hash: &mut u64, paths: &[PathBuf]) {
+        fn feed_paths(hasher: &mut Fnv1a64, paths: &[PathBuf]) {
             let mut normalized: Vec<String> = paths
                 .iter()
                 .map(|p| {
@@ -429,20 +417,20 @@ impl SandboxPolicy {
             normalized.sort();
             normalized.dedup();
             for item in normalized {
-                feed(hash, item.as_bytes());
+                feed(hasher, item.as_bytes());
             }
-            feed(hash, b"--");
+            feed(hasher, b"--");
         }
 
-        let mut h = FNV_OFFSET;
-        feed(&mut h, self.mode.as_str().as_bytes());
-        feed(&mut h, self.network.as_str().as_bytes());
-        feed(&mut h, if self.fail_closed { b"1" } else { b"0" });
-        feed_paths(&mut h, std::slice::from_ref(&self.working_dir));
-        feed_paths(&mut h, &self.extra_writable_roots);
-        feed_paths(&mut h, &self.protected_readonly_subpaths);
-        feed_paths(&mut h, &self.denied_read_paths);
-        h
+        let mut hasher = Fnv1a64::new();
+        feed(&mut hasher, self.mode.as_str().as_bytes());
+        feed(&mut hasher, self.network.as_str().as_bytes());
+        feed(&mut hasher, if self.fail_closed { b"1" } else { b"0" });
+        feed_paths(&mut hasher, std::slice::from_ref(&self.working_dir));
+        feed_paths(&mut hasher, &self.extra_writable_roots);
+        feed_paths(&mut hasher, &self.protected_readonly_subpaths);
+        feed_paths(&mut hasher, &self.denied_read_paths);
+        hasher.finish()
     }
 
     /// 校验路径读取是否被沙箱允许。

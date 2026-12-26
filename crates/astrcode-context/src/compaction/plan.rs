@@ -7,6 +7,7 @@
 use std::borrow::Borrow;
 
 use astrcode_core::{
+    compaction::is_synthetic_context_message,
     llm::{LlmContent, LlmMessage, LlmRole},
     tool::read_image::ReadToolInlinePayload,
 };
@@ -15,7 +16,7 @@ use super::{
     assemble::{
         collapse_compaction_whitespace, parse_compact_summary_message, sanitize_compact_summary,
     },
-    is_compact_summary_message, is_synthetic_context_message,
+    is_compact_summary_message,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,10 +135,7 @@ fn latest_previous_summary<M: Borrow<LlmMessage>>(messages: &[M]) -> Option<Stri
             .content
             .iter()
             .filter_map(LlmContent::as_text)
-            .find_map(|text| {
-                parse_compact_summary_message(text)
-                    .map(|envelope| sanitize_compact_summary(&envelope.summary))
-            })
+            .find_map(|text| parse_compact_summary_message(text).map(sanitize_compact_summary))
     })
 }
 
@@ -176,9 +174,9 @@ fn tool_result_transcript_text(message: &LlmMessage, text: &str) -> String {
     }
 }
 
-fn first_tool_call_id(message: &LlmMessage) -> Option<String> {
+fn first_tool_call_id(message: &LlmMessage) -> Option<&str> {
     message.content.iter().find_map(|content| match content {
-        LlmContent::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+        LlmContent::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
         _ => None,
     })
 }

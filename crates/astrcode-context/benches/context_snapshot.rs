@@ -10,7 +10,10 @@
 use std::sync::Arc;
 
 use astrcode_context::ContextSnapshot;
-use astrcode_core::llm::{LlmMessage, SharedTranscriptMessage, TranscriptMessage};
+use astrcode_core::{
+    event::RenderedSystemPrompt,
+    llm::{LlmMessage, SharedTranscriptMessage, TranscriptMessage},
+};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
 const MESSAGE_COUNT: usize = 2_000;
@@ -39,7 +42,13 @@ fn bench_context_snapshot(c: &mut Criterion) {
     group.bench_function("from_transcript", |b| {
         b.iter_batched(
             sample_transcript,
-            |messages| ContextSnapshot::from_transcript(10_000, "system".into(), messages),
+            |messages| {
+                ContextSnapshot::from_transcript(
+                    10_000,
+                    RenderedSystemPrompt::dynamic_only("system"),
+                    messages,
+                )
+            },
             BatchSize::LargeInput,
         );
     });
@@ -53,12 +62,21 @@ fn bench_context_snapshot(c: &mut Criterion) {
                 origin: entry.origin,
             })
             .collect();
-        b.iter(|| ContextSnapshot::from_shared_transcript(10_000, "system".into(), shared.clone()));
+        b.iter(|| {
+            ContextSnapshot::from_shared_transcript(
+                10_000,
+                RenderedSystemPrompt::dynamic_only("system"),
+                shared.clone(),
+            )
+        });
     });
 
     group.bench_function("request_messages", |b| {
-        let snapshot =
-            ContextSnapshot::from_transcript(10_000, "system".into(), sample_transcript());
+        let snapshot = ContextSnapshot::from_transcript(
+            10_000,
+            RenderedSystemPrompt::dynamic_only("system"),
+            sample_transcript(),
+        );
         b.iter(|| snapshot.request_messages(snapshot.messages().to_vec()));
     });
 

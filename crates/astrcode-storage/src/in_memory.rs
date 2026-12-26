@@ -145,10 +145,11 @@ impl EventReader for InMemoryEventStore {
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))
     }
 
-    async fn replay_from(
+    async fn replay_from_limited(
         &self,
         session_id: &SessionId,
         cursor: &Cursor,
+        max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let map = self.sessions.lock();
         let events = &map
@@ -157,7 +158,8 @@ impl EventReader for InMemoryEventStore {
             .events;
         let seq = parse_cursor(cursor)?;
         let start = events.partition_point(|event| event.seq <= seq);
-        Ok(events[start..].to_vec())
+        let end = start.saturating_add(max_events).min(events.len());
+        Ok(events[start..end].to_vec())
     }
 
     async fn replay_before_limited(

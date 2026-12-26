@@ -91,8 +91,9 @@ pub fn session_started_event_for_test(
             tool_selection: Default::default(),
             source_extension: None,
             initial_system_prompt: PersistedSystemPrompt {
-                text: "test system prompt".into(),
-                fingerprint: "test-system-prompt".into(),
+                prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only(
+                    "test system prompt",
+                ),
                 extra_system_prompt: None,
                 source: SystemPromptSource::Native,
             },

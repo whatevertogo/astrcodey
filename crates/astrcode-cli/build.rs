@@ -34,10 +34,7 @@ fn emit_version(git_sha: Option<&str>, is_dirty: bool) {
         Some(sha) => format!("{pkg_version} ({sha})"),
         None => pkg_version,
     };
-    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
-
     println!("cargo:rustc-env=ASTRCODE_VERSION_DISPLAY={display}");
-    println!("cargo:rustc-env=ASTRCODE_BUILD_TARGET={target}");
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {

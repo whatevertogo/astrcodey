@@ -9,10 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use astrcode_context::{
-    token_budget::{PromptTokenSnapshot, compact_threshold_tokens, request_max_output_tokens},
-    token_estimate,
-};
+use astrcode_context::{token_budget::request_max_output_tokens, token_estimate};
 use astrcode_core::{
     config::ModelSelection,
     event::{
@@ -141,7 +138,7 @@ impl TurnLoop {
         tool_registry: Arc<crate::tool_registry::ToolRegistry>,
         extension_hooks: Arc<dyn TurnHooks>,
         runtime_generation: RuntimeGenerationView,
-    ) -> Result<Self, TurnError> {
+    ) -> Self {
         let cancellation_token = turn.shared.cancellation_token.clone();
         let tools = ToolCalls::new(
             turn,
@@ -153,14 +150,14 @@ impl TurnLoop {
         session
             .runtime()
             .configure_compact_circuit_breaker(&runtime_generation.effective().context);
-        Ok(Self {
+        Self {
             session,
             llm,
             runtime_generation,
             cancellation_token,
             extension_hooks,
             tools,
-        })
+        }
     }
 
     pub(crate) async fn process_prompt(
@@ -890,9 +887,16 @@ impl TurnLoop {
         tools_token_estimate: usize,
     ) -> StreamOutcome {
         if outcome.response.usage.is_none() {
-            outcome.response.usage = self
-                .fallback_token_usage(llm, model, request_messages, tools, tools_token_estimate)
-                .await;
+            outcome.response.usage = Some(
+                self.fallback_token_usage(
+                    llm,
+                    model,
+                    request_messages,
+                    tools,
+                    tools_token_estimate,
+                )
+                .await,
+            );
         }
         outcome
     }
@@ -904,7 +908,7 @@ impl TurnLoop {
         request_messages: &[Arc<LlmMessage>],
         tools: &Arc<[ToolDefinition]>,
         tools_token_estimate: usize,
-    ) -> Option<LlmTokenUsage> {
+    ) -> LlmTokenUsage {
         let (input_tokens, source) = match llm
             .count_input_tokens(request_messages.to_vec(), Arc::clone(tools))
             .await
@@ -938,7 +942,7 @@ impl TurnLoop {
                 )
             },
         };
-        Some(LlmTokenUsage {
+        LlmTokenUsage {
             input_tokens,
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
@@ -947,7 +951,7 @@ impl TurnLoop {
             reasoning_output_tokens: None,
             total_tokens: None,
             source: Some(source),
-        })
+        }
     }
 
     async fn tools_stage(
@@ -1021,19 +1025,11 @@ impl TurnLoop {
             None => token_estimate::estimate_request_tokens(messages)
                 .saturating_add(tools_token_estimate),
         };
-        let token_snapshot = PromptTokenSnapshot {
-            context_tokens,
-            threshold_tokens: compact_threshold_tokens(
-                model_context_window,
-                self.runtime_generation
-                    .effective()
-                    .context
-                    .compact_threshold_percent,
-            ),
+        let limits = astrcode_core::llm::ModelLimits {
             max_input_tokens: model_context_window,
             max_output_tokens: model_limits.max_output_tokens,
         };
-        request_max_output_tokens(token_snapshot, llm.minimum_output_tokens())
+        request_max_output_tokens(context_tokens, &limits, llm.minimum_output_tokens())
     }
 
     /// 将折叠后的 [`ProviderRequestChain`] 物化到请求级 [`PreparedProviderRequest`]
@@ -1593,8 +1589,7 @@ mod tests {
             Arc::new(ToolRegistry::new()),
             hooks,
             runtime_generation,
-        )
-        .unwrap();
+        );
         (agent, session)
     }
 

@@ -10,7 +10,6 @@ use astrcode_core::{
     types::{Cursor, SessionId},
 };
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentSessionLinkView, AgentSessionStatus, SessionExecutionState, SessionModelContext,
@@ -74,9 +73,9 @@ impl SessionReadModel {
                 event_count: 1,
             },
             system_prompt: Arc::new(SessionSystemPrompt {
-                text: started.initial_system_prompt.text.clone(),
+                fingerprint: started.initial_system_prompt.fingerprint(),
+                prompt: started.initial_system_prompt.prompt.clone(),
                 extra: started.initial_system_prompt.extra_system_prompt.clone(),
-                fingerprint: started.initial_system_prompt.fingerprint.clone(),
                 source: started.initial_system_prompt.source,
             }),
             model_context: SessionModelContext::default(),
@@ -105,7 +104,6 @@ impl SessionReadModel {
             updated_at: format_rfc3339(self.stats.updated_at),
             working_dir: self.identity.working_dir.clone(),
             model_id: self.identity.model_id.clone(),
-            model_override: self.identity.model_override.clone(),
             parent_session_id: self
                 .identity
                 .parent
@@ -152,15 +150,13 @@ impl SessionReadModel {
 }
 
 /// 会话列表摘要读模型。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionSummary {
     pub session_id: SessionId,
     pub created_at: String,
     pub updated_at: String,
     pub working_dir: String,
     pub model_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_override: Option<SessionModelOverride>,
     pub parent_session_id: Option<SessionId>,
     pub phase: Phase,
     pub latest_cursor: Cursor,

@@ -1,10 +1,8 @@
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -161,7 +159,12 @@ impl InstanceCoordinator {
         };
 
         let payload = serde_json::to_string_pretty(&info)?;
-        write_instance_info_atomic(&info_path, payload.as_bytes())?;
+        astrcode_infra::fs::write_file_atomic_bytes_with_mode(
+            &info_path,
+            payload.as_bytes(),
+            Some(0o600),
+        )
+        .with_context(|| format!("原子写入实例文件失败: {}", info_path.display()))?;
 
         let listener_shutdown = Arc::new(AtomicBool::new(false));
         let focus_state = Arc::new(Mutex::new(FocusState::new()));
@@ -266,52 +269,6 @@ impl Drop for InstanceCoordinator {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-fn write_instance_info_atomic(info_path: &Path, payload: &[u8]) -> Result<()> {
-    let parent = info_path
-        .parent()
-        .ok_or_else(|| anyhow!("实例信息路径缺少父目录: {}", info_path.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("创建实例目录失败: {}", parent.display()))?;
-
-    let suffix = random_hex_bytes::<8>()?;
-    let file_name = info_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("instance.json");
-    let tmp_path = parent.join(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-
-    let mut tmp_file = options
-        .open(&tmp_path)
-        .with_context(|| format!("创建实例临时文件失败: {}", tmp_path.display()))?;
-
-    if let Err(err) = tmp_file
-        .write_all(payload)
-        .and_then(|()| tmp_file.sync_all())
-    {
-        drop(tmp_file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("写入实例临时文件失败: {}", tmp_path.display()));
-    }
-    drop(tmp_file);
-
-    if let Err(err) = fs::rename(&tmp_path, info_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "原子替换实例文件失败: {} -> {}",
-                tmp_path.display(),
-                info_path.display()
-            )
-        });
-    }
-    Ok(())
 }
 
 fn read_bounded_utf8(stream: &mut TcpStream, max_bytes: usize) -> Option<String> {
@@ -443,14 +400,10 @@ fn try_show_main_window(focus_state: &Arc<Mutex<FocusState<AppHandle>>>, handle:
     }
 }
 
-fn random_hex_bytes<const N: usize>() -> Result<String> {
-    let mut bytes = [0u8; N];
+fn random_hex_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("生成实例随机令牌失败: {e}"))?;
     Ok(astrcode_infra::encode_lower_hex(&bytes))
-}
-
-fn random_hex_token() -> Result<String> {
-    random_hex_bytes::<32>()
 }
 
 #[cfg(test)]
@@ -484,31 +437,6 @@ mod tests {
         // Requeue after failed show_main_window retries cleanly on next readiness transition.
         state.requeue_focus();
         assert_eq!(state.mark_ready(), Some("app"));
-    }
-
-    #[test]
-    fn write_instance_info_atomic_replaces_file_without_leaving_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let info_path = dir.path().join("desktop-instance.json");
-
-        write_instance_info_atomic(&info_path, br#"{"port":1,"token":"a","pid":1}"#).unwrap();
-        write_instance_info_atomic(&info_path, br#"{"port":2,"token":"b","pid":2}"#).unwrap();
-
-        let content = fs::read_to_string(&info_path).unwrap();
-        assert_eq!(content, r#"{"port":2,"token":"b","pid":2}"#);
-
-        let entries: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["desktop-instance.json".to_owned()]);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&info_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
     }
 
     #[test]

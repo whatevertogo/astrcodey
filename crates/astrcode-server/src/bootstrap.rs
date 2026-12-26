@@ -3,5 +3,5 @@
 #[cfg(any(test, feature = "testing"))]
 pub use astrcode_runtime::bootstrap::bind_runtime_change_publisher_for_test;
 pub use astrcode_runtime::bootstrap::{
-    BootstrapError, BootstrapOptions, RuntimeApp, ServerRuntime, bootstrap_with, load_merged_config,
+    BootstrapOptions, RuntimeApp, ServerRuntime, bootstrap_with, load_merged_config,
 };

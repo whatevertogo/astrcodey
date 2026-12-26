@@ -667,63 +667,31 @@ fn collapse_slashes(path: &str) -> String {
         .to_owned()
 }
 
-fn normalize_numstat_rename_path(path: &str) -> String {
-    let normalized = if let (Some(open), Some(close)) = (path.find('{'), path.rfind('}'))
-        && open < close
-        && let Some((_, new_part)) = path[open + 1..close].split_once(" => ")
-    {
-        format!("{}{}{}", &path[..open], new_part, &path[close + 1..]).replace('\\', "/")
-    } else if let Some((_, new_path)) = path.split_once(" => ") {
-        new_path.replace('\\', "/")
-    } else {
-        path.replace('\\', "/")
-    };
-    collapse_slashes(&normalized)
-}
-
 fn parse_numstat(raw: &[u8]) -> HashMap<String, (usize, usize, bool)> {
     let mut map = HashMap::new();
-    if raw.contains(&0) {
-        let mut iter = raw.split(|&b| b == 0);
-        while let Some(chunk) = iter.next() {
-            if chunk.is_empty() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(chunk);
-            let mut parts = text.splitn(3, '\t');
-            let (Some(ins), Some(del), Some(path_field)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            let raw_path = if path_field.is_empty() {
-                // `git diff --numstat -z` encodes renames/copies as
-                // `<ins>\t<del>\t\0<old>\0<new>\0`.
-                let _old = iter.next();
-                let Some(new_bytes) = iter.next() else {
-                    continue;
-                };
-                String::from_utf8_lossy(new_bytes).into_owned()
-            } else {
-                path_field.to_owned()
-            };
-            let normalized = collapse_slashes(&raw_path.replace('\\', "/"));
-            if !normalized.is_empty()
-                && let Some(counts) = parse_numstat_counts(ins, del, &normalized)
-            {
-                map.insert(normalized, counts);
-            }
+    let mut iter = raw.split(|&b| b == 0);
+    while let Some(chunk) = iter.next() {
+        if chunk.is_empty() {
+            continue;
         }
-        return map;
-    }
-
-    let text = String::from_utf8_lossy(raw);
-    for line in text.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(ins), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+        let text = String::from_utf8_lossy(chunk);
+        let mut parts = text.splitn(3, '\t');
+        let (Some(ins), Some(del), Some(path_field)) = (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        let normalized = normalize_numstat_rename_path(path);
+        let raw_path = if path_field.is_empty() {
+            // `git diff --numstat -z` encodes renames/copies as
+            // `<ins>\t<del>\t\0<old>\0<new>\0`.
+            let _old = iter.next();
+            let Some(new_bytes) = iter.next() else {
+                continue;
+            };
+            String::from_utf8_lossy(new_bytes).into_owned()
+        } else {
+            path_field.to_owned()
+        };
+        let normalized = collapse_slashes(&raw_path.replace('\\', "/"));
         if !normalized.is_empty()
             && let Some(counts) = parse_numstat_counts(ins, del, &normalized)
         {
@@ -1032,29 +1000,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_numstat_handles_z_and_text_renames_and_skips_malformed_counts() {
+    fn parse_numstat_handles_z_renames_and_skips_malformed_counts() {
         let z_raw = b"10\t2\tsrc/main.rs\x004\t1\t\x00src/old.rs\x00src/new.rs\x00-\t-\tassets/logo.png\x00bad\t1\tsrc/corrupt.rs\x00";
         let z_stats = parse_numstat(z_raw);
         assert_eq!(z_stats.get("src/main.rs"), Some(&(10, 2, false)));
         assert_eq!(z_stats.get("src/new.rs"), Some(&(4, 1, false)));
         assert_eq!(z_stats.get("assets/logo.png"), Some(&(0, 0, true)));
         assert!(!z_stats.contains_key("src/corrupt.rs"));
-
-        let text_raw = concat!(
-            "3\t1\told.rs => new.rs\n",
-            "5\t2\tsrc/{old => new}/lib.rs\n",
-            "2\t0\tsrc/{ => sub}/mod.rs\n",
-            "0\t4\tsrc/{old => }/flat.rs\n",
-            "1\t1\t{old => }/root.rs\n",
-            "NaN\t2\tbad.rs\n",
-        );
-        let text_stats = parse_numstat(text_raw.as_bytes());
-        assert_eq!(text_stats.get("new.rs"), Some(&(3, 1, false)));
-        assert_eq!(text_stats.get("src/new/lib.rs"), Some(&(5, 2, false)));
-        assert_eq!(text_stats.get("src/sub/mod.rs"), Some(&(2, 0, false)));
-        assert_eq!(text_stats.get("src/flat.rs"), Some(&(0, 4, false)));
-        assert_eq!(text_stats.get("root.rs"), Some(&(1, 1, false)));
-        assert!(!text_stats.contains_key("bad.rs"));
     }
 
     #[tokio::test]

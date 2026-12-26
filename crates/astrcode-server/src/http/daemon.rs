@@ -338,30 +338,8 @@ pub(super) async fn run_idle_watcher(
             continue;
         }
 
-        if let Some(paths) = paths.clone() {
-            let instance_id = daemon.instance_id().to_owned();
-            let endpoint_path = paths.endpoint_path().to_path_buf();
-            match tokio::task::spawn_blocking(move || {
-                paths.remove_endpoint_if_matching(&instance_id)
-            })
-            .await
-            {
-                Ok(Ok(_)) => {},
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        %error,
-                        path = %endpoint_path.display(),
-                        "failed to remove daemon endpoint.json during idle drain"
-                    );
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        path = %endpoint_path.display(),
-                        "endpoint cleanup task failed during idle drain"
-                    );
-                },
-            }
+        if let Some(paths) = paths.as_ref() {
+            remove_advertised_endpoint(paths, daemon.instance_id(), "idle drain").await;
         }
 
         tracing::info!(
@@ -372,6 +350,34 @@ pub(super) async fn run_idle_watcher(
         );
         server_app.request_shutdown();
         return;
+    }
+}
+
+pub(in crate::http) async fn remove_advertised_endpoint(
+    paths: &DaemonPaths,
+    instance_id: &str,
+    phase: &'static str,
+) {
+    let paths = paths.clone();
+    let instance_id = instance_id.to_owned();
+    let endpoint_path = paths.endpoint_path();
+    match tokio::task::spawn_blocking(move || paths.remove_endpoint_if_matching(&instance_id)).await
+    {
+        Ok(Ok(_)) => {},
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %error,
+                path = %endpoint_path.display(),
+                "failed to remove daemon endpoint.json during {phase}"
+            );
+        },
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %endpoint_path.display(),
+                "endpoint cleanup task failed during {phase}"
+            );
+        },
     }
 }
 

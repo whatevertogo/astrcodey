@@ -148,7 +148,7 @@ pub enum ToolOutputStreamDto {
     Stderr,
 }
 
-impl_bidirectional_wire_conversion!(ToolOutputStream => ToolOutputStreamDto { Stdout, Stderr });
+impl_domain_to_wire_conversion!(ToolOutputStream => ToolOutputStreamDto { Stdout, Stderr });
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

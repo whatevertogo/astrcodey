@@ -25,15 +25,15 @@ use astrcode_extension_sdk::{
 use astrcode_extensions::{Extension, testing::extension_runner_with_extensions};
 use astrcode_protocol::{
     http::{
-        CommandCompletionResponse, CommandInvokeResponse, CompactSessionResponse,
-        ConfigureSessionToolsResponse, ConversationBlockDto, ConversationErrorEnvelopeDto,
-        ConversationItemsPageResponseDto, ConversationStateResponseDto, CreateDirectoryResponseDto,
-        CreateSessionResponseDto, FetchProfileModelsResponseDto, ListDirectoriesResponseDto,
-        ModelTestResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
-        RemoveProfileResponseDto, SessionListResponseDto, SessionModelResponseDto,
-        SlashCommandListResponseDto, ToolSelectionDto, UpsertProfileResponseDto,
-        WorkspaceChangesResponseDto, WorkspaceFileDiffResponseDto, WorkspaceFileResponseDto,
-        WorkspaceSearchResponseDto, WorkspaceTreeResponseDto, WriteWorkspaceFileResponseDto,
+        CommandCompletionResponse, CommandInvokeResponse, ConfigureSessionToolsResponse,
+        ConversationBlockDto, ConversationErrorEnvelopeDto, ConversationItemsPageResponseDto,
+        ConversationStateResponseDto, CreateDirectoryResponseDto, CreateSessionResponseDto,
+        FetchProfileModelsResponseDto, ListDirectoriesResponseDto, ModelTestResponseDto,
+        PromptSubmitResponse, ProviderCatalogResponseDto, RemoveProfileResponseDto,
+        SessionListResponseDto, SessionModelResponseDto, SlashCommandListResponseDto,
+        ToolSelectionDto, UpsertProfileResponseDto, WorkspaceChangesResponseDto,
+        WorkspaceFileDiffResponseDto, WorkspaceFileResponseDto, WorkspaceSearchResponseDto,
+        WorkspaceTreeResponseDto, WriteWorkspaceFileResponseDto,
     },
     wire::{ProviderAuthSchemeDto, ProviderWireFormatDto},
 };
@@ -2785,16 +2785,19 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
         .await;
     }
 
-    let body: CompactSessionResponse = assert_ok_json(
+    let body: CommandInvokeResponse = assert_ok_json(
         post_json(
             &app,
-            &format!("/api/sessions/{session_id}/compact"),
+            &format!("/api/sessions/{session_id}/commands/compact"),
             r#"{}"#,
         )
         .await,
     )
     .await;
-    assert!(body.compacted, "compact should complete synchronously");
+    assert!(
+        matches!(body, CommandInvokeResponse::Handled { .. }),
+        "compact slash command should complete synchronously, got {body:?}"
+    );
 
     let state = rt.event_store().session_read_model(&sid).await.unwrap();
     let restored_context = LlmContent::join_text(

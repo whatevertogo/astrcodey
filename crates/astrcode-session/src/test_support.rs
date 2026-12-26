@@ -6,8 +6,8 @@ use astrcode_core::{
         ProviderAuthScheme, ProviderWireFormat,
     },
     event::{
-        DurableEvent, DurableEventPayload, Event, PersistedSystemPrompt, SessionStarted,
-        StoredEvent, SystemPromptSource,
+        DurableEvent, DurableEventPayload, Event, PersistedSystemPrompt, RenderedSystemPrompt,
+        SessionStarted, StoredEvent, SystemPromptSource,
     },
     llm::{LlmProvider, testing::NeverLlm},
     runtime_ports::{NoopRuntimePorts, TurnHooks},
@@ -28,8 +28,7 @@ pub(crate) fn read_model(session_id: SessionId) -> SessionReadModel {
             tool_selection: SessionToolSelection::default(),
             source_extension: None,
             initial_system_prompt: PersistedSystemPrompt {
-                text: "system".into(),
-                fingerprint: "fingerprint".into(),
+                prompt: RenderedSystemPrompt::dynamic_only("system"),
                 extra_system_prompt: None,
                 source: SystemPromptSource::Native,
             },

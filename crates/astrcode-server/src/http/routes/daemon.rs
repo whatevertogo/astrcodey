@@ -10,16 +10,16 @@ use axum::{
         Query, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket, close_code},
     },
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 
 use crate::http::{
-    HttpState, auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard, error_response,
+    HttpState, auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard,
+    daemon_shutting_down_response,
 };
 
-const ERROR_DAEMON_SHUTTING_DOWN: &str = "daemon_shutting_down";
 const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,11 +31,7 @@ pub(in crate::http) struct DaemonLeaseQuery {
 
 pub(in crate::http) async fn daemon_status(State(state): State<HttpState>) -> Response {
     if state.daemon.is_draining() || state.app.runtime().shutdown_token().is_cancelled() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ERROR_DAEMON_SHUTTING_DOWN,
-            "Daemon is shutting down",
-        );
+        return daemon_shutting_down_response();
     }
     Json(state.daemon.status_dto()).into_response()
 }
@@ -51,20 +47,12 @@ pub(in crate::http) async fn upgrade_daemon_lease_websocket(
     }
 
     if state.app.runtime().shutdown_token().is_cancelled() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ERROR_DAEMON_SHUTTING_DOWN,
-            "Daemon is shutting down",
-        );
+        return daemon_shutting_down_response();
     }
 
     let client_kind = query.client_kind.unwrap_or(DaemonClientKindDto::Other);
     let Ok(lease) = state.daemon.try_acquire_lease(client_kind) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ERROR_DAEMON_SHUTTING_DOWN,
-            "Daemon is shutting down",
-        );
+        return daemon_shutting_down_response();
     };
 
     let instance_id = state.daemon.instance_id().to_owned();

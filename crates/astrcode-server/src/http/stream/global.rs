@@ -9,7 +9,6 @@ use astrcode_protocol::http::{DaemonClientKindDto, GlobalRuntimeEventDto};
 use astrcode_runtime::{RuntimeEventBus, RuntimeNotification};
 use axum::{
     extract::State,
-    http::StatusCode,
     response::{
         IntoResponse, Response,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -19,7 +18,7 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::http::{HttpState, daemon::DaemonLeaseGuard, error_response};
+use crate::http::{HttpState, daemon::DaemonLeaseGuard};
 
 type SseItem = Result<SseEvent, std::convert::Infallible>;
 
@@ -35,11 +34,7 @@ pub(in crate::http) async fn global_events_stream(State(http_state): State<HttpS
         .daemon
         .try_acquire_lease(DaemonClientKindDto::Web)
     else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "daemon_shutting_down",
-            "Daemon is shutting down",
-        );
+        return crate::http::daemon_shutting_down_response();
     };
     let shutdown_token = http_state.app.runtime().shutdown_token().clone();
     let event_bus = Arc::clone(http_state.app.event_bus());

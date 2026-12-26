@@ -2413,9 +2413,39 @@ impl TurnHooks for ExtensionView {
     }
 }
 
+fn sanitize_external_prompt_contributions(
+    extension_id: &str,
+    contributions: &mut PromptContributions,
+) {
+    contributions.sections.retain_mut(|section| {
+        let trimmed_id = section.id.trim();
+        if trimmed_id.starts_with(astrcode_core::hooks::prompt_anchors::CORE_NAMESPACE_PREFIX) {
+            tracing::warn!(
+                extension_id,
+                section_id = trimmed_id,
+                "dropping external extension prompt section targeting reserved core: namespace"
+            );
+            return false;
+        }
+        if section.tier == astrcode_core::hooks::PromptCacheTier::Stable {
+            tracing::debug!(
+                extension_id,
+                section_id = trimmed_id,
+                "clamping external extension prompt section tier from stable to dynamic"
+            );
+            section.tier = astrcode_core::hooks::PromptCacheTier::Dynamic;
+        }
+        true
+    });
+}
+
 #[async_trait::async_trait]
 impl PromptContributor for ExtensionView {
     /// PromptBuild 贡献收集。
+    ///
+    /// 跨进程外部扩展（`external_transport == true`）在宿主边界受双重约束：
+    /// 禁止写入 `core:` 保留命名空间，且 `Stable` tier 钳制为 `Dynamic`，
+    /// 避免外部易变内容篡改核心段或破坏跨会话 KV cache 稳定前缀。
     async fn collect_prompt_contributions(
         &self,
         ctx: RuntimePromptBuildContext,
@@ -2423,12 +2453,20 @@ impl PromptContributor for ExtensionView {
         let mut collected = PromptContributions::default();
         for (extension_id, handler) in &self.index.prompt_build {
             let handler = Arc::clone(handler);
-            let contributions = self
+            let mut contributions = self
                 .invoke_recorded(extension_id, "prompt_build", ctx.call(), |call| {
                     handler.handle(author_hook_context(call, &ctx))
                 })
                 .await
                 .map_err(RuntimePortError::from)?;
+            let is_external = self
+                .index
+                .extensions
+                .get(extension_id)
+                .is_some_and(|entry| entry.external_transport);
+            if is_external {
+                sanitize_external_prompt_contributions(extension_id, &mut contributions);
+            }
             collected.merge(contributions);
         }
         Ok(collected)

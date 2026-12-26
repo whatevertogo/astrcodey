@@ -16,7 +16,8 @@ use astrcode_extension_sdk::{
         CompactContributions, CompactRetainedContext, Extension, ExtensionCall,
         ExtensionCapability, ExtensionError, ExtensionManifest, PreCompactContext,
         PreCompactHandler, PreCompactResult, PromptBuildContext, PromptBuildHandler,
-        PromptContributions, Registrar, ToolContext, ToolHandler, ToolPlanContext,
+        PromptContributions, PromptSection, Registrar, ToolContext, ToolHandler, ToolPlanContext,
+        prompt_anchors,
     },
     llm::{LlmContent, LlmMessage, LlmRole},
     tool::{
@@ -742,10 +743,11 @@ impl PromptBuildHandler for AgentPromptBuildHandler {
     async fn handle(&self, ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let agents = self.shared.get_or_discover(Some(working_dir)).await?;
-        Ok(PromptContributions {
-            agents: vec![format_agents_for_model(&agents)],
-            ..Default::default()
-        })
+        Ok(PromptContributions::from_section(
+            PromptSection::new(prompt_anchors::AGENTS_ID, format_agents_for_model(&agents))
+                .with_title("Agents")
+                .with_order(prompt_anchors::ORDER_AGENTS),
+        ))
     }
 }
 

@@ -12,6 +12,7 @@ use astrcode_infra::daemon::{
     DaemonEndpoint, DaemonPaths, LiveEndpointProbe, spawn_detached_command,
 };
 use astrcode_protocol::http::{DaemonClientKindDto, DaemonModeDto, DaemonStatusResponseDto};
+use astrcode_server::http::DEFAULT_DAEMON_IDLE_GRACE;
 use clap::Subcommand;
 
 const BOOTSTRAP_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -37,7 +38,7 @@ pub(crate) enum DaemonAction {
         #[arg(long)]
         auto_shutdown: bool,
         /// 末客户端断开后的空闲宽限期（毫秒）
-        #[arg(long, default_value_t = 5000)]
+        #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_GRACE.as_millis() as u64)]
         idle_grace_ms: u64,
         /// 显式指定 daemon 运行时目录
         #[arg(long)]

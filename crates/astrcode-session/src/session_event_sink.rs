@@ -285,8 +285,7 @@ impl SessionEventSink {
     /// lane 在 durable commit 期间会 `await` 磁盘;live 事件入队会被写盘延迟
     /// 阻塞(尤其流式 delta)。直发打破「live 与 in-flight durable 严格同序」
     /// 的保证,保留的语义是:同一线程按序产生的事件按序到达(durable 发送方
-    /// 在发后续 live 前都会 await durable 提交)。需要与 durable 严格同序的
-    /// live 事件走 [`Self::publish_live_required`]。
+    /// 在发后续 live 前都会 await durable 提交)。
     pub(crate) fn publish_live(&self, event: LiveEvent) -> Result<(), SessionEventPublishError> {
         {
             let state = self.state.lock();
@@ -298,16 +297,6 @@ impl SessionEventSink {
         perf_snapshot::capture_event("session.emit_live", &event);
         self.publication.publish(Arc::new(event));
         Ok(())
-    }
-
-    pub(crate) async fn publish_live_required(
-        &self,
-        journal: Arc<dyn SessionEventJournal>,
-        event: LiveEvent,
-    ) -> Result<(), SessionEventPublishError> {
-        self.lane(&event.session_id, journal)?
-            .publish_live_required(event)
-            .await
     }
 
     pub async fn sync(
@@ -394,7 +383,6 @@ enum PublishCommand {
         events: Vec<DurableEvent>,
         reply: oneshot::Sender<Result<Vec<StoredEventReceipt>, SessionEventPublishError>>,
     },
-    Live(LiveEvent),
     Sync {
         reply: oneshot::Sender<Result<(), SessionEventPublishError>>,
     },
@@ -474,16 +462,6 @@ impl SessionEventLane {
             reply,
         })
         .await
-    }
-
-    async fn publish_live_required(
-        &self,
-        event: LiveEvent,
-    ) -> Result<(), SessionEventPublishError> {
-        self.commands
-            .send(PublishCommand::Live(event))
-            .await
-            .map_err(|_| SessionEventPublishError::Closed)
     }
 
     async fn sync(&self) -> Result<(), SessionEventPublishError> {
@@ -592,11 +570,6 @@ async fn run_lane(
                             .collect()
                     });
                 let _ = reply.send(result);
-            },
-            PublishCommand::Live(event) => {
-                let event = Event::from(event);
-                perf_snapshot::capture_event("session.emit_live", &event);
-                observer.publish(Arc::new(event));
             },
             PublishCommand::Sync { reply } => {
                 sync_lane(&journal, &session_id, reply).await;
@@ -852,8 +825,7 @@ mod tests {
                     tool_selection: SessionToolSelection::default(),
                     source_extension: None,
                     initial_system_prompt: PersistedSystemPrompt {
-                        text: "system".into(),
-                        fingerprint: "fingerprint".into(),
+                        prompt: astrcode_core::event::RenderedSystemPrompt::dynamic_only("system"),
                         extra_system_prompt: None,
                         source: SystemPromptSource::Native,
                     },
@@ -898,7 +870,7 @@ mod tests {
                     DurableEventPayload::TranscriptRewritten {
                         source_seq: before.stats.last_seq,
                         source_fingerprint: transcript_prefix_fingerprint(
-                            &before.system_prompt.text,
+                            &before.system_prompt.prompt,
                             &provider_messages,
                         )
                         .unwrap(),
@@ -1102,11 +1074,9 @@ mod tests {
                 .unwrap();
             durable_replies.push(received);
         }
+        let (sync_reply, sync_received) = oneshot::channel();
         commands
-            .send(PublishCommand::Live(LiveEvent::session(
-                session_id.clone(),
-                LiveEventPayload::AgentRunStarted,
-            )))
+            .send(PublishCommand::Sync { reply: sync_reply })
             .await
             .unwrap();
         let (third_reply, third_received) = oneshot::channel();
@@ -1131,18 +1101,17 @@ mod tests {
         for reply in durable_replies {
             reply.await.unwrap().unwrap();
         }
+        sync_received.await.unwrap().unwrap();
         shutdown_received.await.unwrap().unwrap();
         assert_eq!(&*journal.batch_sizes.lock(), &[2, 1]);
         let published = [
             events_rx.recv().await.unwrap(),
             events_rx.recv().await.unwrap(),
             events_rx.recv().await.unwrap(),
-            events_rx.recv().await.unwrap(),
         ];
         assert_eq!(published[0].seq, Some(0));
         assert_eq!(published[1].seq, Some(1));
-        assert!(matches!(published[2].payload, EventPayload::Live(_)));
-        assert_eq!(published[3].seq, Some(2));
+        assert_eq!(published[2].seq, Some(2));
     }
 
     #[tokio::test]
@@ -1202,7 +1171,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn best_effort_live_bypasses_the_lane_while_required_waits() {
+    async fn best_effort_live_bypasses_blocked_durable_lane() {
         let session_id = SessionId::new("live-bypass-session");
         let journal = Arc::new(ControlledJournal::new());
         let journal_port: Arc<dyn SessionEventJournal> = journal.clone();
@@ -1235,32 +1204,11 @@ mod tests {
         ));
         assert!(events_rx.try_recv().is_err());
 
-        // required live 仍走 lane:提交在 in-flight durable 之后排队,
-        // 在 durable commit 完成前不会被 observer 看到。
-        let required_sink = Arc::clone(&sink);
-        let required_journal = Arc::clone(&journal_port);
-        let required_session_id = session_id.clone();
-        let required = tokio::spawn(async move {
-            required_sink
-                .publish_live_required(
-                    required_journal,
-                    LiveEvent::session(required_session_id, LiveEventPayload::CompactionStarted),
-                )
-                .await
-        });
-        required.await.unwrap().unwrap();
-        // durable commit 未放行,lane 停在写盘上:required live 已入队但不可见。
-        assert!(events_rx.try_recv().is_err());
-
         journal.append_release.add_permits(1);
         commit.await.unwrap().unwrap();
         sink.shutdown().await;
 
         assert_eq!(events_rx.recv().await.unwrap().seq, Some(0));
-        assert!(matches!(
-            events_rx.recv().await.unwrap().payload,
-            EventPayload::Live(LiveEventPayload::CompactionStarted)
-        ));
     }
 
     #[tokio::test]

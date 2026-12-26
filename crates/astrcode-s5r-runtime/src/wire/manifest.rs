@@ -327,8 +327,7 @@ impl ProviderRequestErrorHookOptions {
 }
 
 /// Hook event encoded by an S5R manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestHookEvent {
     Lifecycle(LifecycleEvent),
     Compact(CompactEvent),

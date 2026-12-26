@@ -2761,7 +2761,7 @@ async fn conflicting_public_routes_are_rejected() {
 async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_handler_type() {
     use astrcode_core::tool::{
         CreateRootSessionRequest, CreateSessionRequest, SessionAccess, SessionApiError,
-        SessionDeliveryOutcome, SessionHandle, SessionOperations, SessionStatus, SubmitTurnRequest,
+        SessionDeliveryOutcome, SessionHandle, SessionOperations, SubmitTurnRequest,
         SubmitTurnResult,
     };
 
@@ -2799,22 +2799,7 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
             Err(SessionApiError::Unsupported("noop".into()))
         }
 
-        async fn query_session(
-            &self,
-            _access: SessionAccess<'_>,
-        ) -> Result<SessionStatus, SessionApiError> {
-            Err(SessionApiError::Unsupported("noop".into()))
-        }
-
         async fn recycle_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
-            Err(SessionApiError::Unsupported("noop".into()))
-        }
-
-        async fn delete_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
-            Err(SessionApiError::Unsupported("noop".into()))
-        }
-
-        async fn restore_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
             Err(SessionApiError::Unsupported("noop".into()))
         }
     }
@@ -3463,4 +3448,33 @@ async fn concurrent_unregister_retries_stale_supervisor_generation() {
     ticket.wait().await.unwrap();
     assert!(runner.registered_extension_ids().await.is_empty());
     assert!(runner.shutdown().await.is_empty());
+}
+
+#[test]
+fn external_prompt_contributions_drop_core_namespace_and_clamp_stable_tier() {
+    use astrcode_core::hooks::{PromptCacheTier, PromptContributions, PromptSection};
+
+    let mut contributions = PromptContributions {
+        sections: vec![
+            PromptSection::new("core:identity", "hijacked").with_tier(PromptCacheTier::Stable),
+            PromptSection::new("  core:system  ", "").with_tier(PromptCacheTier::Dynamic),
+            PromptSection::new("ext:stable_claim", "try cache poison")
+                .with_tier(PromptCacheTier::Stable)
+                .with_order(1550),
+            PromptSection::new("ext:normal", "normal dynamic"),
+        ],
+    };
+
+    super::sanitize_external_prompt_contributions("third-party-ext", &mut contributions);
+
+    assert_eq!(contributions.sections.len(), 2);
+    assert_eq!(contributions.sections[0].id, "ext:stable_claim");
+    assert_eq!(contributions.sections[0].tier, PromptCacheTier::Dynamic);
+    assert_eq!(contributions.sections[0].order, 1550);
+    assert_eq!(contributions.sections[1].id, "ext:normal");
+    assert_eq!(contributions.sections[1].tier, PromptCacheTier::Dynamic);
+    assert_eq!(
+        contributions.sections[1].order,
+        astrcode_core::hooks::prompt_anchors::ORDER_EXTENSION_DEFAULT
+    );
 }

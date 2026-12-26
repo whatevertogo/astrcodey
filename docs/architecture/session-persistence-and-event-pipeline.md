@@ -324,7 +324,7 @@ cargo test --workspace --all-features
 
 SSE 重放只过滤已被持久事实覆盖的消息、调用或已结束回合；缓冲区中尚未结算的预览和正文继续投递，避免重连时丢失正在生成的输出。游标从请求位置和已回放记录初始化，随后随连接处理的父会话持久事件推进，实时通知和子会话帧沿用当前值。一个事件产生多帧时，最后一帧才携带新游标。
 
-HTTP 的 assistant block 使用 `complete`、`error`、`cancelled` 区分持久终态；重放和 snapshot 保留同样的状态。未完成正文不会进入“完整回复”的复制/导出操作。core 的 `LiveAccepted` receipt 仅确认事件已进入有序队列，不承诺 observer 已收到。
+HTTP 的 assistant block 使用 `complete`、`error`、`cancelled` 区分持久终态；重放和 snapshot 保留同样的状态。未完成正文不会进入“完整回复”的复制/导出操作。
 
 ### 版本边界
 

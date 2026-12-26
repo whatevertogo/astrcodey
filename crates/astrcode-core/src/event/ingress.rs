@@ -12,21 +12,14 @@ use crate::types::EventId;
 pub enum EventDeliveryReceipt {
     /// The receiving boundary accepted the event but does not expose publication completion.
     Accepted,
-    /// A live event was accepted into the session's ordered lane without durable storage.
-    ///
-    /// Observer dispatch happens asynchronously after acceptance; this receipt does not
-    /// mean any observer has seen the event yet.
-    LiveAccepted { event_id: EventId },
     /// A durable event was stored and assigned its session sequence.
     Persisted { event_id: EventId, seq: u64 },
 }
 
 /// Runtime-owned event ingress behind [`EventSender`].
 ///
-/// `try_send` 对 durable payload 的契约由实现方定义：turn 路径
-/// （astrcode-session 的 `TurnEventPublisher`）接受并入队，由 ingress worker 异步
-/// 持久化；session 路径（`SessionScopedEventPublisher`）直接拒绝并返回
-/// [`EventSendError::PublishFailed`]，durable 必须走 [`EventPublisher::send_confirmed`]。
+/// turn 路径（`astrcode-session` 的 `TurnEventPublisher`）在 `try_send` 中接受并入队，
+/// 由 ingress worker 经异步派发完成持久化。
 #[async_trait]
 #[doc(hidden)]
 pub trait EventPublisher: Send + Sync {

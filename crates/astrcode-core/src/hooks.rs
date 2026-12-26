@@ -230,26 +230,157 @@ impl Default for ContinueAfterStopOptions {
     }
 }
 
+/// Prompt section KV-cache tier.
+///
+/// Controls which provider system message a section belongs to:
+/// - `Stable`: cross-session / subagent / post-compact reusable prefix (`system[0]`).
+/// - `Dynamic`: session / workspace / tool / extension suffix (`system[1]`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheTier {
+    Stable,
+    #[default]
+    Dynamic,
+}
+
+/// How duplicate section IDs are resolved during prompt assembly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSectionMerge {
+    /// Later registration replaces earlier content for the same `id` (empty content withdraws it).
+    #[default]
+    Replace,
+    /// Later non-empty registration appends to the existing `id` separated by `\n\n`.
+    Append,
+}
+
+/// Well-known built-in section IDs and placement order anchors.
+///
+/// Extensions can target non-core IDs to override/append or position custom sections
+/// relative to these numeric order anchors without a closed enum.
+/// IDs prefixed with [`CORE_NAMESPACE_PREFIX`] (`"core:"`) are reserved for host/built-in
+/// sections; external extensions cannot write into that namespace.
+pub mod prompt_anchors {
+    pub const CORE_NAMESPACE_PREFIX: &str = "core:";
+
+    pub const IDENTITY_ID: &str = "core:identity";
+    pub const SYSTEM_ID: &str = "core:system";
+    pub const TASK_GUIDELINES_ID: &str = "core:task_guidelines";
+    pub const COMMUNICATION_ID: &str = "core:communication";
+    pub const ENVIRONMENT_ID: &str = "core:environment";
+    pub const USER_RULES_ID: &str = "core:user_rules";
+    pub const PROJECT_RULES_ID: &str = "core:project_rules";
+    pub const TOOL_SUMMARY_ID: &str = "core:tool_summary";
+    pub const SKILLS_ID: &str = "builtin:skills";
+    pub const AGENTS_ID: &str = "builtin:agents";
+    pub const ADDITIONAL_INSTRUCTIONS_ID: &str = "core:additional_instructions";
+
+    pub const ORDER_IDENTITY: i32 = 100;
+    pub const ORDER_SYSTEM: i32 = 200;
+    pub const ORDER_TASK_GUIDELINES: i32 = 300;
+    pub const ORDER_COMMUNICATION: i32 = 400;
+
+    pub const ORDER_ENVIRONMENT: i32 = 1000;
+    pub const ORDER_USER_RULES: i32 = 1100;
+    pub const ORDER_PROJECT_RULES: i32 = 1200;
+    pub const ORDER_TOOL_SUMMARY: i32 = 1300;
+    pub const ORDER_SKILLS: i32 = 1500;
+    pub const ORDER_AGENTS: i32 = 1600;
+    /// Default order for extension sections when `order` is omitted: after core rules,
+    /// tool summary, skills, and agents, and before session `Additional Instructions`.
+    pub const ORDER_EXTENSION_DEFAULT: i32 = 1650;
+    pub const ORDER_ADDITIONAL_INSTRUCTIONS: i32 = 1700;
+}
+
+const fn default_prompt_section_order() -> i32 {
+    prompt_anchors::ORDER_EXTENSION_DEFAULT
+}
+
+/// One structured system prompt section contributed by host or extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptSection {
+    /// Namespace-qualified logical identifier (e.g. `"core:identity"`, `"memory:profile"`).
+    pub id: String,
+    /// Optional heading rendered above the section body (display-only; never parsed back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// KV-cache grouping tier. External extensions are clamped to `Dynamic` at the host boundary.
+    #[serde(default)]
+    pub tier: PromptCacheTier,
+    /// Ascending sort order within the tier; ties break deterministically by `id`.
+    /// Defaults to [`prompt_anchors::ORDER_EXTENSION_DEFAULT`].
+    #[serde(default = "default_prompt_section_order")]
+    pub order: i32,
+    /// Merge behavior when multiple sources contribute the same `id` within the same `tier`.
+    #[serde(default)]
+    pub merge: PromptSectionMerge,
+    /// Section body; empty or whitespace-only withdraws/omits the section.
+    #[serde(default)]
+    pub content: String,
+}
+
+impl PromptSection {
+    pub fn new(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: None,
+            tier: PromptCacheTier::Dynamic,
+            order: prompt_anchors::ORDER_EXTENSION_DEFAULT,
+            merge: PromptSectionMerge::Replace,
+            content: content.into(),
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn with_tier(mut self, tier: PromptCacheTier) -> Self {
+        self.tier = tier;
+        self
+    }
+
+    pub fn with_order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    pub fn with_merge(mut self, merge: PromptSectionMerge) -> Self {
+        self.merge = merge;
+        self
+    }
+}
+
 /// Prompt contributions provided by an extension in the PromptBuild hook.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptContributions {
     #[serde(default)]
-    pub system_prompts: Vec<String>,
-    #[serde(default)]
-    pub additional_instructions: Vec<String>,
-    #[serde(default)]
-    pub skills: Vec<String>,
-    #[serde(default)]
-    pub agents: Vec<String>,
+    pub sections: Vec<PromptSection>,
 }
 
 impl PromptContributions {
+    pub fn from_section(section: PromptSection) -> Self {
+        Self {
+            sections: vec![section],
+        }
+    }
+
+    pub fn with_section(mut self, section: PromptSection) -> Self {
+        self.sections.push(section);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty()
+    }
+
     pub fn merge(&mut self, other: PromptContributions) {
-        self.system_prompts.extend(other.system_prompts);
-        self.additional_instructions
-            .extend(other.additional_instructions);
-        self.skills.extend(other.skills);
-        self.agents.extend(other.agents);
+        self.sections.extend(other.sections);
     }
 }
 
@@ -500,11 +631,8 @@ impl LlmErrorSummary {
             LlmError::ClientError { status, .. } => ("client_error", Some(*status)),
             LlmError::ServerError { status, .. } => ("server_error", Some(*status)),
             LlmError::Transport { .. } => ("transport", None),
-            LlmError::StreamDisconnected { .. } => ("stream_disconnected", None),
             LlmError::StreamParse { .. } => ("stream_parse", None),
             LlmError::ContentFilter { .. } => ("content_filter", None),
-            LlmError::TokenLimit { .. } => ("token_limit", None),
-            LlmError::EmptyResponse => ("empty_response", None),
             LlmError::Interrupted => ("interrupted", None),
             LlmError::Unsupported { .. } => ("unsupported", None),
         };
@@ -1144,16 +1272,6 @@ impl ProviderSettlementRuntimePayload {
 #[doc(hidden)]
 pub type RuntimeProviderSettlementContext = HookInput<ProviderSettlementRuntimePayload>;
 
-impl RuntimeProviderSettlementContext {
-    pub fn request_id(&self) -> &ProviderRequestId {
-        self.payload.request_id()
-    }
-
-    pub fn assistant_message_id(&self) -> Option<&MessageId> {
-        self.payload.assistant_message_id()
-    }
-}
-
 /// PromptBuild hook payload.
 #[derive(Clone, Debug)]
 pub struct PromptBuildPayload {
@@ -1520,5 +1638,18 @@ mod tests {
         assert_eq!(counter.get_or("ext-a", 99), 3);
         counter.increment("ext-b");
         assert_eq!(counter.get_or("ext-b", 99), 1);
+    }
+
+    #[test]
+    fn prompt_section_json_defaults_to_dynamic_extension_order() {
+        let section: PromptSection = serde_json::from_value(serde_json::json!({
+            "id": "ext:notes",
+            "content": "remember this"
+        }))
+        .unwrap();
+        assert_eq!(section.tier, PromptCacheTier::Dynamic);
+        assert_eq!(section.order, prompt_anchors::ORDER_EXTENSION_DEFAULT);
+        assert_eq!(section.merge, PromptSectionMerge::Replace);
+        assert_eq!(section.title, None);
     }
 }

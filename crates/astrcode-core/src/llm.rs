@@ -1241,21 +1241,12 @@ pub enum LlmError {
     /// 网络传输错误(连接、TLS、DNS 等)。
     #[error("transport error: {message}")]
     Transport { message: String },
-    /// 流式响应意外断开。
-    #[error("stream disconnected: {message}")]
-    StreamDisconnected { message: String },
     /// 流式响应解析错误。
     #[error("stream parse error: {message}")]
     StreamParse { message: String },
     /// 响应被内容安全策略过滤。
     #[error("content filtered: {message}")]
     ContentFilter { message: String },
-    /// 输出 token 超出限制。
-    #[error("output token limit: {message}")]
-    TokenLimit { message: String },
-    /// 模型返回空响应。
-    #[error("empty response")]
-    EmptyResponse,
     /// 请求被中断(用户取消)。
     #[error("request interrupted")]
     Interrupted,
@@ -1292,6 +1283,28 @@ impl LlmError {
             _ => false,
         }
     }
+}
+
+/// 统一识别 provider HTTP/SSE 错误文本中的上下文窗口超限信号。
+///
+/// 显式排除 rate limit / quota / throttle / timeout，避免把限流或超时误判为可 compact 重试。
+pub fn looks_like_context_window_exceeded(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let positive = [
+        "context window",
+        "context length",
+        "context_length",
+        "prompt too long",
+        "maximum context",
+        "too many tokens",
+        "input is too long",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let negative = ["rate limit", "quota", "throttle", "timeout"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    positive && !negative
 }
 
 /// Prompt cache retention / TTL 声明。
@@ -1336,8 +1349,6 @@ pub struct LlmClientConfig {
     /// 可选的 prompt cache retention / TTL。
     #[serde(default)]
     pub prompt_cache_retention: Option<PromptCacheRetention>,
-    /// 额外的 HTTP 请求头。
-    pub extra_headers: std::collections::HashMap<String, String>,
     /// 标准化 thinking 配置。
     #[serde(default)]
     pub thinking: ThinkingConfig,
@@ -1353,7 +1364,6 @@ impl LlmClientConfig {
     /// 从解析后的 [`LlmSettings`](crate::config::LlmSettings) 构造客户端配置。
     ///
     /// 两个结构都在本 crate，由本函数集中完成边界映射；调用方不再逐字段拷贝。
-    /// `extra_headers` 目前无配置来源，保留为空。
     pub fn from_llm_settings(settings: &crate::config::LlmSettings) -> Self {
         let is_openai = matches!(
             settings.wire_format,
@@ -1372,23 +1382,10 @@ impl LlmClientConfig {
             supports_prompt_cache_key: is_openai && settings.supports_prompt_cache_key,
             supports_stream_usage: is_openai && settings.supports_stream_usage,
             prompt_cache_retention: settings.prompt_cache_retention,
-            extra_headers: std::collections::HashMap::new(),
             thinking: settings.thinking.clone(),
             thinking_capability: settings.thinking_capability.clone(),
             thinking_configured: settings.thinking_configured,
         }
-    }
-
-    pub fn supports_prompt_cache_key(&self) -> bool {
-        self.supports_prompt_cache_key
-    }
-
-    pub fn supports_stream_usage(&self) -> bool {
-        self.supports_stream_usage
-    }
-
-    pub fn prompt_cache_retention(&self) -> Option<PromptCacheRetention> {
-        self.prompt_cache_retention
     }
 
     /// wire 请求中生效的 thinking 能力;未显式配置 thinking 时为 `None`,
@@ -1414,7 +1411,6 @@ impl Default for LlmClientConfig {
             supports_prompt_cache_key: false,
             supports_stream_usage: false,
             prompt_cache_retention: None,
-            extra_headers: std::collections::HashMap::new(),
             thinking: ThinkingConfig::default(),
             thinking_capability: None,
             thinking_configured: false,

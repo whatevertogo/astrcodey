@@ -475,7 +475,7 @@ use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
         Extension, ExtensionCapability, ExtensionError, PromptBuildContext, PromptBuildHandler,
-        PromptContributions, Registrar,
+        PromptContributions, PromptSection, Registrar, prompt_anchors,
     },
 };
 
@@ -487,10 +487,11 @@ struct AgentPromptHook;
 impl PromptBuildHandler for AgentPromptHook {
     async fn handle(&self, _ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
         let agents_md = discover_agents_markdown(); // 自行扫描 .md
-        Ok(PromptContributions {
-            agents: vec![agents_md],
-            ..Default::default()
-        })
+        Ok(PromptContributions::from_section(
+            PromptSection::new(prompt_anchors::AGENTS_ID, agents_md)
+                .with_title("Agents")
+                .with_order(prompt_anchors::ORDER_AGENTS),
+        ))
     }
 }
 

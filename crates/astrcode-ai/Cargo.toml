@@ -11,16 +11,16 @@ description = "LLM provider integrations and streaming"
 astrcode-core = { path = "../astrcode-core" }
 bytes = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 async-trait = { workspace = true }
 tracing = { workspace = true }
-reqwest = { workspace = true, features = ["stream", "json"] }
+reqwest = { workspace = true, features = ["stream"] }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros", "net"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
 workspace = true

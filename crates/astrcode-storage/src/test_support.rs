@@ -1,7 +1,7 @@
 use astrcode_core::{
     event::{
-        DurableEvent, DurableEventPayload, PersistedSystemPrompt, SessionStarted,
-        SystemPromptSource,
+        DurableEvent, DurableEventPayload, PersistedSystemPrompt, RenderedSystemPrompt,
+        SessionStarted, SystemPromptSource,
     },
     tool::SessionToolSelection,
     types::{SessionId, new_message_id},
@@ -18,8 +18,7 @@ pub(crate) fn started_event(session_id: &SessionId) -> DurableEvent {
             tool_selection: SessionToolSelection::default(),
             source_extension: None,
             initial_system_prompt: PersistedSystemPrompt {
-                text: "system".into(),
-                fingerprint: "fingerprint".into(),
+                prompt: RenderedSystemPrompt::dynamic_only("system"),
                 extra_system_prompt: None,
                 source: SystemPromptSource::Native,
             },

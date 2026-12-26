@@ -11,7 +11,6 @@ description = "Pure session read-model projection derived from AstrCode events"
 serde_json = { workspace = true }
 astrcode-core = { path = "../astrcode-core" }
 jiff = { workspace = true }
-serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
