@@ -963,7 +963,7 @@ fn read_summary_and_search_text_from_file(
     let mut projection = SessionSummaryProjection::new(session_id);
     let mut search_text = SearchTextCollector::default();
     scan_events_from_file(file, path, max_bytes, |event| {
-        search_text.observe(&event.payload);
+        search_text.observe(event.seq, &event.payload);
         projection
             .apply(&event)
             .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))?;

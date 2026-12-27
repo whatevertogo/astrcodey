@@ -14,7 +14,7 @@ use astrcode_core::{
     blob::InlineOrBlob,
     event::{
         AssistantDelta, CompactionOutcome, DurableEventPayload, EventPayload, LiveEventPayload,
-        ToolCallOutcome, ToolOutputStream, TranscriptRewriteReason,
+        ToolCallOutcome, ToolOutputStream,
     },
     llm::LlmContent,
     time::format_rfc3339,
@@ -48,7 +48,7 @@ impl ClientUpdateCapabilities {
     }
 }
 
-/// Correlates `CompactionStarted` → `TranscriptRewritten` / `CompactionEnded`
+/// Correlates `CompactionStarted` → `ContextCompacted` / `CompactionEnded`
 /// under a single stable `CompactionId` so clients patch the entity in place.
 #[derive(Debug, Default)]
 pub(super) struct CompactionTracker {
@@ -381,15 +381,15 @@ fn durable_session_updates(
             }
         },
 
-        DurableEventPayload::TranscriptRewritten {
-            source_seq,
-            reason: TranscriptRewriteReason::Compaction(details),
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            details,
             ..
         } => {
             if !client_caps.compaction {
                 return Vec::new();
             }
-            let id = compaction.finish_or_new(*source_seq);
+            let id = compaction.finish_or_new(*replaced_through_seq);
             let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
             if !details.summary.is_empty() {
                 update = update.summary(vec![ContentBlock::Text(TextContent::new(
@@ -497,7 +497,7 @@ fn live_session_updates(
             }
             match outcome {
                 CompactionOutcome::Completed { .. } => {
-                    // Usually already completed by `TranscriptRewritten`; emit only if still
+                    // Usually already completed by `ContextCompacted`; emit only if still
                     // active.
                     compaction
                         .take_active()
@@ -802,10 +802,7 @@ mod tests {
 
     use astrcode_core::{
         compaction::CompactStrategy,
-        event::{
-            CompactionDetails, CompactionOutcome, EventPayload, ToolOutputStream,
-            TranscriptRewriteReason,
-        },
+        event::{CompactionDetails, CompactionOutcome, EventPayload, ToolOutputStream},
         llm::LlmTokenUsage,
         tool::ToolResult,
         types::ToolCallId as CoreToolCallId,
@@ -1062,18 +1059,17 @@ mod tests {
         assert_eq!(started_update.status, CompactionStatus::InProgress);
 
         let completed = to_session_updates(
-            &EventPayload::Durable(DurableEventPayload::TranscriptRewritten {
-                source_seq: 12,
-                source_fingerprint: "fp".into(),
-                messages: Vec::new(),
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+            &EventPayload::Durable(DurableEventPayload::ContextCompacted {
+                replaced_through_seq: 12,
+                replacement: Vec::new(),
+                details: CompactionDetails {
                     trigger: "auto".into(),
                     pre_tokens: 1000,
                     post_tokens: 200,
                     summary: "compacted summary".into(),
                     transcript_path: None,
                     strategy: CompactStrategy::Auto,
-                }),
+                },
             }),
             with_compaction,
             &mut tracker,
@@ -1084,7 +1080,7 @@ mod tests {
         assert_eq!(done_update.compaction_id, started_update.compaction_id);
         assert_eq!(done_update.status, CompactionStatus::Completed);
 
-        // CompactionEnded::Completed after TranscriptRewritten is a no-op (no duplicate update)
+        // CompactionEnded::Completed after ContextCompacted is a no-op (no duplicate update)
         let ended = to_session_updates(
             &EventPayload::Live(LiveEventPayload::CompactionEnded {
                 outcome: CompactionOutcome::Completed {

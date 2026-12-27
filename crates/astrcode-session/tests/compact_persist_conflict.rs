@@ -113,12 +113,7 @@ async fn compact_event_count(store: &dyn SessionStore, session_id: &SessionId) -
         .await
         .unwrap()
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event.payload,
-                DurableEventPayload::TranscriptRewritten { .. }
-            )
-        })
+        .filter(|event| matches!(event.payload, DurableEventPayload::ContextCompacted { .. }))
         .count()
 }
 
@@ -273,6 +268,46 @@ async fn auto_compact_preserves_concurrent_tail_and_uses_summary() {
         "projection should contain the compact summary"
     );
     let events = store.replay_events(session.id()).await.unwrap();
+    // JSONL 保留完整原始历史，且 ContextCompacted.replacement 仅携带合成摘要、不重复写入保留消息。
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.payload,
+            DurableEventPayload::UserMessage { text, .. } if text.contains("old user 0")
+        )),
+        "JSONL event log must retain pre-compaction raw history"
+    );
+    let compact_event = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq,
+                replacement,
+                ..
+            } => Some((*replaced_through_seq, replacement)),
+            _ => None,
+        })
+        .expect("one ContextCompacted event should be persisted");
+    assert_eq!(
+        compact_event.1.len(),
+        1,
+        "ContextCompacted.replacement must contain only summary messages, not retained suffix"
+    );
+    assert!(is_compact_summary_message(&compact_event.1[0].message));
+    let current_turn_seq = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            DurableEventPayload::UserMessage { text, .. } if text == "current turn" => {
+                Some(event.seq)
+            },
+            _ => None,
+        })
+        .expect("current turn user message should exist in JSONL");
+    assert!(
+        compact_event.0 < current_turn_seq,
+        "replaced_through_seq ({}) must stop strictly before kept active user turn ({})",
+        compact_event.0,
+        current_turn_seq
+    );
     assert!(
         events.iter().any(|event| matches!(
             &event.payload,

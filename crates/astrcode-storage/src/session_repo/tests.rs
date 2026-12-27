@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use astrcode_core::{
     compaction::CompactStrategy,
-    event::{
-        CompactionDetails, DurableEvent, DurableEventPayload, ParentSessionRef, Phase,
-        TranscriptRewriteReason, transcript_prefix_fingerprint,
-    },
+    event::{CompactionDetails, DurableEvent, DurableEventPayload, ParentSessionRef, Phase},
     llm::{LlmMessage, TranscriptMessage},
     types::{SessionId, TurnId},
 };
@@ -33,22 +30,12 @@ async fn synced_append_stays_hidden_and_sticky_until_exact_retry_or_reopen() {
     repo.sync_durable_events(&session_id).await.unwrap();
 
     let before = repo.session_read_model(&session_id).await.unwrap();
-    let rewrite = DurableEvent::session(
+    let compact = DurableEvent::session(
         session_id.clone(),
-        DurableEventPayload::TranscriptRewritten {
-            source_seq: before.stats.last_seq,
-            source_fingerprint: transcript_prefix_fingerprint(
-                &before.system_prompt.prompt,
-                &before
-                    .model_context
-                    .messages
-                    .iter()
-                    .map(|message| message.message.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-            messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
-            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq: before.stats.last_seq,
+            replacement: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+            details: CompactionDetails {
                 trigger: "manual".into(),
                 pre_tokens: 10,
                 post_tokens: 2,
@@ -57,14 +44,14 @@ async fn synced_append_stays_hidden_and_sticky_until_exact_retry_or_reopen() {
                 strategy: CompactStrategy::Manual {
                     keep_recent_turns: None,
                 },
-            }),
+            },
         },
     );
     let meta = repo.get_or_open_meta(&session_id).await.unwrap();
     meta.log.fail_next_sync().await.unwrap();
 
     let error = repo
-        .append_events_and_sync(vec![rewrite])
+        .append_events_and_sync(vec![compact])
         .await
         .unwrap_err();
     let pending_seq = error.uncertain_through_seq().unwrap();
@@ -1186,24 +1173,14 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
     .unwrap();
     // 压缩重写后验证冷扫描重建也能收录新的压缩摘要，与热读模型一致。
     let before_compact = repo.session_read_model(&root_id).await.unwrap();
-    let rewrite = DurableEvent::session(
+    let compact = DurableEvent::session(
         root_id.clone(),
-        DurableEventPayload::TranscriptRewritten {
-            source_seq: before_compact.stats.last_seq,
-            source_fingerprint: transcript_prefix_fingerprint(
-                &before_compact.system_prompt.prompt,
-                &before_compact
-                    .model_context
-                    .messages
-                    .iter()
-                    .map(|message| message.message.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-            messages: vec![TranscriptMessage::plain(LlmMessage::user(
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq: before_compact.stats.last_seq,
+            replacement: vec![TranscriptMessage::plain(LlmMessage::user(
                 "压缩后的新摘要关键词 重建测试",
             ))],
-            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+            details: CompactionDetails {
                 trigger: "manual".into(),
                 pre_tokens: 100,
                 post_tokens: 10,
@@ -1212,10 +1189,10 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
                 strategy: CompactStrategy::Manual {
                     keep_recent_turns: None,
                 },
-            }),
+            },
         },
     );
-    repo.append_events_and_sync(vec![rewrite]).await.unwrap();
+    repo.append_events_and_sync(vec![compact]).await.unwrap();
 
     repo.create_session(started_event_with(
         &child_id,

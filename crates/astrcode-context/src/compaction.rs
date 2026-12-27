@@ -71,6 +71,7 @@ struct PreparedCompactParts<'a, M> {
     retained_messages: Vec<LlmMessage>,
     pre_tokens: usize,
     messages_removed: usize,
+    compacted_prefix_len: usize,
 }
 
 impl From<CompactParseError> for CompactError {
@@ -79,30 +80,13 @@ impl From<CompactParseError> for CompactError {
     }
 }
 
-fn compact_messages_with_render_options_and_keep<M: Borrow<LlmMessage>>(
-    messages: &[M],
-    system_prompt: Option<&RenderedSystemPrompt>,
-    render_options: &CompactSummaryRenderOptions,
-    keep_recent_turns: Option<usize>,
-) -> Result<CompactResult, CompactSkipReason> {
-    let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
-    let summary = summarize_prefix(parts.prefix);
-    Ok(finish_compact_summary(
-        summary,
-        parts.retained_messages,
-        parts.pre_tokens,
-        parts.messages_removed,
-        system_prompt,
-        render_options,
-    ))
-}
-
 /// 使用调用方提供的文本请求函数生成 compact summary。
 ///
 /// 主路径（forked cache-sharing）原样保留主对话前缀消息，使 provider KV cache 直接命中；
 /// 仅在触发上下文窗口溢出（PTL）时降级到归一化转录并逐轮裁剪最早历史。
 async fn compact_messages_with_request<M, F, Fut>(
     messages: &[M],
+    message_seqs: Option<&[u64]>,
     system_prompt: Option<&RenderedSystemPrompt>,
     settings: &ContextSettings,
     render_options: &CompactSummaryRenderOptions,
@@ -114,7 +98,7 @@ where
     F: FnMut(CompactLlmRequest) -> Fut,
     Fut: Future<Output = Result<String, LlmError>>,
 {
-    let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
+    let parts = prepare_compact_parts(messages, message_seqs, system_prompt, keep_recent_turns)?;
     let primary_mode = if plan::has_previous_summary(parts.prefix) {
         CompactPromptMode::IncrementalInTranscript
     } else {
@@ -198,6 +182,7 @@ where
                     parts.retained_messages,
                     parts.pre_tokens,
                     parts.messages_removed,
+                    parts.compacted_prefix_len,
                     system_prompt,
                     render_options,
                 ));
@@ -218,8 +203,11 @@ where
 ///
 /// 先尝试调用 LLM 生成摘要，失败时降级到确定性模板。
 /// 用于 auto-compact 和 manual compact 两条路径。
+/// 当调用方提供等长 `message_seqs` 时，切分边界会自动对齐到 `max(seqs[..k]) < min(seqs[k..])`
+/// 且不破坏工具调用配对的 seq 切点，保证 `replaced_through_seq` 精确覆盖被摘要前缀。
 pub async fn compact_messages_with_fallback<M, F, Fut>(
     messages: &[M],
+    message_seqs: Option<&[u64]>,
     system_prompt: Option<&RenderedSystemPrompt>,
     settings: &ContextSettings,
     render_options: &CompactSummaryRenderOptions,
@@ -233,6 +221,7 @@ where
 {
     match compact_messages_with_request(
         messages,
+        message_seqs,
         system_prompt,
         settings,
         render_options,
@@ -248,15 +237,16 @@ where
         Err(CompactError::Skip(reason)) => Err(reason),
         Err(error) => {
             tracing::warn!(%error, "LLM compact failed, falling back to deterministic");
-            compact_messages_with_render_options_and_keep(
+            compact_messages_deterministic(
                 messages,
+                message_seqs,
                 system_prompt,
                 render_options,
                 keep_recent_turns,
             )
-            .map(|result| CompactExecution {
-                result,
-                llm_attempt: LlmCompactAttempt::Failed,
+            .map(|mut execution| {
+                execution.llm_attempt = LlmCompactAttempt::Failed;
+                execution
             })
         },
     }
@@ -265,18 +255,23 @@ where
 /// 仅使用确定性模板压缩，不调用 LLM。
 pub fn compact_messages_deterministic<M: Borrow<LlmMessage>>(
     messages: &[M],
+    message_seqs: Option<&[u64]>,
     system_prompt: Option<&RenderedSystemPrompt>,
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
 ) -> Result<CompactExecution, CompactSkipReason> {
-    compact_messages_with_render_options_and_keep(
-        messages,
-        system_prompt,
-        render_options,
-        keep_recent_turns,
-    )
-    .map(|result| CompactExecution {
-        result,
+    let parts = prepare_compact_parts(messages, message_seqs, system_prompt, keep_recent_turns)?;
+    let summary = summarize_prefix(parts.prefix);
+    Ok(CompactExecution {
+        result: finish_compact_summary(
+            summary,
+            parts.retained_messages,
+            parts.pre_tokens,
+            parts.messages_removed,
+            parts.compacted_prefix_len,
+            system_prompt,
+            render_options,
+        ),
         llm_attempt: LlmCompactAttempt::NotAttempted,
     })
 }
@@ -421,16 +416,52 @@ fn removed_visible_messages<M: Borrow<LlmMessage>>(messages: &[M]) -> usize {
         .count()
 }
 
+/// 将 `keep_start` 向后对齐到同时满足：
+/// 1. `max(seqs[..k]) < min(seqs[k..])`（处理 `SessionForked` 同 seq 批次、多轮 compact 共享 seq 与
+///    mid-tool-round 用户插话重排）；
+/// 2. `can_compact_before(messages, k)`（不拆散工具调用与其结果，也不停在真实用户消息之后）。
+///
+/// 若对齐推进到末尾，则返回 `messages.len()`（全量压缩）。
+fn align_keep_start_to_seq_boundary<M: Borrow<LlmMessage>>(
+    messages: &[M],
+    seqs: &[u64],
+    mut keep_start: usize,
+) -> usize {
+    if keep_start >= messages.len() {
+        return messages.len();
+    }
+    let mut suffix_min = vec![0u64; seqs.len()];
+    let mut running_min = u64::MAX;
+    for index in (0..seqs.len()).rev() {
+        running_min = running_min.min(seqs[index]);
+        suffix_min[index] = running_min;
+    }
+    let mut prefix_max = seqs[..keep_start].iter().copied().max().unwrap_or(0);
+    while keep_start < messages.len() {
+        if prefix_max < suffix_min[keep_start] && can_compact_before(messages, keep_start) {
+            break;
+        }
+        prefix_max = prefix_max.max(seqs[keep_start]);
+        keep_start += 1;
+    }
+    keep_start
+}
+
 fn prepare_compact_parts<'a, M: Borrow<LlmMessage>>(
     messages: &'a [M],
+    message_seqs: Option<&[u64]>,
     system_prompt: Option<&RenderedSystemPrompt>,
     keep_recent_turns: Option<usize>,
 ) -> Result<PreparedCompactParts<'a, M>, CompactSkipReason> {
     if messages.is_empty() {
         return Err(CompactSkipReason::Empty);
     }
-    let keep_start = split_compact_start(messages, keep_recent_turns)
+    let raw_keep_start = split_compact_start(messages, keep_recent_turns)
         .ok_or(CompactSkipReason::NothingToCompact)?;
+    let keep_start = match message_seqs.filter(|seqs| seqs.len() == messages.len()) {
+        Some(seqs) => align_keep_start_to_seq_boundary(messages, seqs, raw_keep_start),
+        None => raw_keep_start,
+    };
 
     let prefix = &messages[..keep_start];
     let retained_messages = messages[keep_start..]
@@ -447,6 +478,7 @@ fn prepare_compact_parts<'a, M: Borrow<LlmMessage>>(
         retained_messages,
         pre_tokens,
         messages_removed,
+        compacted_prefix_len: keep_start,
     })
 }
 
@@ -497,6 +529,7 @@ fn finish_compact_summary(
     retained_messages: Vec<LlmMessage>,
     pre_tokens: usize,
     messages_removed: usize,
+    compacted_prefix_len: usize,
     system_prompt: Option<&RenderedSystemPrompt>,
     render_options: &CompactSummaryRenderOptions,
 ) -> CompactResult {
@@ -514,6 +547,7 @@ fn finish_compact_summary(
         post_tokens,
         summary,
         messages_removed,
+        compacted_prefix_len,
         summary_messages,
         retained_messages,
         transcript_path: render_options.transcript_path.clone(),
@@ -736,13 +770,10 @@ scratchpad that should not survive
             LlmMessage::assistant("answer"),
             LlmMessage::user("recent real"),
         ];
-        let result = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            None,
-        )
-        .unwrap();
+        let result =
+            compact_messages_deterministic(&messages, None, None, &Default::default(), None)
+                .unwrap()
+                .result;
 
         assert_eq!(result.retained_messages.len(), 1);
         assert_eq!(
@@ -750,6 +781,7 @@ scratchpad that should not survive
             "recent real"
         );
         assert_eq!(result.messages_removed, 2);
+        assert_eq!(result.compacted_prefix_len, 3);
     }
 
     #[test]
@@ -812,33 +844,25 @@ scratchpad that should not survive
             LlmMessage::assistant("a3"),
         ];
 
-        let full = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            Some(0),
-        )
-        .unwrap();
+        let full =
+            compact_messages_deterministic(&messages, None, None, &Default::default(), Some(0))
+                .unwrap()
+                .result;
         assert!(full.retained_messages.is_empty());
         assert_eq!(full.messages_removed, 6);
+        assert_eq!(full.compacted_prefix_len, 6);
 
-        let keep_two = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            Some(2),
-        )
-        .unwrap();
+        let keep_two =
+            compact_messages_deterministic(&messages, None, None, &Default::default(), Some(2))
+                .unwrap()
+                .result;
         assert_eq!(keep_two.retained_messages.len(), 4);
         assert_eq!(visible_message_text(&keep_two.retained_messages[0]), "u2");
         assert_eq!(keep_two.messages_removed, 2);
+        assert_eq!(keep_two.compacted_prefix_len, 2);
 
-        let nothing = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            Some(3),
-        );
+        let nothing =
+            compact_messages_deterministic(&messages, None, None, &Default::default(), Some(3));
         assert!(matches!(nothing, Err(CompactSkipReason::NothingToCompact)));
     }
 
@@ -884,6 +908,7 @@ scratchpad that should not survive
         let prompt = RenderedSystemPrompt::dynamic_only("main system prompt");
         let result = compact_messages_with_request(
             &messages,
+            None,
             Some(&prompt),
             &settings,
             &CompactSummaryRenderOptions {
@@ -954,6 +979,7 @@ scratchpad that should not survive
         let prompt = RenderedSystemPrompt::dynamic_only("sys");
         compact_messages_with_request(
             &messages,
+            None,
             Some(&prompt),
             &settings,
             &CompactSummaryRenderOptions::default(),
@@ -1029,6 +1055,7 @@ scratchpad that should not survive
         let result = compact_messages_with_request(
             &messages,
             None,
+            None,
             &settings,
             &CompactSummaryRenderOptions::default(),
             None,
@@ -1089,13 +1116,10 @@ scratchpad that should not survive
         ];
 
         assert!(can_compact_messages(&messages, Some(1)));
-        let result = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            Some(1),
-        )
-        .unwrap();
+        let result =
+            compact_messages_deterministic(&messages, None, None, &Default::default(), Some(1))
+                .unwrap()
+                .result;
 
         // 保留最近 2 个完整 assistant+tool step（c3, c4），压缩前 2 步及原始 user prompt。
         assert_eq!(result.messages_removed, 5);
@@ -1131,13 +1155,10 @@ scratchpad that should not survive
         }
 
         assert!(can_compact_messages(&messages, Some(1)));
-        let result = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            Some(1),
-        )
-        .unwrap();
+        let result =
+            compact_messages_deterministic(&messages, None, None, &Default::default(), Some(1))
+                .unwrap()
+                .result;
 
         // 保留最近 2 步（c5, c6），压缩 c3, c4（4 条可见消息；synthetic summary 不计入 removed）。
         assert_eq!(result.messages_removed, 4);
@@ -1188,6 +1209,7 @@ scratchpad that should not survive
         let execution = compact_messages_with_fallback(
             &messages,
             None,
+            None,
             &settings,
             &CompactSummaryRenderOptions::default(),
             Some(1),
@@ -1222,6 +1244,7 @@ scratchpad that should not survive
         let result = compact_messages_with_request(
             &messages,
             None,
+            None,
             &settings,
             &CompactSummaryRenderOptions::default(),
             Some(1),
@@ -1254,6 +1277,65 @@ scratchpad that should not survive
             "second PTL retry should shed substantial history: req1={} req2={}",
             requests[1].messages.len(),
             requests[2].messages.len()
+        );
+    }
+
+    #[test]
+    fn seq_boundary_alignment_handles_equal_seq_fork_blocks_and_reordered_steer() {
+        // 1. SessionForked 批次内所有消息共享同一个 updated_seq=5，后续新增一轮在 seq=6..7。
+        let forked_and_new = vec![
+            LlmMessage::user("forked-u1"),
+            LlmMessage::assistant("forked-a1"),
+            LlmMessage::user("forked-u2"),
+            LlmMessage::assistant("forked-a2"),
+            LlmMessage::user("live-u3"),
+            LlmMessage::assistant("live-a3"),
+        ];
+        let forked_seqs = [5, 5, 5, 5, 6, 7];
+        // keep_recent_turns=2 最初切在 index=2（forked-u2），但 seq 5 同时属于前后两侧；
+        // 对齐后必须跳过整个 seq=5 批次并落在 index=4（live-u3，seq=6 > 5）。
+        let aligned = compact_messages_deterministic(
+            &forked_and_new,
+            Some(&forked_seqs),
+            None,
+            &CompactSummaryRenderOptions::default(),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(aligned.result.compacted_prefix_len, 4);
+        assert_eq!(aligned.result.retained_messages.len(), 2);
+        assert_eq!(
+            visible_message_text(&aligned.result.retained_messages[0]),
+            "live-u3"
+        );
+
+        // 2. mid-tool-round 用户插话经 provider 归一化重排到 tool result 之后：seqs 为 [1, 2,
+        //    4(tool), 3(steered user), 5(assistant), 6(next user), 7(next assistant)]。
+        //    keep_recent_turns=2 会选 index=3（steered user, seq=3），其前驱 max_seq=4 >= 3；
+        //    对齐后必须跨过 steered user + assistant，停在 index=5（next user, seq=6 > 5）。
+        let reordered = vec![
+            LlmMessage::user("u1"),
+            assistant_tool_call("c1", "read", json!({})),
+            LlmMessage::tool("read", "c1", "ok", false),
+            LlmMessage::user("steered mid-round"),
+            LlmMessage::assistant("handled steer"),
+            LlmMessage::user("u2"),
+            LlmMessage::assistant("a2"),
+        ];
+        let reordered_seqs = [1, 2, 4, 3, 5, 6, 7];
+        let aligned_reordered = compact_messages_deterministic(
+            &reordered,
+            Some(&reordered_seqs),
+            None,
+            &CompactSummaryRenderOptions::default(),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(aligned_reordered.result.compacted_prefix_len, 5);
+        assert_eq!(aligned_reordered.result.retained_messages.len(), 2);
+        assert_eq!(
+            visible_message_text(&aligned_reordered.result.retained_messages[0]),
+            "u2"
         );
     }
 }

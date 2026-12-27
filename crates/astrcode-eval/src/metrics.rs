@@ -76,7 +76,7 @@ impl Metrics {
                 DurableEventPayload::ErrorOccurred { .. } => {
                     metrics.errors += 1;
                 },
-                DurableEventPayload::TranscriptRewritten { .. } => {
+                DurableEventPayload::ContextCompacted { .. } => {
                     metrics.compactions += 1;
                 },
                 DurableEventPayload::TokenUsageRecorded { usage, .. } => {
@@ -114,7 +114,7 @@ mod tests {
         compaction::CompactStrategy,
         event::{
             CompactionDetails, DurableEvent, DurableEventPayload, StoredEvent, ToolCallOutcome,
-            TranscriptRewriteReason, TurnCompletionReason, TurnEndReason,
+            TurnCompletionReason, TurnEndReason,
         },
         tool::ToolResult,
         types::SessionId,
@@ -193,18 +193,17 @@ mod tests {
             stored_event_at(
                 7,
                 "2026-01-01T00:00:00.600Z",
-                DurableEventPayload::TranscriptRewritten {
-                    source_seq: 6,
-                    source_fingerprint: "fp".into(),
-                    messages: Vec::new(),
-                    reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                DurableEventPayload::ContextCompacted {
+                    replaced_through_seq: 6,
+                    replacement: Vec::new(),
+                    details: CompactionDetails {
                         trigger: "auto_threshold".into(),
                         pre_tokens: 1000,
                         post_tokens: 200,
                         summary: "sum".into(),
                         transcript_path: None,
                         strategy: CompactStrategy::Auto,
-                    }),
+                    },
                 },
             ),
             stored_event_at(

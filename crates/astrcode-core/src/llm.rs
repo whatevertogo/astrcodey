@@ -236,18 +236,6 @@ impl TranscriptMessage {
     }
 }
 
-/// 运行时共享的 transcript 消息：与 [`TranscriptMessage`] 同构，但消息体经 `Arc`
-/// 跨读模型与请求组装共享。
-///
-/// 共享消息构造后即不可变；任何改写必须先 `Arc::make_mut` copy-on-write，
-/// 否则改动会跨快照泄漏。持久化/wire 格式不使用本类型。
-#[derive(Debug, Clone)]
-pub struct SharedTranscriptMessage {
-    pub message: Arc<LlmMessage>,
-    pub message_id: Option<MessageId>,
-    pub origin: Option<TranscriptMessageOrigin>,
-}
-
 impl LlmMessage {
     /// 创建一条用户文本消息。
     pub fn user(text: impl Into<String>) -> Self {
@@ -492,38 +480,24 @@ pub fn provider_visible_shared_messages(messages: Vec<Arc<LlmMessage>>) -> Vec<A
     provider_visible_entries(messages, false)
 }
 
-/// 归一化 durable transcript 并剔除 System 角色，复用 `Arc<LlmMessage>` 避免深拷贝消息体。
-pub fn provider_transcript_shared(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
-    provider_visible_entries(messages, true)
-}
-
 /// 归一化 durable transcript，同时保持每条保留消息的来源元数据。
 pub fn provider_transcript_messages(messages: Vec<TranscriptMessage>) -> Vec<TranscriptMessage> {
     provider_visible_entries(messages, true)
 }
 
-/// [`provider_transcript_messages`] 的共享版本，语义与 owned 路径一致。
-pub fn provider_transcript_shared_messages(
-    messages: Vec<SharedTranscriptMessage>,
-) -> Vec<SharedTranscriptMessage> {
+/// 归一化带 durable seq 的共享 transcript，剔除 System 角色并同步维护每条归一化消息对应的 seq。
+pub fn provider_transcript_sequenced_messages(
+    messages: Vec<(Arc<LlmMessage>, u64)>,
+) -> Vec<(Arc<LlmMessage>, u64)> {
     provider_visible_entries(messages, true)
 }
 
-/// [`provider_transcript_shared`] 的前缀映射版本：单次归一化完整 transcript，
+/// [`provider_transcript_sequenced_messages`] 的前缀映射版本：单次归一化完整 transcript，
 /// 同时返回原始前 `prefix_len` 条消息在归一化结果中仍与单独归一化该前缀完全一致的前缀条数。
-pub fn provider_transcript_shared_with_prefix(
-    messages: Vec<Arc<LlmMessage>>,
+pub fn provider_transcript_sequenced_messages_with_prefix(
+    messages: Vec<(Arc<LlmMessage>, u64)>,
     prefix_len: usize,
-) -> (Vec<Arc<LlmMessage>>, usize) {
-    provider_transcript_entries_with_prefix(messages, prefix_len)
-}
-
-/// [`provider_transcript_shared_messages`] 的前缀映射版本：单次归一化完整 transcript，
-/// 同时返回原始前 `prefix_len` 条消息在归一化结果中仍与单独归一化该前缀完全一致的前缀条数。
-pub fn provider_transcript_shared_messages_with_prefix(
-    messages: Vec<SharedTranscriptMessage>,
-    prefix_len: usize,
-) -> (Vec<SharedTranscriptMessage>, usize) {
+) -> (Vec<(Arc<LlmMessage>, u64)>, usize) {
     provider_transcript_entries_with_prefix(messages, prefix_len)
 }
 
@@ -630,15 +604,14 @@ impl ProviderVisibleEntry for Arc<LlmMessage> {
     }
 }
 
-impl ProviderVisibleEntry for SharedTranscriptMessage {
+impl ProviderVisibleEntry for (Arc<LlmMessage>, u64) {
     fn message(&self) -> &LlmMessage {
-        &self.message
+        &self.0
     }
 
     fn absorb_assistant(&mut self, other: Self) {
-        Arc::make_mut(&mut self.message).append(&other.message);
-        self.message_id = self.message_id.take().or(other.message_id);
-        self.origin = self.origin.or(other.origin);
+        Arc::make_mut(&mut self.0).append(&other.0);
+        self.1 = self.1.max(other.1);
     }
 }
 
@@ -1722,7 +1695,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_transcript_shared_messages_with_prefix_matches_reference_across_boundaries() {
+    fn provider_transcript_sequenced_messages_with_prefix_matches_reference_across_boundaries() {
         let tool_call = |call_id: &str| LlmMessage {
             role: LlmRole::Assistant,
             content: vec![LlmContent::ToolCall {
@@ -1735,60 +1708,65 @@ mod tests {
             name: None,
             reasoning_content: None,
         };
-        let entry = |message: LlmMessage| SharedTranscriptMessage {
-            message: Arc::new(message),
-            message_id: None,
-            origin: None,
+        let sequenced = |messages: Vec<LlmMessage>| -> Vec<(Arc<LlmMessage>, u64)> {
+            messages
+                .into_iter()
+                .enumerate()
+                .map(|(index, message)| (Arc::new(message), (index + 1) as u64))
+                .collect()
         };
 
         let cases = [
             // 覆盖 system / 空消息 / 跨边界 assistant 合并 / 跨边界工具轮次 / 轮次内用户插话。
-            vec![
-                entry(LlmMessage::system("stale-0")),
-                entry(LlmMessage::user("u1")),
-                entry(LlmMessage::assistant("")),
-                entry(LlmMessage::assistant("thinking")),
-                entry(tool_call("c1")),
-                entry(LlmMessage::user("mid-round steer")),
-                entry(LlmMessage::tool("read", "c1", "ok-1", false)),
-                entry(LlmMessage::system("stale-mid")),
-                entry(LlmMessage::assistant("after-1")),
-                entry(tool_call("c2")),
-                entry(LlmMessage::tool("read", "c2", "ok-2", false)),
-                entry(LlmMessage::assistant("done")),
-            ],
+            sequenced(vec![
+                LlmMessage::system("stale-0"),
+                LlmMessage::user("u1"),
+                LlmMessage::assistant(""),
+                LlmMessage::assistant("thinking"),
+                tool_call("c1"),
+                LlmMessage::user("mid-round steer"),
+                LlmMessage::tool("read", "c1", "ok-1", false),
+                LlmMessage::system("stale-mid"),
+                LlmMessage::assistant("after-1"),
+                tool_call("c2"),
+                LlmMessage::tool("read", "c2", "ok-2", false),
+                LlmMessage::assistant("done"),
+            ]),
             // 覆盖跨边界孤儿 tool 结果截断与未结算尾部含插话缓冲。
-            vec![
-                entry(LlmMessage::user("u1")),
-                entry(tool_call("c1")),
-                entry(LlmMessage::user("mid-1")),
-                entry(LlmMessage::tool("read", "c1", "ok-1", false)),
-                entry(tool_call("c2")),
-                entry(LlmMessage::user("mid-unsettled")),
-                entry(LlmMessage::tool("read", "orphan", "bad", false)),
-                entry(LlmMessage::user("unreachable")),
-            ],
+            sequenced(vec![
+                LlmMessage::user("u1"),
+                tool_call("c1"),
+                LlmMessage::user("mid-1"),
+                LlmMessage::tool("read", "c1", "ok-1", false),
+                tool_call("c2"),
+                LlmMessage::user("mid-unsettled"),
+                LlmMessage::tool("read", "orphan", "bad", false),
+                LlmMessage::user("unreachable"),
+            ]),
             // 覆盖末尾未结算工具调用且带插话（不触发重排，直接回退截断）。
-            vec![
-                entry(LlmMessage::user("u1")),
-                entry(LlmMessage::assistant("a1")),
-                entry(tool_call("c-dangling")),
-                entry(LlmMessage::user("mid-dangling")),
-            ],
+            sequenced(vec![
+                LlmMessage::user("u1"),
+                LlmMessage::assistant("a1"),
+                tool_call("c-dangling"),
+                LlmMessage::user("mid-dangling"),
+            ]),
         ];
 
         for (case_idx, transcript) in cases.iter().enumerate() {
-            let expected_full = provider_transcript_shared_messages(transcript.clone());
+            let expected_full = provider_transcript_sequenced_messages(transcript.clone());
             for prefix_len in 0..=transcript.len() + 1 {
                 let (actual_full, actual_covered) =
-                    provider_transcript_shared_messages_with_prefix(transcript.clone(), prefix_len);
+                    provider_transcript_sequenced_messages_with_prefix(
+                        transcript.clone(),
+                        prefix_len,
+                    );
                 let actual_values: Vec<_> = actual_full
                     .iter()
-                    .map(|item| (item.message.as_ref(), item.origin))
+                    .map(|(message, seq)| (message.as_ref(), *seq))
                     .collect();
                 let expected_values: Vec<_> = expected_full
                     .iter()
-                    .map(|item| (item.message.as_ref(), item.origin))
+                    .map(|(message, seq)| (message.as_ref(), *seq))
                     .collect();
                 assert_eq!(
                     actual_values, expected_values,
@@ -1796,11 +1774,11 @@ mod tests {
                 );
                 let clamped = prefix_len.min(transcript.len());
                 let expected_prefix =
-                    provider_transcript_shared_messages(transcript[..clamped].to_vec());
+                    provider_transcript_sequenced_messages(transcript[..clamped].to_vec());
                 let expected_covered = expected_prefix
                     .iter()
                     .zip(expected_full.iter())
-                    .take_while(|(lhs, rhs)| lhs.message.as_ref() == rhs.message.as_ref())
+                    .take_while(|((lhs, _), (rhs, _))| lhs.as_ref() == rhs.as_ref())
                     .count();
                 assert_eq!(
                     actual_covered, expected_covered,
@@ -1808,6 +1786,9 @@ mod tests {
                 );
             }
         }
+        // Merged assistant ("thinking" @ seq 4 + tool_call "c1" @ seq 5) records max seq = 5.
+        let merged = provider_transcript_sequenced_messages(cases[0].clone());
+        assert_eq!(merged[1].1, 5);
     }
 
     #[test]
@@ -1876,9 +1857,11 @@ mod tests {
 
         let system = Arc::new(LlmMessage::system("sys"));
         let user = Arc::new(LlmMessage::user("hi"));
-        let transcript = provider_transcript_shared(vec![system, Arc::clone(&user)]);
+        let transcript =
+            provider_transcript_sequenced_messages(vec![(system, 1), (Arc::clone(&user), 2)]);
         assert_eq!(transcript.len(), 1);
-        assert!(Arc::ptr_eq(&user, &transcript[0]));
+        assert!(Arc::ptr_eq(&user, &transcript[0].0));
+        assert_eq!(transcript[0].1, 2);
     }
 
     #[test]

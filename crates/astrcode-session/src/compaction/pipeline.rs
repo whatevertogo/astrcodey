@@ -13,19 +13,18 @@ use astrcode_context::{
 use astrcode_core::{
     compaction::{CompactStrategy, CompactTrigger},
     config::ModelSelection,
-    event::LiveEventPayload,
+    event::{CompactionDetails, DurableEventPayload, LiveEventPayload},
     hooks::{
         CompactContributions, HookInput, PostCompactPayload, PreCompactPayload, PreCompactResult,
         RuntimeHookCallContext,
     },
-    llm::{self, LlmError, LlmMessage, LlmProvider, LlmRequest},
+    llm::{self, LlmError, LlmMessage, LlmProvider, LlmRequest, TranscriptMessage},
     runtime_ports::RuntimePortError,
     tool::ToolDefinition,
 };
-use astrcode_storage::CompactSnapshotInput;
+use astrcode_storage::{CompactSnapshotInput, StorageError};
 use tokio_util::sync::CancellationToken;
 
-use super::persistence::persist_compaction;
 use crate::{
     SessionError, deferred_tools::split_native_deferred_tools,
     projection_context::context_snapshot, session::Session,
@@ -233,10 +232,9 @@ impl CompactionPipeline<'_> {
             transcript_path,
             custom_instructions: contributions.instructions,
         };
-        // compact 的摘要输入、durable rewrite 均为按值契约,compaction 路径一次性 deref clone。
         // 若 session 已有 sticky micro-compact watermark，只对 compact 前缀（不超过 `keep_start`）
         // 应用同一确定性剪枝：既最大化 provider KV cache 命中，又确保 `retained_messages` 保持
-        // `source_snapshot` 精确后缀以通过 `persist_compaction` 校验。
+        // 未剪枝原文以准确估算 post_tokens。
         let active_watermark = self.session.runtime().micro_compact_watermark();
         let clamped_watermark = active_watermark
             .map(|watermark| watermark.min(keep_start))
@@ -257,6 +255,7 @@ impl CompactionPipeline<'_> {
             let cancel_for_llm = cancellation.clone();
             compact_messages_with_fallback(
                 source_messages,
+                source_snapshot.message_seqs(),
                 Some(source_snapshot.system_prompt()),
                 self.context_settings,
                 &render_options,
@@ -277,6 +276,7 @@ impl CompactionPipeline<'_> {
         } else {
             compact_messages_deterministic(
                 source_messages,
+                source_snapshot.message_seqs(),
                 Some(source_snapshot.system_prompt()),
                 &render_options,
                 keep_recent_turns,
@@ -345,9 +345,7 @@ impl CompactionPipeline<'_> {
             };
         }
 
-        if let Err(error) =
-            persist_compaction(self.session, &compaction, &source_snapshot, self.strategy).await
-        {
+        if let Err(error) = self.persist_compaction(&compaction, &source_snapshot).await {
             tracing::warn!(error = %error, "compaction persist failed");
             return CompactionPipelineOutcome::Failed {
                 error,
@@ -375,6 +373,39 @@ impl CompactionPipeline<'_> {
             messages_removed: compaction.messages_removed,
             llm_attempt: execution.llm_attempt,
         }
+    }
+
+    async fn persist_compaction(
+        &self,
+        compaction: &CompactResult,
+        snapshot: &ContextSnapshot,
+    ) -> Result<(), SessionError> {
+        let replaced_through_seq = snapshot
+            .replaced_through_seq(compaction.compacted_prefix_len)
+            .ok_or_else(|| {
+                StorageError::InvalidEvent(
+                    "compacted prefix does not align to a valid durable seq boundary".into(),
+                )
+            })?;
+        let payload = DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            replacement: compaction
+                .summary_messages
+                .iter()
+                .cloned()
+                .map(TranscriptMessage::plain)
+                .collect(),
+            details: CompactionDetails {
+                trigger: self.strategy.trigger().as_str().to_owned(),
+                pre_tokens: compaction.pre_tokens,
+                post_tokens: compaction.post_tokens,
+                summary: compaction.summary.clone(),
+                transcript_path: compaction.transcript_path.clone(),
+                strategy: self.strategy,
+            },
+        };
+        self.session.emit_durable_and_sync(None, payload).await?;
+        Ok(())
     }
 
     async fn update_compaction_token_counts(

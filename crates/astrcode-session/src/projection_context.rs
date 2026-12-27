@@ -3,35 +3,43 @@
 use std::sync::Arc;
 
 use astrcode_context::{ContextSnapshot, token_estimate::estimate_tool_definition_tokens};
-use astrcode_core::{
-    event::RenderedSystemPrompt, llm::SharedTranscriptMessage, tool::ToolDefinition,
-};
+use astrcode_core::tool::ToolDefinition;
 use astrcode_session_projection::SessionReadModel;
 
-fn build_anchored_snapshot<T>(
+/// 构造携带每条消息 durable `updated_seq` 的运行时快照，供 compaction 与常规读取共用。
+pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
+    context_snapshot_for_tools(model, &[])
+}
+
+/// 构造运行时 provider context 快照，并在刚激活新 deferred 工具的过渡步将未锚定工具定义
+/// 估算直接折算进 `usage` 锚点，避免单步批量激活时低估输入 token。
+pub(crate) fn context_snapshot_for_tools(
     model: &SessionReadModel,
-    items: Vec<T>,
     visible_tools: &[ToolDefinition],
-    from_prefix: impl FnOnce(u64, RenderedSystemPrompt, Vec<T>, usize) -> (ContextSnapshot, usize),
-    from_full: impl FnOnce(u64, RenderedSystemPrompt, Vec<T>) -> ContextSnapshot,
 ) -> ContextSnapshot {
-    let transcript_len = items.len();
+    let sequenced: Vec<_> = model
+        .model_context
+        .messages
+        .iter()
+        .map(|entry| (Arc::clone(&entry.message), entry.updated_seq))
+        .collect();
+    let transcript_len = sequenced.len();
     let usage = model.model_context.usage.as_ref();
     let (snapshot, covered_message_count) = match usage {
         Some(usage) if usage.covered_message_count < transcript_len => {
-            let (snapshot, covered) = from_prefix(
+            let (snapshot, covered) = ContextSnapshot::from_sequenced_messages_with_prefix(
                 model.stats.last_seq,
                 model.system_prompt.prompt.clone(),
-                items,
+                sequenced,
                 usage.covered_message_count,
             );
             (snapshot, Some(covered))
         },
         _ => {
-            let snapshot = from_full(
+            let snapshot = ContextSnapshot::from_sequenced_messages(
                 model.stats.last_seq,
                 model.system_prompt.prompt.clone(),
-                items,
+                sequenced,
             );
             let covered = usage
                 .is_some_and(|usage| usage.covered_message_count == transcript_len)
@@ -40,51 +48,6 @@ fn build_anchored_snapshot<T>(
         },
     };
     attach_usage_anchor(snapshot, model, covered_message_count, visible_tools)
-}
-
-/// 构造完整带 durable 元数据（`message_id`/`origin`）的快照，供需要保留尾部元数据的
-/// compaction 持久化路径使用。
-pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
-    let transcript: Vec<_> = model
-        .model_context
-        .messages
-        .iter()
-        .map(|entry| SharedTranscriptMessage {
-            message: Arc::clone(&entry.message),
-            message_id: entry.message_id.clone(),
-            origin: entry.origin,
-        })
-        .collect();
-    build_anchored_snapshot(
-        model,
-        transcript,
-        &[],
-        ContextSnapshot::from_shared_transcript_with_prefix,
-        ContextSnapshot::from_shared_transcript,
-    )
-}
-
-/// 构造运行时 provider context 快照，并在刚激活新 deferred 工具的过渡步将未锚定工具定义
-/// 估算直接折算进 `usage` 锚点，避免单步批量激活时低估输入 token。
-///
-/// 请求准备阶段不回写 durable 尾部元数据，因此跳过每条消息的 `message_id` 字符串克隆。
-pub(crate) fn context_snapshot_for_tools(
-    model: &SessionReadModel,
-    visible_tools: &[ToolDefinition],
-) -> ContextSnapshot {
-    let messages: Vec<_> = model
-        .model_context
-        .messages
-        .iter()
-        .map(|entry| Arc::clone(&entry.message))
-        .collect();
-    build_anchored_snapshot(
-        model,
-        messages,
-        visible_tools,
-        ContextSnapshot::from_shared_messages_with_prefix,
-        ContextSnapshot::from_shared_messages,
-    )
 }
 
 fn attach_usage_anchor(
@@ -122,7 +85,7 @@ fn attach_usage_anchor(
 #[cfg(test)]
 mod tests {
     use astrcode_core::{
-        event::ContextTokenAnchor,
+        event::{ContextTokenAnchor, RenderedSystemPrompt},
         llm::{LlmContent, LlmMessage, LlmRole, TranscriptMessageOrigin},
         types::new_session_id,
     };
@@ -151,11 +114,12 @@ mod tests {
             updated_seq: 3,
             origin: None,
         });
+        model.stats.last_seq = 3;
         model
     }
 
     #[test]
-    fn context_snapshot_excludes_system_and_includes_transcript() {
+    fn context_snapshot_excludes_system_and_preserves_message_seqs() {
         let model = sample_model();
         let snapshot = context_snapshot(&model);
         assert_eq!(snapshot.messages().len(), 2);
@@ -165,18 +129,8 @@ mod tests {
                 .iter()
                 .all(|message| message.role != LlmRole::System)
         );
-        let owned_messages = snapshot
-            .messages()
-            .iter()
-            .map(|message| (**message).clone())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            snapshot
-                .retained_transcript_messages(&owned_messages)
-                .unwrap()[0]
-                .origin,
-            Some(TranscriptMessageOrigin::TurnAborted)
-        );
+        assert_eq!(snapshot.message_seqs(), Some(&[1, 3][..]));
+        assert_eq!(snapshot.replaced_through_seq(1), Some(1));
     }
 
     #[test]

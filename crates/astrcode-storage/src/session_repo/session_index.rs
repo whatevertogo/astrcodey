@@ -232,31 +232,67 @@ pub(super) enum ColdQueryPlan {
 /// 在单次冷日志扫描中以有界内存收集可搜索对话摘录。
 #[derive(Default)]
 pub(crate) struct SearchTextCollector {
-    text: String,
+    /// `(updated_seq, snippet)` 片段，总字节数不超过 `MAX_SEARCH_TEXT_BYTES`；
+    /// 遇到 `ContextCompacted` 时按 seq 区间淘汰旧摘录并前置摘要摘录，与 `SessionReadModel`
+    /// 保持一致。
+    entries: Vec<(u64, String)>,
+    used_bytes: usize,
 }
 
 impl SearchTextCollector {
-    pub(crate) fn observe(&mut self, payload: &DurableEventPayload) {
+    pub(crate) fn observe(&mut self, seq: u64, payload: &DurableEventPayload) {
         match payload {
             DurableEventPayload::UserMessage { text, .. }
             | DurableEventPayload::AssistantMessage { text, .. }
             | DurableEventPayload::RecapGenerated { text, .. } => {
-                push_search_snippet(&mut self.text, text);
+                self.push_entry(seq, text);
             },
-            DurableEventPayload::TranscriptRewritten { messages, .. } => {
-                // 压缩重写替换历史前缀；重置摘录以与 SessionReadModel 保持一致。
-                self.text.clear();
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq,
+                replacement,
+                ..
+            } => {
+                let retained: Vec<(u64, String)> = self
+                    .entries
+                    .drain(..)
+                    .filter(|(entry_seq, _)| *entry_seq > *replaced_through_seq)
+                    .collect();
+                self.used_bytes = 0;
+
+                let mut replacement_text = String::new();
                 collect_messages_search_text(
-                    &mut self.text,
-                    messages.iter().map(|entry| &entry.message),
+                    &mut replacement_text,
+                    replacement.iter().map(|entry| &entry.message),
                 );
+                if !replacement_text.is_empty() {
+                    self.push_entry(*replaced_through_seq, &replacement_text);
+                }
+                for (entry_seq, snippet) in retained {
+                    self.push_entry(entry_seq, &snippet);
+                }
             },
             _ => {},
         }
     }
 
+    fn push_entry(&mut self, seq: u64, piece: &str) {
+        let separator_cost = usize::from(!self.entries.is_empty());
+        let Some(snippet) = bounded_snippet(piece, self.used_bytes, separator_cost) else {
+            return;
+        };
+        self.used_bytes = self
+            .used_bytes
+            .saturating_add(separator_cost)
+            .saturating_add(snippet.len());
+        self.entries.push((seq, snippet.to_owned()));
+    }
+
     pub(crate) fn finish(self) -> String {
-        self.text
+        let mut text = String::with_capacity(self.used_bytes);
+        for (_, snippet) in self.entries {
+            push_search_snippet(&mut text, &snippet);
+        }
+        text
     }
 }
 
@@ -324,22 +360,26 @@ fn collect_messages_search_text<'a>(
     }
 }
 
-fn push_search_snippet_with_sep(buffer: &mut String, piece: &str, separator: Option<char>) -> bool {
+fn bounded_snippet(piece: &str, used_bytes: usize, separator_cost: usize) -> Option<&str> {
     let trimmed = piece.trim();
-    if trimmed.is_empty() || buffer.len() >= MAX_SEARCH_TEXT_BYTES {
-        return false;
+    if trimmed.is_empty() || used_bytes >= MAX_SEARCH_TEXT_BYTES {
+        return None;
     }
-    let separator_cost = usize::from(separator.is_some());
     let allowed = MAX_SEARCH_TEXT_BYTES
-        .saturating_sub(buffer.len())
+        .saturating_sub(used_bytes)
         .saturating_sub(separator_cost);
     if allowed == 0 {
-        return false;
+        return None;
     }
     let snippet = utf8_prefix(trimmed, allowed);
-    if snippet.is_empty() {
+    (!snippet.is_empty()).then_some(snippet)
+}
+
+fn push_search_snippet_with_sep(buffer: &mut String, piece: &str, separator: Option<char>) -> bool {
+    let Some(snippet) = bounded_snippet(piece, buffer.len(), usize::from(separator.is_some()))
+    else {
         return false;
-    }
+    };
     if let Some(sep) = separator {
         buffer.push(sep);
     }

@@ -1,7 +1,7 @@
 //! `ContextSnapshot` 构建与请求组装的微基准（PR-1/PR-2:消息体 Arc 共享化）。
 //!
 //! 对照意义:改动前 `from_transcript` 与 `request_messages` 都对全量 transcript
-//! 做深拷贝;改动后 `from_shared_transcript`/`request_messages` 只 clone `Arc`
+//! 做深拷贝;改动后 `from_sequenced_messages`/`request_messages` 只 clone `Arc`
 //! 指针,`from_transcript`(owned 入口)只移动消息并逐个包 `Arc`。
 //!
 //! 消息体用普通文本(非空白填充):`provider_visible_*` 归一化的可见性检查对
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use astrcode_context::ContextSnapshot;
 use astrcode_core::{
     event::RenderedSystemPrompt,
-    llm::{LlmMessage, SharedTranscriptMessage, TranscriptMessage},
+    llm::{LlmMessage, TranscriptMessage},
 };
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
@@ -53,20 +53,17 @@ fn bench_context_snapshot(c: &mut Criterion) {
         );
     });
 
-    group.bench_function("from_shared_transcript", |b| {
-        let shared: Vec<SharedTranscriptMessage> = sample_transcript()
+    group.bench_function("from_sequenced_messages", |b| {
+        let sequenced: Vec<(Arc<LlmMessage>, u64)> = sample_transcript()
             .into_iter()
-            .map(|entry| SharedTranscriptMessage {
-                message: Arc::new(entry.message),
-                message_id: entry.message_id,
-                origin: entry.origin,
-            })
+            .enumerate()
+            .map(|(index, entry)| (Arc::new(entry.message), (index + 1) as u64))
             .collect();
         b.iter(|| {
-            ContextSnapshot::from_shared_transcript(
+            ContextSnapshot::from_sequenced_messages(
                 10_000,
                 RenderedSystemPrompt::dynamic_only("system"),
-                shared.clone(),
+                sequenced.clone(),
             )
         });
     });

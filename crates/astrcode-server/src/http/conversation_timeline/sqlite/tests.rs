@@ -12,7 +12,7 @@ use astrcode_core::{
     compaction::CompactStrategy,
     event::{
         AssistantAttemptOutcome, CompactionDetails, DurableEvent, DurableEventPayload, StoredEvent,
-        ToolCallOutcome, TranscriptRewriteReason,
+        ToolCallOutcome,
     },
     llm::{LlmContent, LlmMessage, LlmRole, TranscriptMessage},
     message_attachment::MessageAttachment,
@@ -255,23 +255,13 @@ async fn append_compaction(
     summary: &'static str,
 ) {
     let model = store.session_read_model(session_id).await.unwrap();
-    let messages: Vec<LlmMessage> = model
-        .model_context
-        .messages
-        .iter()
-        .map(|entry| (*entry.message).clone())
-        .collect();
-    let fingerprint =
-        astrcode_core::event::transcript_prefix_fingerprint(&model.system_prompt.prompt, &messages)
-            .unwrap();
     store
         .append_event(DurableEvent::session(
             session_id.clone(),
-            DurableEventPayload::TranscriptRewritten {
-                source_seq: model.stats.last_seq,
-                source_fingerprint: fingerprint,
-                messages: vec![TranscriptMessage::plain(LlmMessage::user(summary))],
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq: model.stats.last_seq,
+                replacement: vec![TranscriptMessage::plain(LlmMessage::user(summary))],
+                details: CompactionDetails {
                     trigger: "manual".into(),
                     pre_tokens: 200,
                     post_tokens: 40,
@@ -280,7 +270,7 @@ async fn append_compaction(
                     strategy: CompactStrategy::Manual {
                         keep_recent_turns: None,
                     },
-                }),
+                },
             },
         ))
         .await

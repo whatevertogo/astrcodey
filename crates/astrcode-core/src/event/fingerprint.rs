@@ -1,4 +1,4 @@
-//! Transcript 前缀指纹：rewrite 乐观并发校验用的跨进程稳定哈希。
+//! 跨进程稳定的流式哈希与规范化 JSON 序列化原语。
 
 use std::io;
 
@@ -6,8 +6,6 @@ use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
-
-use crate::llm::{LlmContent, LlmMessage, LlmRole};
 
 const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV1A64_PRIME: u64 = 0x100000001b3;
@@ -43,7 +41,7 @@ impl Fnv1a64 {
         self.update(value.as_bytes());
     }
 
-    /// 追加段间分隔符 `0xff`，与 [`transcript_prefix_fingerprint`] 保持一致。
+    /// 追加段间分隔符 `0xff`，防止相邻字段拼接产生哈希碰撞。
     pub fn finish_segment(&mut self) {
         self.update(&[SEGMENT_SEPARATOR]);
     }
@@ -128,113 +126,6 @@ pub fn rendered_system_prompt_fingerprint(prompt: &crate::event::RenderedSystemP
     hasher.finish_hex()
 }
 
-/// 覆盖结构化 system prompt（保留 stable/dynamic 边界）与将被替换的 transcript 前缀
-/// （provider 视角消息）。
-///
-/// 指纹持久化在 `TranscriptRewritten` 事件里，由提交时的 projection 重算比较。
-///
-/// 跨版本不变式：工具参数的 JSON 对象按键排序，消息段取自派生序列化。
-/// `LlmMessage` / `LlmContent` 的字段名与字段顺序直接决定哈希输入。
-/// 改名、重排或新增非可省略字段会使新旧进程对同一前缀算出不同指纹，
-/// 这类变更必须显式决策，不能当作普通重构。
-///
-/// 当前 `LlmContent` 只含 `String`/`bool`/`serde_json::Value`，序列化实际不会失败；
-/// 但该不变量未被类型系统编码——未来新增字段（如裸 `f64`）可能引入 JSON 无法编码
-/// 的值。因此返回 `Result`，把潜在失败交由调用方显式处理，而非在持久化路径上 panic。
-pub fn transcript_prefix_fingerprint<M: std::borrow::Borrow<LlmMessage>>(
-    system_prompt: &crate::event::RenderedSystemPrompt,
-    messages: &[M],
-) -> Result<String, serde_json::Error> {
-    let mut hasher = Fnv1a64::new();
-    hasher.update_str(&system_prompt.stable);
-    hasher.finish_segment();
-    hasher.update_str(&system_prompt.dynamic);
-    hasher.finish_segment();
-    for message in messages {
-        let message = message.borrow();
-        if message
-            .content
-            .iter()
-            .any(|content| matches!(content, LlmContent::ToolCall { .. }))
-        {
-            serde_json::to_writer(&mut hasher, &CanonicalLlmMessage::new(message))?;
-        } else {
-            serde_json::to_writer(&mut hasher, message)?;
-        }
-        hasher.finish_segment();
-    }
-    Ok(hasher.finish_hex())
-}
-
-#[derive(Serialize)]
-struct CanonicalLlmMessage<'a> {
-    role: LlmRole,
-    content: CanonicalContentSlice<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_content: Option<&'a str>,
-}
-
-impl<'a> CanonicalLlmMessage<'a> {
-    fn new(message: &'a LlmMessage) -> Self {
-        let LlmMessage {
-            role,
-            content,
-            name,
-            reasoning_content,
-        } = message;
-        Self {
-            role: *role,
-            content: CanonicalContentSlice(content),
-            name: name.as_deref(),
-            reasoning_content: reasoning_content.as_deref(),
-        }
-    }
-}
-
-struct CanonicalContentSlice<'a>(&'a [LlmContent]);
-
-impl Serialize for CanonicalContentSlice<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in self.0 {
-            match item {
-                LlmContent::ToolCall {
-                    call_id,
-                    provider_call_id,
-                    name,
-                    arguments,
-                    raw_arguments,
-                } => {
-                    #[derive(Serialize)]
-                    struct CanonicalToolCall<'a> {
-                        #[serde(rename = "type")]
-                        kind: &'static str,
-                        call_id: &'a str,
-                        #[serde(skip_serializing_if = "Option::is_none")]
-                        provider_call_id: Option<&'a str>,
-                        name: &'a str,
-                        arguments: CanonicalJson<'a>,
-                        #[serde(skip_serializing_if = "Option::is_none")]
-                        raw_arguments: Option<&'a str>,
-                    }
-                    seq.serialize_element(&CanonicalToolCall {
-                        kind: "tool_call",
-                        call_id,
-                        provider_call_id: provider_call_id.as_deref(),
-                        name,
-                        arguments: CanonicalJson(arguments),
-                        raw_arguments: raw_arguments.as_deref(),
-                    })?;
-                },
-                other => seq.serialize_element(other)?,
-            }
-        }
-        seq.end()
-    }
-}
-
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);
@@ -260,82 +151,12 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_is_stable_and_content_sensitive() {
-        let prompt = RenderedSystemPrompt::new("stable", "dynamic");
-        let messages = vec![LlmMessage::user("hello")];
-        let first = transcript_prefix_fingerprint(&prompt, &messages).unwrap();
+    fn canonical_json_serializes_object_keys_in_sorted_order() {
+        let a: serde_json::Value = serde_json::from_str(r#"{"z":2,"a":[{"d":4,"c":3}]}"#).unwrap();
+        let b: serde_json::Value = serde_json::from_str(r#"{"a":[{"c":3,"d":4}],"z":2}"#).unwrap();
         assert_eq!(
-            first,
-            transcript_prefix_fingerprint(&prompt, &messages).unwrap()
-        );
-        // 区分 stable/dynamic 边界，避免与 combined_text 拼接碰撞。
-        assert_ne!(
-            first,
-            transcript_prefix_fingerprint(
-                &RenderedSystemPrompt::dynamic_only("stable\n\ndynamic"),
-                &messages
-            )
-            .unwrap()
-        );
-        assert_ne!(
-            first,
-            transcript_prefix_fingerprint(&prompt, &[LlmMessage::user("changed")]).unwrap()
-        );
-    }
-
-    #[test]
-    fn fingerprint_matches_reference_fnv1a() {
-        // 独立参考实现，锁定持久化格式：字段序或算法变动都必须显式决策。
-        fn reference(parts: &[&str]) -> String {
-            let mut hash = FNV1A64_OFFSET;
-            for part in parts {
-                for &byte in part.as_bytes() {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(FNV1A64_PRIME);
-                }
-                hash ^= u64::from(SEGMENT_SEPARATOR);
-                hash = hash.wrapping_mul(FNV1A64_PRIME);
-            }
-            format!("{hash:016x}")
-        }
-
-        let prompt = RenderedSystemPrompt::new("stable-sys", "dynamic-sys");
-        let message = LlmMessage::user("hello");
-        let serialized = serde_json::to_string(&message).unwrap();
-        assert_eq!(
-            transcript_prefix_fingerprint(&prompt, &[message]).unwrap(),
-            reference(&["stable-sys", "dynamic-sys", &serialized])
-        );
-    }
-
-    #[test]
-    fn tool_arguments_preserve_fingerprint_independent_of_key_order() {
-        let prompt = RenderedSystemPrompt::dynamic_only("system");
-        let mut results = Vec::new();
-        for arguments in [
-            r#"{"z":2,"a":[{"d":4,"c":3}]}"#,
-            r#"{"a":[{"c":3,"d":4}],"z":2}"#,
-        ] {
-            let message: LlmMessage = serde_json::from_str(&format!(
-                r#"{{"role":"assistant","content":[{{"type":"tool_call","call_id":"call-1","name":"read","arguments":{arguments}}}]}}"#
-            ))
-            .unwrap();
-            results.push(transcript_prefix_fingerprint(&prompt, &[message]).unwrap());
-        }
-        assert_eq!(results[0], results[1]);
-    }
-
-    #[test]
-    fn fingerprint_inputs_are_locked_to_llm_message_serialization() {
-        let prompt = RenderedSystemPrompt::dynamic_only("system");
-        let message = LlmMessage::user("hello");
-        assert_eq!(
-            serde_json::to_string(&message).unwrap(),
-            r#"{"role":"user","content":[{"type":"text","text":"hello"}]}"#
-        );
-        assert_eq!(
-            transcript_prefix_fingerprint(&prompt, &[message]).unwrap(),
-            transcript_prefix_fingerprint(&prompt, &[LlmMessage::user("hello")]).unwrap()
+            serde_json::to_string(&CanonicalJson(&a)).unwrap(),
+            serde_json::to_string(&CanonicalJson(&b)).unwrap()
         );
     }
 }

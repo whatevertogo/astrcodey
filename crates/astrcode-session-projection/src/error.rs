@@ -1,4 +1,4 @@
-//! Projection 顺序、会话归属与 transcript rewrite 校验错误。
+//! Projection 顺序、会话归属与压缩边界校验错误。
 
 use astrcode_core::types::SessionId;
 use thiserror::Error;
@@ -34,19 +34,13 @@ pub enum ProjectionError {
     DuplicateSessionStarted(u64),
     #[error("expected event seq {expected}, got {actual}")]
     NonContiguousSequence { expected: u64, actual: u64 },
-    #[error("transcript rewrite source seq {source_seq} exceeds current seq {current_seq}")]
-    InvalidTranscriptRewriteSource { source_seq: u64, current_seq: u64 },
+    #[error(
+        "compaction replaced_through_seq {replaced_through_seq} exceeds current seq {current_seq}"
+    )]
+    InvalidCompactionSeq {
+        replaced_through_seq: u64,
+        current_seq: u64,
+    },
     #[error("fork input token anchor at seq {0} does not match its transcript or model window")]
     InvalidForkInputTokenAnchor(u64),
-    #[error(
-        "transcript rewrite source fingerprint mismatch at seq {source_seq}: event expects \
-         {expected}, current prefix hashes to {actual}"
-    )]
-    TranscriptRewriteSourceFingerprintMismatch {
-        source_seq: u64,
-        expected: String,
-        actual: String,
-    },
-    #[error("transcript fingerprint could not be computed: {0}")]
-    TranscriptFingerprintSerialization(String),
 }

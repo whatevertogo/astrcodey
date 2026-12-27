@@ -3,12 +3,10 @@ use std::sync::Arc;
 use astrcode_core::{
     event::{ContextTokenAnchor, RenderedSystemPrompt},
     llm::{
-        LlmError, LlmMessage, SharedTranscriptMessage, TranscriptMessage, TranscriptMessageOrigin,
-        provider_transcript_messages, provider_transcript_shared,
-        provider_transcript_shared_messages, provider_transcript_shared_messages_with_prefix,
-        provider_transcript_shared_with_prefix, provider_visible_shared_messages,
+        LlmError, LlmMessage, TranscriptMessage, provider_transcript_messages,
+        provider_transcript_sequenced_messages, provider_transcript_sequenced_messages_with_prefix,
+        provider_visible_shared_messages,
     },
-    types::MessageId,
 };
 
 use crate::{
@@ -18,20 +16,16 @@ use crate::{
 
 /// 同一 durable revision 下的完整 provider context。
 ///
-/// Compact candidate 从该 snapshot 生成；提交时 `source_seq` 用于保留之后到达的 transcript tail。
-///
-/// `origins` 与 `messages` 等长平行存储,避免 transcript 元数据导致消息双份存放。
-///
-/// `messages` 经 `Arc` 与读模型共享,构造后不可变;请求组装只 clone `Arc` 指针,
-/// 不复制消息体。
+/// `messages` 经 `Arc` 与读模型共享，构造后不可变；请求组装只 clone `Arc` 指针，
+/// 不复制消息体。可选的 `message_seqs` 与 `messages` 等长平行存储每条消息的 durable
+/// `updated_seq`，供 compact 精确计算 `replaced_through_seq` 切分边界。
 #[derive(Debug, Clone)]
 pub struct ContextSnapshot {
     pub source_seq: u64,
     system_prompt: RenderedSystemPrompt,
     system_messages: Arc<[Arc<LlmMessage>]>,
     messages: Vec<Arc<LlmMessage>>,
-    message_ids: Vec<Option<MessageId>>,
-    origins: Vec<Option<TranscriptMessageOrigin>>,
+    message_seqs: Option<Vec<u64>>,
     input_token_anchor: Option<ContextTokenAnchor>,
 }
 
@@ -70,123 +64,68 @@ impl ContextSnapshot {
         messages: Vec<TranscriptMessage>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
-        let normalized = provider_transcript_messages(messages);
-        let mut shared_messages = Vec::with_capacity(normalized.len());
-        let mut message_ids = Vec::with_capacity(normalized.len());
-        let mut origins = Vec::with_capacity(normalized.len());
-        for entry in normalized {
-            shared_messages.push(Arc::new(entry.message));
-            message_ids.push(entry.message_id);
-            origins.push(entry.origin);
-        }
+        let shared_messages = provider_transcript_messages(messages)
+            .into_iter()
+            .map(|entry| Arc::new(entry.message))
+            .collect();
         Self {
             source_seq,
             system_prompt,
             system_messages,
             messages: shared_messages,
-            message_ids,
-            origins,
+            message_seqs: None,
             input_token_anchor: None,
         }
     }
 
-    /// 从读模型的共享 transcript 构建;与 [`Self::from_transcript`] 走同一归一化,
-    /// 消息体经 `Arc` 零拷贝复用。
-    pub fn from_shared_transcript(
+    /// 从读模型的 `(Arc<LlmMessage>, updated_seq)` 构建，零拷贝复用消息体并同步保留
+    /// 归一化后每条消息对应的 durable seq，供 compact 计算 `replaced_through_seq`。
+    pub fn from_sequenced_messages(
         source_seq: u64,
         system_prompt: RenderedSystemPrompt,
-        messages: Vec<SharedTranscriptMessage>,
+        messages: Vec<(Arc<LlmMessage>, u64)>,
     ) -> Self {
-        Self::from_normalized_shared(
+        Self::from_normalized_sequenced(
             source_seq,
             system_prompt,
-            provider_transcript_shared_messages(messages),
+            provider_transcript_sequenced_messages(messages),
         )
     }
 
-    /// 从读模型的共享 transcript 构建，并同步映射原始前 `raw_prefix_len` 条消息对应的
-    /// 归一化前缀长度，避免调用方对前缀再做一次全量归一化。
-    pub fn from_shared_transcript_with_prefix(
+    /// [`Self::from_sequenced_messages`] 的前缀映射版本：单次归一化完整 transcript，
+    /// 并返回原始前 `raw_prefix_len` 条消息对应的归一化前缀长度。
+    pub fn from_sequenced_messages_with_prefix(
         source_seq: u64,
         system_prompt: RenderedSystemPrompt,
-        messages: Vec<SharedTranscriptMessage>,
+        messages: Vec<(Arc<LlmMessage>, u64)>,
         raw_prefix_len: usize,
     ) -> (Self, usize) {
         let (normalized, covered_prefix_len) =
-            provider_transcript_shared_messages_with_prefix(messages, raw_prefix_len);
+            provider_transcript_sequenced_messages_with_prefix(messages, raw_prefix_len);
         (
-            Self::from_normalized_shared(source_seq, system_prompt, normalized),
+            Self::from_normalized_sequenced(source_seq, system_prompt, normalized),
             covered_prefix_len,
         )
     }
 
-    /// 仅携带共享 `Arc<LlmMessage>` 的轻量快照构造（跳过 `message_id`/`origin` 克隆），
-    /// 供不需要 durable 尾部元数据回写的普通请求准备路径使用。
-    pub fn from_shared_messages(
+    fn from_normalized_sequenced(
         source_seq: u64,
         system_prompt: RenderedSystemPrompt,
-        messages: Vec<Arc<LlmMessage>>,
-    ) -> Self {
-        Self::from_normalized_messages(
-            source_seq,
-            system_prompt,
-            provider_transcript_shared(messages),
-        )
-    }
-
-    /// [`Self::from_shared_messages`] 的前缀映射版本。
-    pub fn from_shared_messages_with_prefix(
-        source_seq: u64,
-        system_prompt: RenderedSystemPrompt,
-        messages: Vec<Arc<LlmMessage>>,
-        raw_prefix_len: usize,
-    ) -> (Self, usize) {
-        let (normalized, covered_prefix_len) =
-            provider_transcript_shared_with_prefix(messages, raw_prefix_len);
-        (
-            Self::from_normalized_messages(source_seq, system_prompt, normalized),
-            covered_prefix_len,
-        )
-    }
-
-    fn from_normalized_messages(
-        source_seq: u64,
-        system_prompt: RenderedSystemPrompt,
-        messages: Vec<Arc<LlmMessage>>,
-    ) -> Self {
-        let system_messages = build_shared_system_messages(&system_prompt);
-        Self {
-            source_seq,
-            system_prompt,
-            system_messages,
-            messages,
-            message_ids: Vec::new(),
-            origins: Vec::new(),
-            input_token_anchor: None,
-        }
-    }
-
-    fn from_normalized_shared(
-        source_seq: u64,
-        system_prompt: RenderedSystemPrompt,
-        normalized: Vec<SharedTranscriptMessage>,
+        normalized: Vec<(Arc<LlmMessage>, u64)>,
     ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
         let mut messages = Vec::with_capacity(normalized.len());
-        let mut message_ids = Vec::with_capacity(normalized.len());
-        let mut origins = Vec::with_capacity(normalized.len());
-        for entry in normalized {
-            messages.push(entry.message);
-            message_ids.push(entry.message_id);
-            origins.push(entry.origin);
+        let mut message_seqs = Vec::with_capacity(normalized.len());
+        for (message, seq) in normalized {
+            messages.push(message);
+            message_seqs.push(seq);
         }
         Self {
             source_seq,
             system_prompt,
             system_messages,
             messages,
-            message_ids,
-            origins,
+            message_seqs: Some(message_seqs),
             input_token_anchor: None,
         }
     }
@@ -199,40 +138,30 @@ impl ContextSnapshot {
         &self.messages
     }
 
+    pub fn message_seqs(&self) -> Option<&[u64]> {
+        self.message_seqs.as_deref()
+    }
+
     pub fn into_messages(self) -> Vec<Arc<LlmMessage>> {
         self.messages
     }
 
-    /// 返回 compact 原样保留的 provider transcript 尾部及其 durable 元数据。
-    pub fn retained_transcript_messages(
-        &self,
-        retained_messages: &[LlmMessage],
-    ) -> Option<Vec<TranscriptMessage>> {
-        let start = self.messages.len().checked_sub(retained_messages.len())?;
-        if self.message_ids.len() != self.messages.len()
-            || self.origins.len() != self.messages.len()
-        {
+    /// 计算本次 compact 写入 `ContextCompacted.replaced_through_seq` 的投影替换边界。
+    ///
+    /// - 全量压缩（`compacted_prefix_len == self.messages.len()`）覆盖至 `self.source_seq`；
+    /// - 前缀压缩要求快照携带等长 `message_seqs` 且满足 `max(seqs[..k]) < min(seqs[k..])`， 返回
+    ///   `max(seqs[..k])`，确保投影层仅替换被摘要的前缀消息而不误删保留尾部。
+    pub fn replaced_through_seq(&self, compacted_prefix_len: usize) -> Option<u64> {
+        if compacted_prefix_len == 0 || compacted_prefix_len > self.messages.len() {
             return None;
         }
-        if self.messages[start..]
-            .iter()
-            .map(|message| message.as_ref())
-            .ne(retained_messages.iter())
-        {
-            return None;
+        if compacted_prefix_len == self.messages.len() {
+            return Some(self.source_seq);
         }
-        Some(
-            self.messages[start..]
-                .iter()
-                .zip(&self.message_ids[start..])
-                .zip(&self.origins[start..])
-                .map(|((message, message_id), origin)| TranscriptMessage {
-                    message: (**message).clone(),
-                    message_id: message_id.clone(),
-                    origin: *origin,
-                })
-                .collect(),
-        )
+        let seqs = self.message_seqs.as_deref()?;
+        let prefix_max = seqs[..compacted_prefix_len].iter().copied().max()?;
+        let suffix_min = seqs[compacted_prefix_len..].iter().copied().min()?;
+        (prefix_max < suffix_min && prefix_max <= self.source_seq).then_some(prefix_max)
     }
 
     /// 绑定 provider usage 覆盖的 transcript 前缀。
@@ -286,8 +215,7 @@ impl ContextSnapshot {
             system_prompt: self.system_prompt.clone(),
             system_messages: Arc::clone(&self.system_messages),
             messages: report.messages,
-            message_ids: self.message_ids.clone(),
-            origins: self.origins.clone(),
+            message_seqs: self.message_seqs.clone(),
             input_token_anchor: None,
         };
         (Some(pruned), report.pruned_count, report.chars_saved)
@@ -399,11 +327,13 @@ pub struct CompactResult {
     pub post_tokens: usize,
     /// 生成的对话摘要。
     pub summary: String,
-    /// 压缩掉的可见消息数量。
+    /// 压缩掉的可见消息数量（不含既有合成摘要消息）。
     pub messages_removed: usize,
+    /// 本次被摘要替换的输入前缀长度（含合成消息），用于反查 `replaced_through_seq`。
+    pub compacted_prefix_len: usize,
     /// 供 provider 使用的合成上下文消息。
     pub summary_messages: Vec<LlmMessage>,
-    /// 保留的可见消息尾部。
+    /// 保留的可见消息尾部（仅用于 post_tokens 估算与 PostCompact 统计，不重复写入 JSONL）。
     pub retained_messages: Vec<LlmMessage>,
     /// compact 前 transcript snapshot 的可读路径。
     pub transcript_path: Option<String>,
@@ -520,40 +450,27 @@ mod tests {
             reasoning_content: None,
         });
         let raw_transcript = vec![
-            SharedTranscriptMessage {
-                message: Arc::new(LlmMessage::user("turn 1")),
-                message_id: None,
-                origin: None,
-            },
-            SharedTranscriptMessage {
-                message: Arc::clone(&assistant_call),
-                message_id: None,
-                origin: None,
-            },
-            SharedTranscriptMessage {
-                message: Arc::new(LlmMessage::tool("read", "c1", &big_tool_output, false)),
-                message_id: None,
-                origin: None,
-            },
-            SharedTranscriptMessage {
-                message: Arc::new(LlmMessage::assistant("done 1")),
-                message_id: None,
-                origin: None,
-            },
-            SharedTranscriptMessage {
-                message: Arc::new(LlmMessage::user("turn 2")),
-                message_id: None,
-                origin: None,
-            },
+            (Arc::new(LlmMessage::user("turn 1")), 1),
+            (Arc::clone(&assistant_call), 2),
+            (
+                Arc::new(LlmMessage::tool("read", "c1", &big_tool_output, false)),
+                3,
+            ),
+            (Arc::new(LlmMessage::assistant("done 1")), 4),
+            (Arc::new(LlmMessage::user("turn 2")), 5),
         ];
 
-        let (snapshot, covered) = ContextSnapshot::from_shared_transcript_with_prefix(
+        let (snapshot, covered) = ContextSnapshot::from_sequenced_messages_with_prefix(
             5,
             RenderedSystemPrompt::dynamic_only("system"),
             raw_transcript,
             4,
         );
         assert_eq!(covered, 4);
+        assert_eq!(snapshot.message_seqs(), Some(&[1, 2, 3, 4, 5][..]));
+        assert_eq!(snapshot.replaced_through_seq(4), Some(4));
+        assert_eq!(snapshot.replaced_through_seq(5), Some(5));
+        assert_eq!(snapshot.replaced_through_seq(0), None);
         let snapshot = snapshot.with_input_token_anchor(90_000, 200_000, covered);
 
         let own = snapshot.own_request_messages();
@@ -577,6 +494,7 @@ mod tests {
         assert!(saved > 0);
         // 剪枝后应清除旧 usage 锚点，避免把未剪枝前的高 token 数继续套用到已缩小的请求上。
         assert!(pruned.estimate_own_input_tokens(0, 200_000) < 90_000);
+        assert_eq!(pruned.message_seqs(), Some(&[1, 2, 3, 4, 5][..]));
         assert_eq!(
             pruned.own_request_messages(),
             pruned.request_messages(pruned.messages().to_vec())

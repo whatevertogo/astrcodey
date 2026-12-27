@@ -386,18 +386,14 @@ impl SessionCommandService {
             .map(|message| message.updated_seq);
         let (llm, _) = self.resolve_session_llm(&state.identity)?;
 
-        let snapshot = ContextSnapshot::from_shared_transcript(
+        let snapshot = ContextSnapshot::from_sequenced_messages(
             state.stats.last_seq,
             state.system_prompt.prompt.clone(),
             state
                 .model_context
                 .messages
                 .iter()
-                .map(|message| astrcode_core::llm::SharedTranscriptMessage {
-                    message_id: message.message_id.clone(),
-                    message: Arc::clone(&message.message),
-                    origin: message.origin,
-                })
+                .map(|message| (Arc::clone(&message.message), message.updated_seq))
                 .collect(),
         );
         let mut transcript = snapshot.messages().to_vec();

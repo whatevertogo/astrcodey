@@ -81,12 +81,6 @@ pub struct CompactionDetails {
     pub strategy: CompactStrategy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TranscriptRewriteReason {
-    Compaction(CompactionDetails),
-}
-
 /// 可写入 session event log 的事实。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -208,14 +202,13 @@ pub enum DurableEventPayload {
         outcome: ToolCallOutcome,
         result: ToolResult,
     },
-    /// 当前 projection 仍位于 `source_seq` 时，原子替换 provider transcript。
-    TranscriptRewritten {
-        source_seq: u64,
-        /// 被替换前缀（system prompt + provider 视角消息）的 `transcript_prefix_fingerprint`；
-        /// 提交时必须与 projection 重算结果一致。
-        source_fingerprint: String,
-        messages: Vec<TranscriptMessage>,
-        reason: TranscriptRewriteReason,
+    /// 将投影上下文中 `updated_seq <= replaced_through_seq` 的消息替换为 `replacement`
+    /// （仅含合成摘要与扩展保留上下文）；JSONL 原始事件保持只增不改，
+    /// `updated_seq > replaced_through_seq` 的消息由投影原样保留。
+    ContextCompacted {
+        replaced_through_seq: u64,
+        replacement: Vec<TranscriptMessage>,
+        details: CompactionDetails,
     },
     SessionForked {
         source_session_id: SessionId,

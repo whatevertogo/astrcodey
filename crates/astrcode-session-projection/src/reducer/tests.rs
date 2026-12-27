@@ -5,12 +5,8 @@ use astrcode_core::{
     event::{
         CompactionDetails, DurableEvent, DurableEventPayload, PersistedSystemPrompt, Phase,
         RenderedSystemPrompt, SessionStarted, StoredEvent, SystemPromptSource,
-        TranscriptRewriteReason, transcript_prefix_fingerprint,
     },
-    llm::{
-        LlmMessage, LlmRole, LlmTokenUsage, TranscriptMessage, TranscriptMessageOrigin,
-        provider_transcript_messages,
-    },
+    llm::{LlmMessage, LlmRole, LlmTokenUsage, TranscriptMessage, TranscriptMessageOrigin},
     permission::{ApprovalDecision, ApprovalSource},
     tool::{SessionToolSelection, ToolResult},
     types::{SessionId, ToolCallId, TurnId, new_message_id},
@@ -20,7 +16,7 @@ use super::{
     PreparedProjectionBatch, ProjectionError, SessionReadModelProjection, SessionSummaryProjection,
     reduce, replay,
 };
-use crate::{AgentSessionStatus, SessionReadModel};
+use crate::AgentSessionStatus;
 
 #[test]
 fn a_pending_input_can_only_be_settled_once_in_a_batch_or_on_replay() {
@@ -300,7 +296,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
 }
 
 #[test]
-fn prepared_batches_update_in_place_and_validate_rewrites_against_prior_batch_events() {
+fn prepared_batches_update_in_place_with_compaction_in_same_batch() {
     let session_id = SessionId::new("session-prepared-batch");
     let mut current = Arc::new(
         replay(
@@ -380,15 +376,12 @@ fn prepared_batches_update_in_place_and_validate_rewrites_against_prior_batch_ev
             accepted_seq: None,
         },
     );
-    let mut expected = current.as_ref().clone();
-    reduce(&StoredEvent::new(4, user.clone()), &mut expected).unwrap();
-    let rewrite = DurableEvent::session(
+    let compact = DurableEvent::session(
         current.identity.session_id.clone(),
-        DurableEventPayload::TranscriptRewritten {
-            source_seq: 4,
-            source_fingerprint: prefix_fingerprint(&expected, 4),
-            messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
-            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq: 4,
+            replacement: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+            details: CompactionDetails {
                 trigger: "manual".into(),
                 pre_tokens: 100,
                 post_tokens: 10,
@@ -397,10 +390,10 @@ fn prepared_batches_update_in_place_and_validate_rewrites_against_prior_batch_ev
                 strategy: CompactStrategy::Manual {
                     keep_recent_turns: None,
                 },
-            }),
+            },
         },
     );
-    let prepared = PreparedProjectionBatch::prepare(current.as_ref(), vec![user, rewrite]).unwrap();
+    let prepared = PreparedProjectionBatch::prepare(current.as_ref(), vec![user, compact]).unwrap();
     let before_rewrite = Arc::as_ptr(&current);
     prepared.apply(&mut current);
 
@@ -416,7 +409,7 @@ fn prepared_batches_update_in_place_and_validate_rewrites_against_prior_batch_ev
 }
 
 #[test]
-fn transcript_rewrite_does_not_change_active_execution_state() {
+fn context_compacted_does_not_change_active_execution_state() {
     let session_id = SessionId::new("session-active-compaction");
     let turn_id = TurnId::new("turn-active");
     let mut model = replay(
@@ -427,25 +420,23 @@ fn transcript_rewrite_does_not_change_active_execution_state() {
         ],
     )
     .unwrap();
-    let fingerprint = prefix_fingerprint(&model, 1);
 
     reduce(
         &turn_event(
             2,
             &session_id,
             &turn_id,
-            DurableEventPayload::TranscriptRewritten {
-                source_seq: 1,
-                source_fingerprint: fingerprint,
-                messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq: 1,
+                replacement: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+                details: CompactionDetails {
                     trigger: "auto_threshold".into(),
                     pre_tokens: 100,
                     post_tokens: 10,
                     summary: "summary".into(),
                     transcript_path: None,
                     strategy: CompactStrategy::Auto,
-                }),
+                },
             },
         ),
         &mut model,
@@ -586,10 +577,9 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
         &event(
             10,
             &session_id,
-            DurableEventPayload::TranscriptRewritten {
-                source_seq: 7,
-                source_fingerprint: prefix_fingerprint(&model, 7),
-                messages: vec![
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq: 7,
+                replacement: vec![
                     TranscriptMessage::plain(LlmMessage::user(
                         "<compact_summary>summary</compact_summary>",
                     )),
@@ -599,7 +589,7 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
                         origin: Some(TranscriptMessageOrigin::TurnAborted),
                     },
                 ],
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                details: CompactionDetails {
                     trigger: "manual".into(),
                     pre_tokens: 100,
                     post_tokens: 10,
@@ -608,7 +598,7 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
                     strategy: CompactStrategy::Manual {
                         keep_recent_turns: None,
                     },
-                }),
+                },
             },
         ),
         &mut model,
@@ -1027,11 +1017,10 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
         projection.apply(&event(
             1,
             &session_id,
-            DurableEventPayload::TranscriptRewritten {
-                source_seq: 1,
-                source_fingerprint: String::new(),
-                messages: vec![TranscriptMessage::plain(LlmMessage::user("future rewrite"))],
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq: 1,
+                replacement: vec![TranscriptMessage::plain(LlmMessage::user("future compact"))],
+                details: CompactionDetails {
                     trigger: "manual".into(),
                     pre_tokens: 10,
                     post_tokens: 5,
@@ -1040,10 +1029,13 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
                     strategy: CompactStrategy::Manual {
                         keep_recent_turns: None,
                     },
-                }),
+                },
             }
         )),
-        Err(ProjectionError::InvalidTranscriptRewriteSource { .. })
+        Err(ProjectionError::InvalidCompactionSeq {
+            replaced_through_seq: 1,
+            current_seq: 0,
+        })
     ));
     assert_eq!(
         projection.apply(&event(2, &session_id, DurableEventPayload::TurnStarted)),
@@ -1069,41 +1061,21 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
     );
 }
 
-// ── TranscriptRewritten source_fingerprint 乐观并发校验 ──
+// ── ContextCompacted 投影 seq 区间替换 ──
 
-/// 与被测的 `model_context::validate_rewrite_fingerprint` 走同一归一化原语，只保留
-/// 「前缀 = `updated_seq <= source_seq`」这一划分，用于交叉验证指纹校验路径。
-fn prefix_fingerprint(model: &SessionReadModel, source_seq: u64) -> String {
-    let prefix: Vec<LlmMessage> = provider_transcript_messages(
-        model
-            .model_context
-            .messages
-            .iter()
-            .filter(|message| message.updated_seq <= source_seq)
-            .map(|message| TranscriptMessage::plain((*message.message).clone()))
-            .collect(),
-    )
-    .into_iter()
-    .map(|entry| entry.message)
-    .collect();
-    transcript_prefix_fingerprint(&model.system_prompt.prompt, &prefix).unwrap()
-}
-
-fn rewrite_event(
+fn compact_event(
     seq: u64,
     session_id: &SessionId,
-    source_seq: u64,
-    source_fingerprint: String,
+    replaced_through_seq: u64,
     summary: &str,
 ) -> StoredEvent {
     event(
         seq,
         session_id,
-        DurableEventPayload::TranscriptRewritten {
-            source_seq,
-            source_fingerprint,
-            messages: vec![TranscriptMessage::plain(LlmMessage::user(summary))],
-            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            replacement: vec![TranscriptMessage::plain(LlmMessage::user(summary))],
+            details: CompactionDetails {
                 trigger: "manual".into(),
                 pre_tokens: 100,
                 post_tokens: 10,
@@ -1112,7 +1084,7 @@ fn rewrite_event(
                 strategy: CompactStrategy::Manual {
                     keep_recent_turns: None,
                 },
-            }),
+            },
         },
     )
 }
@@ -1145,33 +1117,8 @@ fn assistant_message(seq: u64, session_id: &SessionId, text: &str) -> StoredEven
 }
 
 #[test]
-fn transcript_rewrite_with_stale_fingerprint_is_rejected_without_mutation() {
-    let session_id = SessionId::new("session-fp-stale");
-    let mut model = replay(
-        session_id.clone(),
-        &[
-            started(0, &session_id),
-            user_message(1, &session_id, "old user"),
-            assistant_message(2, &session_id, "old answer"),
-        ],
-    )
-    .unwrap();
-
-    let result = reduce(
-        &rewrite_event(3, &session_id, 2, "deadbeefdeadbeef".into(), "summary"),
-        &mut model,
-    );
-    assert!(matches!(
-        result,
-        Err(ProjectionError::TranscriptRewriteSourceFingerprintMismatch { source_seq: 2, .. })
-    ));
-    assert_eq!(model.model_context.messages.len(), 2);
-    assert_eq!(model.stats.last_seq, 2);
-}
-
-#[test]
-fn consecutive_rewrites_validate_against_updated_prefix() {
-    let session_id = SessionId::new("session-fp-chain");
+fn consecutive_compactions_replace_only_covered_seq_prefix_and_preserve_suffix() {
+    let session_id = SessionId::new("session-compact-chain");
     let mut model = replay(
         session_id.clone(),
         &[
@@ -1184,54 +1131,45 @@ fn consecutive_rewrites_validate_against_updated_prefix() {
     )
     .unwrap();
 
-    let first_fingerprint = prefix_fingerprint(&model, 2);
-    reduce(
-        &rewrite_event(5, &session_id, 2, first_fingerprint.clone(), "summary 1"),
-        &mut model,
-    )
-    .unwrap();
-
-    // 第二次 rewrite 的前缀包含第一次的输出（锚定在 source_seq=2）。
-    let second_fingerprint = prefix_fingerprint(&model, 4);
-    assert_ne!(first_fingerprint, second_fingerprint);
-    reduce(
-        &rewrite_event(6, &session_id, 4, second_fingerprint, "summary 2"),
-        &mut model,
-    )
-    .unwrap();
-
-    let texts: Vec<String> = model
+    // 第一次 compact 仅替换 seq <= 2，seq 3..=4 必须原样保留且不重复写入事件载荷。
+    reduce(&compact_event(5, &session_id, 2, "summary 1"), &mut model).unwrap();
+    let after_first: Vec<(u64, String)> = model
         .model_context
         .messages
         .iter()
-        .map(|message| message.message.joined_display_text("\n"))
+        .map(|message| {
+            (
+                message.updated_seq,
+                message.message.joined_display_text("\n"),
+            )
+        })
         .collect();
-    assert_eq!(texts, ["summary 2"]);
+    assert_eq!(
+        after_first,
+        vec![
+            (2, "summary 1".into()),
+            (3, "user 2".into()),
+            (4, "answer 2".into()),
+        ]
+    );
 
-    // 第一次的指纹对已改写前缀失效。
-    let mut replayed = replay(
-        session_id.clone(),
-        &[
-            started(0, &session_id),
-            user_message(1, &session_id, "user 1"),
-            assistant_message(2, &session_id, "answer 1"),
-            user_message(3, &session_id, "user 2"),
-            assistant_message(4, &session_id, "answer 2"),
-        ],
-    )
-    .unwrap();
-    reduce(
-        &rewrite_event(5, &session_id, 2, first_fingerprint.clone(), "summary 1"),
-        &mut replayed,
-    )
-    .unwrap();
-    assert!(matches!(
-        reduce(
-            &rewrite_event(6, &session_id, 4, first_fingerprint, "summary 2"),
-            &mut replayed,
-        ),
-        Err(ProjectionError::TranscriptRewriteSourceFingerprintMismatch { source_seq: 4, .. })
-    ));
+    // 第二次 compact 替换 seq <= 4（覆盖 summary 1 @ 2 以及 user 2 / answer 2）。
+    reduce(&compact_event(6, &session_id, 4, "summary 2"), &mut model).unwrap();
+    let after_second: Vec<(u64, String)> = model
+        .model_context
+        .messages
+        .iter()
+        .map(|message| {
+            (
+                message.updated_seq,
+                message.message.joined_display_text("\n"),
+            )
+        })
+        .collect();
+    assert_eq!(after_second, vec![(4, "summary 2".into())]);
+    assert_eq!(model.model_context.compactions.len(), 2);
+    assert_eq!(model.model_context.compactions[0].source_seq, 2);
+    assert_eq!(model.model_context.compactions[1].source_seq, 4);
 }
 
 #[test]

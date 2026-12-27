@@ -744,7 +744,7 @@ fn decode_cursor(cursor: &str) -> Result<TimelinePosition, ConversationTimelineE
 mod tests {
     use astrcode_core::{
         compaction::CompactStrategy,
-        event::{CompactionDetails, DurableEvent, DurableEventPayload, TranscriptRewriteReason},
+        event::{CompactionDetails, DurableEvent, DurableEventPayload},
     };
     use astrcode_protocol::http::ConversationBlockStatusDto;
     use astrcode_storage::{SessionEventJournal, in_memory::InMemoryEventStore};
@@ -991,11 +991,10 @@ mod tests {
                 seq,
                 DurableEvent::session(
                     "compact-history".into(),
-                    DurableEventPayload::TranscriptRewritten {
-                        source_seq: seq - 1,
-                        source_fingerprint: "fingerprint".into(),
-                        messages: Vec::new(),
-                        reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                    DurableEventPayload::ContextCompacted {
+                        replaced_through_seq: seq - 1,
+                        replacement: Vec::new(),
+                        details: CompactionDetails {
                             trigger: "manual".into(),
                             pre_tokens: 100,
                             post_tokens: 20,
@@ -1004,7 +1003,7 @@ mod tests {
                             strategy: CompactStrategy::Manual {
                                 keep_recent_turns: None,
                             },
-                        }),
+                        },
                     },
                 ),
             )

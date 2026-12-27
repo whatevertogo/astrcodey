@@ -5,7 +5,6 @@
 
 mod circuit_breaker;
 mod manual;
-mod persistence;
 mod pipeline;
 mod turn;
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use astrcode_core::{
     event::{
         AssistantAttemptOutcome, DurableEventPayload, Event, EventPayload, LiveEventPayload,
-        ToolCallOutcome, TranscriptRewriteReason,
+        ToolCallOutcome,
     },
     llm::{
         LlmContent, LlmMessage, TranscriptMessage, TranscriptMessageOrigin,
@@ -131,17 +131,16 @@ pub(in crate::http) fn durable_block_from_payload(
             id: event_id.to_string(),
             message: message.clone(),
         }),
-        DurableEventPayload::TranscriptRewritten {
-            reason: TranscriptRewriteReason::Compaction(details),
-            ..
-        } => Some(ConversationBlockDto::CompactSummary {
-            id: COMPACT_SUMMARY_BLOCK_ID.to_string(),
-            summary: details.summary.clone(),
-            trigger: details.trigger.clone(),
-            pre_tokens: details.pre_tokens,
-            post_tokens: details.post_tokens,
-            transcript_path: details.transcript_path.clone(),
-        }),
+        DurableEventPayload::ContextCompacted { details, .. } => {
+            Some(ConversationBlockDto::CompactSummary {
+                id: COMPACT_SUMMARY_BLOCK_ID.to_string(),
+                summary: details.summary.clone(),
+                trigger: details.trigger.clone(),
+                pre_tokens: details.pre_tokens,
+                post_tokens: details.post_tokens,
+                transcript_path: details.transcript_path.clone(),
+            })
+        },
         DurableEventPayload::RecapGenerated { text, source } => Some(ConversationBlockDto::Recap {
             id: event_id.to_string(),
             text: text.clone(),

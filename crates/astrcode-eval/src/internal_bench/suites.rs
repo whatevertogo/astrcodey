@@ -27,11 +27,10 @@ use astrcode_core::{
         AssistantAttemptOutcome, DurableEvent, DurableEventPayload, ParentSessionRef,
         PersistedSystemPrompt, Phase, SessionStarted, StepEndReason, StoredEvent,
         SystemPromptSource, ToolCallOutcome, TurnCompletionReason, TurnEndReason,
-        transcript_prefix_fingerprint,
     },
     llm::{
         LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, LlmRole,
-        LlmTokenUsage, ModelLimits, SharedTranscriptMessage,
+        LlmTokenUsage, ModelLimits,
     },
     permission::ApprovalMode,
     runtime_ports::{
@@ -756,8 +755,7 @@ const CORPUS_SEARCH_CASE: BenchmarkCase = BenchmarkCase {
 
 const CORPUS_FORK_CASE: BenchmarkCase = BenchmarkCase {
     id: "session-corpus/fork",
-    measures: "Cold replay + ContextSnapshot + transcript_prefix_fingerprint at p50 and p99 \
-               session sizes.",
+    measures: "Cold replay + ContextSnapshot at p50 and p99 session sizes.",
     affects: "Forking or branching from an existing session at median and tail lengths.",
 };
 
@@ -859,29 +857,24 @@ async fn measure_fork_prep(
                 .session_read_model(&sid)
                 .await
                 .map_err(|e| storage_err(&format!("fork {label} open"), e))?;
-            let shared: Vec<SharedTranscriptMessage> = model
+            let sequenced: Vec<(Arc<LlmMessage>, u64)> = model
                 .model_context
                 .messages
                 .iter()
-                .map(|m| SharedTranscriptMessage {
-                    message_id: m.message_id.clone(),
-                    message: Arc::clone(&m.message),
-                    origin: m.origin,
-                })
+                .map(|m| (Arc::clone(&m.message), m.updated_seq))
                 .collect();
-            let snapshot = ContextSnapshot::from_shared_transcript(
+            let snapshot = ContextSnapshot::from_sequenced_messages(
                 model.stats.last_seq,
                 model.system_prompt.prompt.clone(),
-                shared,
+                sequenced,
             );
-            let fp = transcript_prefix_fingerprint(snapshot.system_prompt(), snapshot.messages())
-                .map_err(|e| EvalError::Other(format!("{label} fingerprint: {e}")))?;
+            let fp = snapshot.system_prompt().fingerprint();
             if fp.is_empty() || snapshot.messages().is_empty() {
                 return Err(EvalError::Other(format!(
                     "invariant failed: empty fork snapshot for {label}"
                 )));
             }
-            std::hint::black_box(fp);
+            std::hint::black_box((fp, snapshot.messages().len()));
             Ok(())
         }
     })
@@ -1264,21 +1257,22 @@ fn bench_effective_config(tools_per_turn: usize) -> EffectiveConfig {
     }
 }
 
-fn build_historical_shared_transcript(
+fn build_historical_sequenced_transcript(
     turns: usize,
     tools_per_turn: usize,
     tool_result_bytes: usize,
-) -> Vec<SharedTranscriptMessage> {
+) -> Vec<(Arc<LlmMessage>, u64)> {
     let tool_body = synthetic_text_payload(tool_result_bytes, "hist-tool");
     let mut messages = Vec::with_capacity(turns * (3 + tools_per_turn));
+    let mut seq = 1u64;
     for turn in 0..turns {
-        messages.push(SharedTranscriptMessage {
-            message_id: None,
-            message: Arc::new(LlmMessage::user(format!(
+        messages.push((
+            Arc::new(LlmMessage::user(format!(
                 "Historical turn {turn}: analyze module dependencies and tests."
             ))),
-            origin: None,
-        });
+            seq,
+        ));
+        seq += 1;
         let tool_calls: Vec<LlmContent> = (0..tools_per_turn)
             .map(|slot| LlmContent::ToolCall {
                 call_id: format!("hcall_{turn}_{slot}"),
@@ -1288,35 +1282,35 @@ fn build_historical_shared_transcript(
                 raw_arguments: None,
             })
             .collect();
-        messages.push(SharedTranscriptMessage {
-            message_id: None,
-            message: Arc::new(LlmMessage {
+        messages.push((
+            Arc::new(LlmMessage {
                 role: LlmRole::Assistant,
                 content: tool_calls,
                 name: None,
                 reasoning_content: None,
             }),
-            origin: None,
-        });
+            seq,
+        ));
+        seq += 1;
         for slot in 0..tools_per_turn {
-            messages.push(SharedTranscriptMessage {
-                message_id: None,
-                message: Arc::new(LlmMessage::tool(
+            messages.push((
+                Arc::new(LlmMessage::tool(
                     "bench_echo",
                     format!("hcall_{turn}_{slot}"),
                     tool_body.clone(),
                     false,
                 )),
-                origin: None,
-            });
+                seq,
+            ));
+            seq += 1;
         }
-        messages.push(SharedTranscriptMessage {
-            message_id: None,
-            message: Arc::new(LlmMessage::assistant(format!(
+        messages.push((
+            Arc::new(LlmMessage::assistant(format!(
                 "Turn {turn} analysis complete."
             ))),
-            origin: None,
-        });
+            seq,
+        ));
+        seq += 1;
     }
     messages
 }
@@ -1363,22 +1357,22 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
     const CHILD_HISTORY_TURNS: usize = 80;
 
     // 1. Request preparation over 800-turn x 4-tool history across 40 rounds + zero-copy Arc gate.
-    let shared_history = build_historical_shared_transcript(
+    let sequenced_history = build_historical_sequenced_transcript(
         HISTORY_TURNS,
         TOOLS_PER_HISTORICAL_TURN,
         TOOL_RESULT_CHARS,
     );
     let request_prep = measure_sync(3, 0.0, |attempt| {
         for round in 0..REQUEST_TURNS {
-            let snapshot = ContextSnapshot::from_shared_transcript(
+            let snapshot = ContextSnapshot::from_sequenced_messages(
                 round as u64,
                 astrcode_core::event::RenderedSystemPrompt::dynamic_only(BENCH_SYSTEM_PROMPT),
-                shared_history.clone(),
+                sequenced_history.clone(),
             );
             let request = snapshot.own_request_messages();
             let tokens = snapshot.estimate_own_input_tokens(1_200, 200_000);
             let compactable = can_compact_messages(snapshot.messages(), Some(2));
-            if !compactable || tokens == 0 || request.len() <= shared_history.len() {
+            if !compactable || tokens == 0 || request.len() <= sequenced_history.len() {
                 return Err(EvalError::Other(
                     "invalid request preparation output".into(),
                 ));
@@ -1386,11 +1380,11 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
             // Deterministic zero-copy invariant: verify every historical message reuses the
             // exact `Arc<LlmMessage>` allocation without deep cloning.
             if attempt == 0 && round == 0 {
-                let tail_offset = request.len() - shared_history.len();
-                let all_shared = shared_history
+                let tail_offset = request.len() - sequenced_history.len();
+                let all_shared = sequenced_history
                     .iter()
                     .zip(&request[tail_offset..])
-                    .all(|(orig, req)| Arc::ptr_eq(&orig.message, req));
+                    .all(|((orig, _), req)| Arc::ptr_eq(orig, req));
                 if !all_shared {
                     return Err(EvalError::Other(
                         "invariant failed: request_messages deep-cloned shared transcript".into(),
@@ -1528,25 +1522,32 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
     let autonomous_messages = build_single_turn_autonomous_messages(SINGLE_TURN_STEPS);
     let bench_prompt =
         astrcode_core::event::RenderedSystemPrompt::dynamic_only(BENCH_SYSTEM_PROMPT);
-    let autonomous_snapshot = ContextSnapshot::new(
-        SINGLE_TURN_STEPS as u64,
+    let autonomous_sequenced: Vec<(Arc<LlmMessage>, u64)> = autonomous_messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| (Arc::new(message.clone()), (index + 1) as u64))
+        .collect();
+    let autonomous_snapshot = ContextSnapshot::from_sequenced_messages(
+        autonomous_sequenced.len() as u64,
         bench_prompt.clone(),
-        autonomous_messages.clone(),
+        autonomous_sequenced,
     );
     let compact_sample = measure_sync(5, 0.0, |_| {
         let exec = compact_messages_deterministic(
-            &autonomous_messages,
+            autonomous_snapshot.messages(),
+            autonomous_snapshot.message_seqs(),
             Some(&bench_prompt),
             &CompactSummaryRenderOptions::default(),
             Some(2),
         )
         .map_err(|reason| EvalError::Other(format!("single-turn compact skipped: {reason:?}")))?;
-        let retained = autonomous_snapshot
-            .retained_transcript_messages(&exec.result.retained_messages)
-            .ok_or_else(|| EvalError::Other("retained tail mismatch".into()))?;
+        let replaced_through = autonomous_snapshot
+            .replaced_through_seq(exec.result.compacted_prefix_len)
+            .ok_or_else(|| EvalError::Other("invalid compaction seq boundary".into()))?;
+        let retained = &exec.result.retained_messages;
         let leading_orphan_tool = retained
             .first()
-            .is_some_and(|entry| entry.message.role == LlmRole::Tool);
+            .is_some_and(|message| message.role == LlmRole::Tool);
         if exec.result.messages_removed < 790 || retained.is_empty() || leading_orphan_tool {
             return Err(EvalError::Other(format!(
                 "invariant failed: invalid single-turn compact split (removed={}, retained={}, \
@@ -1555,7 +1556,11 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
                 retained.len()
             )));
         }
-        std::hint::black_box((exec.result.messages_removed, retained.len()));
+        std::hint::black_box((
+            replaced_through,
+            exec.result.messages_removed,
+            retained.len(),
+        ));
         Ok(())
     })?;
     recorder.record_timing(

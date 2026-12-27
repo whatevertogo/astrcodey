@@ -685,8 +685,7 @@ mod tests {
         compaction::CompactStrategy,
         event::{
             CompactionDetails, DurableEventPayload, EventPayload, LiveEventPayload,
-            PersistedSystemPrompt, SessionStarted, SystemPromptSource, TranscriptRewriteReason,
-            transcript_prefix_fingerprint,
+            PersistedSystemPrompt, SessionStarted, SystemPromptSource,
         },
         llm::{LlmMessage, TranscriptMessage},
         tool::SessionToolSelection,
@@ -855,27 +854,16 @@ mod tests {
         assert_eq!(events_rx.recv().await.unwrap().seq, Some(1));
 
         let before = journal.session_read_model(&session_id).await.unwrap();
-        let provider_messages = before
-            .model_context
-            .messages
-            .iter()
-            .map(|message| Arc::clone(&message.message))
-            .collect::<Vec<_>>();
         fail_next_durable_sync(&journal, &session_id).await.unwrap();
         let error = sink
             .append_and_sync(
                 Arc::clone(&journal_port),
                 DurableEvent::session(
                     session_id.clone(),
-                    DurableEventPayload::TranscriptRewritten {
-                        source_seq: before.stats.last_seq,
-                        source_fingerprint: transcript_prefix_fingerprint(
-                            &before.system_prompt.prompt,
-                            &provider_messages,
-                        )
-                        .unwrap(),
-                        messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
-                        reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                    DurableEventPayload::ContextCompacted {
+                        replaced_through_seq: before.stats.last_seq,
+                        replacement: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+                        details: CompactionDetails {
                             trigger: "manual".into(),
                             pre_tokens: 10,
                             post_tokens: 2,
@@ -884,7 +872,7 @@ mod tests {
                             strategy: CompactStrategy::Manual {
                                 keep_recent_turns: None,
                             },
-                        }),
+                        },
                     },
                 ),
             )
@@ -922,7 +910,7 @@ mod tests {
         assert_eq!(published.seq, Some(pending_seq));
         assert!(matches!(
             published.payload,
-            EventPayload::Durable(DurableEventPayload::TranscriptRewritten { .. })
+            EventPayload::Durable(DurableEventPayload::ContextCompacted { .. })
         ));
         sink.retry_uncertain_sync(journal_port, &session_id, pending_seq)
             .await

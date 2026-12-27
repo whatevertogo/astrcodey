@@ -10,9 +10,7 @@ pub use envelope::{
     DurableEvent, EVENT_FORMAT_VERSION, Event, EventEnvelope, EventPayload, LiveEvent, Phase,
     StoredEvent, ToolOutputStream,
 };
-pub use fingerprint::{
-    CanonicalJson, Fnv1a64, rendered_system_prompt_fingerprint, transcript_prefix_fingerprint,
-};
+pub use fingerprint::{CanonicalJson, Fnv1a64, rendered_system_prompt_fingerprint};
 pub use ingress::{EventDeliveryReceipt, EventPublisher, EventSendError, EventSender};
 pub use outcome::{
     AgentSessionOutcome, AssistantAttemptOutcome, CompactionOutcome, StepEndReason,
@@ -21,7 +19,6 @@ pub use outcome::{
 pub use payload::{
     AssistantDelta, CompactionDetails, CustomEventAudience, DurableEventPayload,
     LegacyCustomEventData, LiveEventPayload, ParentSessionRef, SessionStarted,
-    TranscriptRewriteReason,
 };
 use serde::{Deserialize, Serialize};
 

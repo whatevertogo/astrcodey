@@ -389,7 +389,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             .model_context
             .compactions
             .is_empty(),
-        "cancelled compaction must not persist a TranscriptRewritten event"
+        "cancelled compaction must not persist a ContextCompacted event"
     );
 }
 

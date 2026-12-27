@@ -85,7 +85,7 @@ fn durable_event_to_deltas(
             }
             deltas
         },
-        DurableEventPayload::TranscriptRewritten { .. } => {
+        DurableEventPayload::ContextCompacted { .. } => {
             vec![ConversationDeltaDto::RehydrateRequired]
         },
         DurableEventPayload::SessionForked { .. } => {
@@ -773,28 +773,25 @@ mod tests {
     }
 
     #[test]
-    fn transcript_rewrite_requests_rehydrate() {
-        let rewrite = event(
-            EventPayload::Durable(DurableEventPayload::TranscriptRewritten {
-                source_seq: 3,
-                source_fingerprint: "fingerprint".into(),
-                messages: Vec::new(),
-                reason: astrcode_core::event::TranscriptRewriteReason::Compaction(
-                    astrcode_core::event::CompactionDetails {
-                        trigger: "auto_threshold".into(),
-                        pre_tokens: 100,
-                        post_tokens: 20,
-                        summary: "summary".into(),
-                        transcript_path: None,
-                        strategy: astrcode_core::compaction::CompactStrategy::Auto,
-                    },
-                ),
+    fn context_compacted_requests_rehydrate() {
+        let compact = event(
+            EventPayload::Durable(DurableEventPayload::ContextCompacted {
+                replaced_through_seq: 3,
+                replacement: Vec::new(),
+                details: astrcode_core::event::CompactionDetails {
+                    trigger: "auto_threshold".into(),
+                    pre_tokens: 100,
+                    post_tokens: 20,
+                    summary: "summary".into(),
+                    transcript_path: None,
+                    strategy: astrcode_core::compaction::CompactStrategy::Auto,
+                },
             }),
             None,
         );
 
         assert!(matches!(
-            event_to_deltas(&rewrite, true).as_slice(),
+            event_to_deltas(&compact, true).as_slice(),
             [ConversationDeltaDto::RehydrateRequired]
         ));
     }
@@ -817,7 +814,7 @@ mod tests {
     fn replay_expectation(payload: &DurableEventPayload) -> ReplayExpectation {
         use DurableEventPayload::*;
         match payload {
-            TranscriptRewritten { .. } | SessionForked { .. } => ReplayExpectation::Rehydrate,
+            ContextCompacted { .. } | SessionForked { .. } => ReplayExpectation::Rehydrate,
             TurnStarted | TurnEnded { .. } => ReplayExpectation::ControlState,
             ToolApprovalRequested { .. } | ToolApprovalResolved { .. } => {
                 ReplayExpectation::Approval
@@ -852,17 +849,16 @@ mod tests {
     fn replay_routes_each_payload_category() {
         use astrcode_core::{
             compaction::CompactStrategy,
-            event::{CompactionDetails, DurableEvent, StoredEvent, TranscriptRewriteReason},
+            event::{CompactionDetails, DurableEvent, StoredEvent},
             types::{SessionId, ToolCallId, new_message_id},
         };
 
         let session_id = SessionId::new("session-replay");
         let cases: Vec<DurableEventPayload> = vec![
-            DurableEventPayload::TranscriptRewritten {
-                source_seq: 0,
-                source_fingerprint: "fingerprint".into(),
-                messages: Vec::new(),
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq: 0,
+                replacement: Vec::new(),
+                details: CompactionDetails {
                     trigger: "manual_command".into(),
                     pre_tokens: 100,
                     post_tokens: 20,
@@ -871,7 +867,7 @@ mod tests {
                     strategy: CompactStrategy::Manual {
                         keep_recent_turns: None,
                     },
-                }),
+                },
             },
             DurableEventPayload::SessionForked {
                 input_token_anchor: None,

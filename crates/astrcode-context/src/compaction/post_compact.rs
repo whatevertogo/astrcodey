@@ -202,6 +202,7 @@ mod tests {
             post_tokens: 10,
             summary: "summary".into(),
             messages_removed: 3,
+            compacted_prefix_len: 3,
             summary_messages: vec![LlmMessage::user("summary")],
             retained_messages: Vec::new(),
             transcript_path: None,

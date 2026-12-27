@@ -17,7 +17,7 @@ use jiff::Timestamp;
 
 use crate::{
     ProjectionError, SessionReadModel, SessionSummary, agents, execution, model_context,
-    model_context::ModelContextValidationState, presentation,
+    presentation,
 };
 
 #[derive(Clone)]
@@ -40,8 +40,7 @@ pub struct SessionSummaryProjection {
 
 /// A validated projection update that can be applied after its events are durably appended.
 ///
-/// The batch retains only its events. Rewrite validation clones the narrow provider-input state,
-/// never the complete read model.
+/// The batch retains only its events without cloning the read model.
 #[derive(Clone)]
 pub struct PreparedProjectionBatch {
     first_seq: u64,
@@ -78,16 +77,6 @@ impl PreparedProjectionBatch {
                 events: stored_events,
             });
         }
-
-        let mut model_context = stored_events
-            .iter()
-            .any(|event| {
-                matches!(
-                    event.payload,
-                    DurableEventPayload::TranscriptRewritten { .. }
-                )
-            })
-            .then(|| ModelContextValidationState::new(&model.system_prompt, &model.model_context));
 
         let mut current_seq = model.stats.last_seq;
         let mut tool_calls = stored_events
@@ -137,11 +126,8 @@ impl PreparedProjectionBatch {
             if let Some(tool_calls) = tool_calls.as_ref() {
                 tool_calls.validate(event)?;
             }
-            if let Some(model_context) = model_context.as_mut() {
-                model_context.validate_and_apply(event)?;
-            }
             if let Some(tool_calls) = tool_calls.as_mut() {
-                tool_calls.apply(event, model_context.as_ref());
+                tool_calls.apply(event);
             }
             current_seq = event.seq;
         }
@@ -377,6 +363,8 @@ struct ToolCallValidationTracker {
     pending_tool_calls: HashSet<ToolCallId>,
     tail_unanswered_tool_calls: HashSet<String>,
     tail_coalesces_tool_call: bool,
+    last_message_seq: u64,
+    tail_window_start_seq: u64,
 }
 
 impl ToolCallValidationTracker {
@@ -391,6 +379,8 @@ impl ToolCallValidationTracker {
                 .map(str::to_owned)
                 .collect(),
             tail_coalesces_tool_call: model.model_context.tail_coalesces_tool_call(),
+            last_message_seq: model.model_context.last_message_seq(),
+            tail_window_start_seq: model.model_context.tail_tool_call_window_start_seq(),
         }
     }
 
@@ -401,11 +391,7 @@ impl ToolCallValidationTracker {
         })
     }
 
-    fn apply(
-        &mut self,
-        event: &StoredEvent,
-        rewritten_context: Option<&ModelContextValidationState>,
-    ) {
+    fn apply(&mut self, event: &StoredEvent) {
         execution::apply_phase_transition(
             event,
             &mut self.phase,
@@ -416,10 +402,14 @@ impl ToolCallValidationTracker {
             DurableEventPayload::UserMessage { .. } | DurableEventPayload::TurnAbortedContext => {
                 self.tail_unanswered_tool_calls.clear();
                 self.tail_coalesces_tool_call = false;
+                self.last_message_seq = event.seq;
+                self.tail_window_start_seq = event.seq;
             },
             DurableEventPayload::AssistantMessage { outcome, .. } => {
                 self.tail_unanswered_tool_calls.clear();
                 self.tail_coalesces_tool_call = *outcome == AssistantAttemptOutcome::Completed;
+                self.last_message_seq = event.seq;
+                self.tail_window_start_seq = event.seq;
             },
             DurableEventPayload::ToolCallRequested { call_id, .. } => {
                 if !self.tail_coalesces_tool_call {
@@ -428,10 +418,13 @@ impl ToolCallValidationTracker {
                 self.tail_unanswered_tool_calls
                     .insert(call_id.as_str().to_owned());
                 self.tail_coalesces_tool_call = true;
+                self.last_message_seq = event.seq;
+                self.tail_window_start_seq = event.seq;
             },
             DurableEventPayload::ToolCallSettled { call_id, .. } => {
                 self.tail_unanswered_tool_calls.remove(call_id.as_str());
                 self.tail_coalesces_tool_call = false;
+                self.last_message_seq = event.seq;
             },
             DurableEventPayload::SessionForked { messages, .. } => {
                 self.tail_unanswered_tool_calls =
@@ -440,14 +433,31 @@ impl ToolCallValidationTracker {
                         .collect();
                 self.tail_coalesces_tool_call =
                     model_context::transcript_tail_coalesces_tool_call(messages);
+                self.last_message_seq = if messages.is_empty() { 0 } else { event.seq };
+                self.tail_window_start_seq = self.last_message_seq;
             },
-            DurableEventPayload::TranscriptRewritten { .. } => {
-                if let Some(context) = rewritten_context {
-                    self.tail_unanswered_tool_calls = context
-                        .tail_unanswered_call_ids()
-                        .map(str::to_owned)
-                        .collect();
-                    self.tail_coalesces_tool_call = context.tail_coalesces_tool_call();
+            DurableEventPayload::ContextCompacted {
+                replaced_through_seq,
+                replacement,
+                ..
+            } => {
+                if *replaced_through_seq >= self.last_message_seq {
+                    self.tail_unanswered_tool_calls =
+                        model_context::transcript_tail_unanswered_call_ids(replacement)
+                            .map(str::to_owned)
+                            .collect();
+                    self.tail_coalesces_tool_call =
+                        model_context::transcript_tail_coalesces_tool_call(replacement);
+                    self.last_message_seq = if replacement.is_empty() {
+                        0
+                    } else {
+                        *replaced_through_seq
+                    };
+                    self.tail_window_start_seq = self.last_message_seq;
+                } else if *replaced_through_seq >= self.tail_window_start_seq {
+                    self.tail_unanswered_tool_calls.clear();
+                    self.tail_coalesces_tool_call = false;
+                    self.tail_window_start_seq = self.last_message_seq;
                 }
             },
             _ => {},
@@ -475,8 +485,7 @@ fn validate_next_event(
                 && model
                     .model_context
                     .has_tail_unanswered_tool_call(call_id.as_str()))
-    })?;
-    model_context::validate_rewrite_fingerprint(event, &model.system_prompt, &model.model_context)
+    })
 }
 
 fn validate_tool_call_event(
@@ -531,11 +540,14 @@ fn validate_next_event_details(
     {
         return Err(ProjectionError::InvalidToolCallSettlement(seq));
     }
-    if let DurableEventPayload::TranscriptRewritten { source_seq, .. } = &event.payload
-        && *source_seq > current_seq
+    if let DurableEventPayload::ContextCompacted {
+        replaced_through_seq,
+        ..
+    } = &event.payload
+        && *replaced_through_seq > current_seq
     {
-        return Err(ProjectionError::InvalidTranscriptRewriteSource {
-            source_seq: *source_seq,
+        return Err(ProjectionError::InvalidCompactionSeq {
+            replaced_through_seq: *replaced_through_seq,
             current_seq,
         });
     }

@@ -606,7 +606,7 @@ fn batch_affects_indexed_content(
         DurableEventPayload::SessionStarted(_)
         | DurableEventPayload::ModelIdChanged { .. }
         | DurableEventPayload::SessionModelConfigured { .. }
-        | DurableEventPayload::TranscriptRewritten { .. }
+        | DurableEventPayload::ContextCompacted { .. }
         | DurableEventPayload::SessionForked { .. } => true,
         DurableEventPayload::UserMessage { .. } => !has_first_user_message || !search_text_full,
         DurableEventPayload::AssistantMessage { .. }

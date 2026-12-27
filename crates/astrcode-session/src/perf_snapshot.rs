@@ -12,9 +12,7 @@ use std::{collections::HashMap, sync::OnceLock, time::Instant};
 
 use astrcode_core::event::Event;
 #[cfg(debug_assertions)]
-use astrcode_core::event::{
-    DurableEventPayload, EventPayload, LiveEventPayload, TranscriptRewriteReason,
-};
+use astrcode_core::event::{DurableEventPayload, EventPayload, LiveEventPayload};
 #[cfg(debug_assertions)]
 use parking_lot::Mutex;
 
@@ -111,7 +109,7 @@ fn durable_payload_type(payload: &DurableEventPayload) -> &'static str {
         DurableEventPayload::ToolApprovalRequested { .. } => "tool_approval_requested",
         DurableEventPayload::ToolApprovalResolved { .. } => "tool_approval_resolved",
         DurableEventPayload::ToolCallSettled { .. } => "tool_call_settled",
-        DurableEventPayload::TranscriptRewritten { .. } => "transcript_rewritten",
+        DurableEventPayload::ContextCompacted { .. } => "context_compacted",
         DurableEventPayload::SessionForked { .. } => "session_forked",
         DurableEventPayload::ErrorOccurred { .. } => "error_occurred",
         DurableEventPayload::LegacyCustomEvent(_) => "custom_event",
@@ -209,12 +207,12 @@ fn durable_payload_details(payload: &DurableEventPayload) -> String {
             )
         },
         DurableEventPayload::ModelIdChanged { model_id } => format!("model={model_id}"),
-        DurableEventPayload::TranscriptRewritten {
-            source_seq,
-            reason: TranscriptRewriteReason::Compaction(details),
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            details,
             ..
         } => format!(
-            "source_seq={source_seq} pre_tokens={} post_tokens={}",
+            "replaced_through_seq={replaced_through_seq} pre_tokens={} post_tokens={}",
             details.pre_tokens, details.post_tokens
         ),
         DurableEventPayload::DeferredToolsActivated { tool_names, .. } => {

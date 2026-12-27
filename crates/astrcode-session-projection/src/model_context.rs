@@ -1,22 +1,19 @@
-//! Provider 可见上下文、system prompt、usage 与 compact rewrite 投影。
+//! Provider 可见上下文、system prompt、usage 与 compaction 投影。
 
 use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
     compaction::CompactStrategy,
     event::{
-        AssistantAttemptOutcome, ContextTokenAnchor, DurableEvent, DurableEventPayload,
-        PersistedSystemPrompt, RenderedSystemPrompt, StoredEvent, SystemPromptSource,
-        ToolCallOutcome, TranscriptRewriteReason, transcript_prefix_fingerprint,
+        AssistantAttemptOutcome, ContextTokenAnchor, DurableEventPayload, PersistedSystemPrompt,
+        RenderedSystemPrompt, StoredEvent, SystemPromptSource, ToolCallOutcome,
     },
     llm::{
         LlmContent, LlmMessage, LlmRole, TranscriptMessage, TranscriptMessageOrigin,
-        provider_transcript_shared, turn_aborted_context_message,
+        turn_aborted_context_message,
     },
     types::{MessageId, ToolCallId},
 };
-
-use crate::ProjectionError;
 
 /// 一次 compaction 的投影元数据。
 #[derive(Debug, Clone, PartialEq)]
@@ -40,7 +37,7 @@ pub struct SequencedLlmMessage {
     pub message: Arc<LlmMessage>,
     /// 对应 `UserMessage` / `AssistantMessage` 的稳定消息 ID；工具结果或合成上下文消息为空。
     pub message_id: Option<MessageId>,
-    /// 普通消息记录最近更新它的事件 seq；rewrite 输出锚定到其 source seq。
+    /// 普通消息记录最近更新它的事件 seq；compaction 替换输出锚定到其 `replaced_through_seq`。
     pub updated_seq: u64,
     /// provider 不可见的投影来源元数据。
     pub origin: Option<TranscriptMessageOrigin>,
@@ -92,7 +89,7 @@ pub struct SessionModelContext {
     /// 为真时原生会话应冻结 `system_prompt` 以复用 provider KV cache。
     pub prompt_locked: bool,
     /// 是否可能存在不在 `execution.pending_tool_calls` 中的尾部未应答工具调用（仅由
-    /// `SessionForked`、`TranscriptRewritten` 或带未结工具的 `TurnEnded` 引入），用于
+    /// `SessionForked`、`ContextCompacted` 或带未结工具的 `TurnEnded` 引入），用于
     /// 在常规热路径跳过尾部回扫。
     pub(crate) has_external_unanswered_tail: bool,
 }
@@ -106,80 +103,6 @@ impl PartialEq for SessionModelContext {
             && self.usage_deferred_tool_count == other.usage_deferred_tool_count
             && self.prompt_locked == other.prompt_locked
     }
-}
-
-pub(crate) struct ModelContextValidationState {
-    system_prompt: RenderedSystemPrompt,
-    messages: Vec<SequencedLlmMessage>,
-}
-
-impl ModelContextValidationState {
-    pub(crate) fn new(system_prompt: &SessionSystemPrompt, context: &SessionModelContext) -> Self {
-        Self {
-            system_prompt: system_prompt.prompt.clone(),
-            messages: context.messages.clone(),
-        }
-    }
-
-    pub(crate) fn validate_and_apply(
-        &mut self,
-        event: &StoredEvent,
-    ) -> Result<(), ProjectionError> {
-        validate_rewrite_fingerprint_against(&event.event, &self.system_prompt, &self.messages)?;
-        apply_provider_event(event, &mut self.system_prompt, &mut self.messages);
-        Ok(())
-    }
-
-    pub(crate) fn tail_unanswered_call_ids(&self) -> impl Iterator<Item = &str> + '_ {
-        tail_unanswered_tool_call_pairs_by(&self.messages, |message| message.message.as_ref())
-            .map(|(call_id, _)| call_id)
-    }
-
-    pub(crate) fn tail_coalesces_tool_call(&self) -> bool {
-        sequenced_tail_coalesces_tool_call(&self.messages)
-    }
-}
-
-pub(crate) fn validate_rewrite_fingerprint(
-    event: &DurableEvent,
-    system_prompt: &SessionSystemPrompt,
-    context: &SessionModelContext,
-) -> Result<(), ProjectionError> {
-    validate_rewrite_fingerprint_against(event, &system_prompt.prompt, &context.messages)
-}
-
-fn validate_rewrite_fingerprint_against(
-    event: &DurableEvent,
-    system_prompt: &RenderedSystemPrompt,
-    messages: &[SequencedLlmMessage],
-) -> Result<(), ProjectionError> {
-    let DurableEventPayload::TranscriptRewritten {
-        source_seq,
-        source_fingerprint: expected,
-        ..
-    } = &event.payload
-    else {
-        return Ok(());
-    };
-    let prefix = provider_transcript_shared(
-        messages
-            .iter()
-            .filter(|message| message.updated_seq <= *source_seq)
-            .map(|message| Arc::clone(&message.message))
-            .collect(),
-    );
-    let actual = transcript_prefix_fingerprint(system_prompt, &prefix)
-        .map_err(|error| ProjectionError::TranscriptFingerprintSerialization(error.to_string()))?;
-    if actual == *expected {
-        return Ok(());
-    }
-    Err(
-        ProjectionError::TranscriptRewriteSourceFingerprintMismatch {
-            source_seq: *source_seq,
-            expected: expected.clone(),
-            actual,
-        },
-    )
 }
 
 pub(crate) fn apply_event(
@@ -238,27 +161,25 @@ pub(crate) fn apply_event(
             context.prompt_locked = !messages.is_empty();
             context.has_external_unanswered_tail = context.has_tail_unanswered_tool_calls();
         },
-        DurableEventPayload::TranscriptRewritten {
-            source_seq, reason, ..
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            details,
+            ..
         } => {
             context.usage = None;
             context.usage_deferred_tool_count = 0;
             context.prompt_locked = false;
             context.has_external_unanswered_tail = context.has_tail_unanswered_tool_calls();
-            match reason {
-                TranscriptRewriteReason::Compaction(details) => {
-                    context.compactions.push(CompactionView {
-                        trigger: details.trigger.clone(),
-                        pre_tokens: details.pre_tokens,
-                        post_tokens: details.post_tokens,
-                        summary: details.summary.clone(),
-                        transcript_path: details.transcript_path.clone(),
-                        seq: event.seq,
-                        source_seq: *source_seq,
-                        strategy: details.strategy,
-                    });
-                },
-            }
+            context.compactions.push(CompactionView {
+                trigger: details.trigger.clone(),
+                pre_tokens: details.pre_tokens,
+                post_tokens: details.post_tokens,
+                summary: details.summary.clone(),
+                transcript_path: details.transcript_path.clone(),
+                seq: event.seq,
+                source_seq: *replaced_through_seq,
+                strategy: details.strategy,
+            });
         },
         DurableEventPayload::UserMessage { .. } | DurableEventPayload::TurnAbortedContext => {
             context.has_external_unanswered_tail = false;
@@ -293,20 +214,6 @@ pub(crate) fn apply_event(
         },
         _ => {},
     }
-}
-
-fn apply_provider_event(
-    event: &StoredEvent,
-    system_prompt: &mut RenderedSystemPrompt,
-    messages: &mut Vec<SequencedLlmMessage>,
-) {
-    if let DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt { prompt, .. }) =
-        &event.payload
-    {
-        prompt.clone_into(system_prompt);
-        return;
-    }
-    apply_provider_messages_event(event, messages);
 }
 
 fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<SequencedLlmMessage>) {
@@ -437,16 +344,16 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
                         });
                     }
                 }
-                // Invariant: preserve the original ToolResult updated_seq so TranscriptRewritten
+                // Invariant: preserve the original ToolResult updated_seq so ContextCompacted
                 // cannot pull an older Tool message past compaction without its paired Assistant
                 // ToolCall.
             }
         },
-        DurableEventPayload::TranscriptRewritten {
-            source_seq,
-            messages: rewritten,
+        DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            replacement,
             ..
-        } => apply_transcript_rewrite(messages, rewritten, *source_seq),
+        } => apply_context_compacted(messages, replacement, *replaced_through_seq),
         DurableEventPayload::SessionForked {
             messages: forked, ..
         } => {
@@ -464,21 +371,25 @@ fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<Sequenc
     }
 }
 
-fn apply_transcript_rewrite(
+/// 将 `updated_seq <= replaced_through_seq` 的投影消息替换为 `replacement`，保留其后所有消息。
+///
+/// 不变式：`replacement` 的 `updated_seq` 锚定为 `replaced_through_seq`（而非 `event_seq`），
+/// 保持消息队列 `updated_seq` 单调非递减，确保后续任意次连续 compact 的 seq 边界切分依然严格单调。
+fn apply_context_compacted(
     current: &mut Vec<SequencedLlmMessage>,
-    rewritten: &[TranscriptMessage],
-    source_seq: u64,
+    replacement: &[TranscriptMessage],
+    replaced_through_seq: u64,
 ) {
     let tail = current
         .iter()
-        .filter(|message| message.updated_seq > source_seq)
+        .filter(|message| message.updated_seq > replaced_through_seq)
         .cloned();
-    *current = rewritten
+    *current = replacement
         .iter()
         .map(|entry| SequencedLlmMessage {
             message: Arc::new(entry.message.clone()),
             message_id: entry.message_id.clone(),
-            updated_seq: source_seq,
+            updated_seq: replaced_through_seq,
             origin: entry.origin,
         })
         .chain(tail)
@@ -571,6 +482,22 @@ impl SessionModelContext {
 
     pub(crate) fn tail_coalesces_tool_call(&self) -> bool {
         sequenced_tail_coalesces_tool_call(&self.messages)
+    }
+
+    pub(crate) fn last_message_seq(&self) -> u64 {
+        self.messages
+            .last()
+            .map_or(0, |message| message.updated_seq)
+    }
+
+    pub(crate) fn tail_tool_call_window_start_seq(&self) -> u64 {
+        match self.tail_tool_call_window() {
+            Some((_, tail_tools)) => {
+                let assistant_index = self.messages.len() - tail_tools.len() - 1;
+                self.messages[assistant_index].updated_seq
+            },
+            None => self.last_message_seq(),
+        }
     }
 
     pub(crate) fn requested_tool_calls(
@@ -796,7 +723,7 @@ mod tests {
     fn projects_thinking_blocks_deferred_tools_and_prompt_lock_transitions() {
         use astrcode_core::{
             compaction::CompactStrategy,
-            event::{AssistantAttemptOutcome, CompactionDetails, TranscriptRewriteReason},
+            event::{AssistantAttemptOutcome, CompactionDetails},
             llm::{LlmContent, ThinkingBlock},
             tool::SessionToolSelection,
         };
@@ -905,12 +832,11 @@ mod tests {
         assert_eq!(h.ctx.activated_deferred_tools.len(), 4);
         assert_eq!(h.ctx.usage_deferred_tool_count, 3);
 
-        let source_seq = h.seq;
-        h.apply(DurableEventPayload::TranscriptRewritten {
-            source_seq,
-            source_fingerprint: "fp-1".into(),
-            messages: vec![],
-            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+        let replaced_through_seq = h.seq;
+        h.apply(DurableEventPayload::ContextCompacted {
+            replaced_through_seq,
+            replacement: vec![],
+            details: CompactionDetails {
                 trigger: "manual".into(),
                 pre_tokens: 1_500,
                 post_tokens: 200,
@@ -919,7 +845,7 @@ mod tests {
                 strategy: CompactStrategy::Manual {
                     keep_recent_turns: Some(1),
                 },
-            }),
+            },
         });
         assert!(!h.ctx.prompt_locked);
         assert_eq!(h.ctx.usage_deferred_tool_count, 0);
@@ -993,10 +919,10 @@ mod tests {
     }
 
     #[test]
-    fn deferred_tools_activated_preserves_updated_seq_across_transcript_rewrite() {
+    fn deferred_tools_activated_preserves_updated_seq_across_context_compaction() {
         use astrcode_core::{
             compaction::CompactStrategy,
-            event::{CompactionDetails, ToolCallOutcome, TranscriptRewriteReason},
+            event::{CompactionDetails, ToolCallOutcome},
             llm::{LlmContent, LlmMessage, LlmRole, TranscriptMessage},
             tool::ToolResult,
             types::ToolCallId,
@@ -1079,11 +1005,10 @@ mod tests {
         apply_event(
             &stored(
                 5,
-                DurableEventPayload::TranscriptRewritten {
-                    source_seq: 2,
-                    source_fingerprint: "fp".into(),
-                    messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
-                    reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                DurableEventPayload::ContextCompacted {
+                    replaced_through_seq: 2,
+                    replacement: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+                    details: CompactionDetails {
                         trigger: "manual".into(),
                         pre_tokens: 100,
                         post_tokens: 10,
@@ -1092,7 +1017,7 @@ mod tests {
                         strategy: CompactStrategy::Manual {
                             keep_recent_turns: None,
                         },
-                    }),
+                    },
                 },
             ),
             &mut system_prompt,
@@ -1105,6 +1030,8 @@ mod tests {
             .map(|entry| entry.message.role)
             .collect();
         assert_eq!(roles, vec![LlmRole::User, LlmRole::User]);
+        assert_eq!(ctx.messages[0].updated_seq, 2);
+        assert_eq!(ctx.messages[1].updated_seq, 3);
         assert_eq!(
             ctx.messages[1].message.joined_display_text("\n"),
             "after compaction anchor"
