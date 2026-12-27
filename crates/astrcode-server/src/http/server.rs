@@ -56,15 +56,11 @@ pub fn router(server_app: Arc<RuntimeApp>) -> Router {
     )
 }
 
-fn build_conversation_timeline(
-    event_store: Arc<dyn astrcode_storage::SessionStore>,
-) -> Arc<dyn ConversationTimelineReader> {
-    #[cfg(any(test, feature = "testing"))]
-    {
+fn build_conversation_timeline(server_app: &RuntimeApp) -> Arc<dyn ConversationTimelineReader> {
+    let event_store = Arc::clone(server_app.runtime().event_store());
+    if server_app.runtime().uses_in_memory_store() {
         Arc::new(SqliteConversationTimeline::in_memory(event_store))
-    }
-    #[cfg(not(any(test, feature = "testing")))]
-    {
+    } else {
         let projects_base = astrcode_core::config::defaults::astrcode_dir().join("projects");
         Arc::new(SqliteConversationTimeline::open_in_projects_dir(
             &projects_base,
@@ -80,8 +76,7 @@ pub fn router_with_daemon(
     daemon: Arc<DaemonCoordinator>,
     enforce_loopback_host_header: bool,
 ) -> Router {
-    let conversation_timeline =
-        build_conversation_timeline(Arc::clone(server_app.runtime().event_store()));
+    let conversation_timeline = build_conversation_timeline(&server_app);
     let allowed_origins = collect_allowed_origins();
     let state = HttpState {
         app: server_app,

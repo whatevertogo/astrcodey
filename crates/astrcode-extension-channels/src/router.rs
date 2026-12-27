@@ -621,13 +621,12 @@ impl ChannelRouter {
             })
             .await
             .map_err(|error| ExtensionError::Internal(format!("fork channel session: {error}")))?;
+        self.bind_memory_scope(&forked.session_id, envelope).await?;
         self.sessions
             .set(&envelope.account_scope, umo, forked.session_id.clone());
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
-        self.bind_memory_scope_best_effort(&forked.session_id, envelope)
-            .await;
         Ok(format!(
             "Forked session {source_session_id} -> {}. Subsequent messages in this chat will \
              continue on the forked session.",
@@ -729,31 +728,35 @@ impl ChannelRouter {
             .map_err(|error| {
                 ExtensionError::Internal(format!("create channel session: {error}"))
             })?;
+        self.bind_memory_scope(&handle.session_id, envelope).await?;
         self.sessions
             .set(&envelope.account_scope, &umo, handle.session_id.clone());
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
-        self.bind_memory_scope_best_effort(&handle.session_id, envelope)
-            .await;
         Ok(handle.session_id)
     }
 
-    async fn bind_memory_scope_best_effort(&self, session_id: &str, envelope: &InboundEnvelope) {
+    async fn bind_memory_scope(
+        &self,
+        session_id: &str,
+        envelope: &InboundEnvelope,
+    ) -> Result<(), ExtensionError> {
         let Some(ref services) = self.services else {
-            return;
+            return Ok(());
         };
         let Ok(key) = ServiceKey::new("memory.session.bind", 1) else {
-            return;
+            return Ok(());
         };
         let umo = envelope.origin.umo();
-        let (namespace, chat_kind, primary_subject) = match envelope.origin.chat_kind {
-            ChatKind::Direct | ChatKind::GuildDirect => {
-                ("owner".to_owned(), "direct", "owner".to_owned())
-            },
-            ChatKind::Group | ChatKind::GuildChannel => {
-                (format!("group:{umo}"), "group", format!("group:{umo}"))
-            },
+        let is_group = matches!(
+            envelope.origin.chat_kind,
+            ChatKind::Group | ChatKind::GuildChannel
+        );
+        let (namespace, chat_kind, primary_subject) = if is_group {
+            (format!("group:{umo}"), "group", format!("group:{umo}"))
+        } else {
+            ("owner".to_owned(), "direct", "owner".to_owned())
         };
         let payload = serde_json::json!({
             "sessionId": session_id,
@@ -778,6 +781,19 @@ impl ChannelRouter {
                     %error,
                     "optional memory.session.bind@1 skipped"
                 );
+            } else if is_group {
+                // 群聊必须 fail-closed：若 memory 扩展在线但绑定失败，放行会让群聊回退到私有
+                // `owner` 命名空间，导致私密记忆泄露给外部群成员。
+                tracing::error!(
+                    extension_id = EXTENSION_ID,
+                    session_id,
+                    namespace,
+                    %error,
+                    "group chat memory.session.bind@1 failed; refusing unbound session"
+                );
+                return Err(ExtensionError::Internal(format!(
+                    "bind group chat memory scope: {error}"
+                )));
             } else {
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
@@ -788,6 +804,7 @@ impl ChannelRouter {
                 );
             }
         }
+        Ok(())
     }
 
     async fn cached_session_alive(&self, session_id: &str) -> bool {

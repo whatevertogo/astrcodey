@@ -58,6 +58,7 @@ pub fn assemble_server_runtime(
 ) -> ServerRuntime {
     ServerRuntime {
         event_store,
+        uses_in_memory_store: true,
         config_manager,
         session_manager,
         scheduler,

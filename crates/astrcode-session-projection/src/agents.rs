@@ -74,5 +74,80 @@ fn find_link<'a>(
 ) -> Option<&'a mut AgentSessionLinkView> {
     links
         .iter_mut()
-        .find(|link| link.child_session_id == *child_session_id)
+        .rfind(|link| link.child_session_id == *child_session_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_core::event::{DurableEvent, StoredEvent};
+
+    use super::*;
+
+    #[test]
+    fn settled_event_updates_latest_entry_when_child_session_is_relinked() {
+        let child = SessionId::from("child-1");
+        let parent = SessionId::from("parent-1");
+        let mut links = Vec::new();
+        let make = |seq, payload| StoredEvent {
+            seq,
+            event: DurableEvent::session(parent.clone(), payload),
+        };
+
+        apply_event(
+            &make(
+                1,
+                DurableEventPayload::AgentSessionSpawned {
+                    child_session_id: child.clone(),
+                    agent_name: "explore".into(),
+                    task: "first".into(),
+                    tool_selection: Default::default(),
+                    tool_call_id: None,
+                },
+            ),
+            &mut links,
+        );
+        apply_event(
+            &make(
+                2,
+                DurableEventPayload::AgentSessionSettled {
+                    child_session_id: child.clone(),
+                    outcome: AgentSessionOutcome::Completed {
+                        summary: "first done".into(),
+                    },
+                },
+            ),
+            &mut links,
+        );
+        apply_event(
+            &make(
+                3,
+                DurableEventPayload::AgentSessionSpawned {
+                    child_session_id: child.clone(),
+                    agent_name: "explore".into(),
+                    task: "second".into(),
+                    tool_selection: Default::default(),
+                    tool_call_id: None,
+                },
+            ),
+            &mut links,
+        );
+        apply_event(
+            &make(
+                4,
+                DurableEventPayload::AgentSessionSettled {
+                    child_session_id: child.clone(),
+                    outcome: AgentSessionOutcome::Completed {
+                        summary: "second done".into(),
+                    },
+                },
+            ),
+            &mut links,
+        );
+
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].status, AgentSessionStatus::Completed);
+        assert_eq!(links[0].summary.as_deref(), Some("first done"));
+        assert_eq!(links[1].status, AgentSessionStatus::Completed);
+        assert_eq!(links[1].summary.as_deref(), Some("second done"));
+    }
 }

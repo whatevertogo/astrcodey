@@ -1,9 +1,10 @@
 //! Agent-facing `future_task` tool for creating, editing, listing, and deleting Future Tasks.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use astrcode_extension_sdk::{
     extension::{ExtensionError, ToolContext, ToolHandler, ToolPlanContext},
+    hostpaths::is_path_within,
     tool::{
         HostResource, ToolDefinition, ToolExecutionResult, ToolOrigin, ToolPlan,
         ToolPromptMetadata, ToolPromptTag, ToolResult, tool_metadata,
@@ -129,11 +130,11 @@ impl ToolHandler for FutureTaskToolHandler {
             return Err(ExtensionError::NotFound(ctx.tool_name().into()));
         }
         let args: FutureTaskToolArgs = ctx.arguments()?;
-        let default_working_dir = ctx.working_dir().to_string_lossy().into_owned();
+        let session_workspace = ctx.working_dir().to_path_buf();
 
         let result = match args.action.trim().to_ascii_lowercase().as_str() {
-            "create" => self.handle_create(args, default_working_dir).await,
-            "edit" => self.handle_edit(args).await,
+            "create" => self.handle_create(args, &session_workspace).await,
+            "edit" => self.handle_edit(args, &session_workspace).await,
             "list" => self.handle_list().await,
             "delete" => self.handle_delete(args).await,
             other => Ok(tool_error(format!(
@@ -154,14 +155,20 @@ impl FutureTaskToolHandler {
     async fn handle_create(
         &self,
         args: FutureTaskToolArgs,
-        default_working_dir: String,
+        session_workspace: &Path,
     ) -> Result<ToolResult, ExtensionError> {
         let prompt = args.prompt.unwrap_or_default().trim().to_owned();
         if prompt.is_empty() {
             return Ok(tool_error("prompt is required when action='create'"));
         }
         let name = normalize_optional(args.name).unwrap_or_else(|| derive_default_name(&prompt));
-        let working_dir = normalize_optional(args.working_dir).unwrap_or(default_working_dir);
+        let working_dir = match normalize_optional(args.working_dir) {
+            Some(requested) => match resolve_scoped_working_dir(session_workspace, &requested) {
+                Ok(dir) => dir,
+                Err(message) => return Ok(tool_error(message)),
+            },
+            None => session_workspace.to_string_lossy().into_owned(),
+        };
         let run_once = args.run_once.unwrap_or(false);
         let enabled = args.enabled.unwrap_or(true);
 
@@ -203,7 +210,11 @@ impl FutureTaskToolHandler {
         Ok(ToolResult::text(summary, false, metadata))
     }
 
-    async fn handle_edit(&self, args: FutureTaskToolArgs) -> Result<ToolResult, ExtensionError> {
+    async fn handle_edit(
+        &self,
+        args: FutureTaskToolArgs,
+        session_workspace: &Path,
+    ) -> Result<ToolResult, ExtensionError> {
         let Some(task_id) = normalize_optional(args.task_id) else {
             return Ok(tool_error("taskId is required when action='edit'"));
         };
@@ -223,13 +234,21 @@ impl FutureTaskToolHandler {
             ));
         }
 
+        let working_dir = match normalize_optional(args.working_dir) {
+            Some(requested) => match resolve_scoped_working_dir(session_workspace, &requested) {
+                Ok(dir) => Some(dir),
+                Err(message) => return Ok(tool_error(message)),
+            },
+            None => None,
+        };
+
         let patch = UpdateTaskInput {
             name: args.name,
             run_once: args.run_once,
             cron_expr: args.cron_expression.map(Some),
             run_at: args.run_at.map(Some),
             timezone: args.timezone.map(Some),
-            working_dir: args.working_dir,
+            working_dir,
             prompt: args.prompt,
             model_preference: args.model_preference.map(Some),
             enabled: args.enabled,
@@ -308,6 +327,22 @@ impl FutureTaskToolHandler {
             metadata,
         ))
     }
+}
+
+fn resolve_scoped_working_dir(session_workspace: &Path, requested: &str) -> Result<String, String> {
+    let candidate = Path::new(requested);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        session_workspace.join(candidate)
+    };
+    if !is_path_within(session_workspace, &resolved) {
+        return Err(format!(
+            "workingDir `{requested}` must stay within the current session workspace `{}`",
+            session_workspace.display()
+        ));
+    }
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 fn tool_error(message: impl Into<String>) -> ToolResult {
@@ -432,5 +467,32 @@ mod tests {
         let (res, _) = handler.execute(ctx).await.unwrap().into_parts();
         assert!(res.is_error);
         assert!(res.content.contains("runAt"));
+    }
+
+    #[tokio::test]
+    async fn future_task_tool_rejects_working_dir_outside_session_workspace() {
+        let (_dir, handler) = test_handler();
+        let workspace = _dir.path().join("project");
+        let outside = _dir.path().join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ctx = ToolContextBuilder::new("astrcode-future-tasks", FUTURE_TASK_TOOL_NAME)
+            .session(
+                "test-session",
+                workspace.to_string_lossy().into_owned(),
+                None,
+            )
+            .arguments(json!({
+                "action": "create",
+                "name": "Escape",
+                "prompt": "do work",
+                "cronExpression": "0 9 * * *",
+                "workingDir": outside.to_string_lossy()
+            }))
+            .build();
+        let (res, _) = handler.execute(ctx).await.unwrap().into_parts();
+        assert!(res.is_error);
+        assert!(res.content.contains("current session workspace"));
     }
 }

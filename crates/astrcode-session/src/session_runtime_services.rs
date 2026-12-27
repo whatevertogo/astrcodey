@@ -112,17 +112,6 @@ impl RuntimeGenerationView {
         if let Some(override_ref) = &identity.model_override {
             return self.resolve_model(&override_ref.profile_name, &override_ref.model_id);
         }
-        if identity.parent.is_some() {
-            let effective = self.effective();
-            return Ok((
-                self.llm(),
-                ModelSelection {
-                    profile_name: String::new(),
-                    model: identity.model_id.clone(),
-                    provider_kind: effective.llm.provider_kind.clone(),
-                },
-            ));
-        }
         let selection = self
             .generation
             .provider_resolver

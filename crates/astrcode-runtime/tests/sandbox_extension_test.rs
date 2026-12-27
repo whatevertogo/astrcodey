@@ -598,6 +598,9 @@ id = "test-model"
     let runtime = bootstrap_with(BootstrapOptions {
         config_path: Some(config_path.clone()),
         working_dir: Some(workspace.clone()),
+        event_store: Some(Arc::new(
+            astrcode_storage::in_memory::InMemoryEventStore::new(),
+        )),
         ..BootstrapOptions::default()
     })
     .await

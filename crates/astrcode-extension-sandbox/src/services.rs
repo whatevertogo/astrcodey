@@ -265,17 +265,28 @@ impl SandboxServiceHandler {
 }
 
 fn resolve_session_id(ctx: &ServiceContext, explicit: Option<&str>) -> Result<String, HostError> {
-    explicit
+    let active = ctx
+        .session_id()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| ctx.session_id().filter(|s| !s.trim().is_empty()))
-        .map(str::to_owned)
         .ok_or_else(|| {
             HostError::new(
-                WireErrorCode::InvalidInput,
-                "sessionId is required when service is invoked without an active session",
+                WireErrorCode::ContextUnavailable,
+                "active session context is required for sandbox container operations",
             )
-        })
+        })?;
+    if let Some(target) = explicit.map(str::trim).filter(|s| !s.is_empty())
+        && target != active
+    {
+        return Err(HostError::new(
+            WireErrorCode::PermissionDenied,
+            format!(
+                "extension `{}` cannot target session `{target}` container from session `{active}`",
+                ctx.caller_extension_id()
+            ),
+        ));
+    }
+    Ok(active.to_owned())
 }
 
 fn parse_input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, HostError> {

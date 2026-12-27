@@ -94,7 +94,7 @@ impl DaemonConnectionState {
 
         // Fast path: probe and attach directly without taking bootstrap.lock.
         if let Some((endpoint, lease)) = try_probe_and_lease(app, &paths, &client_id).await {
-            return Ok(self.install_attached(app, endpoint, lease).await);
+            return self.install_attached(app, endpoint, lease).await;
         }
 
         // Slow path: serialize attach-or-spawn across concurrent clients using bootstrap.lock.
@@ -120,7 +120,7 @@ impl DaemonConnectionState {
             // Double-check after acquiring bootstrap.lock in case another client just started it.
             if let Some((endpoint, lease)) = try_probe_and_lease(app, &paths, &client_id).await {
                 drop(bootstrap_guard);
-                return Ok(self.install_attached(app, endpoint, lease).await);
+                return self.install_attached(app, endpoint, lease).await;
             }
 
             if let Err(err) = spawn_detached_daemon(&paths) {
@@ -148,7 +148,7 @@ impl DaemonConnectionState {
             drop(bootstrap_guard);
 
             if let Some((endpoint, lease)) = acquired {
-                return Ok(self.install_attached(app, endpoint, lease).await);
+                return self.install_attached(app, endpoint, lease).await;
             }
 
             tracing::warn!(
@@ -233,7 +233,7 @@ impl DaemonConnectionState {
         app: &AppHandle,
         endpoint: DaemonEndpoint,
         lease: DaemonLeaseHandle,
-    ) -> StartServerResponse {
+    ) -> Result<StartServerResponse, String> {
         let port = i32::from(endpoint.port);
         let addr = endpoint.addr.clone();
         let lease_id = lease.lease_id().to_owned();
@@ -254,7 +254,12 @@ impl DaemonConnectionState {
         if !lease_alive {
             let _ = self.on_lease_disconnected(&endpoint.instance_id);
             mark_tray_disconnected(app, "后台服务: 已断开");
-        } else if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+            return Err(format!(
+                "daemon lease disconnected immediately after attaching to {}",
+                endpoint.addr
+            ));
+        }
+        if let Some(tray) = app.try_state::<Arc<TrayController>>() {
             if let Some(status) = fetch_daemon_status(&addr).await {
                 tray.set_connected(
                     &status.addr,
@@ -273,7 +278,7 @@ impl DaemonConnectionState {
             mode = ?endpoint.mode,
             "attached to shared AstrCode daemon"
         );
-        StartServerResponse { port }
+        Ok(StartServerResponse { port })
     }
 }
 
@@ -460,11 +465,12 @@ fn decode_chunked_body(mut rest: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+        let chunk_end = size.checked_add(2)?;
+        if rest.len() < chunk_end || &rest[size..chunk_end] != b"\r\n" {
             return None;
         }
         out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[chunk_end..];
     }
 }
 
@@ -706,5 +712,11 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_overflowing_chunk_size_without_panicking() {
+        let payload = format!("{:x}\r\nhello\r\n0\r\n\r\n", usize::MAX);
+        assert!(decode_chunked_body(payload.as_bytes()).is_none());
     }
 }

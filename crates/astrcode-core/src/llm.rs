@@ -1510,7 +1510,7 @@ impl ModelLimits {
 
 /// 从 LLM 事件流中收集所有文本增量，返回完整文本。
 ///
-/// 遇到 `Error` 事件时返回错误，忽略非文本事件（tool call、thinking 等）。
+/// 遇到 `Retrying` 时清空此前未完成的文本片段避免重复拼接；遇到 `Error`/`Failed` 返回错误。
 pub async fn collect_stream_text(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LlmEvent>,
 ) -> Result<String, LlmError> {
@@ -1518,6 +1518,7 @@ pub async fn collect_stream_text(
     while let Some(event) = rx.recv().await {
         match event {
             LlmEvent::ContentDelta { delta } => text.push_str(&delta),
+            LlmEvent::Retrying { .. } => text.clear(),
             LlmEvent::Done { .. } => break,
             LlmEvent::Error { message } => return Err(LlmError::stream_parse(message)),
             LlmEvent::Failed { error } => return Err(*error),
@@ -2069,5 +2070,33 @@ mod tests {
         // unit 变体只带 tag
         let json = serde_json::to_value(LlmError::Interrupted).unwrap();
         assert_eq!(json, serde_json::json!({"kind": "interrupted"}));
+    }
+
+    #[tokio::test]
+    async fn collect_stream_text_clears_partial_output_on_retry() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(LlmEvent::ContentDelta {
+            delta: "stale attempt ".into(),
+        })
+        .unwrap();
+        tx.send(LlmEvent::Retrying {
+            status: Some(502),
+            attempt: 1,
+            max_retries: 3,
+            delay_ms: 10,
+        })
+        .unwrap();
+        tx.send(LlmEvent::ContentDelta {
+            delta: "fresh summary".into(),
+        })
+        .unwrap();
+        tx.send(LlmEvent::Done {
+            finish_reason: "stop".into(),
+        })
+        .unwrap();
+        drop(tx);
+
+        let collected = collect_stream_text(rx).await.unwrap();
+        assert_eq!(collected, "fresh summary");
     }
 }

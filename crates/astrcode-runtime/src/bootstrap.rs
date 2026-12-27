@@ -76,6 +76,7 @@ use crate::{
 /// 各组件通过 `Arc` 共享，支持并发访问。
 pub struct ServerRuntime {
     pub(crate) event_store: Arc<dyn SessionStore>,
+    pub(crate) uses_in_memory_store: bool,
     pub(crate) config_manager: Arc<ConfigManager>,
     pub(crate) session_manager: Arc<SessionManager>,
     pub(crate) scheduler: Arc<TurnScheduler>,
@@ -89,6 +90,12 @@ pub struct ServerRuntime {
 impl ServerRuntime {
     pub fn event_store(&self) -> &Arc<dyn SessionStore> {
         &self.event_store
+    }
+
+    /// 显式返回本运行时是否使用注入的测试/内存事件存储，避免依赖 `#[cfg(feature = "testing")]`
+    /// 静默切换持久化后端。
+    pub fn uses_in_memory_store(&self) -> bool {
+        self.uses_in_memory_store
     }
 
     pub fn config_manager(&self) -> &Arc<ConfigManager> {
@@ -139,6 +146,8 @@ pub struct BootstrapOptions {
     pub approval_mode_override: Option<astrcode_core::permission::ApprovalMode>,
     /// 当前 host transport 实际提供的 ingress features。
     pub transport_profile: TransportProfile,
+    /// 可选注入的事件存储（主要用于测试指定 `InMemoryEventStore`）；为 `None` 时始终使用磁盘仓库。
+    pub event_store: Option<Arc<dyn SessionStore>>,
 }
 
 /// 使用指定选项引导服务器运行时。
@@ -176,20 +185,11 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
 
     let effective = config_resolve::resolve_effective_config(&config_store, &config).await;
 
-    // 3. 初始化事件存储。
-    //
-    // 测试启动（config_path.is_some()）使用内存存储，避免污染真实会话目录；
-    // 正常启动按项目路径选择文件系统会话仓库。
-    #[cfg(feature = "testing")]
-    let store: Arc<dyn SessionStore> = if opts.config_path.is_some() {
-        Arc::new(astrcode_storage::in_memory::InMemoryEventStore::new())
-    } else {
+    // 3. 初始化事件存储：除非调用方显式注入（如测试传入 `InMemoryEventStore`），始终使用磁盘仓库。
+    let uses_in_memory_store = opts.event_store.is_some();
+    let event_store: Arc<dyn SessionStore> = opts.event_store.unwrap_or_else(|| {
         Arc::new(astrcode_storage::session_repo::FileSystemSessionRepository::new())
-    };
-    #[cfg(not(feature = "testing"))]
-    let store: Arc<dyn SessionStore> =
-        Arc::new(astrcode_storage::session_repo::FileSystemSessionRepository::new());
-    let event_store = store;
+    });
 
     // 4. 创建空的扩展运行器。
     //
@@ -255,6 +255,7 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
     }
     Ok(ServerRuntime {
         event_store,
+        uses_in_memory_store,
         config_manager,
         session_manager,
         scheduler,
@@ -584,6 +585,9 @@ activeModel = "missing-model"
         let runtime = bootstrap_with(BootstrapOptions {
             config_path: Some(config_path),
             working_dir: Some(workspace),
+            event_store: Some(Arc::new(
+                astrcode_storage::in_memory::InMemoryEventStore::new(),
+            )),
             ..BootstrapOptions::default()
         })
         .await
@@ -624,6 +628,9 @@ activeModel = "missing-model"
         let runtime = bootstrap_with(BootstrapOptions {
             config_path: Some(config_path),
             working_dir: Some(workspace),
+            event_store: Some(Arc::new(
+                astrcode_storage::in_memory::InMemoryEventStore::new(),
+            )),
             ..BootstrapOptions::default()
         })
         .await

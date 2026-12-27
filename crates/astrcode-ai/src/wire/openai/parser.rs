@@ -312,7 +312,7 @@ pub(crate) struct StandardAccumulator {
     response_tool_items: BTreeMap<String, PartialToolCall>,
     done: DoneOnce,
     finish_reason: Option<String>,
-    cache_usage_reported: bool,
+    last_reported_usage: Option<LlmTokenUsage>,
     /// 累计的 reasoning 文本，用于 diff 提取增量。
     reasoning_accumulated: TextDeltaAccumulator,
     /// 锁定本流使用的思考字段来源，避免同时下发标量字段与 `reasoning_details` 时重复输出。
@@ -328,7 +328,7 @@ impl Default for StandardAccumulator {
             response_tool_items: BTreeMap::new(),
             done: DoneOnce::default(),
             finish_reason: None,
-            cache_usage_reported: false,
+            last_reported_usage: None,
             reasoning_accumulated: TextDeltaAccumulator::non_retaining(),
             reasoning_source: None,
             saw_tool_call: false,
@@ -386,18 +386,23 @@ impl StandardAccumulator {
         true
     }
 
-    fn report_usage_once(
+    fn report_usage_if_updated(
         &mut self,
         usage: Option<OpenAiUsageWire>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) -> bool {
-        if !self.cache_usage_reported
-            && let Some(usage) = usage.and_then(OpenAiUsageWire::into_token_usage)
+        if let Some(usage) = usage.and_then(OpenAiUsageWire::into_token_usage)
+            && self.last_reported_usage.as_ref() != Some(&usage)
         {
-            if !send_event(tx, LlmEvent::Usage { usage }) {
+            if !send_event(
+                tx,
+                LlmEvent::Usage {
+                    usage: usage.clone(),
+                },
+            ) {
                 return false;
             }
-            self.cache_usage_reported = true;
+            self.last_reported_usage = Some(usage);
         }
         true
     }
@@ -410,7 +415,7 @@ impl StandardAccumulator {
         let usage = chunk
             .usage
             .or_else(|| chunk.response.as_ref().and_then(|r| r.usage));
-        if !self.report_usage_once(usage, tx) {
+        if !self.report_usage_if_updated(usage, tx) {
             return false;
         }
         for choice in chunk.choices {
@@ -486,7 +491,7 @@ impl StandardAccumulator {
         let usage = event
             .usage
             .or_else(|| event.response.as_ref().and_then(|r| r.usage));
-        if !self.report_usage_once(usage, tx) {
+        if !self.report_usage_if_updated(usage, tx) {
             return false;
         }
         let Some(event_type) = event.kind.as_deref() else {
@@ -1906,6 +1911,48 @@ mod accumulator_tests {
                 "delta": "world"
             }),
             &tx,
+        ));
+    }
+
+    #[test]
+    fn chat_completion_emits_updated_final_usage_after_preliminary_zero_output() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+
+        ingest_chat_json(
+            &mut acc,
+            &serde_json::json!({
+                "usage": { "prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100 },
+                "choices": []
+            }),
+            &tx,
+        );
+        // Duplicate preliminary chunk must not emit again.
+        ingest_chat_json(
+            &mut acc,
+            &serde_json::json!({
+                "usage": { "prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100 },
+                "choices": []
+            }),
+            &tx,
+        );
+        // Updated final usage must be emitted.
+        ingest_chat_json(
+            &mut acc,
+            &serde_json::json!({
+                "usage": { "prompt_tokens": 100, "completion_tokens": 42, "total_tokens": 142 },
+                "choices": []
+            }),
+            &tx,
+        );
+
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::Usage { usage: first },
+                LlmEvent::Usage { usage: final_usage },
+            ] if first.output_tokens == Some(0) && final_usage.output_tokens == Some(42)
         ));
     }
 }

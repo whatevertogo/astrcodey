@@ -1260,6 +1260,9 @@ id = "test-model"
         astrcode_server::bootstrap::bootstrap_with(astrcode_server::bootstrap::BootstrapOptions {
             config_path: Some(config_path),
             working_dir: Some(workspace),
+            event_store: Some(Arc::new(
+                astrcode_storage::in_memory::InMemoryEventStore::new(),
+            )),
             ..Default::default()
         })
         .await

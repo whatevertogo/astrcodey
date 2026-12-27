@@ -74,9 +74,10 @@ use windows_sys::Win32::{
         TokenGroups, TokenLogonSid, WRITE_RESTRICTED,
     },
     Storage::FileSystem::{
-        CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
-        FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_DATA, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+        FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        GetFileInformationByHandle, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         JobObjects::{
@@ -111,6 +112,7 @@ static PIPE_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Hash, PartialEq, Eq)]
 struct AclCacheKey {
     path: PathBuf,
+    file_id: (u32, u32, u32),
     sid_words: [u32; 6],
     deny: bool,
 }
@@ -118,6 +120,39 @@ struct AclCacheKey {
 fn acl_cache() -> &'static Mutex<HashSet<AclCacheKey>> {
     static CACHE: OnceLock<Mutex<HashSet<AclCacheKey>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Returns `(volume_serial, file_index_high, file_index_low)` so recreated paths at the same
+/// location never inherit stale ACL cache entries.
+fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16; `desired_access = 0` queries metadata without
+    // requesting read/write access and `FILE_FLAG_BACKUP_SEMANTICS` allows opening directories.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let handle = OwnedWinHandle(handle);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is valid and `info` is properly aligned writable storage.
+    if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 struct OwnedSid(*mut std::ffi::c_void);
@@ -225,30 +260,33 @@ impl Drop for WindowsSandboxedChild {
     }
 }
 
-/// Probe Windows Restricted Token availability on the current host.
+/// Probe Windows Restricted Token availability on the current host (cached process-wide).
 pub(super) fn probe() -> OsSandboxProbe {
-    match probe_restricted_token_support() {
-        Ok(()) => OsSandboxProbe {
-            available: true,
-            backend: Some(OsSandboxBackendKind::WindowsRestrictedToken),
-            enforces_filesystem_writes: true,
-            enforces_protected_subpaths: true,
-            enforces_denied_reads: false,
-            enforces_network_isolation: false,
-            detail: "Windows Restricted Token (WRITE_RESTRICTED + per-workspace capability SID \
-                     NTFS ACL + JobObject; write-confined only)"
-                .into(),
-        },
-        Err(err) => OsSandboxProbe {
-            available: false,
-            backend: None,
-            enforces_filesystem_writes: false,
-            enforces_protected_subpaths: false,
-            enforces_denied_reads: false,
-            enforces_network_isolation: false,
-            detail: format!("Windows Restricted Token probe failed: {err}"),
-        },
-    }
+    static PROBE: OnceLock<OsSandboxProbe> = OnceLock::new();
+    PROBE
+        .get_or_init(|| match probe_restricted_token_support() {
+            Ok(()) => OsSandboxProbe {
+                available: true,
+                backend: Some(OsSandboxBackendKind::WindowsRestrictedToken),
+                enforces_filesystem_writes: true,
+                enforces_protected_subpaths: true,
+                enforces_denied_reads: false,
+                enforces_network_isolation: false,
+                detail: "Windows Restricted Token (WRITE_RESTRICTED + per-workspace capability \
+                         SID NTFS ACL + JobObject; write-confined only)"
+                    .into(),
+            },
+            Err(err) => OsSandboxProbe {
+                available: false,
+                backend: None,
+                enforces_filesystem_writes: false,
+                enforces_protected_subpaths: false,
+                enforces_denied_reads: false,
+                enforces_network_isolation: false,
+                detail: format!("Windows Restricted Token probe failed: {err}"),
+            },
+        })
+        .clone()
 }
 
 fn probe_restricted_token_support() -> Result<(), OsSandboxError> {
@@ -258,11 +296,17 @@ fn probe_restricted_token_support() -> Result<(), OsSandboxError> {
     Ok(())
 }
 
-/// Spawn a confined Windows child process under `policy`.
-pub async fn spawn_sandboxed(
+struct PreparedWindowsSpawn {
+    restricted_token: OwnedWinHandle,
+    command_line: Vec<u16>,
+    env_block: Vec<u16>,
+    cwd_wide: Vec<u16>,
+}
+
+fn prepare_windows_spawn(
     policy: &OsSandboxPolicy,
     spec: &SandboxCommandSpec,
-) -> Result<WindowsSandboxedChild, OsSandboxError> {
+) -> Result<PreparedWindowsSpawn, OsSandboxError> {
     let canonical_workspace = canonicalize_strip_verbatim(&policy.working_dir)?;
     let (sid_words, sandbox_temp_dir) = match policy.mode {
         OsSandboxMode::ReadOnly => (derive_sid_words(READ_ONLY_SID_LABEL), None),
@@ -338,8 +382,27 @@ pub async fn spawn_sandboxed(
         override_env_case_insensitive(&mut env, "TEMP", temp_dir.as_os_str());
         override_env_case_insensitive(&mut env, "TMP", temp_dir.as_os_str());
     }
-    let env_block = build_unicode_env_block(&env);
+    let env_block = build_unicode_env_block(&env)?;
     let cwd_wide = to_wide_null(canonicalize_strip_verbatim(&spec.cwd)?.as_os_str());
+    Ok(PreparedWindowsSpawn {
+        restricted_token,
+        command_line,
+        env_block,
+        cwd_wide,
+    })
+}
+
+/// Spawn a confined Windows child process under `policy`.
+pub async fn spawn_sandboxed(
+    policy: &OsSandboxPolicy,
+    spec: &SandboxCommandSpec,
+) -> Result<WindowsSandboxedChild, OsSandboxError> {
+    let policy_owned = policy.clone();
+    let spec_owned = spec.clone();
+    let prepared =
+        tokio::task::spawn_blocking(move || prepare_windows_spawn(&policy_owned, &spec_owned))
+            .await
+            .map_err(|err| OsSandboxError::Io(io::Error::other(err.to_string())))??;
 
     let (stdout_server, stdout_child) = create_output_pipe("out").await?;
     let (stderr_server, stderr_child) = create_output_pipe("err").await?;
@@ -350,49 +413,64 @@ pub async fn spawn_sandboxed(
         (None, open_nul_read_inheritable()?)
     };
 
-    let mut inherit_handles = [stdin_child.raw(), stdout_child.raw(), stderr_child.raw()];
-    let proc_info = spawn_with_restricted_token(
-        restricted_token.raw(),
-        &command_line,
-        &env_block,
-        &cwd_wide,
-        &mut inherit_handles,
-    )?;
+    let handles =
+        tokio::task::spawn_blocking(move || -> Result<SharedProcessHandles, OsSandboxError> {
+            let mut inherit_handles = [stdin_child.raw(), stdout_child.raw(), stderr_child.raw()];
+            let proc_info = spawn_with_restricted_token(
+                prepared.restricted_token.raw(),
+                &prepared.command_line,
+                &prepared.env_block,
+                &prepared.cwd_wide,
+                &mut inherit_handles,
+            )?;
 
-    // Drop child ends in the parent immediately so pipe EOF fires cleanly when the child exits.
-    drop(stdin_child);
-    drop(stdout_child);
-    drop(stderr_child);
+            // Drop child ends in the parent immediately so pipe EOF fires cleanly when the child
+            // exits.
+            drop(stdin_child);
+            drop(stdout_child);
+            drop(stderr_child);
 
-    let process_handle = OwnedWinHandle(proc_info.hProcess);
-    let thread_handle = OwnedWinHandle(proc_info.hThread);
-    let job_handle = create_kill_on_close_job()?;
+            let process_handle = OwnedWinHandle(proc_info.hProcess);
+            let thread_handle = OwnedWinHandle(proc_info.hThread);
+            let job_handle = create_kill_on_close_job()?;
 
-    // SAFETY: `job_handle` and `process_handle` are valid owned handles; process is suspended.
-    let assigned = unsafe { AssignProcessToJobObject(job_handle.raw(), process_handle.raw()) };
-    if assigned == 0 {
-        let err = io::Error::last_os_error();
-        // SAFETY: `process_handle` is valid; terminate before failing so no suspended orphan leaks.
-        unsafe {
-            windows_sys::Win32::System::Threading::TerminateProcess(process_handle.raw(), 1);
-        }
-        return Err(OsSandboxError::Io(err));
-    }
+            // SAFETY: `job_handle` and `process_handle` are valid owned handles; process is
+            // suspended.
+            let assigned =
+                unsafe { AssignProcessToJobObject(job_handle.raw(), process_handle.raw()) };
+            if assigned == 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: `process_handle` is valid; terminate before failing so no suspended
+                // orphan leaks.
+                unsafe {
+                    windows_sys::Win32::System::Threading::TerminateProcess(
+                        process_handle.raw(),
+                        1,
+                    );
+                }
+                return Err(OsSandboxError::Io(err));
+            }
 
-    // SAFETY: `thread_handle` is the primary suspended thread of the newly created child process.
-    let resumed = unsafe { ResumeThread(thread_handle.raw()) };
-    if resumed == u32::MAX {
-        let err = io::Error::last_os_error();
-        terminate_job(&job_handle);
-        return Err(OsSandboxError::Io(err));
-    }
-    drop(thread_handle);
+            // SAFETY: `thread_handle` is the primary suspended thread of the newly created child
+            // process.
+            let resumed = unsafe { ResumeThread(thread_handle.raw()) };
+            if resumed == u32::MAX {
+                let err = io::Error::last_os_error();
+                terminate_job(&job_handle);
+                return Err(OsSandboxError::Io(err));
+            }
+            drop(thread_handle);
+
+            Ok(SharedProcessHandles {
+                process: process_handle,
+                job: job_handle,
+            })
+        })
+        .await
+        .map_err(|err| OsSandboxError::Io(io::Error::other(err.to_string())))??;
 
     Ok(WindowsSandboxedChild {
-        handles: Arc::new(SharedProcessHandles {
-            process: process_handle,
-            job: job_handle,
-        }),
+        handles: Arc::new(handles),
         stdin: stdin_server,
         stdout: Some(stdout_server),
         stderr: Some(stderr_server),
@@ -812,35 +890,50 @@ fn dacl_grants_sid_write(path: &Path, sid: &OwnedSid) -> Result<bool, OsSandboxE
     Ok(grants_write)
 }
 
+fn ensure_cached_acl(
+    path: &Path,
+    sid_words: [u32; 6],
+    deny: bool,
+    apply_ace: impl FnOnce() -> Result<(), OsSandboxError>,
+) -> Result<(), OsSandboxError> {
+    let cache_key = windows_file_identity(path).map(|file_id| AclCacheKey {
+        path: path.to_path_buf(),
+        file_id,
+        sid_words,
+        deny,
+    });
+    if let Some(key) = &cache_key
+        && acl_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    {
+        return Ok(());
+    }
+    apply_ace()?;
+    if let Some(key) = cache_key {
+        acl_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+    Ok(())
+}
+
 fn ensure_write_acl(
     path: &Path,
     sid: &OwnedSid,
     sid_words: [u32; 6],
 ) -> Result<(), OsSandboxError> {
-    let key = AclCacheKey {
-        path: path.to_path_buf(),
-        sid_words,
-        deny: false,
-    };
-    if acl_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
-    {
-        return Ok(());
-    }
-    apply_sid_ace(
-        path,
-        sid,
-        GRANT_ACCESS,
-        FILE_ALL_ACCESS,
-        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-    )?;
-    acl_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key);
-    Ok(())
+    ensure_cached_acl(path, sid_words, false, || {
+        apply_sid_ace(
+            path,
+            sid,
+            GRANT_ACCESS,
+            FILE_ALL_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )
+    })
 }
 
 fn ensure_deny_write_acl(
@@ -848,35 +941,20 @@ fn ensure_deny_write_acl(
     sid: &OwnedSid,
     sid_words: [u32; 6],
 ) -> Result<(), OsSandboxError> {
-    let key = AclCacheKey {
-        path: path.to_path_buf(),
-        sid_words,
-        deny: true,
-    };
-    if acl_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
-    {
-        return Ok(());
-    }
-    let inheritance = if path.is_dir() {
-        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-    } else {
-        0
-    };
-    apply_sid_ace(
-        path,
-        sid,
-        DENY_ACCESS,
-        FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER,
-        inheritance,
-    )?;
-    acl_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key);
-    Ok(())
+    ensure_cached_acl(path, sid_words, true, || {
+        let inheritance = if path.is_dir() {
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        } else {
+            0
+        };
+        apply_sid_ace(
+            path,
+            sid,
+            DENY_ACCESS,
+            FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER,
+            inheritance,
+        )
+    })
 }
 
 fn apply_sid_ace(
@@ -1257,16 +1335,11 @@ fn resolve_program_path(program: &OsStr, env: &[(OsString, OsString)]) -> OsStri
 }
 
 fn override_env_case_insensitive(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
-    for (existing_key, existing_val) in env.iter_mut() {
-        if existing_key.to_string_lossy().eq_ignore_ascii_case(key) {
-            *existing_val = value.to_os_string();
-            return;
-        }
-    }
+    env.retain(|(existing_key, _)| !existing_key.to_string_lossy().eq_ignore_ascii_case(key));
     env.push((OsString::from(key), value.to_os_string()));
 }
 
-fn build_unicode_env_block(env: &[(OsString, OsString)]) -> Vec<u16> {
+fn build_unicode_env_block(env: &[(OsString, OsString)]) -> Result<Vec<u16>, OsSandboxError> {
     let mut entries: Vec<(String, &OsStr, &OsStr)> = env
         .iter()
         .map(|(k, v)| {
@@ -1281,16 +1354,30 @@ fn build_unicode_env_block(env: &[(OsString, OsString)]) -> Vec<u16> {
 
     let mut block = Vec::new();
     for (_, k, v) in entries {
-        block.extend(k.encode_wide());
+        for unit in k.encode_wide() {
+            if unit == 0 || unit == b'=' as u16 {
+                return Err(OsSandboxError::InvalidPolicy(
+                    "Windows sandbox environment key contains invalid NUL or '=' character".into(),
+                ));
+            }
+            block.push(unit);
+        }
         block.push(b'=' as u16);
-        block.extend(v.encode_wide());
+        for unit in v.encode_wide() {
+            if unit == 0 {
+                return Err(OsSandboxError::InvalidPolicy(
+                    "Windows sandbox environment value contains interior NUL character".into(),
+                ));
+            }
+            block.push(unit);
+        }
         block.push(0);
     }
     if block.is_empty() {
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 fn build_windows_command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
