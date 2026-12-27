@@ -1553,11 +1553,6 @@ impl ExtensionView {
         }
     }
 
-    #[tracing::instrument(
-        name = "extension.invoke",
-        skip(self, cancellation, future),
-        fields(extension_id, operation = hook_name, generation = self.generation)
-    )]
     async fn run_recorded_hook<T>(
         &self,
         extension_id: &str,
@@ -1565,8 +1560,25 @@ impl ExtensionView {
         cancellation: tokio_util::sync::CancellationToken,
         future: impl std::future::Future<Output = Result<T, ExtensionError>>,
     ) -> Result<T, ExtensionError> {
+        self.run_recorded_hook_in_index(&self.index, extension_id, hook_name, cancellation, future)
+            .await
+    }
+
+    #[tracing::instrument(
+        name = "extension.invoke",
+        skip(self, index, cancellation, future),
+        fields(extension_id, operation = hook_name, generation = self.generation)
+    )]
+    async fn run_recorded_hook_in_index<T>(
+        &self,
+        index: &HandlerIndex,
+        extension_id: &str,
+        hook_name: &'static str,
+        cancellation: tokio_util::sync::CancellationToken,
+        future: impl std::future::Future<Output = Result<T, ExtensionError>>,
+    ) -> Result<T, ExtensionError> {
         let _call_lifetime = cancellation.clone().drop_guard();
-        let admission = self.index.extensions.get(extension_id).ok_or_else(|| {
+        let admission = index.extensions.get(extension_id).ok_or_else(|| {
             ExtensionError::NotFound(format!(
                 "extension {extension_id} generation is no longer available"
             ))

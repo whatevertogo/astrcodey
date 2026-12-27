@@ -4,11 +4,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use astrcode_core::{config::defaults::astrcode_dir, types::utf8_prefix};
+use astrcode_core::{
+    config::defaults::astrcode_dir, hostpaths::read_bounded_file_prefix, types::utf8_prefix,
+};
 
 use super::PromptFiles;
 
 const MAX_IDENTITY_SIZE: usize = 8192;
+const MAX_RULE_FILE_BYTES: usize = 256 * 1024;
 const MAX_NESTED_RULE_FILE_BYTES: usize = 16_384;
 /// Priority order for repository instruction files inside a single directory.
 const RULE_FILE_CANDIDATES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
@@ -118,13 +121,19 @@ struct RuleFileDeduper {
     seen_contents: HashSet<String>,
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    let prefix = read_bounded_file_prefix(path, max_bytes).ok()?;
+    let raw = String::from_utf8_lossy(&prefix.bytes);
+    Some(utf8_prefix(&raw, max_bytes).to_owned())
+}
+
 impl RuleFileDeduper {
     fn read_unique(&mut self, candidate: &Path) -> Option<(PathBuf, String)> {
         let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
         if !self.seen_paths.insert(canonical.clone()) {
             return None;
         }
-        let raw = fs::read_to_string(&canonical).ok()?;
+        let raw = read_bounded_utf8(&canonical, MAX_RULE_FILE_BYTES)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() || !self.seen_contents.insert(trimmed.to_owned()) {
             return None;
@@ -141,18 +150,18 @@ fn find_rule_file_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 fn load_identity(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_bounded_utf8(path, MAX_IDENTITY_SIZE)?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    Some(utf8_prefix(trimmed, MAX_IDENTITY_SIZE).to_string())
+    Some(trimmed.to_owned())
 }
 
 fn load_user_rules(user_dir: &Path) -> Option<String> {
     let path = find_rule_file_in_dir(user_dir)?;
-    let content = fs::read_to_string(&path).ok()?;
+    let content = read_bounded_utf8(&path, MAX_RULE_FILE_BYTES)?;
     let content = content.trim();
     if content.is_empty() {
         return None;

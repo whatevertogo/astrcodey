@@ -39,45 +39,66 @@ pub(in crate::http) async fn list_models(State(state): State<HttpState>) -> Resp
     Json(ModelListResponseDto { models }).into_response()
 }
 
+const MODEL_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn run_model_test(
     provider: &Arc<dyn astrcode_core::llm::LlmProvider>,
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> ModelTestResponseDto {
     let start = std::time::Instant::now();
-    match provider
-        .generate_request(astrcode_core::llm::LlmRequest::new(
-            vec![std::sync::Arc::new(astrcode_core::llm::LlmMessage::user(
-                "Hi",
-            ))],
-            vec![],
-        ))
-        .await
-    {
-        Ok(mut rx) => {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    LlmEvent::Failed { error } => {
-                        return ModelTestResponseDto {
-                            success: false,
-                            message: error.to_string(),
-                        };
-                    },
-                    LlmEvent::Error { message } => {
-                        return ModelTestResponseDto {
-                            success: false,
-                            message,
-                        };
-                    },
-                    _ => {},
+    let request_fut = async {
+        match provider
+            .generate_request(astrcode_core::llm::LlmRequest::new(
+                vec![std::sync::Arc::new(astrcode_core::llm::LlmMessage::user(
+                    "Hi",
+                ))],
+                vec![],
+            ))
+            .await
+        {
+            Ok(mut rx) => {
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        LlmEvent::Failed { error } => {
+                            return ModelTestResponseDto {
+                                success: false,
+                                message: error.to_string(),
+                            };
+                        },
+                        LlmEvent::Error { message } => {
+                            return ModelTestResponseDto {
+                                success: false,
+                                message,
+                            };
+                        },
+                        _ => {},
+                    }
                 }
-            }
-            ModelTestResponseDto {
-                success: true,
-                message: format!("ok ({}ms)", start.elapsed().as_millis()),
-            }
-        },
-        Err(error) => ModelTestResponseDto {
+                ModelTestResponseDto {
+                    success: true,
+                    message: format!("ok ({}ms)", start.elapsed().as_millis()),
+                }
+            },
+            Err(error) => ModelTestResponseDto {
+                success: false,
+                message: error.to_string(),
+            },
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => ModelTestResponseDto {
             success: false,
-            message: error.to_string(),
+            message: "server is shutting down".into(),
+        },
+        res = tokio::time::timeout(MODEL_TEST_TIMEOUT, request_fut) => {
+            res.unwrap_or_else(|_| ModelTestResponseDto {
+                success: false,
+                message: format!(
+                    "model test timed out after {}s",
+                    MODEL_TEST_TIMEOUT.as_secs()
+                ),
+            })
         },
     }
 }
@@ -91,10 +112,15 @@ pub(in crate::http) async fn test_model(
         return rejection;
     }
 
+    let shutdown = state.app.runtime().shutdown_token();
     let trimmed = body.as_ref();
     if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
         return Json(
-            run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await,
+            run_model_test(
+                &state.app.runtime().config_manager().read_llm_provider(),
+                shutdown,
+            )
+            .await,
         )
         .into_response();
     }
@@ -128,7 +154,7 @@ pub(in crate::http) async fn test_model(
                 .config_manager()
                 .build_provider_for_model(profile_name, model_id)
             {
-                Ok(provider) => Json(run_model_test(&provider).await).into_response(),
+                Ok(provider) => Json(run_model_test(&provider, shutdown).await).into_response(),
                 Err(message) => Json(ModelTestResponseDto {
                     success: false,
                     message,
@@ -136,10 +162,14 @@ pub(in crate::http) async fn test_model(
                 .into_response(),
             }
         },
-        (None, None) => {
-            Json(run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await)
-                .into_response()
-        },
+        (None, None) => Json(
+            run_model_test(
+                &state.app.runtime().config_manager().read_llm_provider(),
+                shutdown,
+            )
+            .await,
+        )
+        .into_response(),
         (Some(_), None) | (None, Some(_)) => bad_request_response(
             "incomplete_model_test_target",
             "profileName and modelId must either both be provided or both be omitted",
@@ -191,6 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_model_test_reports_streamed_failed_and_error_events_as_failure() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let failed_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedTestProvider {
             events: vec![LlmEvent::Failed {
                 error: Box::new(LlmError::InvalidApiKey {
@@ -199,7 +230,7 @@ mod tests {
                 }),
             }],
         });
-        let failed = run_model_test(&failed_provider).await;
+        let failed = run_model_test(&failed_provider, &shutdown).await;
         assert!(!failed.success);
         assert!(failed.message.contains("bad key"), "{}", failed.message);
 
@@ -208,7 +239,7 @@ mod tests {
                 message: "upstream stream aborted".into(),
             }],
         });
-        let errored = run_model_test(&error_provider).await;
+        let errored = run_model_test(&error_provider, &shutdown).await;
         assert!(!errored.success);
         assert_eq!(errored.message, "upstream stream aborted");
 
@@ -217,7 +248,7 @@ mod tests {
                 finish_reason: "stop".into(),
             }],
         });
-        let ok = run_model_test(&ok_provider).await;
+        let ok = run_model_test(&ok_provider, &shutdown).await;
         assert!(ok.success);
         assert!(ok.message.starts_with("ok ("));
     }

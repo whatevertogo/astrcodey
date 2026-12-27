@@ -243,13 +243,17 @@ impl SessionReader for FileSystemSessionRepository {
         // `.jsonl` 文件读取 `LogStamp`。
         let synced = self.catalog_sync.read().synced_diagnostics(root_only);
         if let Some((expected_gen, unsupported_log_count, corrupt_log_count)) = synced {
-            let open_metas: Vec<Arc<SessionMeta>> = self
-                .sessions
-                .read()
-                .values()
-                .filter(|meta| !root_only || !is_subagent_dir(&meta.dir, &self.projects_base))
-                .cloned()
-                .collect();
+            // 先释放 `sessions` 读锁再调用可能触发 `canonicalize` 的路径过滤，避免持锁阻塞。
+            let all_open_metas: Vec<Arc<SessionMeta>> =
+                self.sessions.read().values().cloned().collect();
+            let open_metas: Vec<Arc<SessionMeta>> = if root_only {
+                all_open_metas
+                    .into_iter()
+                    .filter(|meta| !is_subagent_dir(&meta.dir, &self.projects_base))
+                    .collect()
+            } else {
+                all_open_metas
+            };
             let (exclude_ids, hot_matches) =
                 collect_hot_matches(&open_metas, query, &self.projects_base);
             let push_offset_to_sql = hot_matches.is_empty();

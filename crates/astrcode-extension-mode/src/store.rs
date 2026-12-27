@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use astrcode_extension_sdk::hostpaths;
@@ -74,27 +77,32 @@ pub(crate) fn plan_dir_from_base(base: &Path) -> PathBuf {
 /// `PreToolUse` check. All writes go through `ModeStateCache` so disk and cache stay consistent.
 #[derive(Default)]
 pub(crate) struct ModeStateCache {
-    entries: Mutex<HashMap<PathBuf, ModeState>>,
+    entries: Mutex<HashMap<PathBuf, (u64, Option<ModeState>)>>,
+    next_seq: AtomicU64,
 }
 
 impl ModeStateCache {
     pub(crate) async fn get_or_load(&self, mode_root: &Path) -> Result<ModeState, String> {
-        if let Some(cached) = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(mode_root)
-            .cloned()
-        {
-            return Ok(cached);
-        }
+        let start_seq = {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, Some(cached))) = guard.get(mode_root) {
+                return Ok(cached.clone());
+            }
+            guard.get(mode_root).map(|(seq, _)| *seq).unwrap_or(0)
+        };
         let loaded = load_mode_state(mode_root).await?;
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(mode_root.to_path_buf()).or_insert(loaded);
-        Ok(entry.clone())
+        let entry = guard.entry(mode_root.to_path_buf()).or_insert((0, None));
+        if entry.0 == start_seq && entry.1.is_none() {
+            entry.1 = Some(loaded.clone());
+        }
+        Ok(entry.1.clone().unwrap_or(loaded))
     }
 
     pub(crate) async fn update<R, F>(&self, mode_root: &Path, update: F) -> Result<R, String>
@@ -102,11 +110,21 @@ impl ModeStateCache {
         R: Send + 'static,
         F: FnOnce(&mut ModeState) -> Result<(bool, R), String> + Send + 'static,
     {
-        let (latest_state, output) = update_mode_state_snapshot(mode_root, update).await?;
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(mode_root.to_path_buf(), latest_state);
+            .insert(mode_root.to_path_buf(), (seq, None));
+        let (latest_state, output) = update_mode_state_snapshot(mode_root, update).await?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(mode_root)
+            && entry.0 == seq
+        {
+            entry.1 = Some(latest_state);
+        }
         Ok(output)
     }
 
@@ -115,11 +133,21 @@ impl ModeStateCache {
         mode_root: &Path,
         contribution_id: &str,
     ) -> Result<(), String> {
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(mode_root.to_path_buf(), (seq, None));
         if let Some(updated) = acknowledge_mode_transition(mode_root, contribution_id).await? {
-            self.entries
+            let mut guard = self
+                .entries
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(mode_root.to_path_buf(), updated);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get_mut(mode_root)
+                && entry.0 == seq
+            {
+                entry.1 = Some(updated);
+            }
         }
         Ok(())
     }

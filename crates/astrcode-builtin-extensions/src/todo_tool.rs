@@ -10,7 +10,8 @@ use astrcode_extension_sdk::{
         PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
         PreCompactHandler, PreCompactResult, PreparedProviderContribution, PreparedProviderEffect,
         ProviderContext, ProviderContributionHandler, ProviderContributionId,
-        ProviderSettlementContext, Registrar, ToolContext, ToolHandler, ToolPlanContext,
+        ProviderSettlementContext, Registrar, ToolContext, ToolHandler, ToolHookTarget,
+        ToolPlanContext,
     },
     time::format_rfc3339,
     tool::{
@@ -69,7 +70,12 @@ impl Extension for TodoToolExtension {
             Arc::new(TodoWriteToolHandler),
         );
         reg.on_provider_contribution(0, Arc::new(TodoReminderHandler));
-        reg.on_post_tool_use(HookMode::Blocking, 0, Arc::new(TodoPostToolUseHandler));
+        reg.on_post_tool_use_for(
+            ToolHookTarget::names([TODO_WRITE_TOOL_NAME]),
+            HookMode::Blocking,
+            0,
+            Arc::new(TodoPostToolUseHandler),
+        );
         reg.on_pre_compact(40, Arc::new(TodoPreCompactHandler));
     }
 }

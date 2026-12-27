@@ -39,6 +39,7 @@ use super::frame::{FrameError, FrameTransport, MAX_FRAME_BYTES};
 pub const S5R_WS_SUBPROTOCOL: &str = "astrcode-s5r-v3";
 
 const WS_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_WS_PATH: &str = "/s5r";
@@ -216,7 +217,14 @@ where
             Err(_) => Message::Binary(payload.to_vec().into()),
         };
         let mut writer = self.writer.lock().await;
-        writer.send(message).await.map_err(map_ws_error)
+        match tokio::time::timeout(WS_DATA_WRITE_TIMEOUT, writer.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(map_ws_error(error)),
+            Err(_) => Err(FrameError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out writing WebSocket data frame",
+            ))),
+        }
     }
 }
 

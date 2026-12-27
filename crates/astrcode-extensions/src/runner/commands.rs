@@ -118,7 +118,7 @@ impl ExtensionView {
         resolved: &ResolvedSlashCommand,
         argument: &str,
         runtime: &RuntimeHookCallContext,
-    ) -> Result<(CommandContext, CancellationToken), ExtensionError> {
+    ) -> Result<(Arc<HandlerIndex>, CommandContext, CancellationToken), ExtensionError> {
         let active_index = resolved.index.upgrade().ok_or_else(|| {
             ExtensionError::NotFound(format!(
                 "command {} generation is no longer available",
@@ -132,6 +132,7 @@ impl ExtensionView {
         )?;
         let cancellation = call.cancellation().clone();
         Ok((
+            active_index,
             command_context(
                 call,
                 runtime.session_id().clone(),
@@ -246,8 +247,10 @@ impl ExtensionView {
         arguments: &str,
         runtime: &RuntimeHookCallContext,
     ) -> Result<ExtensionCommandResult, ExtensionError> {
-        let (ctx, cancellation) = self.prepare_resolved_command(resolved, arguments, runtime)?;
-        self.run_recorded_hook(
+        let (active_index, ctx, cancellation) =
+            self.prepare_resolved_command(resolved, arguments, runtime)?;
+        self.run_recorded_hook_in_index(
+            &active_index,
             &resolved.extension_id,
             "command",
             cancellation,
@@ -264,9 +267,11 @@ impl ExtensionView {
         cursor: usize,
         runtime: &RuntimeHookCallContext,
     ) -> Result<CommandCompletions, ExtensionError> {
-        let (ctx, cancellation) = self.prepare_resolved_command(resolved, argument, runtime)?;
+        let (active_index, ctx, cancellation) =
+            self.prepare_resolved_command(resolved, argument, runtime)?;
         let ctx = command_completion_context(ctx, cursor);
-        self.run_recorded_hook(
+        self.run_recorded_hook_in_index(
+            &active_index,
             &resolved.extension_id,
             "command_complete",
             cancellation,

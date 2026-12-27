@@ -197,13 +197,16 @@ fn linked_call_cancellation(
     caller: CancellationToken,
 ) -> CancellationToken {
     let combined = tasks.cancellation().child_token();
-    if caller.is_cancelled() {
+    if caller.is_cancelled() || combined.is_cancelled() {
         combined.cancel();
         return combined;
     }
 
+    // 生命周期严格受 `combined` 约束：调用结束时 `CallCancellation::drop` / `drop_guard`
+    // 立即取消 `combined`，该任务随之退出；不经 `tasks.spawn` 避免热路径加锁/装箱及
+    // `start()` 挂起期（`Suspended`）阻塞取消传播。
     let linked = combined.clone();
-    tasks.spawn("call-cancellation", async move {
+    tokio::spawn(async move {
         tokio::select! {
             _ = caller.cancelled() => linked.cancel(),
             _ = linked.cancelled() => {},

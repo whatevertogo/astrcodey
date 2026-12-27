@@ -118,7 +118,25 @@ pub(super) fn prepare_host_invoke(
     // 占满全部 permit),此时 wait_for_result 等待的 turn 若需回调本扩展会形成互等;
     // 无父调用 ⇒ 来自扩展后台任务,不持有 permit,允许同步等待。
     context.on_peer_io_thread = parent_invoke_id.is_some();
-    context.cancel_token = Some(cancellation.cancellation_token());
+    let inbound_token = cancellation.cancellation_token();
+    context.cancel_token = Some(match context.cancel_token.take() {
+        Some(parent_token) => {
+            let combined = inbound_token.child_token();
+            if parent_token.is_cancelled() {
+                combined.cancel();
+            } else if !combined.is_cancelled() {
+                let linked = combined.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = parent_token.cancelled() => linked.cancel(),
+                        _ = linked.cancelled() => {},
+                    }
+                });
+            }
+            combined
+        },
+        None => inbound_token,
+    });
     Ok((call_depth, context))
 }
 

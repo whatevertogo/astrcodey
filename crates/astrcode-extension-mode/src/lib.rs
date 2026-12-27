@@ -37,7 +37,6 @@ use astrcode_extension_sdk::{
         ToolHandler, ToolPlanContext, WorkbenchPlacement, WorkbenchView,
     },
     llm::LlmMessage,
-    permission::ApprovalMode,
     tool::{HostResource, ToolPlan, ToolPromptMetadata, ToolPromptTag, ToolResult, tool_metadata},
 };
 use serde_json::json;
@@ -225,10 +224,6 @@ struct ModePreToolUseHandler {
 #[async_trait::async_trait]
 impl PreToolUseHandler for ModePreToolUseHandler {
     async fn handle(&self, ctx: PreToolUseContext) -> Result<PreToolUseResult, ExtensionError> {
-        if ctx.approval_mode() == ApprovalMode::Yolo {
-            return Ok(PreToolUseResult::Allow);
-        }
-
         let base = ctx.paths().require_session_data_dir()?;
         let mode_root = store::mode_dir_from_base(base);
         let state = self

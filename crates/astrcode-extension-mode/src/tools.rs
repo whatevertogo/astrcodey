@@ -410,11 +410,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            entered
-                .content
-                .contains("edit, patch, shell, shell_poll, shell_session, write")
-        );
+        assert!(entered.content.contains(
+            "edit, future_task, patch, sandbox_exec, sandbox_files, sandbox_python, shell, \
+             shell_poll, shell_session, write"
+        ));
 
         let result = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "code" })).unwrap(),

@@ -992,6 +992,51 @@ impl DockerDriver {
 
 // ─── Shipyard HTTP API Driver ────────────────────────────────────────────
 
+const MAX_SHIPYARD_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn shared_shipyard_http_client() -> Result<reqwest::Client, ContainerError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(ContainerError::Http)
+}
+
+fn validate_bay_id(id: &str) -> Result<&str, ContainerError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(ContainerError::InvalidInput(format!(
+            "invalid Shipyard bay id `{id}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+async fn read_bounded_json(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, ContainerError> {
+    match read_bounded_response_text(resp, max_bytes).await? {
+        BoundedResponseBody::Text(text) => {
+            serde_json::from_str(&text).map_err(|error| ContainerError::Http(error.to_string()))
+        },
+        BoundedResponseBody::Exceeded => Err(ContainerError::Http(format!(
+            "Shipyard response exceeded maximum size of {max_bytes} bytes"
+        ))),
+    }
+}
+
 pub(crate) struct ShipyardDriver {
     client: reqwest::Client,
     base_url: String,
@@ -1013,10 +1058,7 @@ impl ShipyardDriver {
             })?
             .trim_end_matches('/')
             .to_owned();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs.max(15)))
-            .build()
-            .map_err(|error| ContainerError::Http(error.to_string()))?;
+        let client = shared_shipyard_http_client()?;
         Ok(Self {
             client,
             base_url,
@@ -1028,6 +1070,7 @@ impl ShipyardDriver {
     }
 
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let builder = builder.timeout(Duration::from_secs(self.timeout_secs.max(15)));
         match &self.token {
             Some(token) => builder.bearer_auth(token),
             None => builder,
@@ -1036,7 +1079,7 @@ impl ShipyardDriver {
 
     async fn create_container(&self, session_id: &str) -> Result<ContainerHandle, ContainerError> {
         let url = format!("{}/v1/bays", self.base_url);
-        let resp = self
+        let mut resp = self
             .apply_auth(self.client.post(&url))
             .json(&json!({
                 "session_id": session_id,
@@ -1047,10 +1090,7 @@ impl ShipyardDriver {
             .await
             .map_err(|error| ContainerError::Http(error.to_string()))?;
         let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|error| ContainerError::Http(error.to_string()))?;
+        let body = read_bounded_json(&mut resp, MAX_SHIPYARD_JSON_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ContainerError::Http(format!(
                 "POST /v1/bays failed ({status}): {body}"
@@ -1060,11 +1100,10 @@ impl ShipyardDriver {
             .get("id")
             .or_else(|| body.get("bay_id"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ContainerError::Http("Shipyard /v1/bays response missing `id` field".into())
-            })?
+            })
+            .and_then(validate_bay_id)?
             .to_owned();
         let workdir = body
             .get("workdir")
@@ -1085,9 +1124,11 @@ impl ShipyardDriver {
         handle: &ContainerHandle,
         request: &ContainerExecRequest,
     ) -> Result<ContainerExecOutput, ContainerError> {
+        // `handle.id` is validated by `validate_bay_id` at the HTTP response boundary in
+        // `create_container`.
         let url = format!("{}/v1/bays/{}/exec", self.base_url, handle.id);
         let timeout_secs = request.timeout_secs.unwrap_or(self.timeout_secs);
-        let resp = self
+        let mut resp = self
             .apply_auth(self.client.post(&url))
             .timeout(Duration::from_secs(timeout_secs.saturating_add(5)))
             .json(&json!({
@@ -1100,10 +1141,7 @@ impl ShipyardDriver {
             .await
             .map_err(|error| ContainerError::Http(error.to_string()))?;
         let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|error| ContainerError::Http(error.to_string()))?;
+        let body = read_bounded_json(&mut resp, MAX_SHIPYARD_JSON_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ContainerError::Http(format!(
                 "POST /v1/bays/{}/exec failed ({status}): {body}",
@@ -1242,16 +1280,13 @@ impl ShipyardDriver {
         ))
         .map_err(|error| ContainerError::Http(error.to_string()))?;
         url.query_pairs_mut().append_pair("path", path);
-        let resp = self
+        let mut resp = self
             .apply_auth(self.client.get(url))
             .send()
             .await
             .map_err(|error| ContainerError::Http(error.to_string()))?;
         let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|error| ContainerError::Http(error.to_string()))?;
+        let body = read_bounded_json(&mut resp, MAX_SHIPYARD_JSON_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ContainerError::Http(format!(
                 "GET /v1/bays/{}/files/list failed ({status}): {body}",

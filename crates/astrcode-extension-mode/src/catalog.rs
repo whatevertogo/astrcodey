@@ -35,7 +35,11 @@ impl std::fmt::Display for ModeId {
 /// Tools blocked in plan mode (kept sorted for deterministic reporting).
 const PLAN_RESTRICTED_TOOLS: &[&str] = &[
     "edit",
+    "future_task",
     "patch",
+    "sandbox_exec",
+    "sandbox_files",
+    "sandbox_python",
     "shell",
     "shell_poll",
     "shell_session",
