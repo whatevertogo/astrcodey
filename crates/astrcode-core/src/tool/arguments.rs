@@ -9,6 +9,8 @@
 //! for a given input, and independence from `serde_json`'s own error taxonomy
 //! (when repair fails, the original parse error is returned unchanged).
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 /// Parse tool-call arguments for live execution without fabricating truncated values.
@@ -33,6 +35,22 @@ pub fn parse_executable_tool_arguments(arguments: &str) -> serde_json::Result<Va
 /// returned so the caller can reject the call and preserve the provider output.
 pub fn parse_tool_arguments(arguments: &str) -> serde_json::Result<Value> {
     parse_tool_arguments_with_mode(arguments, true)
+}
+
+/// Return valid JSON text for replaying historical tool-call arguments while preserving
+/// original object key order.
+///
+/// Borrows `arguments` without allocating when it is already valid JSON; otherwise runs
+/// the deterministic single-pass repair state machine and validates the candidate before
+/// returning it. Returns `None` when `arguments` is neither valid nor repairable JSON.
+pub fn normalize_tool_arguments_json(arguments: &str) -> Option<Cow<'_, str>> {
+    if serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_ok() {
+        return Some(Cow::Borrowed(arguments));
+    }
+    let repaired = repair_tool_arguments(arguments.trim(), true)?;
+    serde_json::from_str::<serde::de::IgnoredAny>(&repaired)
+        .is_ok()
+        .then_some(Cow::Owned(repaired))
 }
 
 fn parse_tool_arguments_with_mode(
@@ -379,6 +397,42 @@ mod tests {
             assert!(
                 parse_executable_tool_arguments(input).is_err(),
                 "executable parser must reject truncated input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_tool_arguments_json_preserves_key_order_and_repairs_truncation() {
+        let valid = r#"{"z_title": "Spec", "a_body": "ok"}"#;
+        let normalized_valid = normalize_tool_arguments_json(valid).unwrap();
+        assert!(matches!(normalized_valid, Cow::Borrowed(_)));
+        assert_eq!(normalized_valid.as_ref(), valid);
+
+        let truncated = r#"{"z_title": "Spec", "a_body": "cut off"#;
+        let normalized_truncated = normalize_tool_arguments_json(truncated).unwrap();
+        assert!(matches!(normalized_truncated, Cow::Owned(_)));
+        assert_eq!(
+            normalized_truncated.as_ref(),
+            r#"{"z_title": "Spec", "a_body": "cut off"}"#
+        );
+        assert!(
+            normalized_truncated.find("z_title").unwrap()
+                < normalized_truncated.find("a_body").unwrap()
+        );
+
+        let trailing_comma = "{\"z_title\":\"line1\nline2\",\"a_body\":1,}";
+        assert_eq!(
+            normalize_tool_arguments_json(trailing_comma)
+                .unwrap()
+                .as_ref(),
+            r#"{"z_title":"line1\nline2","a_body":1}"#
+        );
+
+        for unrepairable in ["", "   ", r#"{"path":"#, r#"{"text">"news"}"#] {
+            assert_eq!(
+                normalize_tool_arguments_json(unrepairable),
+                None,
+                "expected None for unrepairable input: {unrepairable:?}"
             );
         }
     }

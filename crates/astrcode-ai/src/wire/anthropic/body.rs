@@ -10,10 +10,11 @@ use astrcode_core::{
         ProviderCallIdResolver,
         thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping},
     },
-    tool::ToolDefinition,
+    tool::{ToolDefinition, normalize_tool_arguments_json},
 };
 use bytes::Bytes;
 use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde_json::value::RawValue;
 
 use crate::{
     common::ends_with_version_segment,
@@ -107,6 +108,8 @@ impl Serialize for AnthropicText<'_> {
 
 enum AnthropicToolInput<'a> {
     EmptyObject,
+    RawBorrowed(&'a RawValue),
+    RawOwned(Box<RawValue>),
     Value(&'a serde_json::Value),
 }
 
@@ -114,6 +117,8 @@ impl Serialize for AnthropicToolInput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::EmptyObject => serializer.serialize_map(Some(0))?.end(),
+            Self::RawBorrowed(raw) => raw.serialize(serializer),
+            Self::RawOwned(raw) => raw.serialize(serializer),
             Self::Value(value) => value.serialize(serializer),
         }
     }
@@ -572,14 +577,24 @@ impl AnthropicMapper {
         call_id: &'a str,
         name: &'a str,
         arguments: &'a serde_json::Value,
-        raw_arguments: Option<&str>,
+        raw_arguments: Option<&'a str>,
     ) -> AnthropicContentBlock<'a> {
-        // Unparseable arguments are stored as a string equal to the original
-        // text. Replay an empty object alongside their error result.
-        let input = if raw_arguments.is_some_and(|raw| arguments.as_str() == Some(raw)) {
-            AnthropicToolInput::EmptyObject
-        } else {
-            AnthropicToolInput::Value(arguments)
+        // Prefer raw/repaired JSON text via `RawValue` so object key order stays identical to
+        // model emission (preventing `serde_json::Value`'s `BTreeMap` reordering from breaking
+        // prefix KV cache on key-order-sensitive backends). Unrepairable arguments stored as
+        // `Value::String(raw)` replay as `{}` alongside their error result.
+        let input = match raw_arguments {
+            Some(raw) => match normalize_tool_arguments_json(raw) {
+                Some(Cow::Borrowed(valid)) => serde_json::from_str::<&'a RawValue>(valid)
+                    .map(AnthropicToolInput::RawBorrowed)
+                    .unwrap_or(AnthropicToolInput::Value(arguments)),
+                Some(Cow::Owned(repaired)) => serde_json::from_str::<Box<RawValue>>(&repaired)
+                    .map(AnthropicToolInput::RawOwned)
+                    .unwrap_or(AnthropicToolInput::Value(arguments)),
+                None if arguments.as_str() == Some(raw) => AnthropicToolInput::EmptyObject,
+                None => AnthropicToolInput::Value(arguments),
+            },
+            None => AnthropicToolInput::Value(arguments),
         };
         AnthropicContentBlock::ToolUse {
             id: call_id,
@@ -850,6 +865,57 @@ mod tests {
             assert_eq!(block["name"], "read");
             assert_eq!(block["input"], expected, "raw arguments: {raw:?}");
         }
+    }
+
+    #[test]
+    fn anthropic_tool_use_preserves_raw_key_order_on_wire_for_valid_and_truncated_arguments() {
+        let messages = vec![
+            Arc::new(LlmMessage::user("write spec")),
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![
+                    LlmContent::ToolCall {
+                        provider_call_id: None,
+                        call_id: "call_valid".into(),
+                        name: "write_doc".into(),
+                        arguments: serde_json::json!({"a_body": "ok", "z_title": "Spec"}),
+                        raw_arguments: Some(r#"  {"z_title":"Spec","a_body":"ok"}  "#.into()),
+                    },
+                    LlmContent::ToolCall {
+                        provider_call_id: None,
+                        call_id: "call_trunc".into(),
+                        name: "write_doc".into(),
+                        arguments: serde_json::json!({"a_body": "cut off", "z_title": "Spec"}),
+                        raw_arguments: Some(r#"{"z_title":"Spec","a_body":"cut off"#.into()),
+                    },
+                ],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage::tool("write_doc", "call_valid", "ok", false)),
+            Arc::new(LlmMessage::tool("write_doc", "call_trunc", "err", true)),
+        ];
+        let config = AnthropicRequestConfig {
+            model_id: "deepseek-chat",
+            max_output_tokens: 1024,
+            supports_strict_tool_use: false,
+            prompt_cache_retention: None,
+            cache_policy: LlmCachePolicy::FullConversation,
+            thinking: &ThinkingConfig::default(),
+            thinking_capability: None,
+        };
+
+        let bytes = build_request_body(config, &messages, &[], &[]).unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+
+        assert!(
+            wire.contains(r#""input":{"z_title":"Spec","a_body":"ok"}"#),
+            "valid tool_use wire JSON should preserve original key order: {wire}"
+        );
+        assert!(
+            wire.contains(r#""input":{"z_title":"Spec","a_body":"cut off"}"#),
+            "truncated tool_use wire JSON should close validly while preserving key order: {wire}"
+        );
     }
 
     #[test]

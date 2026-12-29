@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::types::{SessionId, TurnId};
 
 mod arguments;
-pub use arguments::{parse_executable_tool_arguments, parse_tool_arguments};
+pub use arguments::{
+    normalize_tool_arguments_json, parse_executable_tool_arguments, parse_tool_arguments,
+};
 
 pub mod access;
 pub mod read_image;

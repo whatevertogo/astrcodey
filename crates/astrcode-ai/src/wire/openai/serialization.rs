@@ -4,12 +4,12 @@
 //! 直接以借用视图序列化为 OpenAI Chat Completions 和 Responses API 所需的 JSON，
 //! 避免在送模前先构造整棵 `serde_json::Value` 树。
 
-use std::{fmt, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use astrcode_core::{
     event::CanonicalJson,
     llm::{LlmContent, LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver},
-    tool::ToolDefinition,
+    tool::{ToolDefinition, normalize_tool_arguments_json},
 };
 use serde::{Serialize, Serializer};
 
@@ -107,10 +107,12 @@ impl<'a> Serialize for OpenAiToolsWire<'a> {
 
 // ─── 通用借用文本适配器 ────────────────────────────────────────────────
 
-/// 流式序列化工具调用参数 JSON 字符串：已有 `raw_arguments` 直接借用，否则直接把
-/// `serde_json::Value` 格式化进目标 JSON 字符串，不额外分配中间 `String`。
+/// 流式序列化工具调用参数 JSON 字符串：已有 `raw_arguments` 时优先零拷贝借用合法原文，
+/// 若参数被截断或有可修复语法错误则做保留原始 key 顺序的确定性闭合修复（保证 DeepSeek 等
+/// 服务端按 JSON 解析回 DSML 时命中前缀 KV cache，并避免严格网关 400）；否则直接把
+/// `serde_json::Value` 格式化进目标 JSON 字符串。
 pub(crate) enum ToolCallArguments<'a> {
-    Raw(&'a str),
+    Raw(Cow<'a, str>),
     Value(&'a serde_json::Value),
 }
 
@@ -128,7 +130,9 @@ fn tool_call_arguments<'a>(
     raw_arguments: Option<&'a str>,
 ) -> ToolCallArguments<'a> {
     match raw_arguments {
-        Some(raw) => ToolCallArguments::Raw(raw),
+        Some(raw) => {
+            ToolCallArguments::Raw(normalize_tool_arguments_json(raw).unwrap_or(Cow::Borrowed(raw)))
+        },
         None => ToolCallArguments::Value(arguments),
     }
 }
@@ -662,5 +666,54 @@ mod tests {
             serde_json::json!(r#""hello""#)
         );
         assert_eq!(responses[1]["arguments"], serde_json::json!(r#""hello""#));
+    }
+
+    #[test]
+    fn openai_history_repairs_truncated_arguments_preserving_key_order() {
+        let valid_raw = r#"{"z_title": "Spec", "a_body": "ok"}"#;
+        let truncated_raw = r#"{"z_title": "Spec", "a_body": "cut off"#;
+        let expected_repaired = r#"{"z_title": "Spec", "a_body": "cut off"}"#;
+        let message = LlmMessage {
+            role: LlmRole::Assistant,
+            content: vec![
+                LlmContent::ToolCall {
+                    provider_call_id: None,
+                    call_id: "call_valid".into(),
+                    name: "write_doc".into(),
+                    arguments: serde_json::json!({"a_body": "ok", "z_title": "Spec"}),
+                    raw_arguments: Some(valid_raw.into()),
+                },
+                LlmContent::ToolCall {
+                    provider_call_id: None,
+                    call_id: "call_trunc".into(),
+                    name: "write_doc".into(),
+                    arguments: serde_json::json!({"a_body": "cut off", "z_title": "Spec"}),
+                    raw_arguments: Some(truncated_raw.into()),
+                },
+            ],
+            name: None,
+            reasoning_content: None,
+        };
+
+        let chat = serde_json::to_value(chat_message_wire(
+            &message,
+            &mut ProviderCallIdResolver::new(),
+        ))
+        .unwrap();
+        let mut responses_items = Vec::new();
+        push_responses_input_items(
+            &mut responses_items,
+            &message,
+            &mut ProviderCallIdResolver::new(),
+        );
+        let responses = serde_json::to_value(responses_items).unwrap();
+
+        assert_eq!(chat["tool_calls"][0]["function"]["arguments"], valid_raw);
+        assert_eq!(responses[0]["arguments"], valid_raw);
+        assert_eq!(
+            chat["tool_calls"][1]["function"]["arguments"],
+            expected_repaired
+        );
+        assert_eq!(responses[1]["arguments"], expected_repaired);
     }
 }
