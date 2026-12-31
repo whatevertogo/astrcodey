@@ -3,7 +3,7 @@ name: Internal Benchmarks
 on:
   push:
     branches: [main]
-    paths:
+    paths: &benchmark_paths
       - Cargo.toml
       - Cargo.lock
       - crates/astrcode-infra/**
@@ -21,22 +21,7 @@ on:
       - .github/workflows/internal-benchmarks.yml
   pull_request:
     branches: [main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - crates/astrcode-infra/**
-      - crates/astrcode-core/**
-      - crates/astrcode-session-projection/**
-      - crates/astrcode-context/**
-      - crates/astrcode-storage/**
-      - crates/astrcode-session/**
-      - crates/astrcode-eval/**
-      - frontend/src/store/delta/**
-      - frontend/src/store/conversationHistory.ts
-      - frontend/src/components/Chat/**
-      - frontend/scripts/conversation-performance.mjs
-      - frontend/scripts/ui-render-performance.mjs
-      - .github/workflows/internal-benchmarks.yml
+    paths: *benchmark_paths
   schedule:
     # Weekly Sunday UTC 02:17 (off the top-of-hour cron stampede)
     - cron: "17 2 * * 0"
